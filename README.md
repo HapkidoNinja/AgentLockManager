@@ -1,1 +1,80 @@
-# AgentLockManager
+# Agent Lock Manager
+
+**Deadlock-free coordination for AI agents, over any shared resource, across every machine.** Runs on Cloudflare Workers and Durable Objects.
+
+> Status: early prototype (v0.1). The coordination engine is complete and tested. The MCP server, dashboard and GitHub merge check are in progress. See the [roadmap](docs/roadmap.md).
+
+When several coding agents work on one repository, they collide: two agents edit the same file, run the same migration, or deploy over each other. Today's fixes mostly live on one machine (a lock directory, a local SQLite file, a local MCP server). They stop working when a second laptop, a CI runner or a cloud agent joins.
+
+Agent Lock Manager is one authority per workspace, hosted at the edge, that every agent can reach:
+
+- **Ranked, deadlock-free acquisition.** Every resource has a rank, and an agent may only acquire resources that rank after everything it already holds. Circular waits cannot form.
+- **Leases, not locks.** Every hold has a heartbeat and a hard TTL. A crashed agent's lease expires on a Durable Object alarm. It does not wait for a human.
+- **Safe takeover.** A lease can be taken over only when its heartbeat is stale **and** an independent probe confirms the resource is free. Fencing tokens stop the old holder's late writes.
+- **One clock.** The service stamps every grant and heartbeat. Clients never supply times.
+- **A ledger that can't drift.** Each state change and its ledger entry commit in the same SQLite transaction. The event vocabulary is closed.
+- **Safe retries.** Every mutating call carries a nonce. A retry returns the original answer.
+- **Any resource.** Files and paths, database migrations, deploy slots, ports, test environments, API quotas.
+
+## Quick start
+
+```bash
+npm install
+npm run check       # typecheck + unit tests
+npm run dev         # http://localhost:8787
+```
+
+```bash
+W=http://localhost:8787/v1/workspaces/my-repo
+curl -X POST $W/resources -d '{"key":"migrations","rank":10}'
+curl -X POST $W/agents    -d '{"name":"laptop-agent"}'          # returns {"id": ...}
+curl -X POST $W/claim     -d '{"agentId":"<id>","key":"migrations","nonce":"1"}'
+curl $W/state
+curl $W/ledger
+```
+
+Deploy to your own account with `npm run deploy`, then set a token with `npx wrangler secret put API_TOKEN`. A one-click **Deploy to Cloudflare** button is planned (issue 009).
+
+## API (v0.1)
+
+All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Durable Object.
+
+| Method | Route | Body |
+|---|---|---|
+| POST | `resources` | `{ key, rank, modes? }` |
+| POST | `agents` | `{ name, meta? }` |
+| POST | `claim` | `{ agentId, key, mode?, ttlMs?, etaAt?, purpose?, nonce }` |
+| POST | `heartbeat` | `{ agentId, etaAt? }` |
+| POST | `release` | `{ agentId, leaseId }` |
+| POST | `takeover` | `{ agentId, leaseId, nonce, probeConfirmedFree }` |
+| GET | `state` | |
+| GET | `ledger?since=<seq>` | |
+
+A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`.
+
+## Layout
+
+```
+src/core/      the rules: engine, types, Store interface, in-memory store
+src/do/        Durable Object adapter: SQLite store, routes, alarm-driven expiry
+src/index.ts   Worker: auth and per-workspace routing
+tests/         engine tests
+docs/          design, roadmap, prior art, planned issues
+```
+
+## Prior art
+
+This space is active, and several good projects came first. We credit them in [docs/prior-art.md](docs/prior-art.md). Our focus is narrower: hosted and cross-machine coordination, ranked deadlock-free acquisition, resources beyond files, a transactional ledger, and enforcement at merge time.
+
+The core techniques (resource ordering, leases, fencing) are decades old; see Foundations in the prior-art doc. The design also draws on lessons from a multi-agent coordination protocol the author ran in production. Those are concepts only: no code from that system is used here.
+
+## License
+
+[Functional Source License 1.1, Apache 2.0 future license](LICENSE.md) (`FSL-1.1-ALv2`).
+
+In plain terms:
+- **You can** use, modify and self-host it for your own work, inside your company, for research and teaching, and when consulting for clients who use it.
+- **You can't** offer it, or a close substitute, as a competing commercial product or service.
+- **Each release becomes Apache 2.0** two years after it is published, with no restrictions left.
+
+This summary is not the license. [LICENSE.md](LICENSE.md) governs. Code contributions are not accepted yet; see [CONTRIBUTING.md](CONTRIBUTING.md).

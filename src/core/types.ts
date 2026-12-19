@@ -1,0 +1,93 @@
+// Core domain types for the coordination engine.
+//
+// The engine is plain TypeScript with no Cloudflare dependency, so its rules can be
+// tested directly. The Durable Object (src/do/coordinator.ts) supplies a Store backed
+// by SQLite and calls the engine inside a single storage transaction.
+
+export type LeaseMode = "exclusive" | "shared";
+
+/** A named shared resource. Rank fixes the global acquisition order. */
+export interface ResourceSpec {
+  key: string;
+  /** Lower ranks are acquired first. Equal ranks are ordered by key. */
+  rank: number;
+  /** Modes this resource accepts. Defaults to both. */
+  modes?: LeaseMode[];
+  description?: string;
+}
+
+export interface Agent {
+  id: string;
+  name: string;
+  meta?: Record<string, string>;
+  registeredAt: number;
+}
+
+export interface Lease {
+  id: string;
+  key: string;
+  agentId: string;
+  mode: LeaseMode;
+  rank: number;
+  /** Monotonic across the workspace. A stale holder's token is always lower. */
+  fencingToken: number;
+  /** Stamped by the service at the moment of the grant, never by the client. */
+  grantedAt: number;
+  /** Updated by heartbeats. The single clock for liveness. */
+  heartbeatAt: number;
+  /** Hard expiry: a lease with no heartbeat for this long is reclaimed. */
+  ttlMs: number;
+  /** Optional estimate of when the holder expects to release, for waiters. */
+  etaAt?: number;
+  purpose?: string;
+}
+
+/** The ledger's closed vocabulary. Anything else is rejected. */
+export const LEDGER_EVENTS = [
+  "agent_registered",
+  "resource_defined",
+  "claim_granted",
+  "claim_denied",
+  "heartbeat",
+  "release",
+  "expire",
+  "takeover",
+  "takeover_denied",
+] as const;
+export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
+
+export interface LedgerEvent {
+  seq?: number;
+  ts: number;
+  event: LedgerEventName;
+  agentId?: string;
+  key?: string;
+  leaseId?: string;
+  fencingToken?: number;
+  detail?: string;
+}
+
+export type ClaimResult =
+  | { status: "granted"; lease: Lease }
+  | { status: "conflict"; holders: Pick<Lease, "agentId" | "mode" | "etaAt" | "heartbeatAt">[] }
+  | { status: "rank_violation"; requested: { key: string; rank: number }; highestHeld: { key: string; rank: number } }
+  | { status: "unknown_resource"; key: string }
+  | { status: "unknown_agent"; agentId: string }
+  | { status: "mode_not_allowed"; key: string; mode: LeaseMode };
+
+export type TakeoverResult =
+  | { status: "granted"; lease: Lease; previousHolder: string }
+  | { status: "denied"; reason: "heartbeat_fresh" | "probe_not_confirmed" | "no_such_lease" | "unknown_agent" };
+
+export interface EngineConfig {
+  /** Expected heartbeat interval. Takeover needs a heartbeat older than staleFactor x this. */
+  heartbeatIntervalMs: number;
+  staleFactor: number;
+  defaultTtlMs: number;
+}
+
+export const DEFAULT_CONFIG: EngineConfig = {
+  heartbeatIntervalMs: 60_000,
+  staleFactor: 3,
+  defaultTtlMs: 15 * 60_000,
+};
