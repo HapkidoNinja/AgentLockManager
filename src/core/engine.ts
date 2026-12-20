@@ -1,5 +1,14 @@
 import type { Store } from "./store";
 import {
+  ALL_PATHS,
+  comparePathKeys,
+  isPathKey,
+  parsePathKey,
+  pathsOverlap,
+  subtreeBefore,
+  type PathPattern,
+} from "./paths";
+import {
   DEFAULT_CONFIG,
   LEDGER_EVENTS,
   type Agent,
@@ -124,10 +133,41 @@ function tokenInfo({ hash: _hash, ...info }: TokenRecord): TokenInfo {
   return info;
 }
 
-/** Total acquisition order: by rank, then by key. */
+/**
+ * Total acquisition order: by rank, then by key. Two `path:` keys compare segment by
+ * segment, so a directory sorts just before its contents (`src` < `src/a.ts` < `src-old`).
+ * Claiming keys in this order always passes the ranking check, unless two of them overlap.
+ */
 export function compareOrder(a: { rank: number; key: string }, b: { rank: number; key: string }): number {
   if (a.rank !== b.rank) return a.rank - b.rank;
+  if (isPathKey(a.key) && isPathKey(b.key)) {
+    const bySegment = comparePathKeys(a.key, b.key);
+    if (bySegment !== 0) return bySegment;
+  }
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
+/**
+ * The part of the acquisition order a resource occupies. An ordinary key is one point.
+ * A path key spans the subtree of its literal prefix: everything it could overlap.
+ */
+interface OrderSpan {
+  rank: number;
+  key: string;
+  /** Set for path keys: the subtree this key spans. */
+  subtree?: string[];
+}
+
+/**
+ * True if span `a` lies entirely before span `b`. All `path:` keys sort as one block, and
+ * an ordinary key falls wholly before or after it ("path:" is a prefix of every path key).
+ */
+function wholeBefore(a: OrderSpan, b: OrderSpan): boolean {
+  if (a.rank !== b.rank) return a.rank < b.rank;
+  if (a.subtree && b.subtree) return subtreeBefore(a.subtree, b.subtree);
+  if (a.subtree) return b.key > a.key;
+  if (b.subtree) return a.key < b.key;
+  return a.key < b.key;
 }
 
 function modesConflict(a: LeaseMode, b: LeaseMode): boolean {
@@ -162,7 +202,19 @@ export class CoordinationEngine {
     this.store.appendLedger({ ...event, ts: this.now() });
   }
 
+  /**
+   * Defines a resource. `path:` keys need no definition; defining one only sets its modes
+   * or description, and its rank must be omitted or equal `config.pathRank`.
+   */
   defineResource(spec: ResourceSpec): ResourceSpec {
+    if (spec.key && isPathKey(spec.key)) {
+      const parsed = parsePathKey(spec.key);
+      if (!parsed.ok) throw new Error(`Invalid path key: ${parsed.reason}.`);
+      if (spec.rank !== undefined && spec.rank !== this.config.pathRank) {
+        throw new Error(`Path resources all have rank ${this.config.pathRank} (config.pathRank).`);
+      }
+      spec = { ...spec, rank: this.config.pathRank };
+    }
     if (!spec.key || !Number.isFinite(spec.rank)) throw new Error("A resource needs a key and a numeric rank.");
     return this.store.transaction(() => {
       const stored: ResourceSpec = { modes: ["exclusive", "shared"], ...spec };
@@ -341,7 +393,17 @@ export class CoordinationEngine {
     const mode = req.mode ?? "exclusive";
     if (!this.isActiveAgent(req.agentId)) return { status: "unknown_agent", agentId: req.agentId };
 
-    const resource = this.store.getResource(req.key);
+    let path: PathPattern | undefined;
+    if (isPathKey(req.key)) {
+      const parsed = parsePathKey(req.key);
+      if (!parsed.ok) {
+        this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: `invalid_key: ${parsed.reason}` });
+        return { status: "invalid_key", key: req.key, reason: parsed.reason };
+      }
+      path = parsed.pattern;
+    }
+
+    const resource = this.resolveResource(req.key);
     if (!resource) {
       this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: "unknown_resource" });
       return { status: "unknown_resource", key: req.key };
@@ -351,10 +413,14 @@ export class CoordinationEngine {
       return { status: "mode_not_allowed", key: req.key, mode };
     }
 
-    // Ranked acquisition: the requested resource must come strictly after everything held.
+    // Ranked acquisition: the requested resource must lie entirely after everything held.
+    // For path keys that means after the whole span, so a waiter only ever waits on a
+    // resource that sorts after everything it holds, even when resources overlap.
+    const requested = this.span(resource.key, resource.rank);
     const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => l.key !== req.key);
-    const highest = held.reduce<Lease | undefined>((max, l) => (!max || compareOrder(l, max) > 0 ? l : max), undefined);
-    if (highest && compareOrder({ rank: resource.rank, key: resource.key }, highest) <= 0) {
+    const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
+    const highest = offending.reduce<Lease | undefined>((max, l) => (!max || compareOrder(l, max) > 0 ? l : max), undefined);
+    if (highest) {
       this.log({
         event: "claim_denied",
         agentId: req.agentId,
@@ -368,13 +434,13 @@ export class CoordinationEngine {
       };
     }
 
-    const others = this.liveLeases(this.store.leasesForKey(req.key)).filter((l) => l.agentId !== req.agentId);
+    const others = this.liveLeases(this.overlappingLeases(req.key, path)).filter((l) => l.agentId !== req.agentId);
     const blocking = others.filter((l) => modesConflict(l.mode, mode));
     if (blocking.length > 0) {
       this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: "conflict" });
       return {
         status: "conflict",
-        holders: blocking.map(({ agentId, mode: m, etaAt, heartbeatAt }) => ({ agentId, mode: m, etaAt, heartbeatAt })),
+        holders: blocking.map(({ agentId, key, mode: m, etaAt, heartbeatAt }) => ({ agentId, key, mode: m, etaAt, heartbeatAt })),
       };
     }
 
@@ -507,5 +573,32 @@ export class CoordinationEngine {
   private liveLeases(leases: Lease[]): Lease[] {
     const t = this.now();
     return leases.filter((l) => l.heartbeatAt + l.ttlMs > t);
+  }
+
+  /**
+   * A defined resource, or for a `path:` key an implicit one. Path resources always take
+   * `config.pathRank`, whatever rank was stored, so they stay in one block of the order.
+   */
+  private resolveResource(key: string): ResourceSpec | undefined {
+    const stored = this.store.getResource(key);
+    if (!isPathKey(key)) return stored;
+    return { modes: ["exclusive", "shared"], ...stored, key, rank: this.config.pathRank };
+  }
+
+  private span(key: string, rank: number): OrderSpan {
+    if (!isPathKey(key)) return { rank, key };
+    return { rank: this.config.pathRank, key, subtree: this.pathPattern(key).literalPrefix };
+  }
+
+  /** Leases on keys that cover at least one path in common with the requested key. */
+  private overlappingLeases(key: string, path: PathPattern | undefined): Lease[] {
+    if (!path) return this.store.leasesForKey(key);
+    return this.store.allLeases().filter((l) => isPathKey(l.key) && pathsOverlap(this.pathPattern(l.key), path));
+  }
+
+  /** A stored path key that does not parse (it predates validation) is treated as covering every path. */
+  private pathPattern(key: string): PathPattern {
+    const parsed = parsePathKey(key);
+    return parsed.ok ? parsed.pattern : ALL_PATHS;
   }
 }
