@@ -4,7 +4,7 @@ import type { Agent, Lease, LedgerEvent, ResourceSpec } from "../core/types";
 // Store backed by a Durable Object's SQLite storage. transaction() uses
 // transactionSync, so the engine's state change and its ledger line commit together.
 //
-// NOTE: not yet covered by tests in the Workers runtime. See docs/issues/001.
+// Covered in the Workers runtime by tests/runtime (docs/issues/001).
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS resources (key TEXT PRIMARY KEY, spec TEXT NOT NULL);
