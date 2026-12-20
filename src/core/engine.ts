@@ -10,6 +10,9 @@ import {
   type LedgerEvent,
   type ResourceSpec,
   type TakeoverResult,
+  type TokenInfo,
+  type TokenRecord,
+  type TokenRole,
 } from "./types";
 
 export interface ClaimRequest {
@@ -29,6 +32,96 @@ export interface TakeoverRequest {
   nonce: string;
   /** Result of an independent check that the resource is actually free. */
   probeConfirmedFree: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Identity and access (docs/issues/004)
+//
+// Who is calling is decided here, not in the adapters. The server derives the acting
+// agent from its credential; a body may name an agent only to confirm it.
+// ---------------------------------------------------------------------------
+
+/**
+ * Who is calling.
+ *  - open:     no operator token is configured and no bearer was sent (local development only).
+ *  - operator: the deployment secret (API_TOKEN). Manages any workspace; cannot act as an agent.
+ *  - admin:    a workspace admin token. Manages resources, agents and tokens in its workspace.
+ *  - agent:    a token bound to one agent. Claims, heartbeats, releases and takes over as that agent.
+ */
+export type Principal =
+  | { role: "open" }
+  | { role: "operator" }
+  | { role: "admin"; tokenId: string }
+  | { role: "agent"; tokenId: string; agentId: string };
+
+/** What a request asks to do. Adapters map their routes onto these. */
+export type Operation =
+  | "read"
+  | "define_resource"
+  | "register_agent"
+  | "manage_tokens"
+  | "claim"
+  | "heartbeat"
+  | "release"
+  | "takeover";
+
+const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover"]);
+
+/** A bearer credential, reduced to what can be checked synchronously inside a transaction. */
+export type Credential =
+  | { kind: "open" }
+  | { kind: "missing" }
+  | { kind: "operator" }
+  | { kind: "token"; hash: string };
+
+export type AccessErrorCode = "unauthorized" | "forbidden" | "agent_mismatch";
+
+/** Thrown when a caller is not authenticated or not allowed. Adapters map it to 401 / 403. */
+export class AccessError extends Error {
+  constructor(readonly code: AccessErrorCode, message: string) {
+    super(message);
+    this.name = "AccessError";
+  }
+}
+
+const TOKEN_PREFIX = "alm_";
+
+/** Hex SHA-256 of a bearer secret. Only this hash is ever stored. */
+export async function hashToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** A fresh bearer secret (256 random bits) and its hash. Return the secret to the caller once; store the hash. */
+export async function mintToken(): Promise<{ token: string; hash: string }> {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = TOKEN_PREFIX + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  return { token, hash: await hashToken(token) };
+}
+
+function equalHashes(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Reads an Authorization header. Hashing is asynchronous, so it happens here, before the
+ * synchronous authenticate() call that runs alongside the operation itself.
+ * The operator secret is compared by hash, in constant time.
+ */
+export async function readCredential(authorization: string | null | undefined, operatorToken?: string): Promise<Credential> {
+  const match = authorization?.match(/^Bearer\s+(\S+)\s*$/i);
+  if (!authorization) return operatorToken ? { kind: "missing" } : { kind: "open" };
+  if (!match) return { kind: "token", hash: "" };
+  const hash = await hashToken(match[1]);
+  if (operatorToken && equalHashes(hash, await hashToken(operatorToken))) return { kind: "operator" };
+  return { kind: "token", hash };
+}
+
+function tokenInfo({ hash: _hash, ...info }: TokenRecord): TokenInfo {
+  return info;
 }
 
 /** Total acquisition order: by rank, then by key. */
@@ -88,6 +181,151 @@ export class CoordinationEngine {
     });
   }
 
+  /** Registers an agent and issues its first agent token, in one transaction. */
+  enrollAgent(name: string, meta: Record<string, string> | undefined, tokenHash: string, label?: string): { agent: Agent; token: TokenInfo } {
+    return this.store.transaction(() => {
+      const agent: Agent = { id: this.newId(), name, meta, registeredAt: this.now() };
+      this.store.putAgent(agent);
+      this.log({ event: "agent_registered", agentId: agent.id, detail: name });
+      const token = this.putToken("agent", tokenHash, agent.id, label);
+      return { agent, token };
+    });
+  }
+
+  // ----- Identity and access -----
+
+  /**
+   * Resolves a credential to a principal, or throws AccessError("unauthorized").
+   * Call it in the same synchronous run as the operation, so a revocation cannot slip in between.
+   */
+  authenticate(credential: Credential): Principal {
+    switch (credential.kind) {
+      case "open":
+        return { role: "open" };
+      case "operator":
+        return { role: "operator" };
+      case "missing":
+        throw new AccessError("unauthorized", "A bearer token is required.");
+      case "token": {
+        const token = credential.hash ? this.store.getTokenByHash(credential.hash) : undefined;
+        if (!token || token.revokedAt !== undefined) throw new AccessError("unauthorized", "Invalid or revoked token.");
+        if (token.role === "admin") return { role: "admin", tokenId: token.id };
+        if (!token.agentId || !this.isActiveAgent(token.agentId)) {
+          throw new AccessError("unauthorized", "Invalid or revoked token.");
+        }
+        return { role: "agent", tokenId: token.id, agentId: token.agentId };
+      }
+    }
+  }
+
+  /**
+   * Decides whether a principal may perform an operation, and as which agent.
+   * For agent operations the acting agent comes from the token; a claimed agentId (from the
+   * request body) must match it. Only open development mode trusts the claimed agentId.
+   */
+  authorize(principal: Principal, op: Operation, claimedAgentId?: unknown): { agentId?: string } {
+    const claimed = claimedAgentId === undefined || claimedAgentId === "" ? undefined : String(claimedAgentId);
+    const agentOp = AGENT_OPERATIONS.has(op);
+    switch (principal.role) {
+      case "open":
+        return agentOp ? { agentId: claimed } : {};
+      case "operator":
+      case "admin":
+        if (agentOp) throw new AccessError("forbidden", `'${op}' needs an agent token.`);
+        return {};
+      case "agent":
+        if (!agentOp && op !== "read") throw new AccessError("forbidden", `An agent token cannot '${op}'.`);
+        if (agentOp && claimed !== undefined && claimed !== principal.agentId) {
+          throw new AccessError("agent_mismatch", "agentId does not match the token's agent.");
+        }
+        return agentOp ? { agentId: principal.agentId } : {};
+    }
+  }
+
+  /** Issues a token. Admin tokens manage the workspace; agent tokens are bound to an existing, active agent. */
+  issueToken(req: { role: TokenRole; tokenHash: string; agentId?: string; label?: string }): TokenInfo {
+    if (req.role !== "admin" && req.role !== "agent") throw new Error("role must be 'admin' or 'agent'.");
+    if (req.role === "admin" && req.agentId !== undefined) throw new Error("An admin token is not bound to an agent.");
+    return this.store.transaction(() => {
+      if (req.role === "agent" && (!req.agentId || !this.isActiveAgent(req.agentId))) {
+        throw new Error("An agent token needs the id of an active agent.");
+      }
+      return this.putToken(req.role, req.tokenHash, req.agentId, req.label);
+    });
+  }
+
+  listTokens(): TokenInfo[] {
+    return this.store.listTokens().map(tokenInfo);
+  }
+
+  /**
+   * Revokes one token. If it was the last active token of its agent, that agent's leases are
+   * released too: nobody is left who could heartbeat them. Revoking a revoked token is a no-op.
+   */
+  revokeToken(tokenId: string): { token: TokenInfo; released: Lease[] } | undefined {
+    return this.store.transaction(() => {
+      const token = this.store.getToken(tokenId);
+      if (!token) return undefined;
+      if (token.revokedAt !== undefined) return { token: tokenInfo(token), released: [] };
+      this.markRevoked(token);
+      const orphaned =
+        token.role === "agent" &&
+        token.agentId !== undefined &&
+        !this.store.tokensForAgent(token.agentId).some((t) => t.revokedAt === undefined);
+      const released = orphaned ? this.releaseAllFor(token.agentId!) : [];
+      return { token: tokenInfo(token), released };
+    });
+  }
+
+  /** Revokes an agent: all its tokens, all its leases, and any future claim or takeover. */
+  revokeAgent(agentId: string): { agent: Agent; tokens: TokenInfo[]; released: Lease[] } | undefined {
+    return this.store.transaction(() => {
+      const agent = this.store.getAgent(agentId);
+      if (!agent) return undefined;
+      const tokens = this.store.tokensForAgent(agentId).filter((t) => t.revokedAt === undefined);
+      for (const t of tokens) this.markRevoked(t);
+      if (agent.revokedAt === undefined) {
+        agent.revokedAt = this.now();
+        this.store.putAgent(agent);
+        this.log({ event: "agent_revoked", agentId });
+      }
+      const released = this.releaseAllFor(agentId);
+      return { agent, tokens: tokens.map(tokenInfo), released };
+    });
+  }
+
+  private putToken(role: TokenRole, hash: string, agentId: string | undefined, label: string | undefined): TokenInfo {
+    if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("tokenHash must be a hex SHA-256.");
+    if (this.store.getTokenByHash(hash)) throw new Error("Token already exists.");
+    const record: TokenRecord = { id: this.newId(), hash, role, agentId, label, createdAt: this.now() };
+    this.store.putToken(record);
+    this.log({ event: "token_issued", agentId, detail: `${record.id} role=${role}${label ? ` label=${label}` : ""}` });
+    return tokenInfo(record);
+  }
+
+  private markRevoked(token: TokenRecord): void {
+    token.revokedAt = this.now();
+    this.store.putToken(token);
+    this.log({ event: "token_revoked", agentId: token.agentId, detail: `${token.id} role=${token.role}` });
+  }
+
+  /** Releases every lease an agent holds, live or lapsed. */
+  private releaseAllFor(agentId: string): Lease[] {
+    const leases = this.store.leasesForAgent(agentId);
+    for (const l of leases) {
+      this.store.deleteLease(l.id);
+      this.log({ event: "release", agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked" });
+    }
+    return leases;
+  }
+
+  private isActiveAgent(agentId: string): boolean {
+    const agent = this.store.getAgent(agentId);
+    return agent !== undefined && agent.revokedAt === undefined;
+  }
+
+  // ----- Coordination -----
+
   claim(req: ClaimRequest): ClaimResult {
     return this.store.transaction(() => {
       const prior = this.store.getNonceResult(req.agentId, req.nonce);
@@ -101,7 +339,7 @@ export class CoordinationEngine {
 
   private decideClaim(req: ClaimRequest): ClaimResult {
     const mode = req.mode ?? "exclusive";
-    if (!this.store.getAgent(req.agentId)) return { status: "unknown_agent", agentId: req.agentId };
+    if (!this.isActiveAgent(req.agentId)) return { status: "unknown_agent", agentId: req.agentId };
 
     const resource = this.store.getResource(req.key);
     if (!resource) {
@@ -203,7 +441,7 @@ export class CoordinationEngine {
   }
 
   private decideTakeover(req: TakeoverRequest): TakeoverResult {
-    if (!this.store.getAgent(req.agentId)) return { status: "denied", reason: "unknown_agent" };
+    if (!this.isActiveAgent(req.agentId)) return { status: "denied", reason: "unknown_agent" };
     const lease = this.store.getLease(req.leaseId);
     if (!lease) return { status: "denied", reason: "no_such_lease" };
 

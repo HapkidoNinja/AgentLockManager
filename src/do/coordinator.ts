@@ -1,12 +1,30 @@
 import { DurableObject } from "cloudflare:workers";
-import { CoordinationEngine } from "../core/engine";
+import { AccessError, CoordinationEngine, mintToken, readCredential, type Operation } from "../core/engine";
 import { SqlStore } from "./sql-store";
 
 export interface Env {
   COORDINATOR: DurableObjectNamespace<Coordinator>;
-  /** Shared bearer token for the prototype. Replaced by per-workspace tokens (docs/issues/004). */
+  /**
+   * Operator secret for the deployment. It manages every workspace and mints the first
+   * workspace admin token. Unset means open local development: no token is required.
+   */
   API_TOKEN?: string;
 }
+
+/** Route -> operation. Who may perform each operation is decided by the engine. */
+const ROUTES: Record<string, Operation> = {
+  "GET state": "read",
+  "GET ledger": "read",
+  "GET tokens": "manage_tokens",
+  "POST tokens": "manage_tokens",
+  "POST revoke": "manage_tokens",
+  "POST resources": "define_resource",
+  "POST agents": "register_agent",
+  "POST claim": "claim",
+  "POST heartbeat": "heartbeat",
+  "POST release": "release",
+  "POST takeover": "takeover",
+};
 
 /**
  * One Coordinator per workspace (a repository or a team). Every request for that
@@ -24,46 +42,72 @@ export class Coordinator extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const route = url.pathname.replace(/^\/+/, "");
-    try {
-      if (request.method === "GET" && route === "state") return json(this.engine.state());
-      if (request.method === "GET" && route === "ledger") {
-        const since = Number(url.searchParams.get("since") ?? 0);
-        return json(this.engine.ledger(since));
-      }
-      if (request.method !== "POST") return json({ error: "not_found" }, 404);
+    const key = `${request.method} ${route}`;
+    const op = ROUTES[key];
+    if (!op) return json({ error: "not_found" }, 404);
 
-      const body = (await request.json()) as Record<string, any>;
+    try {
+      // Every await happens first. From authenticate() to the end of the operation the
+      // code is synchronous, so a revocation cannot land between the check and the change.
+      const credential = await readCredential(request.headers.get("authorization"), this.env.API_TOKEN);
+      const text = request.method === "POST" ? await request.text() : "";
+      const minted = key === "POST agents" || key === "POST tokens" ? await mintToken() : undefined;
+
+      const principal = this.engine.authenticate(credential);
+      const body = (text ? JSON.parse(text) : {}) as Record<string, any>;
+      const { agentId } = this.engine.authorize(principal, op, body.agentId);
+
       let result: unknown;
-      switch (route) {
-        case "resources":
+      switch (key) {
+        case "GET state":
+          return json(this.engine.state());
+        case "GET ledger":
+          return json(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
+        case "GET tokens":
+          return json(this.engine.listTokens());
+        case "POST tokens": {
+          const info = this.engine.issueToken({ role: body.role, agentId: body.agentId, label: body.label, tokenHash: minted!.hash });
+          result = { ...info, token: minted!.token };
+          break;
+        }
+        case "POST revoke":
+          if (body.tokenId) result = this.engine.revokeToken(String(body.tokenId));
+          else if (body.agentId) result = this.engine.revokeAgent(String(body.agentId));
+          else throw new Error("Give tokenId or agentId.");
+          if (result === undefined) return json({ error: "not_found" }, 404);
+          break;
+        case "POST resources":
           result = this.engine.defineResource(body as any);
           break;
-        case "agents":
-          result = this.engine.registerAgent(String(body.name ?? ""), body.meta);
+        case "POST agents": {
+          const { agent, token } = this.engine.enrollAgent(String(body.name ?? ""), body.meta, minted!.hash, body.label);
+          result = { ...agent, token: minted!.token, tokenId: token.id };
           break;
-        case "claim":
-          requireFields(body, ["agentId", "key", "nonce"]);
-          result = this.engine.claim(body as any);
+        }
+        case "POST claim":
+          requireFields({ ...body, agentId }, ["agentId", "key", "nonce"]);
+          result = this.engine.claim({ ...(body as any), agentId });
           break;
-        case "heartbeat":
-          requireFields(body, ["agentId"]);
-          result = this.engine.heartbeat(body.agentId, body.etaAt);
+        case "POST heartbeat":
+          requireFields({ agentId }, ["agentId"]);
+          result = this.engine.heartbeat(agentId!, body.etaAt);
           break;
-        case "release":
-          requireFields(body, ["agentId", "leaseId"]);
-          result = { released: this.engine.release(body.agentId, body.leaseId) };
+        case "POST release":
+          requireFields({ ...body, agentId }, ["agentId", "leaseId"]);
+          result = { released: this.engine.release(agentId!, body.leaseId) };
           break;
-        case "takeover":
-          requireFields(body, ["agentId", "leaseId", "nonce"]);
+        case "POST takeover":
+          requireFields({ ...body, agentId }, ["agentId", "leaseId", "nonce"]);
           // probeConfirmedFree is client-asserted in the prototype. Server-side probes: docs/issues/016.
-          result = this.engine.takeover({ ...(body as any), probeConfirmedFree: body.probeConfirmedFree === true });
+          result = this.engine.takeover({ ...(body as any), agentId, probeConfirmedFree: body.probeConfirmedFree === true });
           break;
-        default:
-          return json({ error: "not_found" }, 404);
       }
       await this.scheduleExpiry();
       return json(result);
     } catch (err) {
+      if (err instanceof AccessError) {
+        return json({ error: err.code, message: err.message }, err.code === "unauthorized" ? 401 : 403);
+      }
       return json({ error: "bad_request", message: (err as Error).message }, 400);
     }
   }

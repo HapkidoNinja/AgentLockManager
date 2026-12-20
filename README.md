@@ -27,28 +27,41 @@ npm run dev         # http://localhost:8787
 ```bash
 W=http://localhost:8787/v1/workspaces/my-repo
 curl -X POST $W/resources -d '{"key":"migrations","rank":10}'
-curl -X POST $W/agents    -d '{"name":"laptop-agent"}'          # returns {"id": ...}
-curl -X POST $W/claim     -d '{"agentId":"<id>","key":"migrations","nonce":"1"}'
+curl -X POST $W/agents    -d '{"name":"laptop-agent"}'          # returns {"id": ..., "token": ...}
+curl -X POST $W/claim     -H "authorization: Bearer <agent token>" -d '{"key":"migrations","nonce":"1"}'
 curl $W/state
 curl $W/ledger
 ```
 
-Deploy to your own account with `npm run deploy`, then set a token with `npx wrangler secret put API_TOKEN`. A one-click **Deploy to Cloudflare** button is planned (issue 009).
+Locally, with no `API_TOKEN`, the API is open and agent routes also accept `agentId` in the body. Deploy to your own account with `npm run deploy`, then set the operator secret with `npx wrangler secret put API_TOKEN`. A one-click **Deploy to Cloudflare** button is planned (issue 009).
+
+### Tokens
+
+- **Operator**: the `API_TOKEN` secret. Use it to mint each workspace's first admin token: `POST tokens {"role":"admin"}`.
+- **Admin token**: defines resources, registers agents (each registration returns that agent's token), issues and revokes tokens.
+- **Agent token**: acts as one agent. The server takes the agent from the token; an `agentId` in the body must match it.
+
+Secrets are shown once. Only their hashes are stored. Revoking an agent's last token releases its leases. See [Identity and access](docs/design.md#identity-and-access).
 
 ## API (v0.1)
 
 All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Durable Object.
 
-| Method | Route | Body |
-|---|---|---|
-| POST | `resources` | `{ key, rank, modes? }` |
-| POST | `agents` | `{ name, meta? }` |
-| POST | `claim` | `{ agentId, key, mode?, ttlMs?, etaAt?, purpose?, nonce }` |
-| POST | `heartbeat` | `{ agentId, etaAt? }` |
-| POST | `release` | `{ agentId, leaseId }` |
-| POST | `takeover` | `{ agentId, leaseId, nonce, probeConfirmedFree }` |
-| GET | `state` | |
-| GET | `ledger?since=<seq>` | |
+| Method | Route | Body | Who |
+|---|---|---|---|
+| POST | `tokens` | `{ role: "admin" \| "agent", agentId?, label? }` | admin, operator |
+| GET | `tokens` | | admin, operator |
+| POST | `revoke` | `{ tokenId }` or `{ agentId }` | admin, operator |
+| POST | `resources` | `{ key, rank, modes? }` | admin, operator |
+| POST | `agents` | `{ name, meta?, label? }` | admin, operator |
+| POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce }` | agent |
+| POST | `heartbeat` | `{ etaAt? }` | agent |
+| POST | `release` | `{ leaseId }` | agent |
+| POST | `takeover` | `{ leaseId, nonce, probeConfirmedFree }` | agent |
+| GET | `state` | | any |
+| GET | `ledger?since=<seq>` | | any |
+
+Send `Authorization: Bearer <token>`. Agent routes take the agent from the token; an `agentId` in the body is optional and must match. Failures are `401 unauthorized`, `403 forbidden` or `403 agent_mismatch`.
 
 A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`.
 
@@ -57,7 +70,7 @@ A claim returns `granted`, `conflict` (with the current holders and their ETAs),
 ```
 src/core/      the rules: engine, types, Store interface, in-memory store
 src/do/        Durable Object adapter: SQLite store, routes, alarm-driven expiry
-src/index.ts   Worker: auth and per-workspace routing
+src/index.ts   Worker: per-workspace routing (auth is decided in the engine)
 tests/         engine tests
 docs/          design, roadmap, prior art, planned issues
 ```

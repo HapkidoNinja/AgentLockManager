@@ -21,7 +21,29 @@ export interface Agent {
   name: string;
   meta?: Record<string, string>;
   registeredAt: number;
+  /** Set when an admin revokes the agent. A revoked agent can no longer claim or take over. */
+  revokedAt?: number;
 }
+
+/** A workspace credential. "admin" manages the workspace; "agent" acts as exactly one agent. */
+export type TokenRole = "admin" | "agent";
+
+/** A stored credential. Only the SHA-256 hash of the secret is kept, never the secret itself. */
+export interface TokenRecord {
+  /** Public identifier, used to list and revoke the token without knowing its secret. */
+  id: string;
+  /** Hex SHA-256 of the bearer secret. */
+  hash: string;
+  role: TokenRole;
+  /** The agent this token acts as. Present exactly when role is "agent". */
+  agentId?: string;
+  label?: string;
+  createdAt: number;
+  revokedAt?: number;
+}
+
+/** What callers may see about a token: everything except its hash. */
+export type TokenInfo = Omit<TokenRecord, "hash">;
 
 export interface Lease {
   id: string;
@@ -53,6 +75,9 @@ export const LEDGER_EVENTS = [
   "expire",
   "takeover",
   "takeover_denied",
+  "token_issued",
+  "token_revoked",
+  "agent_revoked",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
