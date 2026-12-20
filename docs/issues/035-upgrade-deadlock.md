@@ -12,3 +12,5 @@ An agent may claim again a key it already holds, and the new claim may ask for a
 - Option 2: refuse every mode upgrade (`mode_change_not_allowed`): release, then claim.
 - Either way, a downgrade (exclusive to shared) and a same-mode refresh stay allowed.
 - Tests for the two-agent case over both stores. Document the rule in `docs/design.md` (invariant 2) and in the MCP `claim` tool description.
+
+**Decision**: Option 1. An upgrade that cannot be granted at once is refused with `upgrade_conflict` (holders listed), and the shared lease is kept. The refusal is logged as `claim_denied` with detail `upgrade_conflict`. A granted upgrade keeps the lease id, gets a new fencing token, and logs `upgrade` (`shared -> exclusive`) after `claim_granted`. Upgrades are never queued. Covered by unit tests over both stores (two and three holders, path keys, nonce retry, downgrade and refresh) and a runtime test through the Worker. The CLI and `docs/client.md` also name the new outcome.

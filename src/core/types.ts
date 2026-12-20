@@ -74,6 +74,7 @@ export const LEDGER_EVENTS = [
   "resource_defined",
   "claim_granted",
   "claim_denied",
+  "upgrade",
   "heartbeat",
   "release",
   "expire",
@@ -100,6 +101,11 @@ export type ClaimResult =
   | { status: "granted"; lease: Lease }
   /** `key` is the holder's key, which differs from the requested key when paths overlap. */
   | { status: "conflict"; holders: Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">[] }
+  /**
+   * A shared-to-exclusive upgrade of a lease the agent holds that cannot be granted at once.
+   * The shared lease is kept. Release it, then claim exclusive (docs/design.md, invariant 2).
+   */
+  | { status: "upgrade_conflict"; key: string; holders: Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">[] }
   | { status: "rank_violation"; requested: { key: string; rank: number }; highestHeld: { key: string; rank: number } }
   | { status: "unknown_resource"; key: string }
   | { status: "invalid_key"; key: string; reason: string }

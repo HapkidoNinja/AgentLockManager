@@ -138,6 +138,166 @@ export function engineSuite(
     });
   });
 
+  describe("mode upgrades (issue 035)", () => {
+    const claimMode = (agentId: string, key: string, mode: LeaseMode) => engine.claim({ agentId, key, mode, nonce: nonce() });
+    const leaseOf = (agentId: string, key: string) => engine.state().leases.find((l) => l.agentId === agentId && l.key === key);
+    const lastSeq = () => engine.ledger().at(-1)?.seq ?? 0;
+    const eventsSince = (seq: number) => engine.ledger(seq).map(({ event, agentId, key, leaseId, fencingToken, detail }) => ({ event, agentId, key, leaseId, fencingToken, detail }));
+    const latestToken = () => Math.max(0, ...engine.ledger().map((e) => e.fencingToken ?? 0));
+
+    it("a sole shared holder upgrades at once: same lease, new fencing token, `upgrade` in the ledger", () => {
+      const a = agent("a");
+      const shared = claimMode(a, "db:schema", "shared");
+      if (shared.status !== "granted") throw new Error("setup");
+      const seq = lastSeq();
+      const up = claimMode(a, "db:schema", "exclusive");
+      expect(up.status).toBe("granted");
+      if (up.status !== "granted") return;
+      expect(up.lease).toMatchObject({ id: shared.lease.id, mode: "exclusive" });
+      expect(up.lease.fencingToken).toBeGreaterThan(shared.lease.fencingToken);
+      expect(eventsSince(seq)).toEqual([
+        { event: "claim_granted", agentId: a, key: "db:schema", leaseId: shared.lease.id, fencingToken: up.lease.fencingToken, detail: undefined },
+        { event: "upgrade", agentId: a, key: "db:schema", leaseId: shared.lease.id, fencingToken: up.lease.fencingToken, detail: "shared -> exclusive" },
+      ]);
+      expect(engine.state().leases).toHaveLength(1);
+    });
+
+    it("two shared holders upgrading at once: both refused at once, nobody waits, leases kept, ledger records it", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      const la = claimMode(a, "db:schema", "shared");
+      const lb = claimMode(b, "db:schema", "shared");
+      if (la.status !== "granted" || lb.status !== "granted") throw new Error("setup");
+      const seq = lastSeq();
+      const tokenBefore = latestToken();
+
+      const ra = claimMode(a, "db:schema", "exclusive");
+      const rb = claimMode(b, "db:schema", "exclusive");
+      expect(ra).toEqual({ status: "upgrade_conflict", key: "db:schema", holders: [expect.objectContaining({ agentId: b, key: "db:schema", mode: "shared" })] });
+      expect(rb).toEqual({ status: "upgrade_conflict", key: "db:schema", holders: [expect.objectContaining({ agentId: a, key: "db:schema", mode: "shared" })] });
+
+      // Refusing changes nothing: both shared leases stand, with their tokens, and no token is spent.
+      expect(leaseOf(a, "db:schema")).toMatchObject({ id: la.lease.id, mode: "shared", fencingToken: la.lease.fencingToken });
+      expect(leaseOf(b, "db:schema")).toMatchObject({ id: lb.lease.id, mode: "shared", fencingToken: lb.lease.fencingToken });
+      expect(eventsSince(seq)).toEqual([
+        { event: "claim_denied", agentId: a, key: "db:schema", leaseId: la.lease.id, fencingToken: undefined, detail: "upgrade_conflict" },
+        { event: "claim_denied", agentId: b, key: "db:schema", leaseId: lb.lease.id, fencingToken: undefined, detail: "upgrade_conflict" },
+      ]);
+
+      // Following the advice resolves it deterministically: a releases and claims exclusive,
+      // which waits on b as an ordinary conflict; b is then the only holder, so its upgrade is granted.
+      expect(engine.release(a, la.lease.id)).toBe(true);
+      expect(claimMode(a, "db:schema", "exclusive").status).toBe("conflict");
+      const won = claimMode(b, "db:schema", "exclusive");
+      expect(won.status).toBe("granted");
+      if (won.status !== "granted") return;
+      expect(won.lease.fencingToken).toBeGreaterThan(tokenBefore);
+      expect(claimMode(a, "db:schema", "exclusive").status).toBe("conflict");
+      engine.release(b, won.lease.id);
+      const next = claimMode(a, "db:schema", "exclusive");
+      expect(next.status).toBe("granted");
+      if (next.status === "granted") expect(next.lease.fencingToken).toBeGreaterThan(won.lease.fencingToken);
+    });
+
+    it("three shared holders upgrading: all refused; in any order of following the advice, exactly one wins", () => {
+      const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+      for (const order of orders) {
+        const key = `res:${order.join("")}`;
+        engine.defineResource({ key, rank: 50 });
+        const agents = [agent(`a${key}`), agent(`b${key}`), agent(`c${key}`)];
+        const leases = agents.map((id) => {
+          const r = claimMode(id, key, "shared");
+          if (r.status !== "granted") throw new Error("setup");
+          return r.lease;
+        });
+
+        // The race: every holder asks to upgrade. Each is refused at once, naming the other two.
+        for (const id of agents) {
+          const r = claimMode(id, key, "exclusive");
+          expect(r.status).toBe("upgrade_conflict");
+          if (r.status === "upgrade_conflict") expect(r.holders.map((h) => h.agentId).sort()).toEqual(agents.filter((x) => x !== id).sort());
+        }
+        expect(engine.state().leases.filter((l) => l.key === key).map((l) => l.mode)).toEqual(["shared", "shared", "shared"]);
+
+        // Each in turn follows the advice: release, then claim exclusive. The last one still holding
+        // shared is alone, so its claim (an upgrade) is granted; everyone else waits on it as a plain
+        // conflict, holding nothing on the key, so no cycle can form.
+        let token = latestToken();
+        const results = order.map((i) => {
+          const holdsShared = leaseOf(agents[i], key) !== undefined;
+          const othersShared = engine.state().leases.some((l) => l.key === key && l.agentId !== agents[i]);
+          if (holdsShared && othersShared) engine.release(agents[i], leases[i].id);
+          return claimMode(agents[i], key, "exclusive");
+        });
+        expect(results.map((r) => r.status)).toEqual(["conflict", "conflict", "granted"]);
+        const winner = results[2];
+        if (winner.status !== "granted") return;
+        expect(winner.lease.agentId).toBe(agents[order[2]]);
+        expect(winner.lease.fencingToken).toBeGreaterThan(token);
+        token = winner.lease.fencingToken;
+        expect(engine.state().leases.filter((l) => l.key === key)).toEqual([expect.objectContaining({ agentId: agents[order[2]], mode: "exclusive" })]);
+        engine.release(winner.lease.agentId, winner.lease.id);
+      }
+    });
+
+    it("a retried upgrade nonce returns the stored refusal and logs nothing new", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      claimMode(a, "db:schema", "shared");
+      claimMode(b, "db:schema", "shared");
+      const first = engine.claim({ agentId: a, key: "db:schema", mode: "exclusive", nonce: "up-1" });
+      const seq = lastSeq();
+      // b leaves; the retry must still return the first answer, not a fresh grant.
+      const lb = leaseOf(b, "db:schema")!;
+      engine.release(b, lb.id);
+      const releaseSeq = lastSeq();
+      expect(engine.claim({ agentId: a, key: "db:schema", mode: "exclusive", nonce: "up-1" })).toEqual(first);
+      expect(first.status).toBe("upgrade_conflict");
+      expect(lastSeq()).toBe(releaseSeq);
+      expect(releaseSeq).toBe(seq + 1);
+    });
+
+    it("downgrades and same-mode refreshes stay allowed, and are not logged as upgrades", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      const ex = claimMode(a, "db:schema", "exclusive");
+      if (ex.status !== "granted") throw new Error("setup");
+      const down = claimMode(a, "db:schema", "shared");
+      expect(down.status).toBe("granted");
+      if (down.status === "granted") {
+        expect(down.lease).toMatchObject({ id: ex.lease.id, mode: "shared" });
+        expect(down.lease.fencingToken).toBeGreaterThan(ex.lease.fencingToken);
+      }
+      expect(claimMode(b, "db:schema", "shared").status).toBe("granted");
+      expect(claimMode(a, "db:schema", "shared").status).toBe("granted"); // refresh beside another holder
+      expect(claimMode(a, "deploy:prod", "exclusive").status).toBe("granted");
+      expect(claimMode(a, "deploy:prod", "exclusive").status).toBe("granted"); // exclusive refresh
+      expect(engine.ledger().some((e) => e.event === "upgrade")).toBe(false);
+    });
+
+    it("a lapsed co-holder does not block an upgrade", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      engine.claim({ agentId: a, key: "db:schema", mode: "shared", ttlMs: 10 * MIN, nonce: nonce() });
+      engine.claim({ agentId: b, key: "db:schema", mode: "shared", ttlMs: 1 * MIN, nonce: nonce() });
+      expect(claimMode(a, "db:schema", "exclusive").status).toBe("upgrade_conflict");
+      clock += 2 * MIN;
+      expect(claimMode(a, "db:schema", "exclusive").status).toBe("granted");
+    });
+
+    it("path keys: an upgrade that overlaps another agent's shared path lease is refused", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      claimMode(a, "path:src/", "shared");
+      claimMode(b, "path:src/", "shared");
+      expect(claimMode(a, "path:src/", "exclusive")).toMatchObject({ status: "upgrade_conflict", holders: [{ agentId: b, key: "path:src/" }] });
+      expect(claimMode(b, "path:src/", "exclusive")).toMatchObject({ status: "upgrade_conflict", holders: [{ agentId: a, key: "path:src/" }] });
+
+      const c = agent("c");
+      claimMode(c, "path:lib/", "shared");
+      const d = agent("d");
+      claimMode(d, "path:lib/x.ts", "shared");
+      expect(claimMode(c, "path:lib/", "exclusive")).toMatchObject({ status: "upgrade_conflict", key: "path:lib/", holders: [{ agentId: d, key: "path:lib/x.ts" }] });
+      // A claim on a key the agent does not hold is never an upgrade, even when it holds an overlapping one.
+      expect(claimMode(d, "path:lib/", "exclusive").status).toBe("rank_violation");
+    });
+  });
+
   describe("idempotency", () => {
     it("returns the original result for a retried nonce", () => {
       const a = agent("a");
