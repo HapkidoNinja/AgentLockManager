@@ -6,6 +6,7 @@ None of the core techniques here is new. This project applies long-published dis
 
 - **Deadlock avoidance by ordering resources.** J. W. Havender, "Avoiding deadlock in multitasking systems," *IBM Systems Journal* 7(2), 1968. E. G. Coffman, M. J. Elphick, A. Shoshani, "System Deadlocks," *ACM Computing Surveys* 3(2), 1971.
 - **Leases.** C. Gray and D. Cheriton, "Leases: An Efficient Fault-Tolerant Mechanism for Distributed File Cache Consistency," SOSP 1989.
+- **Hierarchical (multi-granularity) locking.** J. Gray, R. Lorie, G. Putzolu, I. Traiger, "Granularity of Locks and Degrees of Consistency in a Shared Data Base," 1976. Path resources lock directories and files in one hierarchy, using an overlap test and ranked spans in place of intention locks.
 - **Fencing tokens / sequencers.** M. Burrows, "The Chubby lock service for loosely-coupled distributed systems," OSDI 2006.
 
 ## Agent coordination projects

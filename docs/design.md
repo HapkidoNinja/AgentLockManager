@@ -4,6 +4,7 @@
 
 - **Workspace**: the unit of coordination, usually one repository or team. One Durable Object per workspace means every request for that workspace runs through a single, serialized authority, from any machine.
 - **Resource**: anything agents contend for, identified by a `key` and given a numeric `rank`. Resources may allow `exclusive` and/or `shared` modes.
+- **Path resource**: a resource whose key starts with `path:`, such as `path:src/api/` or `path:src/**/*.test.ts`. Path resources need no definition, overlap by prefix and glob, and all share one rank (`pathRank`). See [Path resources](#path-resources).
 - **Agent**: a registered participant, identified by an id the service issues and authenticated by an agent token bound to that id.
 - **Token**: a bearer credential for one workspace. An *admin* token manages the workspace; an *agent* token acts as exactly one agent. Only the SHA-256 hash of a token is stored.
 - **Lease**: a time-bounded hold on a resource, with a heartbeat, a TTL, an optional ETA and purpose, and a fencing token.
@@ -12,7 +13,7 @@
 ## Invariants
 
 1. **The lock is the safety property.** Messages, notifications and dashboards are liveness hints only. Correctness never depends on a message being delivered or read.
-2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim succeeds only if the requested resource is strictly after every live lease the agent holds. An agent that needs a lower resource must release first. With a total order, no cycle of waiters can form.
+2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim succeeds only if the requested resource is strictly after every live lease the agent holds. An agent that needs a lower resource must release first. With a total order, no cycle of waiters can form. A path resource takes up a span of the order rather than a point, and a claim must lie entirely after the spans already held (see [Path resources](#path-resources)).
 3. **Leases expire.** A lease is live while `heartbeatAt + ttlMs > now`. A lapsed lease never blocks anyone, even before the alarm sweeps it.
 4. **Takeover requires two independent signals:** the heartbeat is older than `staleFactor × heartbeatInterval` (default 3 × 60 s), *and* a probe confirms the resource is free. A stale heartbeat alone may just mean a slow network; a free-looking resource alone may just mean the holder hasn't written yet.
 5. **Fencing.** Every grant or takeover issues a strictly increasing fencing token. Downstream systems should reject writes with an older token (`validateFence`).
@@ -38,6 +39,18 @@
 - Authentication and the operation run in one synchronous step inside the Durable Object, after all hashing is done, so a revocation cannot land between the check and the change.
 - The ledger records `token_issued`, `token_revoked` and `agent_revoked`.
 
+## Path resources
+
+Keys under `path:` name files and directories. Two path leases conflict when some path is covered by both and their modes conflict.
+
+- **What a key covers.** A key ending in `/` is a directory: it covers that path and everything beneath it, so `path:src/api/` conflicts with `path:src/api/user.ts` and the reverse. Any other key covers exactly the paths it matches. `path:src/api` is the entry `src/api` only, so a lock meant to cover a directory's contents must end in `/` (or `/**`).
+- **Syntax.** Paths are relative and `/`-separated. Empty, `.` and `..` segments, backslashes and control characters are refused with `invalid_key`, so each path has one spelling.
+- **Globs.** `*` matches within one segment, `?` matches one character, and `**` (a whole segment) matches zero or more segments. Other glob syntax (`[...]`, `{...}`, leading `!`) is refused rather than guessed at. The overlap test is exact for every accepted key: it searches the product of the two patterns for a common path (`src/core/paths.ts`).
+- **Ranking.** Every path resource has rank `pathRank` (default 0). Within that rank, path keys compare segment by segment, so a directory sorts just before its contents and before its look-alike siblings (`src/` < `src/a.ts` < `src-old/`). A path key spans the subtree of its literal prefix: the leading segments with no wildcard (`src/**/*.test.ts` spans `src/`). A claim is ranked after a held lease only if its span lies entirely after that lease's span.
+- **Why spans.** Overlapping keys always have overlapping spans. So if A waits on B, the start of what A wants is at or before the end of something B holds, and that is strictly before whatever B is waiting for. The starting points of the claims along any chain of waiters strictly increase, so the chain cannot loop back. Ranking by depth, then key, would not be enough: A holding `a/` and waiting for `b/c`, while B holds `b/` and waits for `a/x`, is a cycle that order permits.
+- **Consequences.** An agent holding `path:src/` cannot also claim `path:src/a.ts` (it already covers it), and an agent holding `path:src/a.ts` must release it before claiming `path:src/`. A glob's span is its literal prefix, so holding `path:src/**/*.test.ts` rules out claiming another key under `src/`. Claiming keys sorted by `compareOrder` always passes the ranking check when no two of them overlap.
+- **Definitions are optional.** Claiming a path key is an ordinary agent operation and needs no prior definition. Defining one (`POST resources`, an admin operation like any definition) only sets modes or a description, and its rank must be omitted or equal `pathRank`.
+
 ## Architecture
 
 ```
@@ -56,3 +69,5 @@ The engine is runtime-agnostic and tested with an in-memory store. The Durable O
 - Agent tokens can read the whole workspace state and ledger, including other agents' purposes.
 - Conflicts are reported, not queued: callers retry. A fair queue is issue 013.
 - The nonce table and ledger grow without bound (issue 020).
+- Path keys are case-sensitive and not Unicode-normalized, so on case-insensitive file systems `src/A.ts` and `src/a.ts` do not conflict. Clients should send paths exactly as the repository records them (for example from `git ls-files`).
+- A path claim checks every live lease for overlap, which is linear in the number of leases.

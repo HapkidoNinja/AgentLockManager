@@ -6,10 +6,14 @@
 
 export type LeaseMode = "exclusive" | "shared";
 
-/** A named shared resource. Rank fixes the global acquisition order. */
+/**
+ * A named shared resource. Rank fixes the global acquisition order.
+ * Keys under `path:` are path resources (src/core/paths.ts): they need no definition,
+ * overlap by prefix and glob, and all share the rank `EngineConfig.pathRank`.
+ */
 export interface ResourceSpec {
   key: string;
-  /** Lower ranks are acquired first. Equal ranks are ordered by key. */
+  /** Lower ranks are acquired first. Equal ranks are ordered by key (path keys segment by segment). */
   rank: number;
   /** Modes this resource accepts. Defaults to both. */
   modes?: LeaseMode[];
@@ -94,9 +98,11 @@ export interface LedgerEvent {
 
 export type ClaimResult =
   | { status: "granted"; lease: Lease }
-  | { status: "conflict"; holders: Pick<Lease, "agentId" | "mode" | "etaAt" | "heartbeatAt">[] }
+  /** `key` is the holder's key, which differs from the requested key when paths overlap. */
+  | { status: "conflict"; holders: Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">[] }
   | { status: "rank_violation"; requested: { key: string; rank: number }; highestHeld: { key: string; rank: number } }
   | { status: "unknown_resource"; key: string }
+  | { status: "invalid_key"; key: string; reason: string }
   | { status: "unknown_agent"; agentId: string }
   | { status: "mode_not_allowed"; key: string; mode: LeaseMode };
 
@@ -109,10 +115,13 @@ export interface EngineConfig {
   heartbeatIntervalMs: number;
   staleFactor: number;
   defaultTtlMs: number;
+  /** The one rank every `path:` resource has. Path resources must share a rank to stay deadlock-free. */
+  pathRank: number;
 }
 
 export const DEFAULT_CONFIG: EngineConfig = {
   heartbeatIntervalMs: 60_000,
   staleFactor: 3,
   defaultTtlMs: 15 * 60_000,
+  pathRank: 0,
 };
