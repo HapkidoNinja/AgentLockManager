@@ -32,6 +32,7 @@ const ROUTES: Record<string, Operation> = {
   "GET ledger": "read",
   "GET live": "read", // dashboard WebSocket (docs/issues/006): read-only
   "GET holders": "read",
+  "POST fence": "read", // validate a fencing token for a write (docs/issues/036): read-only
   "GET tokens": "manage_tokens",
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
@@ -97,6 +98,8 @@ export class Coordinator extends DurableObject<Env> {
           return reply(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
         case "GET holders":
           return reply(this.engine.holders(url.searchParams.get("key") ?? ""));
+        case "POST fence":
+          return reply(this.engine.fence(body.key, body.fencingToken));
         case "GET tokens":
           return reply(this.engine.listTokens());
         case "POST tokens": {

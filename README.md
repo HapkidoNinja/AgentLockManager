@@ -61,6 +61,7 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | GET | `state` | returns `{ resources, leases, nextExpiryAt? }` | any |
 | GET | `ledger?since=<seq>` | | any |
 | GET | `holders?key=<key>` | live leases on the key, or on any path key overlapping it | any |
+| POST | `fence` | `{ key, fencingToken }`: may a write to `key` go ahead? Valid when a live lease with that token covers the key, a covering path lease included | any |
 | GET | `live` | WebSocket upgrade: a snapshot, then ledger events and state after each commit | any |
 
 Send `Authorization: Bearer <token>`. Agent routes take the agent from the token; an `agentId` in the body is optional and must match. Failures are `401 unauthorized`, `403 forbidden` or `403 agent_mismatch`.

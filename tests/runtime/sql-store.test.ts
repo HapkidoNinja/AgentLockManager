@@ -4,6 +4,7 @@ import { CoordinationEngine } from "../../src/core/engine";
 import { SqlStore } from "../../src/do/sql-store";
 import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
+import { fenceSuite } from "../fence.suite";
 
 let counter = 0;
 
@@ -22,6 +23,12 @@ describe("engine over SqlStore", () =>
 
 describe("overlap queries over SqlStore", () =>
   changeCheckSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("fence validation over SqlStore", () =>
+  fenceSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

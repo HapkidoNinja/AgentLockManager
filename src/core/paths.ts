@@ -165,6 +165,58 @@ export function coversPath(pattern: PathPattern, path: string[]): boolean {
   return go(0, 0);
 }
 
+/**
+ * True if `outer` covers every path `inner` covers (pattern containment), as when a lease on
+ * `outer` must protect all of a write to `inner`. Sound: a true answer is always right. It
+ * lines up each wildcard of `inner` with a wildcard of `outer` at least as broad, so a few
+ * equivalent spellings it cannot line up (such as `*?` and `?*`) count as not covered: it
+ * fails closed. For a literal path it agrees with coversPath.
+ */
+export function patternCovers(outer: PathPattern, inner: PathPattern): boolean {
+  const p = outer.segments;
+  const q = inner.segments;
+  const memo = new Map<number, boolean>();
+  const go = (i: number, j: number): boolean => {
+    const id = i * (q.length + 1) + j;
+    const cached = memo.get(id);
+    if (cached !== undefined) return cached;
+    let r: boolean;
+    if (i === p.length) r = j === q.length;
+    // An outer `**` absorbs any run of inner segments, an inner `**` included.
+    else if (p[i] === GLOBSTAR) r = go(i + 1, j) || (j < q.length && go(i, j + 1));
+    // An inner `**` spans any number of segments, and only an outer `**` can match that.
+    else if (j === q.length || q[j] === GLOBSTAR) r = false;
+    else r = segmentCovers(p[i], q[j]) && go(i + 1, j + 1);
+    memo.set(id, r);
+    return r;
+  };
+  return go(0, 0);
+}
+
+/** True if segment glob `g` matches every segment that segment glob `h` matches. Sound, as patternCovers. */
+function segmentCovers(g: string, h: string): boolean {
+  if (!hasWildcard(g)) return g === h;
+  const x = Array.from(g);
+  const y = Array.from(h);
+  const memo = new Map<number, boolean>();
+  const go = (a: number, b: number): boolean => {
+    const id = a * (y.length + 1) + b;
+    const cached = memo.get(id);
+    if (cached !== undefined) return cached;
+    let r: boolean;
+    if (a === x.length) r = b === y.length;
+    // `*` absorbs any run of the other side, wildcards included.
+    else if (x[a] === "*") r = go(a + 1, b) || (b < y.length && go(a, b + 1));
+    // The other side's `*` can match any number of characters; only a `*` covers that.
+    else if (b === y.length || y[b] === "*") r = false;
+    // `?` covers one literal or `?`; a literal covers only itself (`?` is never literal in a key).
+    else r = (x[a] === "?" || x[a] === y[b]) && go(a + 1, b + 1);
+    memo.set(id, r);
+    return r;
+  };
+  return go(0, 0);
+}
+
 /** True if a segment glob (`*`, `?`) matches a literal segment. */
 function segmentMatches(glob: string, literal: string): boolean {
   if (!hasWildcard(glob)) return glob === literal;
