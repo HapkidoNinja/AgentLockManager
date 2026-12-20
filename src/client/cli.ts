@@ -1,0 +1,214 @@
+// The `alm` command line (docs/issues/012, docs/client.md). Pure logic with injected I/O, so it
+// is tested without a terminal or child processes. src/client/bin.ts wires in Node's process.
+//
+//   alm claim migrations --ttl 10m -- npm run migrate    hold a lease while a command runs
+//   alm claim path:src/api/ --purpose "refactor"          one claim, no command (prints the lease)
+//   alm heartbeat | release <leaseId> | takeover <leaseId> --probe-confirmed-free
+//   alm state | ledger [--since N]
+//
+// Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (or --url, --workspace). The token is read only from
+// the environment, so it never shows up in a process list.
+//
+// Exit codes: the wrapped command's own code; 0 ok; 1 error; 2 usage; 3 lease not granted;
+// 4 lease lost while the command ran; 130 interrupted.
+
+import { AlmClient, AlmError, AlmNetworkError, LeaseDeniedError, LeaseLostError, type ClaimOptions, type LeaseMode } from "./client.ts";
+
+export interface CliIo {
+  env: Record<string, string | undefined>;
+  stdout(text: string): void;
+  stderr(text: string): void;
+  /** Runs the wrapped command with the given extra environment and resolves to its exit code. Kill it when the signal aborts. */
+  runCommand(command: string, args: string[], env: Record<string, string>, signal: AbortSignal): Promise<number>;
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Aborts on Ctrl-C or SIGTERM. */
+  signal?: AbortSignal;
+}
+
+export const USAGE = `alm: client for Agent Lock Manager
+
+Usage:
+  alm claim <key> [--ttl 10m] [--mode exclusive|shared] [--purpose text] [--wait 30s] [--heartbeat 30s] [-- command args...]
+  alm heartbeat
+  alm release <leaseId>
+  alm takeover <leaseId> --probe-confirmed-free
+  alm state
+  alm ledger [--since N]
+
+With "-- command", claim holds the lease while the command runs, heartbeats in the background,
+and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
+
+Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
+Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
+Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 130 interrupted.
+`;
+
+class UsageError extends Error {}
+
+const DURATION = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/;
+
+/** "10m" -> 600000. A bare number is seconds. */
+export function parseDuration(text: string): number {
+  const m = DURATION.exec(text.trim());
+  if (!m) throw new UsageError(`Not a duration: ${text}. Use forms like 500ms, 30s, 10m, 1h.`);
+  const unit = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 }[m[2] ?? "s"]!;
+  return Math.round(Number(m[1]) * unit);
+}
+
+interface Parsed {
+  command: string;
+  positional: string[];
+  flags: Map<string, string | true>;
+  rest: string[] | undefined;
+}
+
+const VALUE_FLAGS = new Set(["url", "workspace", "ttl", "mode", "purpose", "wait", "heartbeat", "since"]);
+const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help"]);
+
+function parseArgs(argv: string[]): Parsed {
+  const flags = new Map<string, string | true>();
+  const positional: string[] = [];
+  let rest: string[] | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") {
+      rest = argv.slice(i + 1);
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const [name, inline] = arg.slice(2).split(/=(.*)/s, 2);
+      if (BOOLEAN_FLAGS.has(name)) flags.set(name, true);
+      else if (VALUE_FLAGS.has(name)) {
+        const value = inline ?? argv[++i];
+        if (value === undefined) throw new UsageError(`--${name} needs a value.`);
+        flags.set(name, value);
+      } else throw new UsageError(`Unknown option --${name}.`);
+    } else positional.push(arg);
+  }
+  return { command: positional[0] ?? "", positional: positional.slice(1), flags, rest };
+}
+
+export async function runCli(argv: string[], io: CliIo): Promise<number> {
+  const out = (value: unknown) => io.stdout(`${JSON.stringify(value, null, 2)}\n`);
+  try {
+    const p = parseArgs(argv);
+    if (!p.command || p.flags.has("help") || p.command === "help") {
+      io.stdout(USAGE);
+      return p.command || p.flags.has("help") ? 0 : 2;
+    }
+
+    const baseUrl = str(p.flags.get("url")) ?? io.env.ALM_URL;
+    const workspace = str(p.flags.get("workspace")) ?? io.env.ALM_WORKSPACE;
+    if (!baseUrl) throw new UsageError("Set ALM_URL or pass --url.");
+    if (!workspace) throw new UsageError("Set ALM_WORKSPACE or pass --workspace.");
+    const client = new AlmClient({ baseUrl, workspace, token: io.env.ALM_TOKEN, fetch: io.fetch, sleep: io.sleep });
+
+    switch (p.command) {
+      case "claim": {
+        const key = need(p.positional[0], "a resource key");
+        const options = claimOptions(p.flags);
+        if (p.rest === undefined) {
+          const result = await client.claim(key, options, io.signal);
+          out(result);
+          return result.status === "granted" ? 0 : 3;
+        }
+        if (p.rest.length === 0) throw new UsageError("Give a command after --.");
+        const [command, ...args] = p.rest;
+        const wait = str(p.flags.get("wait"));
+        const beat = str(p.flags.get("heartbeat"));
+        let exit = 0;
+        await client.withLease(
+          key,
+          async ({ lease, fencingToken, signal }) => {
+            io.stderr(`alm: holding ${key} (fencing token ${fencingToken})\n`);
+            exit = await io.runCommand(
+              command,
+              args,
+              { ALM_RESOURCE_KEY: key, ALM_LEASE_ID: lease.id, ALM_FENCING_TOKEN: String(fencingToken) },
+              signal,
+            );
+          },
+          {
+            ...options,
+            waitMs: wait ? parseDuration(wait) : undefined,
+            heartbeatIntervalMs: beat ? parseDuration(beat) : undefined,
+            signal: io.signal,
+            onHeartbeatError: (e) => io.stderr(`alm: heartbeat failed: ${message(e)}\n`),
+          },
+        );
+        return exit;
+      }
+      case "heartbeat":
+        out(await client.heartbeat(undefined, io.signal));
+        return 0;
+      case "release": {
+        const released = await client.release(need(p.positional[0], "a lease id"), io.signal);
+        out({ released });
+        return released ? 0 : 1;
+      }
+      case "takeover": {
+        const result = await client.takeover(
+          { leaseId: need(p.positional[0], "a lease id"), probeConfirmedFree: p.flags.get("probe-confirmed-free") === true },
+          io.signal,
+        );
+        out(result);
+        return result.status === "granted" ? 0 : 3;
+      }
+      case "state":
+        out(await client.state(io.signal));
+        return 0;
+      case "ledger":
+        out(await client.ledger(Number(str(p.flags.get("since")) ?? 0), io.signal));
+        return 0;
+      default:
+        throw new UsageError(`Unknown command: ${p.command}.`);
+    }
+  } catch (error) {
+    if (error instanceof UsageError) {
+      io.stderr(`alm: ${error.message}\n\n${USAGE}`);
+      return 2;
+    }
+    if (error instanceof LeaseDeniedError) {
+      io.stderr(`alm: lease not granted: ${describeDenied(error)}\n`);
+      return 3;
+    }
+    if (error instanceof LeaseLostError) {
+      if (io.signal?.aborted) {
+        io.stderr("alm: interrupted; lease released\n");
+        return 130;
+      }
+      io.stderr(`alm: ${error.message}\n`);
+      return 4;
+    }
+    io.stderr(`alm: ${message(error)}\n`);
+    return 1;
+  }
+}
+
+function claimOptions(flags: Map<string, string | true>): ClaimOptions {
+  const ttl = str(flags.get("ttl"));
+  const mode = str(flags.get("mode"));
+  if (mode !== undefined && mode !== "exclusive" && mode !== "shared") throw new UsageError("--mode must be exclusive or shared.");
+  return { ttlMs: ttl ? parseDuration(ttl) : undefined, mode: mode as LeaseMode | undefined, purpose: str(flags.get("purpose")) };
+}
+
+function describeDenied(error: LeaseDeniedError): string {
+  const r = error.result;
+  if (r.status === "conflict") return `held by ${r.holders.map((h) => `${h.agentId} on ${h.key}`).join(", ")}`;
+  if (r.status === "rank_violation") return `rank violation: ${r.requested.key} sorts before ${r.highestHeld.key}, which you hold. Release first.`;
+  return r.status;
+}
+
+function message(error: unknown): string {
+  if (error instanceof AlmError) return `${error.code}: ${error.message}`;
+  if (error instanceof AlmNetworkError) return `${error.message} (${(error.cause as Error | undefined)?.message ?? "network error"})`;
+  return error instanceof Error ? error.message : String(error);
+}
+
+const str = (v: string | true | undefined) => (typeof v === "string" ? v : undefined);
+
+function need(value: string | undefined, what: string): string {
+  if (!value) throw new UsageError(`Give ${what}.`);
+  return value;
+}

@@ -1,0 +1,204 @@
+import { describe, expect, it } from "vitest";
+import { parseDuration, runCli, type CliIo } from "../src/client/cli";
+import type { Lease } from "../src/core/types";
+
+const lease: Lease = { id: "L1", key: "migrations", agentId: "a1", mode: "exclusive", rank: 10, fencingToken: 42, grantedAt: 0, heartbeatAt: 0, ttlMs: 600_000 };
+const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+function harness(handler: (path: string, body: any) => Response, run?: CliIo["runCommand"]) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const requests: { path: string; body: any; auth: string | undefined }[] = [];
+  const ran: { command: string; args: string[]; env: Record<string, string> }[] = [];
+  const io: CliIo = {
+    env: { ALM_URL: "https://alm.test", ALM_WORKSPACE: "ws", ALM_TOKEN: "alm_tok" },
+    stdout: (t) => void out.push(t),
+    stderr: (t) => void err.push(t),
+    sleep: async () => {},
+    fetch: async (input, init) => {
+      const url = new URL(input);
+      const path = url.pathname.replace("/v1/workspaces/ws/", "") + url.search;
+      const body = init?.body ? JSON.parse(init.body as string) : undefined;
+      requests.push({ path, body, auth: (init?.headers as Record<string, string>).authorization });
+      return handler(path, body);
+    },
+    runCommand: async (command, args, env, signal) => {
+      ran.push({ command, args, env });
+      return run ? run(command, args, env, signal) : 0;
+    },
+  };
+  return { io, out, err, requests, ran };
+}
+
+const granted = (path: string) => (path === "claim" ? reply({ status: "granted", lease }) : path === "release" ? reply({ released: true }) : reply([lease]));
+
+describe("parseDuration", () => {
+  it("reads units, and bare numbers as seconds", () => {
+    expect(parseDuration("500ms")).toBe(500);
+    expect(parseDuration("30s")).toBe(30_000);
+    expect(parseDuration("10m")).toBe(600_000);
+    expect(parseDuration("1h")).toBe(3_600_000);
+    expect(parseDuration("90")).toBe(90_000);
+    expect(parseDuration("1.5m")).toBe(90_000);
+  });
+  it("rejects nonsense", () => {
+    expect(() => parseDuration("soon")).toThrow(/Not a duration/);
+    expect(() => parseDuration("-5s")).toThrow();
+  });
+});
+
+describe("alm claim -- command", () => {
+  it("holds the lease around the command and passes the fencing token in its environment", async () => {
+    const h = harness(granted);
+    const code = await runCli(["claim", "migrations", "--ttl", "10m", "--purpose", "run migrate", "--", "npm", "run", "migrate"], h.io);
+    expect(code).toBe(0);
+    expect(h.requests.map((r) => r.path)).toEqual(["claim", "release"]);
+    expect(h.requests[0]).toMatchObject({ auth: "Bearer alm_tok", body: { key: "migrations", ttlMs: 600_000, purpose: "run migrate" } });
+    expect(h.requests[1].body).toEqual({ leaseId: "L1" });
+    expect(h.ran).toEqual([
+      { command: "npm", args: ["run", "migrate"], env: { ALM_RESOURCE_KEY: "migrations", ALM_LEASE_ID: "L1", ALM_FENCING_TOKEN: "42" } },
+    ]);
+  });
+
+  it("passes dashes after -- to the command untouched", async () => {
+    const h = harness(granted);
+    await runCli(["claim", "k", "--", "node", "-e", "1", "--ttl", "5"], h.io);
+    expect(h.ran[0].args).toEqual(["-e", "1", "--ttl", "5"]);
+  });
+
+  it("exits with the command's exit code, and still releases", async () => {
+    const h = harness(granted, async () => 7);
+    expect(await runCli(["claim", "k", "--", "false"], h.io)).toBe(7);
+    expect(h.requests.at(-1)!.path).toBe("release");
+  });
+
+  it("exits 3 and runs nothing when the resource is held", async () => {
+    const h = harness(() => reply({ status: "conflict", holders: [{ agentId: "a2", key: "migrations", mode: "exclusive", heartbeatAt: 1 }] }));
+    expect(await runCli(["claim", "migrations", "--", "npm", "test"], h.io)).toBe(3);
+    expect(h.ran).toEqual([]);
+    expect(h.err.join("")).toContain("held by a2 on migrations");
+  });
+
+  it("explains a rank violation", async () => {
+    const h = harness(() => reply({ status: "rank_violation", requested: { key: "a", rank: 1 }, highestHeld: { key: "b", rank: 2 } }));
+    expect(await runCli(["claim", "a", "--", "x"], h.io)).toBe(3);
+    expect(h.err.join("")).toContain("Release first");
+  });
+
+  it("waits with --wait while the resource is held", async () => {
+    let claims = 0;
+    const h = harness((path, b) => (path === "claim" && ++claims < 2 ? reply({ status: "conflict", holders: [] }) : granted(path)));
+    expect(await runCli(["claim", "k", "--wait", "1h", "--", "x"], h.io)).toBe(0);
+    expect(claims).toBe(2);
+  });
+
+  it("stops the command and exits 4 when the lease is lost", async () => {
+    // Heartbeats never list the lease. The command only ends when its signal aborts.
+    const h = harness(
+      (path) => (path === "claim" ? reply({ status: "granted", lease }) : path === "heartbeat" ? reply([]) : reply({ released: false })),
+      (_c, _a, _e, signal) => new Promise<number>((resolve) => signal.addEventListener("abort", () => resolve(143))),
+    );
+    expect(await runCli(["claim", "k", "--heartbeat", "5ms", "--", "sleep", "99"], h.io)).toBe(4);
+    expect(h.err.join("")).toContain("was lost");
+  });
+
+  it("exits 130 and releases when interrupted", async () => {
+    const ac = new AbortController();
+    const h = harness(granted, async () => {
+      ac.abort();
+      return 143;
+    });
+    h.io.signal = ac.signal;
+    expect(await runCli(["claim", "k", "--", "sleep", "99"], h.io)).toBe(130);
+    expect(h.requests.at(-1)!.path).toBe("release");
+  });
+
+  it("exits 1 when the command cannot start, after releasing", async () => {
+    const h = harness(granted, async () => {
+      throw new Error("spawn nope ENOENT");
+    });
+    expect(await runCli(["claim", "k", "--", "nope"], h.io)).toBe(1);
+    expect(h.err.join("")).toContain("ENOENT");
+    expect(h.requests.at(-1)!.path).toBe("release");
+  });
+});
+
+describe("other commands", () => {
+  it("claim without a command prints the result as JSON", async () => {
+    const h = harness(granted);
+    expect(await runCli(["claim", "path:src/api/", "--mode", "shared"], h.io)).toBe(0);
+    expect(JSON.parse(h.out.join(""))).toMatchObject({ status: "granted", lease: { fencingToken: 42 } });
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0].body).toMatchObject({ key: "path:src/api/", mode: "shared" });
+  });
+
+  it("claim without a command exits 3 when not granted", async () => {
+    const h = harness(() => reply({ status: "unknown_resource", key: "x" }));
+    expect(await runCli(["claim", "x"], h.io)).toBe(3);
+  });
+
+  it("heartbeat, release, state and ledger call their routes", async () => {
+    const h = harness((path) => (path === "release" ? reply({ released: true }) : reply([])));
+    expect(await runCli(["heartbeat"], h.io)).toBe(0);
+    expect(await runCli(["release", "L1"], h.io)).toBe(0);
+    expect(await runCli(["state"], h.io)).toBe(0);
+    expect(await runCli(["ledger", "--since", "5"], h.io)).toBe(0);
+    expect(h.requests.map((r) => r.path)).toEqual(["heartbeat", "release", "state", "ledger?since=5"]);
+  });
+
+  it("release exits 1 when nothing was released", async () => {
+    const h = harness(() => reply({ released: false }));
+    expect(await runCli(["release", "L9"], h.io)).toBe(1);
+  });
+
+  it("takeover sends the probe flag", async () => {
+    const h = harness(() => reply({ status: "denied", reason: "heartbeat_fresh" }));
+    expect(await runCli(["takeover", "L9", "--probe-confirmed-free"], h.io)).toBe(3);
+    expect(h.requests[0].body).toMatchObject({ leaseId: "L9", probeConfirmedFree: true });
+  });
+
+  it("reports service errors with exit 1", async () => {
+    const h = harness(() => reply({ error: "unauthorized", message: "Bad token." }, 401));
+    expect(await runCli(["state"], h.io)).toBe(1);
+    expect(h.err.join("")).toContain("unauthorized: Bad token.");
+  });
+});
+
+describe("usage", () => {
+  it("prints usage and exits 2 with no command, 0 for --help", async () => {
+    const h = harness(granted);
+    expect(await runCli([], h.io)).toBe(2);
+    expect(await runCli(["--help"], h.io)).toBe(0);
+    expect(h.out.join("")).toContain("Usage:");
+  });
+
+  it.each([
+    [["claim"], /resource key/],
+    [["claim", "k", "--ttl"], /needs a value/],
+    [["claim", "k", "--ttl", "soon", "--", "x"], /Not a duration/],
+    [["claim", "k", "--mode", "weird"], /exclusive or shared/],
+    [["claim", "k", "--"], /command after/],
+    [["claim", "k", "--nope"], /Unknown option/],
+    [["frobnicate"], /Unknown command/],
+    [["release"], /lease id/],
+  ])("rejects %j", async (argv, pattern) => {
+    const h = harness(granted);
+    expect(await runCli(argv, h.io)).toBe(2);
+    expect(h.err.join("")).toMatch(pattern);
+    expect(h.requests).toEqual([]);
+  });
+
+  it("needs ALM_URL and ALM_WORKSPACE, and takes the flags instead", async () => {
+    const h = harness(granted);
+    h.io.env = {};
+    expect(await runCli(["state"], h.io)).toBe(2);
+    expect(h.err.join("")).toContain("ALM_URL");
+    expect(await runCli(["state", "--url", "https://alm.test", "--workspace", "ws"], h.io)).toBe(0);
+    expect(h.requests[0].auth).toBeUndefined(); // no token set
+  });
+
+  it("has no flag for the token, so it cannot land in a process list", async () => {
+    const h = harness(granted);
+    expect(await runCli(["state", "--token", "alm_x"], h.io)).toBe(2);
+  });
+});

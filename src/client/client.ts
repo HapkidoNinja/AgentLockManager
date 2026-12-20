@@ -1,0 +1,372 @@
+// Typed client for the coordination REST API (docs/issues/012, docs/client.md).
+//
+// This file only calls the HTTP routes (see src/index.ts). It holds no coordination rules:
+// ranking, conflicts, takeover and expiry are decided by the service, and every time comes
+// from the service's clock. What the client adds is plumbing:
+//
+// - Identity is the bearer token. The client never sends an agentId.
+// - A nonce is made per claim or takeover, and reused when the same request is retried after
+//   a network error, so a retry returns the original answer instead of acting twice.
+// - `withLease` claims, heartbeats in the background, and always releases.
+//
+// Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
+// Types come from src/core/types.ts as type-only imports (erased at runtime).
+
+import type { ClaimResult, LedgerEvent, Lease, LeaseMode, ResourceSpec, TakeoverResult } from "../core/types";
+
+export type { ClaimResult, LedgerEvent, Lease, LeaseMode, ResourceSpec, TakeoverResult };
+
+type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface ClientOptions {
+  /** Origin of the deployed Worker, such as `https://alm.example.workers.dev`. */
+  baseUrl: string;
+  workspace: string;
+  /** Bearer token. Agent routes need an agent token, which also decides which agent you are. */
+  token?: string;
+  /** Defaults to the global `fetch`. Tests pass a mock. */
+  fetch?: FetchFn;
+  /** Extra attempts after a network error or a 502/503/504 reply. Default 3. */
+  retries?: number;
+  /** First retry delay in ms. It doubles each attempt. Default 200. */
+  retryDelayMs?: number;
+  /** Source of nonces. Defaults to `crypto.randomUUID()`. */
+  newNonce?: () => string;
+  /** Sleep function, replaceable in tests. Rejects when the signal aborts. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** The service answered with an error status. `code` is the service's `error` field. */
+export class AlmError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "AlmError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** The request never got an answer, even after retries. */
+export class AlmNetworkError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "AlmNetworkError";
+  }
+}
+
+/** `withLease` could not get the lease. `result` is the service's answer (conflict, rank_violation, ...). */
+export class LeaseDeniedError extends Error {
+  readonly result: Exclude<ClaimResult, { status: "granted" }>;
+  constructor(result: Exclude<ClaimResult, { status: "granted" }>, message?: string) {
+    super(message ?? `Lease not granted: ${result.status}`);
+    this.name = "LeaseDeniedError";
+    this.result = result;
+  }
+}
+
+/** The lease was lost while `withLease` was running: it expired, was taken over, or could not be refreshed. */
+export class LeaseLostError extends Error {
+  readonly lease: Lease;
+  readonly reason: string;
+  constructor(lease: Lease, reason: string, options?: { cause?: unknown }) {
+    super(`Lease on ${lease.key} (fencing token ${lease.fencingToken}) was lost: ${reason}`, options);
+    this.name = "LeaseLostError";
+    this.lease = lease;
+    this.reason = reason;
+  }
+}
+
+export interface ClaimOptions {
+  mode?: LeaseMode;
+  /** Lease lifetime without a heartbeat. The service default applies when omitted. */
+  ttlMs?: number;
+  purpose?: string;
+  /** Estimated release time, as the service's clock sees it. */
+  etaAt?: number;
+  /** Pass the same nonce to retry a call whose answer you never received. Generated when omitted. */
+  nonce?: string;
+}
+
+export interface TakeoverOptions {
+  leaseId: string;
+  /** Whether you checked that the resource is really free. The service still requires a stale heartbeat. */
+  probeConfirmedFree: boolean;
+  nonce?: string;
+}
+
+export interface WithLeaseOptions extends ClaimOptions {
+  /** Heartbeat period. Default: a third of the lease TTL, at most 60 s. */
+  heartbeatIntervalMs?: number;
+  /** When the resource is held: keep trying for this long before giving up. Default 0 (fail at once). */
+  waitMs?: number;
+  /** Pause between attempts while waiting. Default 2000. */
+  pollMs?: number;
+  /** Aborts waiting, and aborts the `signal` that `fn` receives. */
+  signal?: AbortSignal;
+  /** Called when a background heartbeat fails. The lease is only declared lost once its TTL could have run out. */
+  onHeartbeatError?: (error: unknown) => void;
+}
+
+/** What `fn` receives inside `withLease`. */
+export interface LeaseHandle {
+  lease: Lease;
+  /** Strictly increasing. Send it with every write to a downstream system that checks fences. */
+  fencingToken: number;
+  /** Aborts when the lease is lost or the caller's signal aborts. Stop work when it does. */
+  signal: AbortSignal;
+  /** Throws `LeaseLostError` if the lease has been lost. Call it before an irreversible step. */
+  assertHeld(): void;
+}
+
+const MAX_HEARTBEAT_MS = 60_000;
+const RETRYABLE_STATUS = new Set([502, 503, 504]);
+
+/** Keys under `path:` name files and directories (docs/design.md, "Path resources"). The service validates them. */
+export function pathKey(path: string): string {
+  return path.startsWith("path:") ? path : `path:${path}`;
+}
+
+export class AlmClient {
+  private readonly options: ClientOptions;
+  private readonly base: string;
+  private readonly fetchFn: FetchFn;
+  private readonly retries: number;
+  private readonly retryDelayMs: number;
+  private readonly nonce: () => string;
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
+
+  constructor(options: ClientOptions) {
+    this.options = options;
+    if (!options.baseUrl) throw new Error("baseUrl is required.");
+    if (!options.workspace) throw new Error("workspace is required.");
+    this.base = `${options.baseUrl.replace(/\/+$/, "")}/v1/workspaces/${encodeURIComponent(options.workspace)}`;
+    this.fetchFn = options.fetch ?? ((input, init) => fetch(input, init));
+    this.retries = options.retries ?? 3;
+    this.retryDelayMs = options.retryDelayMs ?? 200;
+    this.nonce = options.newNonce ?? (() => crypto.randomUUID());
+    this.sleepFn = options.sleep ?? sleep;
+  }
+
+  // ----- Agent operations (agent token) -----
+
+  /** One claim attempt. Conflicts and rank violations come back as results, not exceptions. */
+  claim(key: string, options: ClaimOptions = {}, signal?: AbortSignal): Promise<ClaimResult> {
+    const { nonce, ...rest } = options;
+    return this.request<ClaimResult>("POST", "claim", { key, ...rest, nonce: nonce ?? this.nonce() }, signal);
+  }
+
+  /** Refreshes every live lease this agent holds and returns them. */
+  heartbeat(etaAt?: number, signal?: AbortSignal): Promise<Lease[]> {
+    return this.request<Lease[]>("POST", "heartbeat", etaAt === undefined ? {} : { etaAt }, signal);
+  }
+
+  /** Returns false if the lease was not held by this agent (already released, expired, or someone else's). */
+  async release(leaseId: string, signal?: AbortSignal): Promise<boolean> {
+    return (await this.request<{ released: boolean }>("POST", "release", { leaseId }, signal)).released;
+  }
+
+  takeover(options: TakeoverOptions, signal?: AbortSignal): Promise<TakeoverResult> {
+    const { nonce, ...rest } = options;
+    return this.request<TakeoverResult>("POST", "takeover", { ...rest, nonce: nonce ?? this.nonce() }, signal);
+  }
+
+  // ----- Reads (any valid token) -----
+
+  state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[] }> {
+    return this.request("GET", "state", undefined, signal);
+  }
+
+  /** Up to 500 events after `sinceSeq`. */
+  ledger(sinceSeq = 0, signal?: AbortSignal): Promise<LedgerEvent[]> {
+    return this.request("GET", `ledger?since=${encodeURIComponent(String(sinceSeq))}`, undefined, signal);
+  }
+
+  // ----- Admin operations (admin token or operator secret) -----
+
+  defineResource(spec: ResourceSpec, signal?: AbortSignal): Promise<ResourceSpec> {
+    return this.request("POST", "resources", spec, signal);
+  }
+
+  /** Registers an agent. The reply carries the agent's token, shown once. */
+  registerAgent(
+    input: { name: string; meta?: Record<string, string>; label?: string },
+    signal?: AbortSignal,
+  ): Promise<{ id: string; name: string; token: string; tokenId: string }> {
+    return this.request("POST", "agents", input, signal);
+  }
+
+  /** Revokes one token, or an agent (all its tokens and leases). */
+  revoke(target: { tokenId: string } | { agentId: string }, signal?: AbortSignal): Promise<unknown> {
+    return this.request("POST", "revoke", target, signal);
+  }
+
+  // ----- withLease -----
+
+  /**
+   * Claims `key`, runs `fn` while heartbeating in the background, then releases in `finally`.
+   *
+   * - If the resource is held and `waitMs` is 0, rejects with `LeaseDeniedError` at once. With
+   *   `waitMs`, retries (a fresh nonce each time) until it is granted or the time is up.
+   * - `fn` gets the fencing token and a signal that aborts if the lease is lost. If the lease is
+   *   lost, `withLease` rejects with `LeaseLostError` even when `fn` returned normally, because
+   *   what `fn` did may no longer be protected.
+   * - If `fn` throws, that error is thrown (after the release). A failed release is only
+   *   reported when `fn` itself succeeded.
+   */
+  async withLease<T>(key: string, fn: (handle: LeaseHandle) => Promise<T> | T, options: WithLeaseOptions = {}): Promise<T> {
+    const lease = await this.acquire(key, options);
+    const lost = new AbortController();
+    let lostError: LeaseLostError | undefined;
+    let stopped = false;
+    let lastGood = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let inflight: Promise<void> = Promise.resolve();
+
+    const markLost = (reason: string, cause?: unknown) => {
+      if (lostError || stopped) return;
+      lostError = new LeaseLostError(lease, reason, { cause });
+      lost.abort(lostError);
+    };
+    const onCallerAbort = () => markLost("aborted by caller", options.signal?.reason);
+    if (options.signal?.aborted) onCallerAbort();
+    else options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+    const intervalMs = options.heartbeatIntervalMs ?? Math.max(1, Math.min(MAX_HEARTBEAT_MS, Math.floor(lease.ttlMs / 3)));
+    // The service's TTL runs from its last heartbeat, which we can only bound by our own clock.
+    // This is a local give-up rule for stopping work, never an authority: the service decides.
+    const giveUpAfterMs = lease.ttlMs;
+
+    const beat = async () => {
+      try {
+        const held = await this.heartbeat(undefined, lost.signal);
+        if (stopped) return;
+        if (held.some((l) => l.id === lease.id)) lastGood = Date.now();
+        else markLost("the service no longer lists this lease (expired, taken over or revoked)");
+      } catch (error) {
+        if (stopped || lostError) return;
+        options.onHeartbeatError?.(error);
+        // A definite refusal (revoked token, bad request) will not fix itself.
+        if (error instanceof AlmError && error.status >= 400 && error.status < 500) markLost(`heartbeat refused: ${error.code}`, error);
+        else if (Date.now() - lastGood >= giveUpAfterMs) markLost("heartbeats failed for longer than the lease TTL", error);
+      }
+    };
+    const schedule = () => {
+      timer = setTimeout(() => {
+        inflight = beat().finally(() => {
+          if (!stopped && !lostError) schedule();
+        });
+      }, intervalMs);
+    };
+    schedule();
+
+    const handle: LeaseHandle = {
+      lease,
+      fencingToken: lease.fencingToken,
+      signal: lost.signal,
+      assertHeld() {
+        if (lostError) throw lostError;
+      },
+    };
+
+    let result: T | undefined;
+    let failure: { error: unknown } | undefined;
+    try {
+      result = await fn(handle);
+    } catch (error) {
+      failure = { error };
+    } finally {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onCallerAbort);
+    }
+
+    // Let an in-flight heartbeat settle first, so it cannot land after the release.
+    lost.abort(); // no-op if already aborted; cancels a pending heartbeat request
+    await inflight;
+    let releaseError: { error: unknown } | undefined;
+    try {
+      await this.release(lease.id);
+    } catch (error) {
+      releaseError = { error };
+    }
+
+    if (lostError) throw failure ? new LeaseLostError(lease, lostError.reason, { cause: failure.error }) : lostError;
+    if (failure) throw failure.error;
+    if (releaseError) throw releaseError.error;
+    return result as T;
+  }
+
+  private async acquire(key: string, options: WithLeaseOptions): Promise<Lease> {
+    const { heartbeatIntervalMs: _h, waitMs = 0, pollMs = 2000, signal, onHeartbeatError: _o, nonce, ...claimOptions } = options;
+    const deadline = Date.now() + waitMs;
+    for (let attempt = 0; ; attempt++) {
+      // The first attempt may use a caller-supplied nonce. A conflict is remembered under its nonce,
+      // so each later attempt needs a new one.
+      const result = await this.claim(key, attempt === 0 && nonce ? { ...claimOptions, nonce } : claimOptions, signal);
+      if (result.status === "granted") return result.lease;
+      if (result.status !== "conflict" || Date.now() + pollMs > deadline) throw new LeaseDeniedError(result);
+      await this.sleepFn(pollMs, signal);
+    }
+  }
+
+  // ----- HTTP -----
+
+  private async request<T>(method: "GET" | "POST", path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (this.options.token) headers.authorization = `Bearer ${this.options.token}`;
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const init: RequestInit = { method, headers, signal };
+    if (body !== undefined) init.body = JSON.stringify(body);
+
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= this.retries; attempt++) {
+      if (attempt > 0) await this.sleepFn(this.retryDelayMs * 2 ** (attempt - 1), signal);
+      let res: Response;
+      try {
+        res = await this.fetchFn(`${this.base}/${path}`, init);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        lastError = error;
+        continue;
+      }
+      if (RETRYABLE_STATUS.has(res.status) && attempt < this.retries) {
+        lastError = new AlmError(res.status, "unavailable", `HTTP ${res.status}`);
+        await res.body?.cancel();
+        continue;
+      }
+      return this.parse<T>(res);
+    }
+    if (lastError instanceof AlmError) throw lastError;
+    throw new AlmNetworkError(`Request to ${path} failed after ${this.retries + 1} attempts.`, { cause: lastError });
+  }
+
+  private async parse<T>(res: Response): Promise<T> {
+    const text = await res.text();
+    let data: unknown;
+    try {
+      data = text ? JSON.parse(text) : undefined;
+    } catch {
+      data = undefined;
+    }
+    if (res.ok) return data as T;
+    const err = (data ?? {}) as { error?: string; message?: string };
+    throw new AlmError(res.status, err.error ?? "http_error", err.message ?? `HTTP ${res.status}`);
+  }
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}

@@ -1,0 +1,66 @@
+# Client and CLI
+
+A typed TypeScript client and an `alm` command line for scripts, CI jobs and agents that prefer HTTP to MCP (issue 012). Both only call the REST API in [README](../README.md#api-v01). They hold no coordination rules: ranking, conflicts, takeover, expiry and every timestamp come from the service.
+
+Code: `src/client/client.ts` (the library, portable `fetch` code), `src/client/cli.ts` (command logic with injected I/O) and `src/client/bin.ts` (the Node entry point).
+
+## Identity
+
+Use an agent token (see [design.md](design.md), "Identity and access"). The service derives the agent from the token, so the client never sends an agent id. Keep the token in the environment, not in files or on the command line.
+
+## Library
+
+```ts
+import { AlmClient, pathKey } from "./src/client/client";
+
+const alm = new AlmClient({
+  baseUrl: "https://<your-worker>",
+  workspace: "my-repo",
+  token: process.env.ALM_TOKEN,
+});
+
+const result = await alm.withLease(
+  "migrations",
+  async ({ fencingToken, signal, assertHeld }) => {
+    await runMigration({ fence: fencingToken, signal });
+    assertHeld(); // throws LeaseLostError if the lease was lost meanwhile
+    return "done";
+  },
+  { ttlMs: 10 * 60_000, purpose: "run migration 42" },
+);
+```
+
+- `claim`, `heartbeat`, `release` and `takeover` map one to one to the routes. A conflict, rank violation or denied takeover comes back as a result with a `status`, like the API. Error statuses throw `AlmError` (`status`, `code`).
+- `withLease(key, fn, options)` claims the key, runs `fn` while heartbeating in the background, and releases in `finally`.
+  - **Fencing.** `fn` receives the lease's `fencingToken`. Send it with writes to any downstream system that rejects stale tokens.
+  - **Heartbeats.** One every third of the lease TTL, at most every 60 s (`heartbeatIntervalMs` overrides). They refresh all of the agent's leases, as the API does.
+  - **Lease lost.** If a heartbeat shows the lease is gone (expired, taken over, token revoked), or heartbeats keep failing for longer than the TTL, the `signal` given to `fn` aborts and `withLease` rejects with `LeaseLostError`, even if `fn` returned: what it did may no longer have been protected. Stop work when the signal aborts. This is only a local "stop working" rule. The service decides who holds a lease.
+  - **Waiting.** By default a held resource rejects with `LeaseDeniedError` (its `result` is the service's answer). `waitMs` and `pollMs` retry a conflict until granted or out of time, with a fresh nonce for each attempt. Rank violations and other refusals are never retried: release what you hold first.
+  - **Errors.** If `fn` throws, that error is rethrown after the release. A failed release is reported only when `fn` succeeded. A `signal` option aborts waiting and `fn`'s signal.
+- **Nonces and retries.** `claim` and `takeover` get a nonce automatically. A network error or a `502`/`503`/`504` is retried (3 times, doubling from 200 ms) with the **same** nonce, so the service returns the original answer instead of acting twice. Pass your own `nonce` to retry across process restarts. Other errors are not retried.
+- **Path keys.** `pathKey("src/api/")` returns `path:src/api/`; any key is passed through unchanged, and the service validates it and decides overlap ([design.md](design.md#path-resources)).
+- Admin helpers: `defineResource`, `registerAgent`, `revoke`. Reads: `state`, `ledger`.
+
+## CLI
+
+Needs Node 22.18 or newer, which runs the TypeScript sources directly.
+
+```
+export ALM_URL=https://<your-worker> ALM_WORKSPACE=my-repo ALM_TOKEN=alm_...
+npm run alm -- claim migrations --ttl 10m -- npm run migrate
+```
+
+| Command | What it does |
+|---|---|
+| `alm claim <key> [--ttl 10m] [--mode exclusive\|shared] [--purpose text] [--wait 30s] [--heartbeat 30s] -- <command...>` | Holds the lease while the command runs. Heartbeats in the background, releases afterwards, and exits with the command's exit code. |
+| `alm claim <key> [options]` | One claim, no command. Prints the result. The lease lapses without heartbeats. |
+| `alm heartbeat` | Refreshes your leases. |
+| `alm release <leaseId>` | Releases one lease. |
+| `alm takeover <leaseId> --probe-confirmed-free` | Asks for a takeover. Only pass the flag if you checked that the resource is free. |
+| `alm state`, `alm ledger [--since N]` | Print JSON. |
+
+The wrapped command runs without a shell and sees `ALM_RESOURCE_KEY`, `ALM_LEASE_ID` and `ALM_FENCING_TOKEN`. If the lease is lost, the command gets SIGTERM. Ctrl-C and SIGTERM stop the command and release the lease.
+
+Path keys work as is: `alm claim path:src/api/ -- ./refactor.sh`.
+
+Exit codes: the wrapped command's own code; `1` error; `2` usage; `3` lease not granted (held, rank violation, unknown resource, denied takeover); `4` lease lost while the command ran; `130` interrupted.

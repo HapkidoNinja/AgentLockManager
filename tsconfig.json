@@ -14,10 +14,14 @@
     "noUncheckedIndexedAccess": false,
     "isolatedModules": true,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    "allowImportingTsExtensions": true
   },
   "include": [
     "src",
     "tests"
+  ],
+  "exclude": [
+    "src/client/bin.ts"
   ]
 }
