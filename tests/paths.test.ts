@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import { compareOrder } from "../src/core/engine";
 import {
   comparePathKeys,
+  coversPath,
   parsePathKey,
   pathsOverlap,
+  patternCovers,
   segmentsOverlap,
   subtreeBefore,
   type PathPattern,
@@ -192,6 +194,73 @@ describe("path ordering", () => {
         // Liveness: claiming keys sorted by compareOrder passes the ranking check.
         if (before) expect(compareOrder({ rank: 0, key: pa.key }, { rank: 0, key: pb.key })).toBeLessThan(0);
       }
+    }
+  });
+});
+
+describe("patternCovers", () => {
+  const covers = (outer: string, inner: string) => patternCovers(pattern(outer), pattern(inner));
+
+  it("a directory covers itself, its entry and everything beneath it", () => {
+    expect(covers("src/api/", "src/api/user.ts")).toBe(true);
+    expect(covers("src/api/", "src/api")).toBe(true);
+    expect(covers("src/api/", "src/api/v2/")).toBe(true);
+    expect(covers("src/api/", "src/api/**/*.ts")).toBe(true);
+    expect(covers("src/api/", "src/api/")).toBe(true);
+    expect(covers("src/api/", "src/api/**")).toBe(true);
+    expect(covers("**", "anything/at/all/")).toBe(true);
+    expect(covers("src/api/", "src/")).toBe(false);
+    expect(covers("src/api/", "src/apix/a.ts")).toBe(false);
+    expect(covers("src/api/", "src/*/a.ts")).toBe(false);
+    expect(covers("src/api/", "**/a.ts")).toBe(false);
+  });
+
+  it("a file covers only itself", () => {
+    expect(covers("src/a.ts", "src/a.ts")).toBe(true);
+    expect(covers("src/a.ts", "src/")).toBe(false);
+    expect(covers("src/a.ts", "src/*.ts")).toBe(false);
+    expect(covers("src/a.ts", "src/a.ts/x")).toBe(false);
+  });
+
+  it("a glob covers the narrower patterns it contains", () => {
+    expect(covers("src/**/*.test.ts", "src/a.test.ts")).toBe(true);
+    expect(covers("src/**/*.test.ts", "src/x/y/a.test.ts")).toBe(true);
+    expect(covers("src/**/*.test.ts", "src/x/*.test.ts")).toBe(true);
+    expect(covers("src/**/*.test.ts", "src/**/unit/*.test.ts")).toBe(true);
+    expect(covers("src/**/*.ts", "src/**/*.test.ts")).toBe(true);
+    expect(covers("src/*.ts", "src/a?.ts")).toBe(true);
+    expect(covers("src/a?.ts", "src/ab.ts")).toBe(true);
+    expect(covers("src/**/*.test.ts", "src/**/*.ts")).toBe(false);
+    expect(covers("src/**/*.test.ts", "src/x/")).toBe(false);
+    expect(covers("src/*.ts", "src/**/*.ts")).toBe(false);
+    expect(covers("src/*.ts", "src/x/a.ts")).toBe(false);
+    expect(covers("src/a?.ts", "src/a*.ts")).toBe(false);
+    expect(covers("src/a?.ts", "src/a??.ts")).toBe(false);
+  });
+
+  // Over a small alphabet, compare with what each pattern matches among every path up to depth 3.
+  const SEGS = ["a", "b", "ab", "ba", "aa", "abc"];
+  const PATHS: string[][] = [[]];
+  for (let depth = 0; depth < 3; depth++) {
+    for (const p of PATHS.filter((x) => x.length === depth)) for (const s of SEGS) PATHS.push([...p, s]);
+  }
+  const ALL = PATHS.filter((p) => p.length > 0);
+  const PATTERNS = ["a", "a/", "a/b", "a/*", "*/b", "*", "**", "a/**/b", "**/b", "a?", "?", "*b", "a*", "a/*b/", "*/*", "**/a*", "a/**", "ab*/b", "*/a/"];
+
+  it("is sound: a covered pattern matches nothing its cover misses", () => {
+    for (const o of PATTERNS) {
+      for (const i of PATTERNS) {
+        if (!covers(o, i)) continue;
+        for (const path of ALL) {
+          if (coversPath(pattern(i), path)) expect(coversPath(pattern(o), path), `${o} covers ${i}, but not ${path.join("/")}`).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("agrees with coversPath for every literal path", () => {
+    for (const o of PATTERNS) {
+      for (const path of ALL) expect(covers(o, path.join("/"))).toBe(coversPath(pattern(o), path));
     }
   });
 });

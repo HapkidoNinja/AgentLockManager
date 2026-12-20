@@ -19,6 +19,7 @@ export { Coordinator };
 //   GET  state                                                      any
 //   GET  ledger?since=<seq>                                         any
 //   GET  holders?key=<key>   live leases overlapping a key          any
+//   POST fence      { key, fencingToken }  may a write go ahead?    any
 //   GET  live       WebSocket stream for the dashboard (read-only)  any
 // Agent routes take the agent from the token; an agentId in the body must match it.
 // The dashboard page is /dashboard/<workspace>. It sends its token as the WebSocket

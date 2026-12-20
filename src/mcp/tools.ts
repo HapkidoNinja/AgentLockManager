@@ -217,6 +217,23 @@ export const TOOLS = [
   }),
 
   tool({
+    name: "validate_fence",
+    title: "Validate a fencing token",
+    description:
+      "Checks whether a write to a key may go ahead under a fencing token: it is valid when a live lease with that token covers the whole key. " +
+      "For a path key the lease may be on a directory or glob that covers it (`path:src/` covers `path:src/api/user.ts`). " +
+      "Returns the lease the token belongs to (key, holder, token), so you can tell your own token from another agent's, " +
+      "or why it is refused: `superseded` (a newer token is live on an overlapping lease), `not_held` (released or expired), " +
+      "`not_covering` (the lease covers only part of the key). Downstream systems should reject writes with a refused token.",
+    inputSchema: z.object({
+      key: resourceKey,
+      fencingToken: z.number().int().describe("The fencing token from a granted claim or takeover."),
+    }),
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    toCall: ({ key, fencingToken }) => ({ method: "POST", path: "fence", body: { key, fencingToken } }),
+  }),
+
+  tool({
     name: "ledger",
     title: "Read the ledger",
     description:
@@ -255,7 +272,10 @@ export const SERVER_INSTRUCTIONS =
 /** A one-line summary for the model, from fields the service controls (never from agent text). */
 function headline(toolName: string, body: unknown): string {
   const status = body && typeof body === "object" && "status" in body ? String((body as { status: unknown }).status) : undefined;
-  return status ? `${toolName}: ${status}` : `${toolName}: ok`;
+  if (status) return `${toolName}: ${status}`;
+  const valid = body && typeof body === "object" && "valid" in body ? (body as { valid: unknown }).valid : undefined;
+  if (typeof valid === "boolean") return `${toolName}: ${valid ? "valid" : "invalid"}`;
+  return `${toolName}: ok`;
 }
 
 /**

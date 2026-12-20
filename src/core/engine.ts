@@ -24,6 +24,7 @@ import {
   parseFilePath,
   parsePathKey,
   pathsOverlap,
+  patternCovers,
   subtreeBefore,
   type PathPattern,
 } from "./paths";
@@ -37,6 +38,7 @@ import {
   type ChangeHolder,
   type ClaimResult,
   type FenceCheck,
+  type FenceValidation,
   type EngineConfig,
   type Lease,
   type LeaseMode,
@@ -766,9 +768,41 @@ export class CoordinationEngine {
     return lapsed;
   }
 
-  /** True only if the token belongs to the current holder of the key. Use it to reject stale writers. */
+  /** True only if a live lease with this token covers all of `key` (see fence). Use it to reject stale writers. */
   validateFence(key: string, fencingToken: number): boolean {
-    return this.liveLeases(this.store.leasesForKey(key)).some((l) => l.fencingToken === fencingToken);
+    return this.fence(key, fencingToken).valid;
+  }
+
+  /**
+   * May a write to `key` go ahead under `fencingToken`? (invariant 5). Valid when a live lease
+   * with that token covers all of `key`. For an ordinary key that is a lease on exactly that
+   * key. For a `path:` key it is a lease on any path key that covers it, by the overlap rules
+   * claims use: `path:src/` and `path:src/*.ts` both cover `path:src/a.ts`, and a write to a
+   * directory or glob needs a lease covering all of it (patternCovers). Every live lease that
+   * overlaps `key` counts for staleness, so a newer token on any of them makes an older one
+   * `superseded`. Says whose lease matched. Read-only. Throws InputError on an invalid key or token.
+   */
+  fence(key: string, fencingToken: number): FenceValidation {
+    key = checkKey(key);
+    if (!Number.isSafeInteger(fencingToken)) throw new InputError("fencingToken", "fencingToken must be an integer.");
+    let path: PathPattern | undefined;
+    if (isPathKey(key)) {
+      const parsed = parsePathKey(key);
+      if (!parsed.ok) throw new InputError("key", `Invalid path key: ${parsed.reason}.`);
+      path = parsed.pattern;
+    }
+    const live = this.liveLeases(this.overlappingLeases(key, path));
+    const match = live.find((l) => l.fencingToken === fencingToken);
+    const newest = live.reduce<number | undefined>((max, l) => (max === undefined || l.fencingToken > max ? l.fencingToken : max), undefined);
+    const base = { key, fencingToken };
+    const current = newest !== undefined && newest !== fencingToken ? { currentToken: newest } : {};
+    if (match) {
+      const lease = { id: match.id, key: match.key, agentId: match.agentId, mode: match.mode, fencingToken: match.fencingToken };
+      if (!path || patternCovers(this.pathPattern(match.key), path)) return { ...base, valid: true, lease };
+      return { ...base, valid: false, problem: "not_covering", lease, ...current };
+    }
+    if (newest !== undefined && newest > fencingToken) return { ...base, valid: false, problem: "superseded", ...current };
+    return { ...base, valid: false, problem: "not_held", ...current };
   }
 
   /**

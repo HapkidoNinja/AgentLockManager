@@ -23,7 +23,7 @@ function translate(name: string, args: unknown): CoordinatorCall {
 describe("MCP tool definitions", () => {
   it("exposes the coordination tools from issue 003, plus ledger", () => {
     expect(TOOLS.map((t) => t.name).sort()).toEqual(
-      ["claim", "define_resource", "heartbeat", "ledger", "register", "release", "state", "takeover", "who_holds"].sort(),
+      ["claim", "define_resource", "heartbeat", "ledger", "register", "release", "state", "takeover", "validate_fence", "who_holds"].sort(),
     );
   });
 
@@ -46,7 +46,7 @@ describe("MCP tool definitions", () => {
   });
 
   it("marks read tools read-only and takeover destructive", () => {
-    for (const name of ["state", "who_holds", "ledger"]) expect(def(name).annotations.readOnlyHint).toBe(true);
+    for (const name of ["state", "who_holds", "validate_fence", "ledger"]) expect(def(name).annotations.readOnlyHint).toBe(true);
     expect(def("takeover").annotations.destructiveHint).toBe(true);
   });
 });
@@ -154,6 +154,22 @@ describe("Coordinator reply -> tool result", () => {
     const result = toToolResult(def("who_holds"), { key: "path:src/a b.ts" }, { status: 200, body });
     expect(result.structuredContent).toEqual({ key: "path:src/a b.ts", leases: [{ key: "path:src/", purpose: { untrusted_text: "x" } }, { key: "path:src/a b.ts" }] });
     expect(toToolResult(def("who_holds"), { key: "k" }, { status: 200, body: null }).structuredContent).toEqual({ key: "k", leases: [] });
+  });
+
+  it("validate_fence posts the key and token, and heads the result valid or invalid (issue 036)", () => {
+    expect(translate("validate_fence", { key: "path:src/a.ts", fencingToken: 7 })).toEqual({
+      method: "POST",
+      path: "fence",
+      body: { key: "path:src/a.ts", fencingToken: 7 },
+    });
+    expect(() => translate("validate_fence", { key: "path:src/a.ts", fencingToken: 1.5 })).toThrow();
+    expect(() => translate("validate_fence", { key: "path:src/a.ts" })).toThrow();
+    const ok = { key: "path:src/a.ts", fencingToken: 7, valid: true, lease: { id: "l", key: "path:src/", agentId: "a", mode: "exclusive", fencingToken: 7 } };
+    const r = toToolResult(def("validate_fence"), {}, { status: 200, body: ok });
+    expect((r.content[0] as { text: string }).text.split("\n")[0]).toBe("validate_fence: valid");
+    expect(r.structuredContent).toEqual(ok);
+    const stale = { key: "path:src/a.ts", fencingToken: 3, valid: false, problem: "superseded", currentToken: 7 };
+    expect((toToolResult(def("validate_fence"), {}, { status: 200, body: stale }).content[0] as { text: string }).text).toMatch(/^validate_fence: invalid\n/);
   });
 });
 

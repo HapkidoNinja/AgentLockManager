@@ -173,6 +173,31 @@ export interface FenceCheck {
   currentToken?: number;
 }
 
+/**
+ * The answer to CoordinationEngine.fence: may a write to `key` go ahead under `fencingToken`?
+ * Valid when a live lease with that token covers all of `key` (invariant 5).
+ */
+export interface FenceValidation {
+  /** The key being written. */
+  key: string;
+  fencingToken: number;
+  valid: boolean;
+  /**
+   * The live lease that has this token, if any: its key (which may be a covering path key),
+   * holder and token. Compare `agentId` with the writer's own to tell its token from another agent's.
+   */
+  lease?: Pick<Lease, "id" | "key" | "agentId" | "mode" | "fencingToken">;
+  /**
+   * Why the token is refused:
+   *  - not_covering: a live lease has this token, but it covers only part of `key`.
+   *  - superseded: a newer token is live on a lease overlapping `key` (takeover, re-grant, or a new claim after expiry).
+   *  - not_held: no live lease overlapping `key` has this token (released or expired).
+   */
+  problem?: "not_covering" | "superseded" | "not_held";
+  /** The newest live token among leases overlapping `key`, when the token is refused and that one differs. */
+  currentToken?: number;
+}
+
 export interface ChangeCheckResult {
   /** True when no other agent's live lease covers a changed path and every declared fence is valid. */
   ok: boolean;
