@@ -40,6 +40,11 @@ const result = await alm.withLease(
 - **Nonces and retries.** `claim` and `takeover` get a nonce automatically. A network error or a `502`/`503`/`504` is retried (3 times, doubling from 200 ms) with the **same** nonce, so the service returns the original answer instead of acting twice. Pass your own `nonce` to retry across process restarts. Other errors are not retried.
 - **Rate limits.** On `429` the client waits for the service's `retryAfterMs` (or the `Retry-After` header), at most `maxRetryAfterMs` (default 30 s), and retries with the **same** nonce and body, up to `rateLimitRetries` times (default 3). This budget is separate from the network retries. The wait honours the call's abort `signal`. If the limit still holds, the call throws `RateLimitedError` (an `AlmError`; `scope` and `retryAfterMs` carry the service's hint). Inside `withLease`, a `429` on a heartbeat is not a refusal about the lease: it is treated like a network error, so the lease is declared lost only once the TTL could have run out.
 - **Refused input.** `400 invalid_input` throws `InvalidInputError` (`field` names the offending field) and `413` throws `PayloadTooLargeError`. Neither is ever retried, because the same input fails again. Other `AlmError` statuses are unchanged.
+- **Fencing writes.** `fence(key, fencingToken)` calls `POST fence` and returns the service's answer ([design.md](design.md#fencing-writes)): `{ key, fencingToken, valid: true, lease }` when a live lease with that token covers all of `key`, or `valid: false` with `problem` (`superseded`, `not_held` or `not_covering`), `currentToken` (the newest live token on an overlapping lease, when it differs) and `lease` (the lease the token belongs to, when it is live). A refusal is a result, not an exception. Compare `lease.agentId` with your own agent to tell your token from another agent's. The check is read-only, so it sends no nonce. Auth, retries, `429`, `400` and `413` work as for the other calls. Any workspace token may call it, so a downstream system can check the tokens writers send it.
+  ```ts
+  const check = await alm.fence(pathKey("src/api/user.ts"), fencingToken);
+  if (!check.valid) throw new Error(`stale write: ${check.problem}`);
+  ```
 - **Path keys.** `pathKey("src/api/")` returns `path:src/api/`; any key is passed through unchanged, and the service validates it and decides overlap ([design.md](design.md#path-resources)).
 - Admin helpers: `defineResource`, `registerAgent`, `revoke`. Reads: `state`, `ledger`.
 
@@ -60,11 +65,18 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm release <leaseId>` | Releases one lease. |
 | `alm takeover <leaseId> --probe-confirmed-free` | Asks for a takeover. Only pass the flag if you checked that the resource is free. |
 | `alm state`, `alm ledger [--since N]` | Print JSON. |
+| `alm fence [<key> [<token>]]` | Asks whether a write to `<key>` may go ahead under `<token>`. Prints the result as JSON. Exits `0` when valid, `6` when refused, with the reason on stderr. |
 
 The wrapped command runs without a shell and sees `ALM_RESOURCE_KEY`, `ALM_LEASE_ID` and `ALM_FENCING_TOKEN`. If the lease is lost, the command gets SIGTERM. Ctrl-C and SIGTERM stop the command and release the lease.
 
 Path keys work as is: `alm claim path:src/api/ -- ./refactor.sh`.
 
-Exit codes: the wrapped command's own code; `1` error; `2` usage; `3` lease not granted (held, rank violation, unknown resource, denied takeover); `4` lease lost while the command ran; `5` rate limited (the service kept answering 429 after the client's waits; try again later); `130` interrupted.
+Inside `alm claim <key> -- <command>`, `alm fence` defaults the key to `ALM_RESOURCE_KEY` and the token to `ALM_FENCING_TOKEN`. With one argument, that argument is the key, so a script holding `path:src/api/` can check a single file before writing it:
+
+```
+alm claim path:src/api/ -- sh -c 'alm fence path:src/api/user.ts && ./write-user.sh'
+```
+
+Exit codes: the wrapped command's own code; `1` error; `2` usage; `3` lease not granted (held, rank violation, unknown resource, denied takeover); `4` lease lost while the command ran; `5` rate limited (the service kept answering 429 after the client's waits; try again later); `6` fence refused (`alm fence`: superseded, not held or not covering); `130` interrupted.
 
 Refused input (`invalid input in <field>: ...`) and an oversized request (`request too large: ...`) exit `1` with that message on stderr.

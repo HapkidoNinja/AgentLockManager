@@ -171,3 +171,32 @@ describe("rate limits against the real Worker", () => {
     expect((await admin.state()).leases).toHaveLength(1);
   });
 });
+
+describe("fence against the real Worker", () => {
+  it("validates a write under a covering lease, then reports not_held and superseded", async () => {
+    const { agents } = await setup("a", "b");
+    const [a, b] = agents;
+    const token = await a.client.withLease(pathKey("src/api/"), async ({ lease, fencingToken }) => {
+      expect(await b.client.fence(pathKey("src/api/user.ts"), fencingToken)).toEqual({
+        key: "path:src/api/user.ts",
+        fencingToken,
+        valid: true,
+        lease: { id: lease.id, key: "path:src/api/", agentId: a.id, mode: "exclusive", fencingToken },
+      });
+      expect(await a.client.fence(pathKey("src/"), fencingToken)).toMatchObject({ valid: false, problem: "not_covering", lease: { id: lease.id } });
+      return fencingToken;
+    });
+    expect(await a.client.fence(pathKey("src/api/user.ts"), token)).toEqual({ key: "path:src/api/user.ts", fencingToken: token, valid: false, problem: "not_held" });
+
+    await b.client.withLease(pathKey("src/api/user.ts"), async ({ fencingToken }) => {
+      expect(await a.client.fence(pathKey("src/api/user.ts"), token)).toEqual({
+        key: "path:src/api/user.ts",
+        fencingToken: token,
+        valid: false,
+        problem: "superseded",
+        currentToken: fencingToken,
+      });
+    });
+    await expect(a.client.fence("migrations", 1.5)).rejects.toMatchObject({ name: "InvalidInputError", field: "fencingToken" });
+  });
+});

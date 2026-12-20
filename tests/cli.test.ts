@@ -171,6 +171,66 @@ describe("other commands", () => {
   });
 });
 
+describe("alm fence", () => {
+  const valid = { key: "migrations", fencingToken: 42, valid: true, lease: { id: "L1", key: "migrations", agentId: "a1", mode: "exclusive", fencingToken: 42 } };
+
+  it("checks a key and token, prints the result and exits 0 when valid", async () => {
+    const h = harness(() => reply(valid));
+    expect(await runCli(["fence", "migrations", "42"], h.io)).toBe(0);
+    expect(h.requests).toEqual([{ path: "fence", body: { key: "migrations", fencingToken: 42 }, auth: "Bearer alm_tok" }]);
+    expect(JSON.parse(h.out.join(""))).toEqual(valid);
+  });
+
+  it.each([
+    [{ key: "migrations", fencingToken: 41, valid: false, problem: "superseded", currentToken: 42 }, "superseded (current token 42)"],
+    [{ key: "migrations", fencingToken: 41, valid: false, problem: "not_held" }, "released or expired"],
+    [{ key: "path:src/", fencingToken: 42, valid: false, problem: "not_covering", lease: { ...valid.lease, key: "path:src/api/" } }, "covers only part of path:src/"],
+  ])("exits 6 on a refused fence (%#) and says why", async (refusal, why) => {
+    const h = harness(() => reply(refusal));
+    expect(await runCli(["fence", refusal.key, String(refusal.fencingToken)], h.io)).toBe(6);
+    expect(JSON.parse(h.out.join(""))).toEqual(refusal);
+    expect(h.err.join("")).toContain(why);
+  });
+
+  it("defaults the key and token to ALM_RESOURCE_KEY and ALM_FENCING_TOKEN", async () => {
+    const h = harness(() => reply(valid));
+    h.io.env = { ...h.io.env, ALM_RESOURCE_KEY: "path:src/api/", ALM_FENCING_TOKEN: "42" };
+    expect(await runCli(["fence"], h.io)).toBe(0);
+    expect(h.requests[0].body).toEqual({ key: "path:src/api/", fencingToken: 42 });
+    // One argument is the key: a write under the held lease, checked with its token.
+    expect(await runCli(["fence", "path:src/api/user.ts"], h.io)).toBe(0);
+    expect(h.requests[1].body).toEqual({ key: "path:src/api/user.ts", fencingToken: 42 });
+  });
+
+  it("works from inside alm claim -- command with no arguments", async () => {
+    let inner = -1;
+    const h = harness(
+      (path, body) => (path === "fence" ? reply({ ...valid, key: body.key, fencingToken: body.fencingToken }) : granted(path)),
+      async (_c, _a, env) => (inner = await runCli(["fence"], { ...h.io, env: { ...h.io.env, ...env } })),
+    );
+    expect(await runCli(["claim", "migrations", "--", "./write.sh"], h.io)).toBe(0);
+    expect(inner).toBe(0);
+    expect(h.requests.map((r) => r.path)).toEqual(["claim", "fence", "release"]);
+    expect(h.requests[1].body).toEqual({ key: "migrations", fencingToken: 42 });
+  });
+
+  it("exits 2 without sending anything when the key or token is missing or not a whole number", async () => {
+    for (const argv of [["fence"], ["fence", "migrations"], ["fence", "migrations", "abc"], ["fence", "migrations", "-1"], ["fence", "k", "1", "extra"]]) {
+      const h = harness(() => reply(valid));
+      expect(await runCli(argv, h.io)).toBe(2);
+      expect(h.requests).toHaveLength(0);
+    }
+  });
+
+  it("exits 1 on refused input and 5 when still rate limited", async () => {
+    const bad = harness(() => reply({ error: "invalid_input", field: "key", message: "Invalid path key." }, 400));
+    expect(await runCli(["fence", "path:../x", "1"], bad.io)).toBe(1);
+    expect(bad.err.join("")).toContain("invalid input in key");
+    const limited = harness(() => reply({ error: "rate_limited", scope: "token", retryAfterMs: 10 }, 429));
+    expect(await runCli(["fence", "k", "1"], limited.io)).toBe(5);
+  });
+});
+
 describe("usage", () => {
   it("prints usage and exits 2 with no command, 0 for --help", async () => {
     const h = harness(granted);

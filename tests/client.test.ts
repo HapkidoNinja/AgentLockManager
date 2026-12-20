@@ -242,6 +242,58 @@ describe("takeover", () => {
   });
 });
 
+describe("fence", () => {
+  const valid = { key: "path:src/api/user.ts", fencingToken: 7, valid: true, lease: { id: "L1", key: "path:src/api/", agentId: "a1", mode: "exclusive", fencingToken: 7 } };
+
+  it("posts the key and token with the bearer token, and no nonce or agent id", async () => {
+    const m = mock(() => reply(valid));
+    await expect(client(m).fence("path:src/api/user.ts", 7)).resolves.toEqual(valid);
+    expect(m.calls).toHaveLength(1);
+    expect(m.calls[0]).toMatchObject({ method: "POST", path: "fence", headers: { authorization: "Bearer alm_secret", "content-type": "application/json" } });
+    expect(m.calls[0].body).toEqual({ key: "path:src/api/user.ts", fencingToken: 7 });
+  });
+
+  it.each([
+    { key: "migrations", fencingToken: 3, valid: false, problem: "superseded", currentToken: 5 },
+    { key: "migrations", fencingToken: 3, valid: false, problem: "not_held" },
+    { key: "path:src/", fencingToken: 7, valid: false, problem: "not_covering", lease: valid.lease, currentToken: 9 },
+  ])("returns a $problem refusal as a result, not an exception", async (refusal) => {
+    const m = mock(() => reply(refusal));
+    await expect(client(m).fence(refusal.key, refusal.fencingToken)).resolves.toEqual(refusal);
+  });
+
+  it("retries a network error and a 503 with the same body", async () => {
+    const m = mock((_c, n) => {
+      if (n === 1) throw new TypeError("fetch failed");
+      return n === 2 ? reply({}, 503) : reply(valid);
+    });
+    await expect(client(m).fence("path:src/api/user.ts", 7)).resolves.toEqual(valid);
+    expect(m.calls).toHaveLength(3);
+    expect(new Set(m.calls.map((c) => JSON.stringify(c.body))).size).toBe(1);
+  });
+
+  it("waits out a 429 and retries, then gives up with RateLimitedError", async () => {
+    const waits: number[] = [];
+    let n = 0;
+    const m = mock(() => (++n === 1 ? reply({ error: "rate_limited", scope: "token", retryAfterMs: 40 }, 429) : reply(valid)));
+    await expect(client(m, { sleep: async (ms) => void waits.push(ms) }).fence("k", 1)).resolves.toEqual(valid);
+    expect(waits).toEqual([40]);
+
+    const always = mock(() => reply({ error: "rate_limited", scope: "token", retryAfterMs: 40 }, 429));
+    await expect(client(always, { rateLimitRetries: 1 }).fence("k", 1)).rejects.toBeInstanceOf(RateLimitedError);
+    expect(always.calls).toHaveLength(2);
+  });
+
+  it("throws InvalidInputError on 400 and PayloadTooLargeError on 413, without retrying", async () => {
+    const bad = mock(() => reply({ error: "invalid_input", field: "fencingToken", message: "fencingToken must be an integer." }, 400));
+    await expect(client(bad).fence("k", 1.5)).rejects.toMatchObject({ name: "InvalidInputError", field: "fencingToken" });
+    expect(bad.calls).toHaveLength(1);
+    const big = mock(() => reply({ error: "payload_too_large", message: "too big" }, 413));
+    await expect(client(big).fence("k", 1)).rejects.toBeInstanceOf(PayloadTooLargeError);
+    expect(big.calls).toHaveLength(1);
+  });
+});
+
 describe("withLease", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

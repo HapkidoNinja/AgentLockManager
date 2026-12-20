@@ -12,9 +12,9 @@
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
 // Types come from src/core/types.ts as type-only imports (erased at runtime).
 
-import type { ClaimResult, LedgerEvent, Lease, LeaseMode, ResourceSpec, TakeoverResult } from "../core/types";
+import type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ResourceSpec, TakeoverResult } from "../core/types";
 
-export type { ClaimResult, LedgerEvent, Lease, LeaseMode, ResourceSpec, TakeoverResult };
+export type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ResourceSpec, TakeoverResult };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -222,6 +222,16 @@ export class AlmClient {
   /** Up to 500 events after `sinceSeq`. */
   ledger(sinceSeq = 0, signal?: AbortSignal): Promise<LedgerEvent[]> {
     return this.request("GET", `ledger?since=${encodeURIComponent(String(sinceSeq))}`, undefined, signal);
+  }
+
+  /**
+   * May a write to `key` go ahead under `fencingToken`? (`POST fence`, docs/design.md "Fencing
+   * writes"). The service decides: `valid`, or a refusal with `problem` (`superseded`, `not_held`,
+   * `not_covering`), `currentToken` and the matched `lease`. A refusal is a result, not an
+   * exception. Read-only, so it sends no nonce; a retry resends the same body.
+   */
+  fence(key: string, fencingToken: number, signal?: AbortSignal): Promise<FenceValidation> {
+    return this.request<FenceValidation>("POST", "fence", { key, fencingToken }, signal);
   }
 
   // ----- Admin operations (admin token or operator secret) -----
