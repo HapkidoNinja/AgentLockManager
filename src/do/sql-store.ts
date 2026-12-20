@@ -1,5 +1,5 @@
 import type { Store } from "../core/store";
-import type { Agent, Lease, LedgerEvent, ResourceSpec } from "../core/types";
+import type { Agent, Lease, LedgerEvent, ResourceSpec, TokenRecord } from "../core/types";
 
 // Store backed by a Durable Object's SQLite storage. transaction() uses
 // transactionSync, so the engine's state change and its ledger line commit together.
@@ -9,6 +9,8 @@ import type { Agent, Lease, LedgerEvent, ResourceSpec } from "../core/types";
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS resources (key TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, agent TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, agent_id TEXT, token TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS tokens_agent ON tokens(agent_id);
 CREATE TABLE IF NOT EXISTS leases (
   id TEXT PRIMARY KEY,
   key TEXT NOT NULL,
@@ -54,6 +56,20 @@ export class SqlStore implements Store {
   }
   putAgent(agent: Agent) {
     this.storage.sql.exec("INSERT OR REPLACE INTO agents (id, agent) VALUES (?, ?)", agent.id, JSON.stringify(agent));
+  }
+
+  private tokens(query: string, ...bindings: unknown[]): TokenRecord[] {
+    return this.rows<{ token: string }>(query, ...bindings).map((r) => JSON.parse(r.token) as TokenRecord);
+  }
+  getTokenByHash(hash: string) { return this.tokens("SELECT token FROM tokens WHERE hash = ?", hash)[0]; }
+  getToken(id: string) { return this.tokens("SELECT token FROM tokens WHERE id = ?", id)[0]; }
+  tokensForAgent(agentId: string) { return this.tokens("SELECT token FROM tokens WHERE agent_id = ?", agentId); }
+  listTokens() { return this.tokens("SELECT token FROM tokens ORDER BY id"); }
+  putToken(token: TokenRecord) {
+    this.storage.sql.exec(
+      "INSERT OR REPLACE INTO tokens (id, hash, agent_id, token) VALUES (?, ?, ?, ?)",
+      token.id, token.hash, token.agentId ?? null, JSON.stringify(token),
+    );
   }
 
   private leases(query: string, ...bindings: unknown[]): Lease[] {

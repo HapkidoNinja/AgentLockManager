@@ -5,10 +5,13 @@ import worker from "../../src/index";
 let counter = 0;
 const BASE = "https://example.test/v1/workspaces";
 
-/** Each test gets its own workspace, so its own Durable Object. */
-function workspace(token?: string) {
+/**
+ * Each test gets its own workspace, so its own Durable Object. This project runs in open
+ * mode (no API_TOKEN binding). Operator-mode routes are in tests/runtime-operator.
+ */
+function workspace() {
   const ws = `ws-${++counter}`;
-  const testEnv = { ...env, API_TOKEN: token } as typeof env;
+  const testEnv = env;
   async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
     const res = await worker.fetch(
       new Request(`${BASE}/${ws}/${path}`, {
@@ -144,21 +147,45 @@ describe("validation", () => {
   });
 });
 
-describe("auth", () => {
-  it("is open when API_TOKEN is unset", async () => {
+describe("auth in open mode", () => {
+  it("needs no token when API_TOKEN is unset", async () => {
+    expect(env.API_TOKEN).toBeUndefined();
     expect((await workspace().get("state")).status).toBe(200);
   });
 
-  it("rejects missing and wrong tokens, accepts the right one", async () => {
-    const w = workspace("secret");
-    expect((await w.get("state")).status).toBe(401);
-    expect((await w.get("state", { authorization: "Bearer wrong" })).status).toBe(401);
-    expect((await w.post("agents", { name: "a" })).status).toBe(401);
-    expect((await w.get("state", { authorization: "Bearer secret" })).status).toBe(200);
+  it("returns an agent token on registration and lists tokens without hashes", async () => {
+    const w = workspace();
+    const a = await w.post("agents", { name: "a" });
+    expect(a.body.token).toMatch(/^alm_/);
+    expect(a.body.tokenId).toBeTruthy();
+    const tokens = (await w.get("tokens")).body as any[];
+    expect(tokens).toEqual([expect.objectContaining({ id: a.body.tokenId, role: "agent", agentId: a.body.id })]);
+    expect(tokens[0]).not.toHaveProperty("hash");
+    expect(JSON.stringify((await w.get("ledger")).body)).not.toContain(a.body.token);
   });
 
-  it("does not require a token for health", async () => {
-    const res = await worker.fetch(new Request("https://example.test/health"), { ...env, API_TOKEN: "secret" } as typeof env);
-    expect(res.status).toBe(200);
+  it("still checks a bearer token when one is sent", async () => {
+    const { w, b } = await setup();
+    expect((await w.get("state", { authorization: "Bearer alm_not-a-real-token" })).status).toBe(401);
+
+    const fresh = (await w.post("agents", { name: "c" })).body;
+    const auth = { authorization: `Bearer ${fresh.token}` };
+    const claim = await w.post("claim", { key: "migrations", nonce: "n1" }, auth);
+    expect(claim.body.status).toBe("granted");
+    expect(claim.body.lease.agentId).toBe(fresh.id);
+    const mismatch = await w.post("claim", { agentId: b, key: "db:schema", nonce: "n2" }, auth);
+    expect(mismatch.status).toBe(403);
+    expect(mismatch.body.error).toBe("agent_mismatch");
+  });
+
+  it("revoking an agent releases its leases and stops it claiming", async () => {
+    const { w, a, b } = await setup();
+    await w.post("claim", { agentId: a, key: "migrations", nonce: "n1" });
+    const out = await w.post("revoke", { agentId: a });
+    expect(out.status).toBe(200);
+    expect(out.body.released).toHaveLength(1);
+    expect((await w.get("state")).body.leases).toHaveLength(0);
+    expect((await w.post("claim", { agentId: a, key: "migrations", nonce: "n2" })).body.status).toBe("unknown_agent");
+    expect((await w.post("claim", { agentId: b, key: "migrations", nonce: "n3" })).body.status).toBe("granted");
   });
 });

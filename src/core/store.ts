@@ -1,4 +1,4 @@
-import type { Agent, Lease, LedgerEvent, ResourceSpec } from "./types";
+import type { Agent, Lease, LedgerEvent, ResourceSpec, TokenRecord } from "./types";
 
 /**
  * Persistence used by the engine. Every engine operation runs inside transaction(),
@@ -13,6 +13,13 @@ export interface Store {
 
   getAgent(id: string): Agent | undefined;
   putAgent(agent: Agent): void;
+
+  /** Looks a credential up by the hash of its secret. */
+  getTokenByHash(hash: string): TokenRecord | undefined;
+  getToken(id: string): TokenRecord | undefined;
+  tokensForAgent(agentId: string): TokenRecord[];
+  listTokens(): TokenRecord[];
+  putToken(token: TokenRecord): void;
 
   getLease(id: string): Lease | undefined;
   leasesForKey(key: string): Lease[];
@@ -35,6 +42,7 @@ export interface Store {
 export class MemoryStore implements Store {
   private resources = new Map<string, ResourceSpec>();
   private agents = new Map<string, Agent>();
+  private tokens = new Map<string, TokenRecord>();
   private leases = new Map<string, Lease>();
   private nonces = new Map<string, string>();
   private ledger: LedgerEvent[] = [];
@@ -53,7 +61,8 @@ export class MemoryStore implements Store {
   private snapshot() {
     return {
       resources: new Map(this.resources),
-      agents: new Map(this.agents),
+      agents: new Map([...this.agents].map(([k, v]) => [k, { ...v }])),
+      tokens: new Map([...this.tokens].map(([k, v]) => [k, { ...v }])),
       leases: new Map([...this.leases].map(([k, v]) => [k, { ...v }])),
       nonces: new Map(this.nonces),
       ledger: [...this.ledger],
@@ -64,6 +73,7 @@ export class MemoryStore implements Store {
   private restore(s: ReturnType<MemoryStore["snapshot"]>) {
     this.resources = s.resources;
     this.agents = s.agents;
+    this.tokens = s.tokens;
     this.leases = s.leases;
     this.nonces = s.nonces;
     this.ledger = s.ledger;
@@ -75,7 +85,13 @@ export class MemoryStore implements Store {
   listResources() { return [...this.resources.values()]; }
 
   getAgent(id: string) { return this.agents.get(id); }
-  putAgent(agent: Agent) { this.agents.set(agent.id, agent); }
+  putAgent(agent: Agent) { this.agents.set(agent.id, { ...agent }); }
+
+  getTokenByHash(hash: string) { return [...this.tokens.values()].find((t) => t.hash === hash); }
+  getToken(id: string) { return this.tokens.get(id); }
+  tokensForAgent(agentId: string) { return [...this.tokens.values()].filter((t) => t.agentId === agentId); }
+  listTokens() { return [...this.tokens.values()]; }
+  putToken(token: TokenRecord) { this.tokens.set(token.id, { ...token }); }
 
   getLease(id: string) { return this.leases.get(id); }
   leasesForKey(key: string) { return [...this.leases.values()].filter((l) => l.key === key); }
