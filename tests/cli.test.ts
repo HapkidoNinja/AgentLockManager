@@ -202,3 +202,34 @@ describe("usage", () => {
     expect(await runCli(["state", "--token", "alm_x"], h.io)).toBe(2);
   });
 });
+
+describe("limit errors", () => {
+  it("exits 5 with a clear message when still rate limited", async () => {
+    const h = harness(() => reply({ error: "rate_limited", scope: "workspace", retryAfterMs: 4200 }, 429));
+    expect(await runCli(["state"], h.io)).toBe(5);
+    expect(h.err.join("")).toContain("rate limited (workspace)");
+    expect(h.err.join("")).toContain("Retry in about 5s");
+  });
+
+  it("retries a 429 before giving up, with the same nonce", async () => {
+    let n = 0;
+    const h = harness((path) => (++n === 1 ? reply({ error: "rate_limited", retryAfterMs: 10 }, 429) : granted(path)));
+    expect(await runCli(["claim", "k"], h.io)).toBe(0);
+    expect(h.requests).toHaveLength(2);
+    expect(h.requests[0].body.nonce).toBe(h.requests[1].body.nonce);
+  });
+
+  it("names the field for invalid input and exits 1 without retrying", async () => {
+    const h = harness(() => reply({ error: "invalid_input", field: "purpose", message: "purpose is too long" }, 400));
+    expect(await runCli(["claim", "k", "--purpose", "x"], h.io)).toBe(1);
+    expect(h.err.join("")).toContain("invalid input in purpose: purpose is too long");
+    expect(h.requests).toHaveLength(1);
+  });
+
+  it("explains a 413 and exits 1", async () => {
+    const h = harness(() => reply({ error: "payload_too_large", message: "body over 65536 bytes" }, 413));
+    expect(await runCli(["claim", "k"], h.io)).toBe(1);
+    expect(h.err.join("")).toContain("request too large");
+    expect(h.requests).toHaveLength(1);
+  });
+});

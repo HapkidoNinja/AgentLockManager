@@ -38,6 +38,8 @@ const result = await alm.withLease(
   - **Waiting.** By default a held resource rejects with `LeaseDeniedError` (its `result` is the service's answer). `waitMs` and `pollMs` retry a conflict until granted or out of time, with a fresh nonce for each attempt. Rank violations and other refusals are never retried: release what you hold first.
   - **Errors.** If `fn` throws, that error is rethrown after the release. A failed release is reported only when `fn` succeeded. A `signal` option aborts waiting and `fn`'s signal.
 - **Nonces and retries.** `claim` and `takeover` get a nonce automatically. A network error or a `502`/`503`/`504` is retried (3 times, doubling from 200 ms) with the **same** nonce, so the service returns the original answer instead of acting twice. Pass your own `nonce` to retry across process restarts. Other errors are not retried.
+- **Rate limits.** On `429` the client waits for the service's `retryAfterMs` (or the `Retry-After` header), at most `maxRetryAfterMs` (default 30 s), and retries with the **same** nonce and body, up to `rateLimitRetries` times (default 3). This budget is separate from the network retries. The wait honours the call's abort `signal`. If the limit still holds, the call throws `RateLimitedError` (an `AlmError`; `scope` and `retryAfterMs` carry the service's hint). Inside `withLease`, a `429` on a heartbeat is not a refusal about the lease: it is treated like a network error, so the lease is declared lost only once the TTL could have run out.
+- **Refused input.** `400 invalid_input` throws `InvalidInputError` (`field` names the offending field) and `413` throws `PayloadTooLargeError`. Neither is ever retried, because the same input fails again. Other `AlmError` statuses are unchanged.
 - **Path keys.** `pathKey("src/api/")` returns `path:src/api/`; any key is passed through unchanged, and the service validates it and decides overlap ([design.md](design.md#path-resources)).
 - Admin helpers: `defineResource`, `registerAgent`, `revoke`. Reads: `state`, `ledger`.
 
@@ -63,4 +65,6 @@ The wrapped command runs without a shell and sees `ALM_RESOURCE_KEY`, `ALM_LEASE
 
 Path keys work as is: `alm claim path:src/api/ -- ./refactor.sh`.
 
-Exit codes: the wrapped command's own code; `1` error; `2` usage; `3` lease not granted (held, rank violation, unknown resource, denied takeover); `4` lease lost while the command ran; `130` interrupted.
+Exit codes: the wrapped command's own code; `1` error; `2` usage; `3` lease not granted (held, rank violation, unknown resource, denied takeover); `4` lease lost while the command ran; `5` rate limited (the service kept answering 429 after the client's waits; try again later); `130` interrupted.
+
+Refused input (`invalid input in <field>: ...`) and an oversized request (`request too large: ...`) exit `1` with that message on stderr.
