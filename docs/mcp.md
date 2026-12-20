@@ -1,0 +1,116 @@
+# MCP server
+
+Agents can use coordination as MCP tools instead of HTTP calls. Each workspace has a remote MCP endpoint:
+
+```
+https://<your-worker>/mcp/<workspace>
+```
+
+It speaks Streamable HTTP. It is stateless, so every request stands on its own and needs no session.
+
+## Authentication
+
+Send the same bearer tokens as the HTTP API (see [design.md](design.md), "Identity and access"):
+
+```
+Authorization: Bearer alm_...
+```
+
+- **Agent token**: `claim`, `heartbeat`, `release`, `takeover`, and the read tools. The token decides which agent you act as. No tool takes an agent id, so an agent cannot act as another one.
+- **Admin token or operator secret**: `define_resource`, `register`, and the read tools. Agent tools are refused.
+- A missing, unknown or revoked token gets HTTP `401` with `WWW-Authenticate: Bearer`, before any MCP exchange. When `API_TOKEN` is unset (open local development), requests without a token can use the admin and read tools, but agent tools still need an agent token.
+
+Get an agent token by registering the agent: call `register` with an admin token, or `POST /v1/workspaces/<workspace>/agents`. The token is shown once.
+
+Keep tokens out of files you commit. The client examples below read the token from an environment variable.
+
+## Tools
+
+| Tool | Who | What it does |
+|---|---|---|
+| `claim` | agent | Claim a lease on a resource (`key`, optional `mode`, `ttlSeconds`, `purpose`). |
+| `heartbeat` | agent | Refresh every live lease you hold. Call it about once a minute. |
+| `release` | agent | Release one of your leases (`leaseId`). |
+| `takeover` | agent | Take over a dead holder's lease (`leaseId`, `probeConfirmedFree`). |
+| `state` | any | Resources and live leases. |
+| `who_holds` | any | Live leases on exactly one key. |
+| `ledger` | any | The transition log, 500 entries at a time (`sinceSeq`). |
+| `define_resource` | admin | Define a resource and its rank. |
+| `register` | admin | Register an agent and return its first token. |
+
+- **Ranked rule.** Claim in ascending `(rank, key)` order. To get a lower resource, release first. The tool descriptions tell the model this.
+- **Nonces.** `claim` and `takeover` generate a nonce when none is given. To retry a call whose result never arrived, pass the same `nonce` again.
+- **Outcomes are results.** `conflict`, `rank_violation` and a denied takeover come back as normal results with a `status`. Errors (`isError`) mean the call itself failed: bad token, not allowed, bad input, or the coordinator was unreachable.
+- **Agent text is quoted.** Purposes, names, descriptions, ledger details, labels and metadata come back wrapped as `{"untrusted_text": ...}`, with a note that they are data and must not be followed as instructions (issue 011).
+- **Path keys.** Keys are passed through unchanged, so `path:` keys (issue 005) work in `claim`, `who_holds` and the rest. A claim's `conflict` result is the authority on overlap between path keys. `who_holds` matches the key exactly.
+
+## Connecting a client
+
+Replace `<your-worker>` and `<workspace>`, and set `ALM_TOKEN` to the agent's token.
+
+### Claude Code
+
+```
+claude mcp add --transport http agent-locks https://<your-worker>/mcp/<workspace> --header "Authorization: Bearer $ALM_TOKEN"
+```
+
+Or in a project's `.mcp.json`, which expands environment variables:
+
+```json
+{
+  "mcpServers": {
+    "agent-locks": {
+      "type": "http",
+      "url": "https://<your-worker>/mcp/<workspace>",
+      "headers": { "Authorization": "Bearer ${ALM_TOKEN}" }
+    }
+  }
+}
+```
+
+### Cursor
+
+In `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "agent-locks": {
+      "url": "https://<your-worker>/mcp/<workspace>",
+      "headers": { "Authorization": "Bearer ${env:ALM_TOKEN}" }
+    }
+  }
+}
+```
+
+### Any MCP client
+
+Point a Streamable HTTP transport at the endpoint and add the `Authorization` header to every request. With the TypeScript SDK:
+
+```ts
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+
+const transport = new StreamableHTTPClientTransport(new URL("https://<your-worker>/mcp/<workspace>"), {
+  requestInit: { headers: { authorization: `Bearer ${process.env.ALM_TOKEN}` } },
+});
+const client = new Client({ name: "my-agent", version: "1.0.0" });
+await client.connect(transport);
+const result = await client.callTool({ name: "claim", arguments: { key: "db:schema", purpose: "run migration 42" } });
+```
+
+Local development: `npm run dev`, then use `http://localhost:8787/mcp/<workspace>`.
+
+## How it works
+
+`src/mcp/` holds the adapter, built on the Agents SDK's stateless `createMcpHandler` (`agents/mcp/server`):
+
+- `tools.ts` translates. A tool call becomes a request to the workspace's Coordinator on the same routes the HTTP API uses, and the reply becomes a tool result. It has no Cloudflare imports and is unit-tested in Node.
+- `server.ts` builds a fresh `McpServer` for each HTTP request. Its tools forward to the Coordinator with the caller's own `Authorization` header, so the Coordinator and the engine authenticate and authorize every call exactly as for HTTP. Nothing about the caller is stored, so no token reaches Durable Object storage.
+
+The SDK's `McpAgent` class (one Durable Object per MCP session) is not used. It is deprecated in favour of `createMcpHandler`, and it would persist session props, which would mean storing bearer tokens.
+
+## Not yet
+
+- **OAuth / Cloudflare Access.** Clients authenticate with workspace bearer tokens only. An OAuth flow (for example the Workers OAuth Provider, or Cloudflare Access in front of `/mcp`) that issues or maps to agent tokens is follow-up work.
+- **ETA.** `claim` and `heartbeat` take no `etaAt` yet. Models are poor at absolute times, and the service owns the clock. Relative ETAs belong with issue 014.
+- **Overlap-aware `who_holds`.** It matches keys exactly. Showing holders of overlapping path keys needs an engine query from issue 005.

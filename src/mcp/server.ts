@@ -1,0 +1,83 @@
+// Remote MCP endpoint (docs/issues/003): /mcp/<workspace>, Streamable HTTP. Routed from src/index.ts.
+//
+// Built on the Agents SDK's stateless createMcpHandler: every HTTP request gets a fresh
+// McpServer whose tools forward to that workspace's Coordinator with the caller's own
+// Authorization header. The Coordinator authenticates it and the engine applies every rule,
+// exactly as for the HTTP API. Nothing about the caller is stored here, so no bearer token
+// ever lands in Durable Object storage.
+
+import { createMcpHandler } from "agents/mcp/server";
+import { McpServer } from "@modelcontextprotocol/server";
+import type { Env } from "../do/coordinator";
+import { SERVER_INSTRUCTIONS, TOOLS, toToolResult, type CoordinatorCall, type CoordinatorReply, type ToolDef } from "./tools";
+
+const VERSION = "0.1.0";
+
+/** Sends one Coordinator call and returns its reply. */
+export type Send = (call: CoordinatorCall) => Promise<CoordinatorReply>;
+
+/** An McpServer exposing the coordination tools, each translated into Coordinator calls through `send`. */
+export function buildMcpServer(send: Send, newNonce: () => string = () => crypto.randomUUID()): McpServer {
+  const server = new McpServer({ name: "agent-lock-manager", version: VERSION }, { instructions: SERVER_INSTRUCTIONS });
+  for (const def of TOOLS as readonly ToolDef<any>[]) {
+    server.registerTool(
+      def.name,
+      { title: def.title, description: def.description, inputSchema: def.inputSchema, annotations: def.annotations },
+      async (args: unknown) => {
+        let reply: CoordinatorReply;
+        try {
+          reply = await send(def.toCall(args, { newNonce }));
+        } catch {
+          reply = { status: 503, body: { error: "unavailable", message: "The coordinator could not be reached. Retry with the same nonce." } };
+        }
+        return toToolResult(def, args, reply);
+      },
+    );
+  }
+  return server;
+}
+
+/** Forwards Coordinator calls for one workspace, carrying the caller's credential unchanged. */
+function coordinatorSender(env: Env, workspace: string, authorization: string | null): Send {
+  const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(workspace));
+  return async ({ method, path, body }) => {
+    const headers: Record<string, string> = {};
+    if (authorization) headers.authorization = authorization;
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const res = await stub.fetch(`https://coordinator/${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    let parsed: unknown = null;
+    try {
+      parsed = await res.json();
+    } catch {
+      // Non-JSON reply: keep the status, drop the body.
+    }
+    return { status: res.status, body: parsed };
+  };
+}
+
+function unauthorized(message: string): Response {
+  return new Response(JSON.stringify({ error: "unauthorized", message }), {
+    status: 401,
+    headers: { "content-type": "application/json", "www-authenticate": 'Bearer realm="agent-lock-manager"' },
+  });
+}
+
+/**
+ * Serves one MCP request for `workspace`. The bearer token is checked before the MCP exchange,
+ * so a bad token gets HTTP 401 (what MCP clients expect) instead of a session whose every tool fails.
+ */
+export async function serveMcp(request: Request, env: Env, workspace: string): Promise<Response> {
+  const authorization = request.headers.get("authorization");
+  if (env.API_TOKEN && !authorization) return unauthorized("A bearer token is required.");
+
+  const send = coordinatorSender(env, workspace, authorization);
+  if (authorization && request.method !== "OPTIONS") {
+    // Any valid principal may read the ledger. Reading past its end changes nothing and
+    // returns nothing, so it checks the token in the Coordinator at the cost of one lookup.
+    const probe = await send({ method: "GET", path: `ledger?since=${Number.MAX_SAFE_INTEGER}` });
+    if (probe.status === 401) return unauthorized("Invalid or revoked token.");
+  }
+
+  const handler = createMcpHandler(() => buildMcpServer(send), { route: new URL(request.url).pathname });
+  return handler.fetch(request);
+}

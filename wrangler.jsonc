@@ -3,6 +3,8 @@
   "name": "agent-lock-manager",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  // The MCP server (src/mcp, via the Agents SDK) uses AsyncLocalStorage from node:async_hooks.
+  "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [{ "name": "COORDINATOR", "class_name": "Coordinator" }]
   },
