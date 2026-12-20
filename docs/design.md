@@ -61,14 +61,14 @@ agent (MCP / HTTP) ──▶ Worker (routing) ──▶ Durable Object per works
                                             └─ dashboard sockets (hibernation API)
 ```
 
-The engine is runtime-agnostic and tested with an in-memory store. The Durable Object is a thin adapter. Three Vitest projects run the tests: `unit` (Node, in-memory store), `runtime` (workerd, real SQLite, open mode) and `runtime-operator` (workerd with `API_TOKEN` bound, covering every auth path over HTTP).
+The engine is runtime-agnostic and tested with an in-memory store. The Durable Object is a thin adapter. The MCP endpoint (`/mcp/<workspace>`, `src/mcp/`, [mcp.md](mcp.md)) is another: each tool call becomes a Coordinator request on the HTTP routes, carrying the caller's own bearer token, so MCP and HTTP share one authentication and authorization path. It stores nothing about the caller, and returns agent-written text wrapped as `untrusted_text`. Three Vitest projects run the tests: `unit` (Node, in-memory store), `runtime` (workerd, real SQLite, open mode) and `runtime-operator` (workerd with `API_TOKEN` bound, covering every auth path over HTTP).
 
 **Live dashboard (issue 006).** `GET /v1/workspaces/<ws>/live` upgrades to a WebSocket accepted with the hibernation API. The Coordinator authorizes it as the `read` operation, exactly like `GET state`, so any valid credential for the workspace may watch. Browsers cannot set `Authorization` on a WebSocket, so the page sends its token as the subprotocol `bearer.<base64url>`, and the Worker moves it into the header. The socket's attachment keeps its credential (the token hash, never the secret). The engine re-checks it before every frame, and closes a socket whose token or agent has been revoked with code 1008. After each request that may have committed, and after each alarm, the object sends every socket the ledger events it has not yet seen, with the current state. Each socket's cursor (the last seq it was sent) lives in its serialized attachment, so nothing is lost when the object hibernates. The stream is read-only, and like every dashboard it is a hint (invariant 1). The page at `/dashboard/<ws>` is a static shell with no data. It renders agent text only as text nodes, under a nonce-based CSP.
 
 ## Known limitations (v0.1)
 
 - `probeConfirmedFree` is asserted by the client. Server-side probes are issue 016.
-- Tokens do not expire on their own; revoke them. There is no OAuth or Cloudflare Access in front of the API yet. That belongs with the MCP endpoint (issue 003).
+- Tokens do not expire on their own; revoke them. There is no OAuth or Cloudflare Access in front of the API or the MCP endpoint yet: MCP clients send a workspace bearer token (follow-up to issue 003).
 - Agent tokens can read the whole workspace state and ledger, including other agents' purposes.
 - Conflicts are reported, not queued: callers retry. A fair queue is issue 013.
 - The nonce table and ledger grow without bound (issue 020).

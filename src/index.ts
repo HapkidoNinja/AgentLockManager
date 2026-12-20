@@ -34,6 +34,11 @@ export default {
       return json({ service: "agent-lock-manager", version: "0.1.0" });
     }
 
+    // Remote MCP server for agents: /mcp/<workspace>, Streamable HTTP, same bearer tokens
+    // (docs/issues/003, docs/mcp.md). Its tools translate to the routes above.
+    const mcp = url.pathname.match(/^\/mcp\/([A-Za-z0-9._-]{1,128})$/);
+    if (mcp) return (await import("./mcp/server")).serveMcp(request, env, mcp[1]);
+
     const match = url.pathname.match(/^\/v1\/workspaces\/([A-Za-z0-9._-]{1,128})\/(.+)$/);
     if (!match) return json({ error: "not_found" }, 404);
 
