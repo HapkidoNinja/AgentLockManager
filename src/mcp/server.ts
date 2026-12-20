@@ -9,6 +9,7 @@
 import { createMcpHandler } from "agents/mcp/server";
 import { McpServer } from "@modelcontextprotocol/server";
 import type { Env } from "../do/coordinator";
+import { InputError, LIMITS, readBoundedText } from "../core/limits";
 import { SERVER_INSTRUCTIONS, TOOLS, toToolResult, type CoordinatorCall, type CoordinatorReply, type ToolDef } from "./tools";
 
 const VERSION = "0.1.0";
@@ -55,6 +56,16 @@ function coordinatorSender(env: Env, workspace: string, authorization: string | 
   };
 }
 
+function jsonError(status: number, error: string, message: string, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify({ error, message }), { status, headers: { "content-type": "application/json", ...headers } });
+}
+
+function tooManyRequests(body: unknown): Response {
+  const ms = (body as { retryAfterMs?: unknown } | null)?.retryAfterMs;
+  const seconds = typeof ms === "number" ? Math.max(1, Math.ceil(ms / 1000)) : 1;
+  return jsonError(429, "rate_limited", "Too many requests. Retry later.", { "retry-after": String(seconds) });
+}
+
 function unauthorized(message: string): Response {
   return new Response(JSON.stringify({ error: "unauthorized", message }), {
     status: 401,
@@ -76,6 +87,20 @@ export async function serveMcp(request: Request, env: Env, workspace: string): P
     // returns nothing, so it checks the token in the Coordinator at the cost of one lookup.
     const probe = await send({ method: "GET", path: `ledger?since=${Number.MAX_SAFE_INTEGER}` });
     if (probe.status === 401) return unauthorized("Invalid or revoked token.");
+    // Rate limits (docs/issues/011) are the Coordinator's; an exhausted caller gets HTTP 429 here.
+    if (probe.status === 429) return tooManyRequests(probe.body);
+  }
+
+  // Bound the JSON-RPC body before the MCP handler reads it (docs/issues/011).
+  if (request.body && request.method === "POST") {
+    let text: string;
+    try {
+      text = await readBoundedText(request, LIMITS.bodyBytes);
+    } catch (err) {
+      if (err instanceof InputError) return jsonError(413, err.code, err.message);
+      throw err;
+    }
+    request = new Request(request, { body: text });
   }
 
   const handler = createMcpHandler(() => buildMcpServer(send), { route: new URL(request.url).pathname });

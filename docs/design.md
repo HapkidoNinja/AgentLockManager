@@ -20,7 +20,7 @@
 6. **One clock.** All times come from the service.
 7. **Transactional ledger.** A state change and its ledger entry are written in the same transaction (`transactionSync` in the Durable Object). The engine rejects ledger events outside `LEDGER_EVENTS`.
 8. **Idempotent mutations.** `claim` and `takeover` require a nonce. The first result is stored, and a retry with the same `(agentId, nonce)` returns it unchanged.
-9. **Coordination text is data.** Purposes, names and notes from one agent are shown to others, never executed or followed as instructions.
+9. **Coordination text is data.** Purposes, names and notes from one agent are shown to others, never executed or followed as instructions. It is bounded and validated on the way in, and marked as untrusted on the way out (see [Untrusted text and limits](#untrusted-text-and-limits)).
 10. **Identity comes from the credential.** For claim, heartbeat, release and takeover, the server derives the acting agent from the agent token. An `agentId` in the request body must match it or the request is refused (`agent_mismatch`). Admin and operator credentials cannot act as an agent.
 
 ## Identity and access
@@ -51,6 +51,23 @@ Keys under `path:` name files and directories. Two path leases conflict when som
 - **Consequences.** An agent holding `path:src/` cannot also claim `path:src/a.ts` (it already covers it), and an agent holding `path:src/a.ts` must release it before claiming `path:src/`. A glob's span is its literal prefix, so holding `path:src/**/*.test.ts` rules out claiming another key under `src/`. Claiming keys sorted by `compareOrder` always passes the ranking check when no two of them overlap.
 - **Definitions are optional.** Claiming a path key is an ordinary agent operation and needs no prior definition. Defining one (`POST resources`, an admin operation like any definition) only sets modes or a description, and its rank must be omitted or equal `pathRank`.
 
+## Untrusted text and limits
+
+Every agent reads text other agents wrote, which makes that text a prompt-injection channel (issue 011). The rules are in `src/core/limits.ts` and `src/core/untrusted.ts`. Adapters only apply them.
+
+- **Validation on input.** The engine checks every input before its transaction, so refused input never reaches storage or the ledger. It also does not use up a nonce. A refusal is `InputError`, which becomes HTTP 400 `{"error":"invalid_input","field",...}`.
+  - Lengths: key 1024, name 128, purpose 512, description 512, label 128, nonce 200, ids 128. Metadata takes at most 16 entries, with keys of `[A-Za-z0-9._:-]{1,64}` and values up to 256 characters.
+  - Text is one line of visible characters. C0 and C1 controls (tab and newline included), DEL, U+2028/2029, zero-width and bidi characters (U+200B–200F, U+202A–202E, U+2060–2064, U+2066–2069), the BOM and unpaired surrogates are refused.
+  - Keys and names may not start or end with whitespace, so two values cannot differ only by it.
+  - `mode` must be `exclusive` or `shared`. `ttlMs` must be a whole number from 1 s to 7 days, and `etaAt` a finite, non-negative number.
+  - A resource definition keeps only its known fields.
+  - Path syntax errors are still the claim result `invalid_key`, as before.
+- **Ledger details** are clamped to 1024 characters, with controls replaced, as defense in depth for text composed from older values.
+- **Body size.** The Coordinator and the MCP endpoint read at most 64 KiB of request body. They check `Content-Length` first and then count streamed bytes. A larger body gets 413 `payload_too_large`.
+- **One wrapper on output.** Values of `purpose`, `name`, `description`, `detail`, `label` and `meta` are wrapped as `{"untrusted_text": ...}`. MCP tool results and dashboard frames are always wrapped. The page unwraps the frames and renders the text as text nodes only. REST replies keep their plain shape, so existing clients keep working. They carry `x-untrusted-fields` naming those fields, and `?untrusted=wrap` returns the wrapped shape. Keys are not wrapped, because callers must pass them back. They are bounded and validated like the other text.
+- **Rate limits.** Each workspace's Coordinator keeps token buckets in memory: one per credential (each workspace token, the operator secret, or open mode as one caller), 120 burst at 10/s, and one for the workspace, 1200 burst at 100/s. A request is charged only after its credential authenticates, so callers without a valid token cannot drain a workspace's budget. A refusal charges neither bucket. Over the limit, the reply is 429 `{"error":"rate_limited","scope":"token"|"workspace","retryAfterMs"}` with `Retry-After`. A dashboard `resync` over the limit is ignored. The buckets are a guard, not a safety property (invariant 1): they reset when the object is evicted.
+- **Kept credentials follow the deployment secret.** An operator credential records the hash of the secret it matched. A dashboard socket's credential is re-checked against the `API_TOKEN` configured now before every frame. Rotating the secret therefore closes sockets opened with the old one, with code 1008, and so does setting a secret where there was none (open mode).
+
 ## Architecture
 
 ```
@@ -63,13 +80,15 @@ agent (MCP / HTTP) ──▶ Worker (routing) ──▶ Durable Object per works
 
 The engine is runtime-agnostic and tested with an in-memory store. The Durable Object is a thin adapter. The MCP endpoint (`/mcp/<workspace>`, `src/mcp/`, [mcp.md](mcp.md)) is another: each tool call becomes a Coordinator request on the HTTP routes, carrying the caller's own bearer token, so MCP and HTTP share one authentication and authorization path. It stores nothing about the caller, and returns agent-written text wrapped as `untrusted_text`. The typed client and `alm` CLI (`src/client/`, [client.md](client.md)) are a third thin adapter: they call the HTTP routes with the agent's token and hold no rules. Retrying a network error reuses the nonce (invariant 8), and `withLease` stops work when a heartbeat shows the lease gone, which is only a local stop, never an authority. Three Vitest projects run the tests: `unit` (Node, in-memory store), `runtime` (workerd, real SQLite, open mode) and `runtime-operator` (workerd with `API_TOKEN` bound, covering every auth path over HTTP).
 
-**Live dashboard (issue 006).** `GET /v1/workspaces/<ws>/live` upgrades to a WebSocket accepted with the hibernation API. The Coordinator authorizes it as the `read` operation, exactly like `GET state`, so any valid credential for the workspace may watch. Browsers cannot set `Authorization` on a WebSocket, so the page sends its token as the subprotocol `bearer.<base64url>`, and the Worker moves it into the header. The socket's attachment keeps its credential (the token hash, never the secret). The engine re-checks it before every frame, and closes a socket whose token or agent has been revoked with code 1008. After each request that may have committed, and after each alarm, the object sends every socket the ledger events it has not yet seen, with the current state. Each socket's cursor (the last seq it was sent) lives in its serialized attachment, so nothing is lost when the object hibernates. The stream is read-only, and like every dashboard it is a hint (invariant 1). The page at `/dashboard/<ws>` is a static shell with no data. It renders agent text only as text nodes, under a nonce-based CSP.
+**Live dashboard (issue 006).** `GET /v1/workspaces/<ws>/live` upgrades to a WebSocket accepted with the hibernation API. The Coordinator authorizes it as the `read` operation, exactly like `GET state`, so any valid credential for the workspace may watch. Browsers cannot set `Authorization` on a WebSocket, so the page sends its token as the subprotocol `bearer.<base64url>`, and the Worker moves it into the header. The socket's attachment keeps its credential (the token hash, never the secret). The engine re-checks it before every frame (`reauthenticate`), and closes a socket with code 1008 if its token or agent has been revoked, or if it was opened with an operator secret that has since been rotated. Agent text in frames is wrapped as `untrusted_text`. After each request that may have committed, and after each alarm, the object sends every socket the ledger events it has not yet seen, with the current state. Each socket's cursor (the last seq it was sent) lives in its serialized attachment, so nothing is lost when the object hibernates. The stream is read-only, and like every dashboard it is a hint (invariant 1). The page at `/dashboard/<ws>` is a static shell with no data. It renders agent text only as text nodes, under a nonce-based CSP.
 
 ## Known limitations (v0.1)
 
 - `probeConfirmedFree` is asserted by the client. Server-side probes are issue 016.
 - Tokens do not expire on their own; revoke them. There is no OAuth or Cloudflare Access in front of the API or the MCP endpoint yet: MCP clients send a workspace bearer token (follow-up to issue 003).
 - Agent tokens can read the whole workspace state and ledger, including other agents' purposes.
+- Rate limits live in each workspace's Durable Object and count only authenticated requests. Floods of anonymous or invalid-token requests are left to Cloudflare's edge protections (WAF, or a Workers rate-limiting binding in front of the Worker).
+- Text validation is not Unicode normalization: visually similar characters from different scripts (homoglyphs) are accepted.
 - Conflicts are reported, not queued: callers retry. A fair queue is issue 013.
 - The nonce table and ledger grow without bound (issue 020).
 - Path keys are case-sensitive and not Unicode-normalized, so on case-insensitive file systems `src/A.ts` and `src/a.ts` do not conflict. Clients should send paths exactly as the repository records them (for example from `git ls-files`).

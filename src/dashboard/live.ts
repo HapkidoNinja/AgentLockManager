@@ -1,5 +1,6 @@
-import { compareOrder, type CoordinationEngine, type Credential } from "../core/engine";
+import { compareOrder, type CoordinationEngine, type Credential, type Principal } from "../core/engine";
 import type { LedgerEvent } from "../core/types";
+import { quoteUntrusted } from "../core/untrusted";
 
 // Live dashboard stream (docs/issues/006), run inside the Coordinator Durable Object.
 //
@@ -16,6 +17,11 @@ import type { LedgerEvent } from "../core/types";
 // The socket keeps the credential it connected with (a token hash, never the secret) in
 // its attachment, and the engine re-checks it before every frame. A socket whose token
 // is revoked, or whose agent is revoked, is closed with 1008 instead of being sent more.
+// An operator or open-mode socket is re-checked against the API_TOKEN configured now, so
+// rotating the secret (or setting one) closes sockets authorized under the old one.
+//
+// Agent-written text in frames (purposes, names, descriptions, ledger details) is wrapped
+// as { "untrusted_text": ... }, the same marking MCP uses (src/core/untrusted.ts).
 
 /** Subprotocol the dashboard speaks. Echoed back when the client offers it. */
 export const LIVE_PROTOCOL = "alm.v1";
@@ -36,6 +42,7 @@ interface Attachment {
 /** Close code for a socket whose credential no longer grants read access. */
 export const CLOSE_REVOKED = 1008;
 
+/** A frame as built, before agent text is wrapped for sending (see `send`). */
 export type LiveFrame =
   | ({ type: "snapshot"; events: LedgerEvent[] } & View)
   | ({ type: "events"; events: LedgerEvent[] } & View);
@@ -72,11 +79,11 @@ export function acceptLiveSocket(ctx: DurableObjectState, request: Request, engi
  * Sends every ledger event committed since each socket's cursor, with the current state.
  * Call after each committed transaction. Cheap when nobody is watching.
  */
-export function broadcastLedger(ctx: DurableObjectState, engine: CoordinationEngine): void {
+export function broadcastLedger(ctx: DurableObjectState, engine: CoordinationEngine, operatorHash: string | undefined): void {
   const sockets: { ws: WebSocket; a: Attachment }[] = [];
   for (const ws of ctx.getWebSockets()) {
     const a = attachmentOf(ws);
-    if (a && mayRead(engine, a.credential)) sockets.push({ ws, a });
+    if (a && mayRead(engine, a.credential, operatorHash)) sockets.push({ ws, a });
     else closeRevoked(ws);
   }
   if (sockets.length === 0) return;
@@ -90,7 +97,7 @@ export function broadcastLedger(ctx: DurableObjectState, engine: CoordinationEng
     const fresh = events.filter((e) => (e.seq ?? 0) > a.cursor);
     if (fresh.length === 0) continue;
     try {
-      ws.send(JSON.stringify({ type: "events", events: fresh, ...view } satisfies LiveFrame));
+      send(ws, { type: "events", events: fresh, ...view });
       ws.serializeAttachment({ ...a, cursor: last } satisfies Attachment);
     } catch {
       // The socket is closing. webSocketClose will run for it.
@@ -98,13 +105,23 @@ export function broadcastLedger(ctx: DurableObjectState, engine: CoordinationEng
   }
 }
 
-/** Handles a client frame. The only request is "resync"; anything else is ignored. */
-export function onLiveMessage(ws: WebSocket, message: string | ArrayBuffer, engine: CoordinationEngine): void {
+/**
+ * Handles a client frame. The only request is "resync"; anything else is ignored. `allow`
+ * charges the request to the socket's rate limits; a resync over the limit is ignored.
+ */
+export function onLiveMessage(
+  ws: WebSocket,
+  message: string | ArrayBuffer,
+  engine: CoordinationEngine,
+  operatorHash: string | undefined,
+  allow: (principal: Principal) => boolean = () => true,
+): void {
   if (typeof message !== "string" || message.length > MAX_CLIENT_FRAME) return;
   if (message.trim() !== "resync") return;
   const a = attachmentOf(ws);
-  if (a && mayRead(engine, a.credential)) sendSnapshot(ws, engine, a.credential);
-  else closeRevoked(ws);
+  const principal = a && readPrincipal(engine, a.credential, operatorHash);
+  if (!a || !principal) return closeRevoked(ws);
+  if (allow(principal)) sendSnapshot(ws, engine, a.credential);
 }
 
 /** Completes the close handshake. Throws nothing: the peer may already be gone. */
@@ -119,7 +136,12 @@ export function onLiveClose(ws: WebSocket, code: number, reason: string): void {
 function sendSnapshot(ws: WebSocket, engine: CoordinationEngine, credential: Credential): void {
   const { events, maxSeq } = ledgerTail(engine, SNAPSHOT_TAIL);
   ws.serializeAttachment({ cursor: maxSeq, credential } satisfies Attachment);
-  ws.send(JSON.stringify({ type: "snapshot", events, ...currentView(engine) } satisfies LiveFrame));
+  send(ws, { type: "snapshot", events, ...currentView(engine) });
+}
+
+/** Sends a frame with agent-written text wrapped as untrusted data. */
+function send(ws: WebSocket, frame: LiveFrame): void {
+  ws.send(JSON.stringify(quoteUntrusted(frame)));
 }
 
 function currentView(engine: CoordinationEngine): View {
@@ -137,14 +159,19 @@ function attachmentOf(ws: WebSocket): Attachment | undefined {
   return { cursor: a.cursor, credential: a.credential };
 }
 
-/** The engine decides, with the same rules as GET state. */
-function mayRead(engine: CoordinationEngine, credential: Credential): boolean {
+/** The engine decides, with the same rules as GET state, against the operator secret configured now. */
+function readPrincipal(engine: CoordinationEngine, credential: Credential, operatorHash: string | undefined): Principal | undefined {
   try {
-    engine.authorize(engine.authenticate(credential), "read");
-    return true;
+    const principal = engine.reauthenticate(credential, operatorHash);
+    engine.authorize(principal, "read");
+    return principal;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function mayRead(engine: CoordinationEngine, credential: Credential, operatorHash: string | undefined): boolean {
+  return readPrincipal(engine, credential, operatorHash) !== undefined;
 }
 
 function closeRevoked(ws: WebSocket): void {
