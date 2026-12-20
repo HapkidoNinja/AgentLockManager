@@ -67,7 +67,7 @@ describe("tool -> Coordinator call", () => {
   it("claim: passes path keys, including globs, through unchanged (issue 005)", () => {
     for (const key of ["path:src/api/", "path:src/api/user.ts", "path:src/**/*.test.ts"]) {
       expect(translate("claim", { key }).body).toMatchObject({ key });
-      expect(translate("who_holds", { key }).path).toBe("state");
+      expect(translate("who_holds", { key }).path).toBe(`holders?key=${encodeURIComponent(key)}`);
     }
   });
 
@@ -148,10 +148,12 @@ describe("Coordinator reply -> tool result", () => {
     expect(toToolResult(def("state"), {}, { status: 500, body: null }).structuredContent).toEqual({ error: "http_500", status: 500 });
   });
 
-  it("who_holds keeps only leases on exactly that key", () => {
-    const body = { resources: [], leases: [{ key: "a", purpose: "x" }, { key: "b" }, { key: "a" }] };
-    const result = toToolResult(def("who_holds"), { key: "a" }, { status: 200, body });
-    expect(result.structuredContent).toEqual({ key: "a", leases: [{ key: "a", purpose: { untrusted_text: "x" } }, { key: "a" }] });
+  it("who_holds asks the Coordinator for overlapping holders and quotes their text", () => {
+    expect(translate("who_holds", { key: "path:src/a b.ts" })).toEqual({ method: "GET", path: "holders?key=path%3Asrc%2Fa%20b.ts" });
+    const body = [{ key: "path:src/", purpose: "x" }, { key: "path:src/a b.ts" }];
+    const result = toToolResult(def("who_holds"), { key: "path:src/a b.ts" }, { status: 200, body });
+    expect(result.structuredContent).toEqual({ key: "path:src/a b.ts", leases: [{ key: "path:src/", purpose: { untrusted_text: "x" } }, { key: "path:src/a b.ts" }] });
+    expect(toToolResult(def("who_holds"), { key: "k" }, { status: 200, body: null }).structuredContent).toEqual({ key: "k", leases: [] });
   });
 });
 

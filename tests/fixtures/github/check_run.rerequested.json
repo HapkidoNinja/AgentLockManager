@@ -1,0 +1,25 @@
+{
+  "action": "rerequested",
+  "check_run": {
+    "id": 6001,
+    "name": "Agent Lock Manager",
+    "head_sha": "1111111111111111111111111111111111111111",
+    "external_id": "example-org.example-repo",
+    "status": "completed",
+    "conclusion": "failure",
+    "app": { "id": 12345, "slug": "agent-lock-manager" },
+    "check_suite": { "id": 5001, "head_sha": "1111111111111111111111111111111111111111" },
+    "pull_requests": [
+      {
+        "url": "https://api.github.com/repos/example-org/example-repo/pulls/7",
+        "id": 2001,
+        "number": 7,
+        "head": { "ref": "alm/{{AGENT_A}}/api-client", "sha": "1111111111111111111111111111111111111111", "repo": { "id": 1001, "name": "example-repo" } },
+        "base": { "ref": "main", "sha": "0000000000000000000000000000000000000000", "repo": { "id": 1001, "name": "example-repo" } }
+      }
+    ]
+  },
+  "repository": { "id": 1001, "name": "example-repo", "full_name": "example-org/example-repo", "private": false, "owner": { "login": "example-org", "id": 4001 } },
+  "sender": { "login": "dev-one", "id": 3002, "type": "User" },
+  "installation": { "id": 4242 }
+}

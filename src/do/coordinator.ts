@@ -1,8 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
-import { AccessError, CoordinationEngine, hashToken, mintToken, readCredential, type Operation, type Principal } from "../core/engine";
+import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Operation, type Principal } from "../core/engine";
 import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
+import { GitHubWatcher, type TrackRequest } from "../github/watcher";
 import { SqlStore } from "./sql-store";
 
 export interface Env {
@@ -12,6 +13,17 @@ export interface Env {
    * workspace admin token. Unset means open local development: no token is required.
    */
   API_TOKEN?: string;
+  // GitHub App merge check (docs/github-app.md). Secrets, set with `wrangler secret put`.
+  // Without all three the webhook route does not exist.
+  GITHUB_WEBHOOK_SECRET?: string;
+  /** App ID (or Client ID). */
+  GITHUB_APP_ID?: string;
+  /** The App's private key, PEM (PKCS#1 as GitHub issues it, or PKCS#8). */
+  GITHUB_APP_PRIVATE_KEY?: string;
+  /** Optional JSON object {"owner/repo": "workspace"}. Unset: workspace "<owner>.<repo>". */
+  GITHUB_WORKSPACES?: string;
+  /** Optional API base URL, for GitHub Enterprise Server. Defaults to https://api.github.com. */
+  GITHUB_API_URL?: string;
 }
 
 /** Route -> operation. Who may perform each operation is decided by the engine. */
@@ -19,6 +31,7 @@ const ROUTES: Record<string, Operation> = {
   "GET state": "read",
   "GET ledger": "read",
   "GET live": "read", // dashboard WebSocket (docs/issues/006): read-only
+  "GET holders": "read",
   "GET tokens": "manage_tokens",
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
@@ -40,10 +53,13 @@ export class Coordinator extends DurableObject<Env> {
   /** Per-token and per-workspace request limits (docs/issues/011). In memory: a guard, not a safety property. */
   private limiter = new RateLimiter();
   private operatorHashCache?: { token: string; hash: string };
+  /** GitHub merge check state (docs/issues/007): watched pull requests, posted from the alarm. */
+  private readonly github: GitHubWatcher;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.engine = new CoordinationEngine(new SqlStore(ctx.storage));
+    this.github = new GitHubWatcher(ctx.storage, this.engine, env);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -79,6 +95,8 @@ export class Coordinator extends DurableObject<Env> {
           return reply(this.engine.state());
         case "GET ledger":
           return reply(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
+        case "GET holders":
+          return reply(this.engine.holders(url.searchParams.get("key") ?? ""));
         case "GET tokens":
           return reply(this.engine.listTokens());
         case "POST tokens": {
@@ -118,8 +136,7 @@ export class Coordinator extends DurableObject<Env> {
           result = this.engine.takeover({ ...(body as any), agentId, probeConfirmedFree: body.probeConfirmedFree === true });
           break;
       }
-      await this.scheduleExpiry();
-      broadcastLedger(this.ctx, this.engine, operatorHash); // live dashboard: push what just committed
+      await this.afterCommit(operatorHash);
       return reply(result);
     } catch (err) {
       if (err instanceof AccessError) {
@@ -137,6 +154,8 @@ export class Coordinator extends DurableObject<Env> {
    * Safe to retry: expiry is one idempotent transaction, and each socket is only sent events
    * past its cursor. The alarm is re-armed even when expiry throws; then the error is logged
    * and rethrown so the platform retries, with the re-armed alarm as a backstop.
+   * It also posts the merge checks that are due (docs/issues/007). Posting never throws:
+   * GitHub failures are kept and retried with their own backoff.
    */
   async alarm(info?: AlarmInvocationInfo): Promise<void> {
     let failure: unknown;
@@ -146,11 +165,40 @@ export class Coordinator extends DurableObject<Env> {
       failure = err;
       console.error("alarm: expiry failed, will retry", { retryCount: info?.retryCount ?? 0, error: String(err) });
     }
+    this.noteLeaseChanges(); // an expiry can unblock a pull request
     // Inside the handler the alarm that fired is cleared on success, so always write the plan.
     await this.armAlarm(undefined, failure !== undefined);
     // Sockets are re-checked against the operator secret as it is now (docs/issues/011).
     broadcastLedger(this.ctx, this.engine, await this.operatorHash());
+    if (this.github.nextDueAt() !== undefined) {
+      let postFailed = false;
+      try {
+        await this.github.flush();
+      } catch (err) {
+        postFailed = true; // flush handles GitHub errors itself; this is a storage or code fault
+        console.error("alarm: posting merge checks failed", { error: String(err) });
+      }
+      this.noteLeaseChanges(); // leases may have changed while posting
+      // Still inside the handler, so write the plan again, from the state as it is now. After a
+      // failed post the due checks wait EXPIRY_RETRY_MS, so a persistent fault cannot spin the alarm.
+      await this.armAlarm(undefined, failure !== undefined, postFailed ? Date.now() + EXPIRY_RETRY_MS : undefined);
+    }
     if (failure !== undefined) throw failure;
+  }
+
+  // GitHub merge check (docs/issues/007). RPC only: the Worker calls these after verifying a
+  // webhook's signature. They are not HTTP routes, so no API client can reach them.
+
+  /** Records a pull request to check. The check run is posted from the alarm. */
+  async githubTrack(request: TrackRequest): Promise<void> {
+    this.github.track(request);
+    await this.afterCommit(await this.operatorHash());
+  }
+
+  /** Stops watching a closed pull request. */
+  async githubForget(repoId: number, number: number): Promise<void> {
+    this.github.forget(repoId, number);
+    await this.afterCommit(await this.operatorHash());
   }
 
   // Live dashboard sockets (WebSocket Hibernation API). Handling lives in src/dashboard/live.ts.
@@ -175,11 +223,12 @@ export class Coordinator extends DurableObject<Env> {
   }
 
   /**
-   * After a request: sweep, then move the alarm only if the engine says so. The request's
-   * own change has already committed, so a failure here is logged, not returned: a lapsed
-   * lease blocks nobody, and the next request or alarm sweeps it.
+   * After a commit: sweep, note lease changes for merge checks, move the alarm only if the
+   * engine or a due merge check says so, then tell the dashboard. The request's own change has
+   * already committed, so a failure here is logged, not returned: a lapsed lease blocks nobody,
+   * and the next request or alarm sweeps it.
    */
-  private async scheduleExpiry(): Promise<void> {
+  private async afterCommit(operatorHash: string | undefined): Promise<void> {
     let failed = false;
     try {
       this.engine.expireStale();
@@ -187,16 +236,43 @@ export class Coordinator extends DurableObject<Env> {
       failed = true;
       console.error("expiry after request failed", { error: String(err) });
     }
+    this.noteLeaseChanges();
     try {
       await this.armAlarm(await this.ctx.storage.getAlarm(), failed);
     } catch (err) {
       console.error("re-arming the alarm after request failed", { error: String(err) });
     }
+    broadcastLedger(this.ctx, this.engine, operatorHash); // live dashboard: push what just committed
   }
 
-  /** Applies the engine's alarm plan. The plan is computed after the last await, so it sees every commit so far. */
-  private async armAlarm(current: number | null | undefined, afterFailure: boolean): Promise<void> {
+  /** Marks watched pull requests due after lease changes (docs/issues/007). Logged, never thrown: the alarm must still be armed. */
+  private noteLeaseChanges(): void {
+    try {
+      this.github.noteCommits();
+    } catch (err) {
+      console.error("noting lease changes for merge checks failed", { error: String(err) });
+    }
+  }
+
+  /**
+   * Applies the engine's alarm plan, brought forward to the next due merge check if that is
+   * sooner (docs/issues/007). An alarm already set early enough is kept. The plan is computed
+   * after the last await, so it sees every commit so far. `githubNotBefore` holds merge checks
+   * back after a failed post.
+   */
+  private async armAlarm(current: number | null | undefined, afterFailure: boolean, githubNotBefore?: number): Promise<void> {
     const plan = this.engine.planAlarm(current, { afterFailure });
+    let due = this.github.nextDueAt();
+    if (due !== undefined && githubNotBefore !== undefined) due = Math.max(due, githubNotBefore);
+    if (due !== undefined) {
+      // When the object wakes for leases if nothing more is written.
+      const wake = plan.action === "set" ? plan.at : plan.action === "keep" && typeof current === "number" ? current : undefined;
+      if (wake === undefined || due < wake) {
+        if (typeof current === "number" && current <= due) return; // the alarm already set wakes in time
+        await this.ctx.storage.setAlarm(due);
+        return;
+      }
+    }
     if (plan.action === "set") await this.ctx.storage.setAlarm(plan.at);
     else if (plan.action === "delete") await this.ctx.storage.deleteAlarm();
   }

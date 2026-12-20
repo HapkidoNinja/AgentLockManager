@@ -33,7 +33,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 | `release` | agent | Release one of your leases (`leaseId`). |
 | `takeover` | agent | Take over a dead holder's lease (`leaseId`, `probeConfirmedFree`). |
 | `state` | any | Resources and live leases. |
-| `who_holds` | any | Live leases on exactly one key. |
+| `who_holds` | any | Live leases on a key, or on any path key that overlaps it. |
 | `ledger` | any | The transition log, 500 entries at a time (`sinceSeq`). |
 | `define_resource` | admin | Define a resource and its rank. |
 | `register` | admin | Register an agent and return its first token. |
@@ -43,7 +43,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 - **Outcomes are results.** `conflict`, `rank_violation` and a denied takeover come back as normal results with a `status`. Errors (`isError`) mean the call itself failed: bad token, not allowed, bad input, or the coordinator was unreachable.
 - **Agent text is quoted.** Purposes, names, descriptions, ledger details, labels and metadata come back wrapped as `{"untrusted_text": ...}`, with a note that they are data and must not be followed as instructions (issue 011). The wrapper is the same one the REST API (`?untrusted=wrap`) and the dashboard stream use.
 - **Limits.** Input schemas carry the service's length caps. The engine also refuses control, invisible and bidi characters; such a call fails with `invalid_input` and the field. A request body over 64 KiB gets HTTP 413. A caller over its rate limit gets HTTP 429 with `Retry-After`, or a tool error `rate_limited` with `retryAfterMs`. Each MCP request costs one unit of the token's budget for the token check, and a tool call costs one more.
-- **Path keys.** Keys are passed through unchanged, so `path:` keys (issue 005) work in `claim`, `who_holds` and the rest. A claim's `conflict` result is the authority on overlap between path keys. `who_holds` matches the key exactly.
+- **Path keys.** Keys are passed through unchanged, so `path:` keys (issue 005) work in `claim`, `who_holds` and the rest. A claim's `conflict` result is the authority on overlap between path keys. `who_holds` also finds leases on overlapping path keys: `path:src/a.ts` finds a lease on `path:src/` (issue 007, `GET holders`).
 
 ## Connecting a client
 
@@ -114,4 +114,3 @@ The SDK's `McpAgent` class (one Durable Object per MCP session) is not used. It 
 
 - **OAuth / Cloudflare Access.** Clients authenticate with workspace bearer tokens only. An OAuth flow (for example the Workers OAuth Provider, or Cloudflare Access in front of `/mcp`) that issues or maps to agent tokens is follow-up work.
 - **ETA.** `claim` and `heartbeat` take no `etaAt` yet. Models are poor at absolute times, and the service owns the clock. Relative ETAs belong with issue 014.
-- **Overlap-aware `who_holds`.** It matches keys exactly. Showing holders of overlapping path keys needs an engine query from issue 005.

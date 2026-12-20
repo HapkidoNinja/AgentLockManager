@@ -128,6 +128,64 @@ export function segmentsOverlap(g: string, h: string): boolean {
 }
 
 /**
+ * Splits a repository-relative file path (such as a changed file in a pull request) into
+ * segments, taken literally: a `*` or `[` in a file name is part of the name, not a glob.
+ * Refuses only what no repository path can be: empty, absolute, or with empty, `.` or `..`
+ * segments. Never throws.
+ */
+export function parseFilePath(path: string): { ok: true; segments: string[] } | { ok: false; reason: string } {
+  if (path === "") return { ok: false, reason: "empty path" };
+  if (path.startsWith("/")) return { ok: false, reason: "path must be relative" };
+  const segments = path.split("/");
+  for (const s of segments) {
+    if (s === "") return { ok: false, reason: "empty path segment" };
+    if (s === "." || s === "..") return { ok: false, reason: "'.' and '..' segments are not allowed" };
+  }
+  return { ok: true, segments };
+}
+
+/**
+ * True if the key covers the file path, whose segments are literal (see parseFilePath).
+ * For a file path this is the same as overlap, without reading globs into the file name.
+ */
+export function coversPath(pattern: PathPattern, path: string[]): boolean {
+  const p = pattern.segments;
+  const memo = new Map<number, boolean>();
+  const go = (i: number, j: number): boolean => {
+    const id = i * (path.length + 1) + j;
+    const cached = memo.get(id);
+    if (cached !== undefined) return cached;
+    let r: boolean;
+    if (i === p.length) r = j === path.length;
+    else if (p[i] === GLOBSTAR) r = go(i + 1, j) || (j < path.length && go(i, j + 1));
+    else r = j < path.length && segmentMatches(p[i], path[j]) && go(i + 1, j + 1);
+    memo.set(id, r);
+    return r;
+  };
+  return go(0, 0);
+}
+
+/** True if a segment glob (`*`, `?`) matches a literal segment. */
+function segmentMatches(glob: string, literal: string): boolean {
+  if (!hasWildcard(glob)) return glob === literal;
+  const g = Array.from(glob);
+  const s = Array.from(literal);
+  const memo = new Map<number, boolean>();
+  const go = (a: number, b: number): boolean => {
+    const id = a * (s.length + 1) + b;
+    const cached = memo.get(id);
+    if (cached !== undefined) return cached;
+    let r: boolean;
+    if (a === g.length) r = b === s.length;
+    else if (g[a] === "*") r = go(a + 1, b) || (b < s.length && go(a, b + 1));
+    else r = b < s.length && (g[a] === "?" || g[a] === s[b]) && go(a + 1, b + 1);
+    memo.set(id, r);
+    return r;
+  };
+  return go(0, 0);
+}
+
+/**
  * True if every path under prefix `a` sorts before every path under prefix `b`, in the
  * order that compares segment by segment and puts a directory just before its contents.
  * False when one prefix contains the other, because their subtrees then overlap.

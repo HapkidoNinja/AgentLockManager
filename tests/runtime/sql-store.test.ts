@@ -2,6 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
 import { SqlStore } from "../../src/do/sql-store";
+import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
 
 let counter = 0;
@@ -15,6 +16,12 @@ function inFreshStorage<T>(fn: (storage: DurableObjectStorage) => Promise<T> | T
 let current: DurableObjectStorage;
 describe("engine over SqlStore", () =>
   engineSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("overlap queries over SqlStore", () =>
+  changeCheckSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

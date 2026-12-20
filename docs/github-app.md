@@ -1,0 +1,152 @@
+# GitHub App: merge check
+
+The merge check enforces coordination where it matters: at merge. A GitHub App sends pull request events to the Worker. The Worker checks every changed file against the workspace's live leases and posts a check run named **Agent Lock Manager**. Make that check required, and a pull request cannot merge while another agent holds a lease on a file it changes.
+
+This page is the hand-off for creating and installing the App. The code is in `src/github/`, and the rules it applies are in the engine (`checkChange` in `src/core/engine.ts`, see [design.md](design.md#merge-check)).
+
+## What the check does
+
+- **Changed files are path resources.** Each file the pull request adds, modifies or deletes is the path resource `path:<file>`, and so is the old name of a renamed file. File names are read literally: `app/[slug]/page.tsx` is that file, not a glob.
+- **It fails** when:
+  - another agent's live lease covers a changed file, in either mode (merging is a write, so a shared lease blocks it too);
+  - a fencing token the pull request declares is stale;
+  - GitHub cannot list every changed file (it lists at most 3,000);
+  - the check cannot run at all (the output says why).
+- **The pull request's own agent is never blocked by its own leases.** The agent is named by either:
+  - a branch called `alm/<agent id>/<anything>` (or just `alm/<agent id>`), or
+  - a line `ALM-Agent: <agent id>` in the pull request description.
+
+  If the two name different agents, neither is used.
+- **Identity binding.** Register agents with `meta.github` set to the GitHub login that opens their pull requests (a bot account's login looks like `my-bot[bot]`). Then the agent is recognised only on pull requests that login authored. Without a binding, anyone who can open a pull request can name any agent and so get past that agent's leases. Set it for every agent that opens pull requests.
+- **Fencing.** A line `ALM-Fence: <lease key> <fencing token>` in the description declares that the work was done under that lease, for example `ALM-Fence: path:src/api/ 42`. The check fails unless a live lease on exactly that key still has that token and belongs to the pull request's agent. A takeover, a release, an expiry, or claiming the key again (which issues a new token) makes it stale. Declare fences only when you want that guarantee.
+- **It keeps itself current.** It re-runs:
+  - when the pull request is opened, reopened, pushed to (`synchronize`), edited or marked ready for review;
+  - when someone clicks **Re-run**;
+  - when a lease on a path key overlapping one of its files is granted, released, expires or is taken over.
+
+  A lease change posts a new check run only if the outcome changed.
+- **The output names each blocking holder:** its agent name and id, the lease key and mode, the fencing token, its purpose, when it was granted, its last heartbeat and its ETA, and the changed files under it. Text written by agents and authors is quoted in code spans and never acted on.
+
+The check is derived from lease state and can lag it by a few seconds. The lease is still the safety property (design invariant 1).
+
+## 1. Create the App
+
+On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App**. For an organization: **Organization settings → Developer settings → GitHub Apps**.
+
+| Setting | Value |
+|---|---|
+| GitHub App name | Any free name, for example `Agent Lock Manager`. The check run is called **Agent Lock Manager** whatever the App is called. |
+| Homepage URL | The repository's URL. |
+| Callback URL | Leave empty. |
+| Expire user authorization tokens | Leave as is (unused). |
+| Request user authorization (OAuth) during installation | Off. |
+| Enable Device Flow | Off. |
+| Setup URL | Leave empty. |
+| Webhook → Active | On. |
+| Webhook URL | `https://agent-lock-manager.<subdomain>.workers.dev/github/webhook` (the deployed Worker, issue #33). |
+| Webhook secret | A new random value. See step 2. |
+| SSL verification | Enabled. |
+| Repository permissions → **Checks** | **Read and write** |
+| Repository permissions → **Pull requests** | **Read-only** |
+| Repository permissions → Metadata | Read-only (mandatory, preselected) |
+| Every other repository, organization and account permission | No access |
+| Subscribe to events | **Check run**, **Check suite**, **Pull request** |
+| Where can this GitHub App be installed? | **Only on this account** |
+
+Contents permission is not needed: the check reads the file list from the pull request API, never file contents.
+
+After **Create GitHub App**:
+
+1. Note the **App ID** on the App's General page. The Client ID works too.
+2. Under **Private keys**, click **Generate a private key**. GitHub downloads a file named like `<app-name>.<date>.private-key.pem`. Keep it out of the repository.
+
+## 2. Set the Worker's secrets
+
+From a clone of the repository on Windows (PowerShell), after the first deploy (issue #33):
+
+```powershell
+# A webhook secret: 32 random bytes, hex. Put the same value in the App's "Webhook secret" field.
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+
+# Paste each value at the prompt.
+npx wrangler secret put GITHUB_WEBHOOK_SECRET
+npx wrangler secret put GITHUB_APP_ID
+
+# The private key has several lines, so pipe the file in instead of pasting it.
+Get-Content -Raw "$HOME\Downloads\<app-name>.<date>.private-key.pem" | npx wrangler secret put GITHUB_APP_PRIVATE_KEY
+```
+
+Then delete the downloaded `.pem`, or move it into a password manager. You can generate a new key in the App's settings at any time and revoke the old one.
+
+| Secret | Required | Value |
+|---|---|---|
+| `GITHUB_WEBHOOK_SECRET` | yes | The App's webhook secret. Surrounding whitespace is ignored. |
+| `GITHUB_APP_ID` | yes | The App ID (a number) or the Client ID. |
+| `GITHUB_APP_PRIVATE_KEY` | yes | The private key PEM, as downloaded (PKCS#1, `BEGIN RSA PRIVATE KEY`) or converted to PKCS#8 (`BEGIN PRIVATE KEY`). A value with literal `\n` escapes is accepted. |
+| `GITHUB_WORKSPACES` | no | A JSON object from repository to workspace, for example `{"owner/repo": "my-workspace"}`. When set, only the repositories listed are checked. When unset, every repository the App is installed on uses the workspace `<owner>.<repo>`. Not a secret, so it can also go in `vars` in `wrangler.jsonc`. |
+| `GITHUB_API_URL` | no | The REST API base for GitHub Enterprise Server, for example `https://github.example.com/api/v3`. Defaults to `https://api.github.com`. |
+
+Until all three required secrets are set, `/github/webhook` returns 404 and nothing else changes.
+
+## 3. Install the App and require the check
+
+1. On the App's page, click **Install App**, choose the account, then **Only select repositories** and pick the repository.
+2. Choose the workspace. Agents must claim in the workspace the repository maps to: `<owner>.<repo>` by default (MCP URL `https://<worker>/mcp/<owner>.<repo>`). To keep an existing workspace, map the repository to it with `GITHUB_WORKSPACES`.
+3. Bind each agent to its GitHub login when you register it:
+   ```
+   POST /v1/workspaces/<workspace>/agents   {"name": "laptop-agent", "meta": {"github": "<login>"}}
+   ```
+4. Open a test pull request so the check runs once. GitHub offers a check as "required" only after it has seen it.
+5. Require it. Either:
+   - **Rulesets** (Settings → Rules → Rulesets → New branch ruleset, targeting the default branch): turn on **Require status checks to pass**, click **Add checks**, choose **Agent Lock Manager**, and select the App as its source.
+   - **Classic branch protection** (Settings → Branches → Add rule): turn on **Require status checks to pass before merging** and add **Agent Lock Manager**.
+
+## 4. Verify
+
+1. In the App's settings, **Advanced → Recent Deliveries** shows the `ping` delivery answered with 200.
+2. Agent B claims a path, for example `path:README.md`.
+3. Agent A opens a pull request from a branch `alm/<agent A's id>/test` that changes `README.md`. The check fails within seconds and names agent B, its purpose and its ETA.
+4. Agent B releases the lease. Within seconds a new check run passes.
+
+Troubleshooting:
+
+| Symptom | Cause |
+|---|---|
+| Deliveries get 404 | One of the three required secrets is not set. |
+| Deliveries get 401 | The webhook secret in the App differs from `GITHUB_WEBHOOK_SECRET`. |
+| Deliveries get 500 `bad_config` | `GITHUB_WORKSPACES` is not a valid JSON object of valid workspace names. |
+| Deliveries get 202, but no check appears | `npx wrangler tail` shows `github:` lines. Usually a wrong App ID or key (the token exchange fails with 401), the App not installed on the repository, or a missing permission. |
+| Check says "Agent: none" | The branch is not `alm/<id>/...` and the description has no `ALM-Agent:` line, or the id is not an active agent in the mapped workspace. |
+
+## How it works
+
+```
+GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordinator (workspace) ──alarm──▶ GitHub REST API
+         (signed)    verify HMAC, map repo           record the pull request         installation token,
+                     to workspace                    ("watch"), mark it due          files, check run
+```
+
+- **Signature first.** The Worker computes the HMAC-SHA256 of the raw body with the webhook secret and compares it with `X-Hub-Signature-256` in constant time before it parses anything. Bodies over 1 MiB are refused with 413, using the same bounded reader as the API (whose own cap is 64 KiB; a pull request event can carry a 65,536-character description).
+- **RPC, not HTTP.** The Worker hands each pull request to its workspace's Coordinator through Durable Object RPC (`githubTrack`, `githubForget`). Those methods are not HTTP routes, so no API client can reach them; GitHub is authenticated by the signature alone.
+- **Posting from the alarm.** The Coordinator stores the pull request (its head SHA, agent claim, fences and changed files) in its own tables beside the engine's, and makes it due. Its alarm then does the GitHub I/O: an installation token limited to the one repository and the two permissions, the pull request and its files when needed, the engine's `checkChange`, and a new check run if the outcome changed. A failure is retried with backoff (30 seconds, doubling, up to 15 minutes, 8 tries); after that the next delivery for the pull request retries it. Nothing on the agents' request path waits for GitHub.
+- **Lease changes.** After every commit the Coordinator reads the new ledger events. A grant, release, expiry or takeover on a path key makes due every watched pull request with a changed file under that key.
+- **What is stored.** Per open pull request: repository id and name, number, installation id, head SHA and branch, author login, the agent and fences parsed from the description, the changed file paths, and the digest of the last outcome posted. Not stored: the description itself, tokens, or the App's key. A closed pull request is forgotten. A workspace watches at most 500 pull requests; the least recently updated is dropped first.
+
+## Security notes
+
+- The App's private key and webhook secret live only in Worker secrets. Installation tokens are fetched for each sync, scoped to one repository and the Checks and Pull requests permissions, and never stored.
+- **Check output is visible to anyone who can see the repository.** On a public repository that means agent names and ids, lease keys, purposes and ETAs are public. Keep secrets out of lease purposes.
+- Pull request text is data (design rule 9). Only the branch name and the exact `ALM-Agent:` and `ALM-Fence:` lines are read, as an id, a key and a number. Agent names, purposes, keys and file names appear in the output only inside code spans, where Markdown, HTML, links and @mentions do nothing.
+- Without `meta.github` bindings the pull request's agent is asserted, not authenticated. The check then protects cooperating agents from collisions, but it is not an access control.
+
+## Limitations
+
+- **Merge queues are not supported yet.** The check runs on pull request events and lease changes, not on `merge_group` events. Don't make it required in a merge queue: GitHub would wait for a check this App never posts on the merge group's commit.
+- **A short window.** A lease granted moments before a merge may not have updated the check yet. The update follows within seconds.
+- **Large pull requests.** GitHub lists at most 3,000 changed files, so a larger pull request fails the check.
+- **Path spelling.** Paths are compared case-sensitively and without Unicode normalization (issue #37). Agents should use the spelling git records.
+- **Forks.** Pull requests from forks are checked on every event, but **Re-run** on a fork pull request does nothing, because GitHub sends no pull request with that event. Push again instead.
+
+## Local development
+
+Put the three secrets in `.dev.vars` (never committed), run `npm run dev`, and forward deliveries to `http://localhost:8787/github/webhook`, for example with a Cloudflare Tunnel. The tests need none of this: `tests/github-*.test.ts` and `tests/runtime-operator/github.test.ts` run the whole flow against recorded payloads (`tests/fixtures/github/`) and a fake GitHub API (`tests/github-fake.ts`), with a key pair generated for each run.

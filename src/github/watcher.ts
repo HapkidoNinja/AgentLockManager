@@ -1,0 +1,373 @@
+// Merge check state inside a workspace's Coordinator Durable Object (docs/issues/007).
+//
+// The webhook handler (webhook.ts) records which pull requests to check; it does no GitHub
+// I/O itself. This module keeps those pull requests ("watches") in the object's SQLite
+// storage, beside the engine's tables but separate from them, and keeps each one's check
+// run current:
+//
+//  - track(): a webhook asked for a check. The watch becomes due now.
+//  - noteCommits(): after every engine commit, a lease change (grant, release, expiry,
+//    takeover) on a path key makes every watch with a changed file under that key due.
+//  - flush(): run from the object's alarm. For each due watch it fetches what it needs from
+//    GitHub, asks the engine (checkChange) and posts a new check run if the answer changed.
+//    A failure is retried with backoff, and GitHub I/O never runs inside a client's request.
+//
+// The rules are the engine's. This module only stores, schedules and posts. GitHub
+// credentials are read from the environment for each flush and are never stored.
+
+import type { CoordinationEngine } from "../core/engine";
+import { ALL_PATHS, coversPath, isPathKey, parsePathKey } from "../core/paths";
+import type { LedgerEvent } from "../core/types";
+import { ledgerTail } from "../dashboard/live";
+import { GitHubClient, MAX_LISTED_FILES, type FetchLike } from "./api";
+import { CHECK_NAME, changedPaths, pullFacts, type PullFacts, type PullRef } from "./mapping";
+import { renderCheck } from "./report";
+
+/** The GitHub App settings the Coordinator reads (docs/github-app.md). */
+export interface GitHubEnv {
+  GITHUB_APP_ID?: string;
+  GITHUB_APP_PRIVATE_KEY?: string;
+  GITHUB_API_URL?: string;
+}
+
+/** What the webhook handler asks the Coordinator to check. */
+export interface TrackRequest {
+  ref: PullRef;
+  /** The pull request as the webhook delivered it. Absent: fetch it (re-run requests carry no body). */
+  facts?: PullFacts;
+  /** Link from the check run to the workspace's dashboard. */
+  detailsUrl?: string;
+}
+
+interface Watch {
+  ref: PullRef;
+  facts?: PullFacts;
+  /** The changed files listed for a head SHA. The paths themselves are in github_pull_files. */
+  files?: { sha: string; count: number; complete: boolean };
+  detailsUrl?: string;
+  /** The last check run posted: for which SHA, with which decision. */
+  posted?: { sha: string; digest: string; checkRunId: number };
+  /** Post even if the decision is unchanged (a webhook asked for a fresh run). */
+  force: boolean;
+  failures: number;
+}
+
+interface Row {
+  watch: Watch;
+  mark: number;
+  dueAt: number | null;
+}
+
+/** Most pull requests watched per workspace. The least recently requested is dropped first. */
+export const MAX_WATCHES = 500;
+/** Watches synced per alarm run. The rest stay due, and the alarm fires again at once. */
+const BATCH = 10;
+const MAX_FAILURES = 8;
+const BASE_BACKOFF_MS = 30_000;
+const MAX_BACKOFF_MS = 15 * 60_000;
+const READ_BATCH = 500;
+const LEASE_EVENTS: ReadonlySet<string> = new Set(["claim_granted", "release", "expire", "takeover"]);
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS github_pulls (
+     repo_id INTEGER NOT NULL, number INTEGER NOT NULL, watch TEXT NOT NULL,
+     due_at INTEGER, mark INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+     PRIMARY KEY (repo_id, number))`,
+  "CREATE INDEX IF NOT EXISTS github_pulls_due ON github_pulls(due_at)",
+  `CREATE TABLE IF NOT EXISTS github_pull_files (
+     repo_id INTEGER NOT NULL, number INTEGER NOT NULL, path TEXT NOT NULL,
+     PRIMARY KEY (repo_id, number, path))`,
+  "CREATE INDEX IF NOT EXISTS github_pull_files_path ON github_pull_files(path)",
+  "CREATE TABLE IF NOT EXISTS github_meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
+];
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function agentIdOf(facts: PullFacts): string | undefined {
+  return facts.agent.source === "branch" || facts.agent.source === "trailer" ? facts.agent.agentId : undefined;
+}
+
+export class GitHubWatcher {
+  private readonly sql: SqlStorage;
+  private readonly now: () => number;
+
+  constructor(
+    private readonly storage: DurableObjectStorage,
+    private readonly engine: CoordinationEngine,
+    private readonly env: GitHubEnv,
+    private readonly deps: { fetch?: FetchLike; now?: () => number } = {},
+  ) {
+    this.sql = storage.sql;
+    this.now = deps.now ?? Date.now;
+    for (const stmt of SCHEMA) this.sql.exec(stmt);
+  }
+
+  private get configured(): boolean {
+    return Boolean(this.env.GITHUB_APP_ID && this.env.GITHUB_APP_PRIVATE_KEY);
+  }
+
+  // ----- Requests from the webhook handler -----
+
+  /** Records a pull request to check and makes it due now. */
+  track(req: TrackRequest): void {
+    const { repoId, number } = req.ref;
+    this.storage.transactionSync(() => {
+      const current = this.read(repoId, number);
+      if (!current) {
+        if (!this.anyWatch()) this.setCursor(ledgerTail(this.engine, 0).maxSeq);
+        this.evictForRoom();
+      }
+      const watch: Watch = {
+        ref: req.ref,
+        facts: req.facts,
+        // Listed again on every request: the base branch, and so the diff, may have changed.
+        files: undefined,
+        detailsUrl: req.detailsUrl ?? current?.watch.detailsUrl,
+        posted: current?.watch.posted,
+        force: true,
+        failures: 0,
+      };
+      this.sql.exec(
+        `INSERT INTO github_pulls (repo_id, number, watch, due_at, mark, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (repo_id, number) DO UPDATE SET watch = excluded.watch, due_at = excluded.due_at, mark = excluded.mark, updated_at = excluded.updated_at`,
+        repoId, number, JSON.stringify(watch), this.now(), (current?.mark ?? 0) + 1, this.now(),
+      );
+    });
+  }
+
+  /** Stops watching a pull request (it was closed). */
+  forget(repoId: number, number: number): void {
+    this.storage.transactionSync(() => this.remove(repoId, number));
+  }
+
+  // ----- Lease changes -----
+
+  /**
+   * Reads the ledger since the last call and makes due every watch with a changed file
+   * under a path key whose lease was granted, released, expired or taken over. Call after
+   * every engine commit. Costs one indexed lookup when nothing is watched.
+   */
+  noteCommits(): void {
+    if (!this.anyWatch()) return;
+    const events = this.readSince(this.cursor());
+    if (events.length === 0) return;
+    this.setCursor(events[events.length - 1].seq ?? this.cursor());
+
+    const keys = new Set(events.filter((e) => LEASE_EVENTS.has(e.event) && e.key && isPathKey(e.key)).map((e) => e.key!));
+    if (keys.size === 0) return;
+    const affected = new Map<string, [number, number]>();
+    for (const key of keys) {
+      const parsed = parsePathKey(key);
+      const pattern = parsed.ok ? parsed.pattern : ALL_PATHS;
+      const prefix = pattern.literalPrefix.join("/");
+      // Only files under the key's literal prefix can be covered: '/' + 1 is '0'.
+      const rows = (
+        prefix === ""
+          ? this.sql.exec("SELECT repo_id, number, path FROM github_pull_files")
+          : this.sql.exec(
+              "SELECT repo_id, number, path FROM github_pull_files WHERE path = ? OR (path >= ? AND path < ?)",
+              prefix, `${prefix}/`, `${prefix}0`,
+            )
+      ).toArray() as { repo_id: number; number: number; path: string }[];
+      for (const r of rows) {
+        const id = `${r.repo_id}#${r.number}`;
+        if (!affected.has(id) && coversPath(pattern, r.path.split("/"))) affected.set(id, [r.repo_id, r.number]);
+      }
+    }
+    for (const [repoId, number] of affected.values()) {
+      // Bump the mark so a flush already posting for this watch does not mark it settled.
+      // A watch waiting out a backoff keeps its retry time.
+      this.sql.exec(
+        "UPDATE github_pulls SET mark = mark + 1, due_at = COALESCE(due_at, ?) WHERE repo_id = ? AND number = ?",
+        this.now(), repoId, number,
+      );
+    }
+  }
+
+  /** When the next watch is due, for the object's alarm. */
+  nextDueAt(): number | undefined {
+    const row = this.sql.exec("SELECT MIN(due_at) AS due FROM github_pulls WHERE due_at IS NOT NULL").toArray()[0] as { due: number | null } | undefined;
+    return row?.due ?? undefined;
+  }
+
+  // ----- Posting (from the alarm) -----
+
+  /** Syncs the watches that are due. Never throws: failures are retried with backoff. */
+  async flush(): Promise<void> {
+    const due = (
+      this.sql.exec(
+        "SELECT repo_id, number FROM github_pulls WHERE due_at IS NOT NULL AND due_at <= ? ORDER BY due_at LIMIT ?",
+        this.now(), BATCH,
+      ).toArray() as { repo_id: number; number: number }[]
+    ).map((r) => [r.repo_id, r.number] as const);
+    if (due.length === 0) return;
+
+    if (!this.configured) {
+      console.error("github: GITHUB_APP_ID or GITHUB_APP_PRIVATE_KEY is not set; dropping pending merge checks.");
+      this.sql.exec("UPDATE github_pulls SET due_at = NULL");
+      return;
+    }
+    const client = new GitHubClient({
+      appId: this.env.GITHUB_APP_ID!.trim(),
+      privateKey: this.env.GITHUB_APP_PRIVATE_KEY!,
+      apiUrl: this.env.GITHUB_API_URL,
+      fetch: this.deps.fetch,
+      now: this.now,
+    });
+    const tokens = new Map<string, Promise<string>>();
+    for (const [repoId, number] of due) {
+      const row = this.read(repoId, number);
+      if (row) await this.sync(row, client, tokens);
+    }
+  }
+
+  private async sync(row: Row, client: GitHubClient, tokens: Map<string, Promise<string>>): Promise<void> {
+    const w = row.watch;
+    const { ref } = w;
+    try {
+      const tokenKey = `${ref.installationId}:${ref.repoId}`;
+      let token = tokens.get(tokenKey);
+      if (!token) {
+        token = client.installationToken(ref.installationId, ref.repoId);
+        tokens.set(tokenKey, token);
+      }
+      const auth = await token;
+
+      const facts = w.facts ?? pullFacts(await client.getPull(auth, ref.repo, ref.number));
+      if (facts.state !== "open") {
+        this.storage.transactionSync(() => {
+          if (this.read(ref.repoId, ref.number)?.mark === row.mark) this.remove(ref.repoId, ref.number);
+        });
+        return;
+      }
+
+      let files = w.files;
+      let listed: string[] | undefined;
+      if (!files || files.sha !== facts.headSha) {
+        const raw = await client.listPullFiles(auth, ref.repo, ref.number);
+        listed = changedPaths(raw);
+        const complete = facts.changedFiles !== undefined ? raw.length >= facts.changedFiles : raw.length < MAX_LISTED_FILES;
+        files = { sha: facts.headSha, count: listed.length, complete };
+      }
+      const paths = listed ?? this.readPaths(ref.repoId, ref.number);
+
+      // The engine decides, synchronously, on the state as it is now.
+      let outcome: Parameters<typeof renderCheck>[0]["outcome"];
+      try {
+        outcome = {
+          result: this.engine.checkChange({
+            agentId: agentIdOf(facts),
+            identity: facts.author ? { provider: "github", login: facts.author } : undefined,
+            paths,
+            fences: facts.fences,
+          }),
+        };
+      } catch (err) {
+        outcome = { error: (err as Error).message };
+      }
+      const rendered = renderCheck({ workspace: ref.workspace, facts, files: { count: files.count, complete: files.complete }, outcome });
+      const digest = await sha256Hex(JSON.stringify(rendered.decision));
+
+      let posted = w.posted;
+      if (w.force || !posted || posted.sha !== facts.headSha || posted.digest !== digest) {
+        const run = await client.createCheckRun(auth, ref.repo, {
+          name: CHECK_NAME,
+          head_sha: facts.headSha,
+          status: "completed",
+          conclusion: rendered.conclusion,
+          details_url: w.detailsUrl,
+          external_id: ref.workspace,
+          output: { title: rendered.title, summary: rendered.summary },
+        });
+        posted = { sha: facts.headSha, digest, checkRunId: run.id };
+      }
+
+      this.storage.transactionSync(() => {
+        const current = this.read(ref.repoId, ref.number);
+        if (!current) return; // closed meanwhile
+        if (current.mark === row.mark) {
+          this.write(ref.repoId, ref.number, { ...w, facts, files, posted, force: false, failures: 0 }, null);
+          if (listed) this.replacePaths(ref.repoId, ref.number, listed);
+        } else {
+          // Something changed while posting: it stays due and is checked again. Record what GitHub now shows.
+          this.write(ref.repoId, ref.number, { ...current.watch, posted, failures: 0 }, current.dueAt ?? this.now());
+        }
+      });
+    } catch (err) {
+      console.error(`github: merge check for ${ref.repo}#${ref.number} failed: ${(err as Error).message}`);
+      this.storage.transactionSync(() => {
+        const current = this.read(ref.repoId, ref.number);
+        if (!current) return;
+        const failures = current.watch.failures + 1;
+        const giveUp = failures >= MAX_FAILURES;
+        if (giveUp) console.error(`github: giving up on ${ref.repo}#${ref.number} after ${failures} attempts; a new webhook retries it.`);
+        const retryAt = giveUp ? null : this.now() + Math.min(BASE_BACKOFF_MS * 2 ** (failures - 1), MAX_BACKOFF_MS);
+        this.write(ref.repoId, ref.number, { ...current.watch, failures }, retryAt);
+      });
+    }
+  }
+
+  // ----- Storage -----
+
+  private read(repoId: number, number: number): Row | undefined {
+    const r = this.sql.exec("SELECT watch, mark, due_at FROM github_pulls WHERE repo_id = ? AND number = ?", repoId, number).toArray()[0] as
+      | { watch: string; mark: number; due_at: number | null }
+      | undefined;
+    return r ? { watch: JSON.parse(r.watch) as Watch, mark: r.mark, dueAt: r.due_at } : undefined;
+  }
+
+  /** Rewrites a watch's data and due time, leaving its mark alone. */
+  private write(repoId: number, number: number, watch: Watch, dueAt: number | null): void {
+    this.sql.exec("UPDATE github_pulls SET watch = ?, due_at = ? WHERE repo_id = ? AND number = ?", JSON.stringify(watch), dueAt, repoId, number);
+  }
+
+  private remove(repoId: number, number: number): void {
+    this.sql.exec("DELETE FROM github_pulls WHERE repo_id = ? AND number = ?", repoId, number);
+    this.sql.exec("DELETE FROM github_pull_files WHERE repo_id = ? AND number = ?", repoId, number);
+  }
+
+  private readPaths(repoId: number, number: number): string[] {
+    return (this.sql.exec("SELECT path FROM github_pull_files WHERE repo_id = ? AND number = ? ORDER BY rowid", repoId, number).toArray() as { path: string }[]).map((r) => r.path);
+  }
+
+  private replacePaths(repoId: number, number: number, paths: string[]): void {
+    this.sql.exec("DELETE FROM github_pull_files WHERE repo_id = ? AND number = ?", repoId, number);
+    for (const p of paths) this.sql.exec("INSERT OR IGNORE INTO github_pull_files (repo_id, number, path) VALUES (?, ?, ?)", repoId, number, p);
+  }
+
+  private anyWatch(): boolean {
+    return this.sql.exec("SELECT 1 FROM github_pulls LIMIT 1").toArray().length > 0;
+  }
+
+  private evictForRoom(): void {
+    const count = Number((this.sql.exec("SELECT COUNT(*) AS n FROM github_pulls").toArray()[0] as { n: number }).n);
+    if (count < MAX_WATCHES) return;
+    const oldest = this.sql.exec("SELECT repo_id, number FROM github_pulls ORDER BY updated_at LIMIT ?", count - MAX_WATCHES + 1).toArray() as { repo_id: number; number: number }[];
+    for (const r of oldest) {
+      console.warn(`github: watching ${MAX_WATCHES} pull requests; dropping the least recently requested (#${r.number}).`);
+      this.remove(r.repo_id, r.number);
+    }
+  }
+
+  private cursor(): number {
+    const r = this.sql.exec("SELECT value FROM github_meta WHERE name = 'cursor'").toArray()[0] as { value: number } | undefined;
+    return r ? Number(r.value) : 0;
+  }
+
+  private setCursor(seq: number): void {
+    this.sql.exec("INSERT INTO github_meta (name, value) VALUES ('cursor', ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value", seq);
+  }
+
+  private readSince(since: number): LedgerEvent[] {
+    const out: LedgerEvent[] = [];
+    for (let cursor = since; ; ) {
+      const batch = this.engine.ledger(cursor, READ_BATCH);
+      out.push(...batch);
+      if (batch.length < READ_BATCH) return out;
+      cursor = batch[batch.length - 1].seq ?? cursor;
+    }
+  }
+}

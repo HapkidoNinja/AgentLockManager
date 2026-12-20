@@ -129,7 +129,9 @@ describe("rate limits (open mode: one caller)", () => {
     expect((await w.get("state")).body.leases).toEqual([]);
   });
 
-  it("applies to the MCP endpoint too, as HTTP 429", async () => {
+  // The first MCP call in this file loads the MCP SDK into the isolate. With every Vitest project
+  // running at once that alone took 2.7–5 s, against the default 5 s limit.
+  it("applies to the MCP endpoint too, as HTTP 429", { timeout: 15_000 }, async () => {
     const { w } = await setup();
     await runInDurableObject(w.stub(), (instance) => {
       (instance as any).limiter = new RateLimiter({ perToken: { burst: 1, perSecond: 0.01 }, perWorkspace: { burst: 100, perSecond: 100 } });
