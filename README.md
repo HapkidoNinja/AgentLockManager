@@ -71,7 +71,7 @@ A claim returns `granted`, `conflict` (with the current holders and their ETAs),
 src/core/      the rules: engine, types, Store interface, in-memory store
 src/do/        Durable Object adapter: SQLite store, routes, alarm-driven expiry
 src/index.ts   Worker: per-workspace routing (auth is decided in the engine)
-tests/         engine tests
+tests/         unit tests (Node), runtime tests (workerd): open mode and operator mode
 docs/          design, roadmap, prior art, planned issues
 ```
 

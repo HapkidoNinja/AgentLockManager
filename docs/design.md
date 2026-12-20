@@ -47,7 +47,7 @@ agent (MCP / HTTP) ──▶ Worker (routing) ──▶ Durable Object per works
                                             └─ alarm → expireStale() → re-arm
 ```
 
-The engine is runtime-agnostic and tested with an in-memory store. The Durable Object is a thin adapter.
+The engine is runtime-agnostic and tested with an in-memory store. The Durable Object is a thin adapter. Three Vitest projects run the tests: `unit` (Node, in-memory store), `runtime` (workerd, real SQLite, open mode) and `runtime-operator` (workerd with `API_TOKEN` bound, covering every auth path over HTTP).
 
 ## Known limitations (v0.1)
 
@@ -55,5 +55,4 @@ The engine is runtime-agnostic and tested with an in-memory store. The Durable O
 - Tokens do not expire on their own; revoke them. There is no OAuth or Cloudflare Access in front of the API yet. That belongs with the MCP endpoint (issue 003).
 - Agent tokens can read the whole workspace state and ledger, including other agents' purposes.
 - Conflicts are reported, not queued: callers retry. A fair queue is issue 013.
-- The SQLite store is exercised by a local `wrangler dev` smoke test, but there are no automated runtime tests yet (issue 001).
 - The nonce table and ledger grow without bound (issue 020).
