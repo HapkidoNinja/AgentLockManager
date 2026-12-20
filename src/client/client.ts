@@ -174,7 +174,8 @@ export class AlmClient {
 
   // ----- Reads (any valid token) -----
 
-  state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[] }> {
+  /** `nextExpiryAt`: when the earliest live lease lapses, on the service clock (absent if none). */
+  state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number }> {
     return this.request("GET", "state", undefined, signal);
   }
 

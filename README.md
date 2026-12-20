@@ -58,7 +58,7 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `heartbeat` | `{ etaAt? }` | agent |
 | POST | `release` | `{ leaseId }` | agent |
 | POST | `takeover` | `{ leaseId, nonce, probeConfirmedFree }` | agent |
-| GET | `state` | | any |
+| GET | `state` | returns `{ resources, leases, nextExpiryAt? }` | any |
 | GET | `ledger?since=<seq>` | | any |
 | GET | `live` | WebSocket upgrade: a snapshot, then ledger events and state after each commit | any |
 

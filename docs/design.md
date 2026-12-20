@@ -14,7 +14,7 @@
 
 1. **The lock is the safety property.** Messages, notifications and dashboards are liveness hints only. Correctness never depends on a message being delivered or read.
 2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim succeeds only if the requested resource is strictly after every live lease the agent holds. An agent that needs a lower resource must release first. With a total order, no cycle of waiters can form. A path resource takes up a span of the order rather than a point, and a claim must lie entirely after the spans already held (see [Path resources](#path-resources)).
-3. **Leases expire.** A lease is live while `heartbeatAt + ttlMs > now`. A lapsed lease never blocks anyone, even before the alarm sweeps it.
+3. **Leases expire.** A lease is live while `heartbeatAt + ttlMs > now`. A lapsed lease never blocks anyone, even before the alarm sweeps it. The sweep removes exactly the leases that are not live, each with one `expire` row (see [Expiry and the alarm](#expiry-and-the-alarm)).
 4. **Takeover requires two independent signals:** the heartbeat is older than `staleFactor × heartbeatInterval` (default 3 × 60 s), *and* a probe confirms the resource is free. A stale heartbeat alone may just mean a slow network; a free-looking resource alone may just mean the holder hasn't written yet.
 5. **Fencing.** Every grant or takeover issues a strictly increasing fencing token. Downstream systems should reject writes with an older token (`validateFence`).
 6. **One clock.** All times come from the service.
@@ -68,13 +68,25 @@ Every agent reads text other agents wrote, which makes that text a prompt-inject
 - **Rate limits.** Each workspace's Coordinator keeps token buckets in memory: one per credential (each workspace token, the operator secret, or open mode as one caller), 120 burst at 10/s, and one for the workspace, 1200 burst at 100/s. A request is charged only after its credential authenticates, so callers without a valid token cannot drain a workspace's budget. A refusal charges neither bucket. Over the limit, the reply is 429 `{"error":"rate_limited","scope":"token"|"workspace","retryAfterMs"}` with `Retry-After`. A dashboard `resync` over the limit is ignored. The buckets are a guard, not a safety property (invariant 1): they reset when the object is evicted.
 - **Kept credentials follow the deployment secret.** An operator credential records the hash of the secret it matched. A dashboard socket's credential is re-checked against the `API_TOKEN` configured now before every frame. Rotating the secret therefore closes sockets opened with the old one, with code 1008, and so does setting a secret where there was none (open mode).
 
+## Expiry and the alarm
+
+The rules live in the engine (`leaseDueAt`, `expireStale`, `planAlarm`). The Durable Object only reads its alarm, asks the engine what to do, and does it.
+
+- **One rule, one clock.** A lease is due at `heartbeatAt + ttlMs`, on the service clock. It is live while `due > now`, and the sweep removes exactly the leases with `due <= now`, so the two can never disagree, even at the boundary. A due time that is not a number counts as lapsed, so a malformed stored lease (for example one written before `ttlMs` was validated) can neither block anyone nor stall the alarm.
+- **The alarm is a wake-up, not evidence.** Its scheduled time is never used as "now". An alarm that fires early, by the service clock, sweeps nothing and re-arms. An alarm that fires twice finds nothing the second time. Clock steps between hosts can only delay an expiry: they cannot repeat or skip one.
+- **Exactly once.** `expireStale` deletes each lapsed lease and writes its `expire` row in one transaction. A throw rolls back every deletion with its row, and a retry finds only what is still there. `claim` sweeps first too, so re-claiming after a lapse logs the old lease's `expire` and grants a new lease id. Each lease ends with at most one `expire`, `release` or takeover.
+- **Planning.** `planAlarm(current)` runs synchronously after the adapter's last await, so it sees every commit, including one made while an alarm ran. It wakes for the earliest due time of any stored lease, or now if one has lapsed but not yet been swept (time moves on between a sweep and the plan). An alarm already set at or before that time is kept, so heartbeats and later claims never rewrite it: waking early costs one empty sweep and a re-plan. With no leases the alarm is deleted. The alarm never sleeps longer than `MAX_ALARM_DELAY_MS` (one day).
+- **Failure.** Inside `alarm()` the plan is always written, because the alarm that fired is cleared when the handler returns. If the sweep throws, the handler still sets a backstop alarm `EXPIRY_RETRY_MS` (30 s) ahead, logs the error and rethrows so that the platform retries. Outside the handler a failure never postpones an alarm that is already set sooner. Each socket receives only events past its cursor, so retries never repeat a dashboard frame. After a request, a failed sweep or re-arm is logged and not returned: the request's own change has already committed.
+- **Fencing.** Tokens come from a stored counter that expiry never touches, so they keep increasing across expiry, takeover and eviction, whatever the clocks do.
+- `GET state` returns `nextExpiryAt`: when the earliest live lease lapses, or nothing if no lease can lapse.
+
 ## Architecture
 
 ```
 agent (MCP / HTTP) ──▶ Worker (routing) ──▶ Durable Object per workspace
                                             ├─ CoordinationEngine (rules, authn/authz)
                                             ├─ SqlStore (SQLite, transactionSync)
-                                            ├─ alarm → expireStale() → re-arm
+                                            ├─ alarm → expireStale() → planAlarm() → re-arm
                                             └─ dashboard sockets (hibernation API)
 ```
 
@@ -92,4 +104,4 @@ The engine is runtime-agnostic and tested with an in-memory store. The Durable O
 - Conflicts are reported, not queued: callers retry. A fair queue is issue 013.
 - The nonce table and ledger grow without bound (issue 020).
 - Path keys are case-sensitive and not Unicode-normalized, so on case-insensitive file systems `src/A.ts` and `src/a.ts` do not conflict. Clients should send paths exactly as the repository records them (for example from `git ls-files`).
-- A path claim checks every live lease for overlap, which is linear in the number of leases.
+- A path claim checks every live lease for overlap, and each sweep and alarm plan reads every lease. Both are linear in the number of leases.

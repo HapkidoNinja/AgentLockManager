@@ -132,10 +132,25 @@ export class Coordinator extends DurableObject<Env> {
     }
   }
 
-  /** Alarm: reclaim leases whose heartbeat outlived their TTL, then re-arm for the next one. */
-  async alarm(): Promise<void> {
-    await this.scheduleExpiry();
+  /**
+   * Alarm (docs/issues/002): reclaim lapsed leases, re-arm, then tell the dashboard.
+   * Safe to retry: expiry is one idempotent transaction, and each socket is only sent events
+   * past its cursor. The alarm is re-armed even when expiry throws; then the error is logged
+   * and rethrown so the platform retries, with the re-armed alarm as a backstop.
+   */
+  async alarm(info?: AlarmInvocationInfo): Promise<void> {
+    let failure: unknown;
+    try {
+      this.engine.expireStale();
+    } catch (err) {
+      failure = err;
+      console.error("alarm: expiry failed, will retry", { retryCount: info?.retryCount ?? 0, error: String(err) });
+    }
+    // Inside the handler the alarm that fired is cleared on success, so always write the plan.
+    await this.armAlarm(undefined, failure !== undefined);
+    // Sockets are re-checked against the operator secret as it is now (docs/issues/011).
     broadcastLedger(this.ctx, this.engine, await this.operatorHash());
+    if (failure !== undefined) throw failure;
   }
 
   // Live dashboard sockets (WebSocket Hibernation API). Handling lives in src/dashboard/live.ts.
@@ -159,10 +174,31 @@ export class Coordinator extends DurableObject<Env> {
     return this.operatorHashCache.hash;
   }
 
+  /**
+   * After a request: sweep, then move the alarm only if the engine says so. The request's
+   * own change has already committed, so a failure here is logged, not returned: a lapsed
+   * lease blocks nobody, and the next request or alarm sweeps it.
+   */
   private async scheduleExpiry(): Promise<void> {
-    const { nextExpiryAt } = this.engine.expireStale();
-    if (nextExpiryAt !== undefined) await this.ctx.storage.setAlarm(nextExpiryAt);
-    else await this.ctx.storage.deleteAlarm();
+    let failed = false;
+    try {
+      this.engine.expireStale();
+    } catch (err) {
+      failed = true;
+      console.error("expiry after request failed", { error: String(err) });
+    }
+    try {
+      await this.armAlarm(await this.ctx.storage.getAlarm(), failed);
+    } catch (err) {
+      console.error("re-arming the alarm after request failed", { error: String(err) });
+    }
+  }
+
+  /** Applies the engine's alarm plan. The plan is computed after the last await, so it sees every commit so far. */
+  private async armAlarm(current: number | null | undefined, afterFailure: boolean): Promise<void> {
+    const plan = this.engine.planAlarm(current, { afterFailure });
+    if (plan.action === "set") await this.ctx.storage.setAlarm(plan.at);
+    else if (plan.action === "delete") await this.ctx.storage.deleteAlarm();
   }
 }
 
