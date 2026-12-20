@@ -1,6 +1,7 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { AlmClient, LeaseDeniedError, LeaseLostError, pathKey } from "../../src/client/client";
+import { AlmClient, LeaseDeniedError, LeaseLostError, RateLimitedError, pathKey } from "../../src/client/client";
+import { RateLimiter } from "../../src/core/limits";
 import worker from "../../src/index";
 
 // Runs in the "runtime" Vitest project (workerd, real Durable Object and SQLite, open mode).
@@ -137,5 +138,36 @@ describe("withLease against the real Worker", () => {
     const two = await a.client.claim("migrations", { nonce: "n-1" });
     expect(one).toEqual(two);
     expect(one.status).toBe("granted");
+  });
+});
+
+describe("rate limits against the real Worker", () => {
+  it("surfaces 429 as RateLimitedError, then waits for Retry-After and claims once with the same nonce", async () => {
+    const { admin, agents } = await setup("a");
+    const [a] = agents;
+    const workspace = `client-ws-${counter}`; // the name setup() just used
+    const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(workspace));
+    // Two requests of burst, then one token every 100 ms.
+    await runInDurableObject(stub, (instance) => {
+      (instance as any).limiter = new RateLimiter({ perToken: { burst: 2, perSecond: 10 }, perWorkspace: { burst: 1000, perSecond: 1000 } });
+    });
+
+    const impatient = new AlmClient({ baseUrl: BASE, workspace, token: a.token, fetch: workerFetch, rateLimitRetries: 0 });
+    const outcomes = await Promise.allSettled([impatient.state(), impatient.state(), impatient.state(), impatient.state()]);
+    const refused = outcomes.filter((o) => o.status === "rejected").map((o) => (o as PromiseRejectedResult).reason);
+    expect(refused.length).toBeGreaterThan(0);
+    expect(refused[0]).toBeInstanceOf(RateLimitedError);
+    expect(refused[0]).toMatchObject({ status: 429, scope: "token" });
+    expect(refused[0].retryAfterMs).toBeGreaterThan(0);
+
+    // The default client rides the limit out and the claim is granted exactly once.
+    // Four callers wake together and contend for single tokens, so allow more attempts than the default.
+    const patient = new AlmClient({ baseUrl: BASE, workspace, token: a.token, fetch: workerFetch, rateLimitRetries: 20 });
+    const results = await Promise.all([patient.claim("migrations", { nonce: "rl-1" }), patient.state(), patient.state(), patient.state()]);
+    expect((results[0] as any).status).toBe("granted");
+    await runInDurableObject(stub, (instance) => {
+      (instance as any).limiter = new RateLimiter(); // admin shares the open-mode bucket; stop limiting it
+    });
+    expect((await admin.state()).leases).toHaveLength(1);
   });
 });

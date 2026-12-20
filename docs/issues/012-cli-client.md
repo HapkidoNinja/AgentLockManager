@@ -13,3 +13,4 @@ A small client (`claim`, `heartbeat`, `release`, `withLease(key, fn)`) plus a CL
 - `path:` keys (issue 5) pass through unchanged. `pathKey()` only adds the prefix.
 - `withLease` aborts the callback's signal and rejects with `LeaseLostError` when a heartbeat shows the lease is gone. `waitMs` retries a conflict with a fresh nonce.
 - The CLI sets `ALM_FENCING_TOKEN`, `ALM_LEASE_ID` and `ALM_RESOURCE_KEY` for the wrapped command and exits with its code (3: not granted, 4: lease lost).
+- Handles the limits from issue 11: on 429 it waits for Retry-After (capped) and retries with the same nonce, and a 429 on a heartbeat is not a lost lease within the TTL. 400 `invalid_input` and 413 are typed errors and never retried. The CLI exits 5 when rate limited.

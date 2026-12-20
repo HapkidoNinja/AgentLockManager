@@ -30,6 +30,10 @@ export interface ClientOptions {
   retries?: number;
   /** First retry delay in ms. It doubles each attempt. Default 200. */
   retryDelayMs?: number;
+  /** Extra attempts after a 429 reply. Each waits for the service's Retry-After and reuses the nonce. Default 3. */
+  rateLimitRetries?: number;
+  /** Longest single wait for a 429's Retry-After, in ms. Default 30 000. */
+  maxRetryAfterMs?: number;
   /** Source of nonces. Defaults to `crypto.randomUUID()`. */
   newNonce?: () => string;
   /** Sleep function, replaceable in tests. Rejects when the signal aborts. */
@@ -45,6 +49,38 @@ export class AlmError extends Error {
     this.name = "AlmError";
     this.status = status;
     this.code = code;
+  }
+}
+
+/** 429: over the service's rate limit, still so after the client's own waits. Never mistaken for a lost lease. */
+export class RateLimitedError extends AlmError {
+  /** Which bucket ran dry, as the service reports it. */
+  readonly scope: string | undefined;
+  /** How long the service asked callers to wait, in ms. */
+  readonly retryAfterMs: number | undefined;
+  constructor(message: string, scope: string | undefined, retryAfterMs: number | undefined) {
+    super(429, "rate_limited", message);
+    this.name = "RateLimitedError";
+    this.scope = scope;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+/** 400 invalid_input: the service refused a value. `field` names it. Retrying the same input cannot succeed. */
+export class InvalidInputError extends AlmError {
+  readonly field: string | undefined;
+  constructor(field: string | undefined, message: string) {
+    super(400, "invalid_input", message);
+    this.name = "InvalidInputError";
+    this.field = field;
+  }
+}
+
+/** 413: the request body is over the service's size cap. Never retried. */
+export class PayloadTooLargeError extends AlmError {
+  constructor(message: string) {
+    super(413, "payload_too_large", message);
+    this.name = "PayloadTooLargeError";
   }
 }
 
@@ -134,6 +170,8 @@ export class AlmClient {
   private readonly fetchFn: FetchFn;
   private readonly retries: number;
   private readonly retryDelayMs: number;
+  private readonly rateLimitRetries: number;
+  private readonly maxRetryAfterMs: number;
   private readonly nonce: () => string;
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -145,6 +183,8 @@ export class AlmClient {
     this.fetchFn = options.fetch ?? ((input, init) => fetch(input, init));
     this.retries = options.retries ?? 3;
     this.retryDelayMs = options.retryDelayMs ?? 200;
+    this.rateLimitRetries = options.rateLimitRetries ?? 3;
+    this.maxRetryAfterMs = options.maxRetryAfterMs ?? 30_000;
     this.nonce = options.newNonce ?? (() => crypto.randomUUID());
     this.sleepFn = options.sleep ?? sleep;
   }
@@ -248,8 +288,9 @@ export class AlmClient {
       } catch (error) {
         if (stopped || lostError) return;
         options.onHeartbeatError?.(error);
-        // A definite refusal (revoked token, bad request) will not fix itself.
-        if (error instanceof AlmError && error.status >= 400 && error.status < 500) markLost(`heartbeat refused: ${error.code}`, error);
+        // A definite refusal (revoked token, bad request) will not fix itself. A 429 is not a refusal
+        // about the lease: it only means "later", so it is judged by the TTL rule like a network error.
+        if (error instanceof AlmError && !(error instanceof RateLimitedError) && error.status >= 400 && error.status < 500) markLost(`heartbeat refused: ${error.code}`, error);
         else if (Date.now() - lastGood >= giveUpAfterMs) markLost("heartbeats failed for longer than the lease TTL", error);
       }
     };
@@ -322,22 +363,34 @@ export class AlmClient {
     if (body !== undefined) init.body = JSON.stringify(body);
 
     let lastError: unknown;
-    for (let attempt = 0; attempt <= this.retries; attempt++) {
-      if (attempt > 0) await this.sleepFn(this.retryDelayMs * 2 ** (attempt - 1), signal);
+    let netAttempt = 0;
+    let limitedAttempt = 0;
+    for (;;) {
+      if (netAttempt > 0) await this.sleepFn(this.retryDelayMs * 2 ** (netAttempt - 1), signal);
       let res: Response;
       try {
         res = await this.fetchFn(`${this.base}/${path}`, init);
       } catch (error) {
         if (signal?.aborted) throw error;
         lastError = error;
+        if (++netAttempt > this.retries) break;
         continue;
       }
-      if (RETRYABLE_STATUS.has(res.status) && attempt < this.retries) {
+      if (RETRYABLE_STATUS.has(res.status) && netAttempt < this.retries) {
         lastError = new AlmError(res.status, "unavailable", `HTTP ${res.status}`);
         await res.body?.cancel();
+        netAttempt++;
         continue;
       }
-      return this.parse<T>(res);
+      if (res.ok) return this.parse<T>(res);
+      const error = await this.toError(res);
+      if (error instanceof RateLimitedError && limitedAttempt < this.rateLimitRetries) {
+        limitedAttempt++;
+        // The same init, so the same body and nonce: the service answers a repeat, never acts twice.
+        await this.sleepFn(Math.min(this.maxRetryAfterMs, Math.max(0, error.retryAfterMs ?? 1000)), signal);
+        continue;
+      }
+      throw error;
     }
     if (lastError instanceof AlmError) throw lastError;
     throw new AlmNetworkError(`Request to ${path} failed after ${this.retries + 1} attempts.`, { cause: lastError });
@@ -345,15 +398,32 @@ export class AlmClient {
 
   private async parse<T>(res: Response): Promise<T> {
     const text = await res.text();
-    let data: unknown;
-    try {
-      data = text ? JSON.parse(text) : undefined;
-    } catch {
-      data = undefined;
+    return (text ? safeJson(text) : undefined) as T;
+  }
+
+  /** Builds the typed error for a non-2xx reply. */
+  private async toError(res: Response): Promise<AlmError> {
+    const data = safeJson(await res.text());
+    const err = (data && typeof data === "object" ? data : {}) as { error?: unknown; message?: unknown; field?: unknown; scope?: unknown; retryAfterMs?: unknown };
+    const code = typeof err.error === "string" ? err.error : "http_error";
+    const text = typeof err.message === "string" ? err.message : `HTTP ${res.status}`;
+    if (res.status === 429) {
+      const header = Number(res.headers.get("retry-after"));
+      const retryAfterMs =
+        typeof err.retryAfterMs === "number" && Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : Number.isFinite(header) && res.headers.has("retry-after") ? header * 1000 : undefined;
+      return new RateLimitedError(text, typeof err.scope === "string" ? err.scope : undefined, retryAfterMs);
     }
-    if (res.ok) return data as T;
-    const err = (data ?? {}) as { error?: string; message?: string };
-    throw new AlmError(res.status, err.error ?? "http_error", err.message ?? `HTTP ${res.status}`);
+    if (res.status === 400 && code === "invalid_input") return new InvalidInputError(typeof err.field === "string" ? err.field : undefined, text);
+    if (res.status === 413) return new PayloadTooLargeError(text);
+    return new AlmError(res.status, code, text);
+  }
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
   }
 }
 

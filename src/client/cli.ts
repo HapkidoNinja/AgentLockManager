@@ -10,9 +10,9 @@
 // the environment, so it never shows up in a process list.
 //
 // Exit codes: the wrapped command's own code; 0 ok; 1 error; 2 usage; 3 lease not granted;
-// 4 lease lost while the command ran; 130 interrupted.
+// 4 lease lost while the command ran; 5 rate limited (after the client's own waits); 130 interrupted.
 
-import { AlmClient, AlmError, AlmNetworkError, LeaseDeniedError, LeaseLostError, type ClaimOptions, type LeaseMode } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type LeaseMode } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -41,7 +41,7 @@ and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM
 
 Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
 Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
-Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 130 interrupted.
+Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 5 rate limited; 130 interrupted.
 `;
 
 class UsageError extends Error {}
@@ -182,7 +182,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       return 4;
     }
     io.stderr(`alm: ${message(error)}\n`);
-    return 1;
+    return error instanceof RateLimitedError ? 5 : 1;
   }
 }
 
@@ -201,6 +201,12 @@ function describeDenied(error: LeaseDeniedError): string {
 }
 
 function message(error: unknown): string {
+  if (error instanceof RateLimitedError) {
+    const wait = error.retryAfterMs === undefined ? "" : ` Retry in about ${Math.ceil(error.retryAfterMs / 1000)}s.`;
+    return `rate limited${error.scope ? ` (${error.scope})` : ""}: the service is refusing requests for now.${wait}`;
+  }
+  if (error instanceof InvalidInputError) return `invalid input${error.field ? ` in ${error.field}` : ""}: ${error.message}`;
+  if (error instanceof PayloadTooLargeError) return `request too large: ${error.message}`;
   if (error instanceof AlmError) return `${error.code}: ${error.message}`;
   if (error instanceof AlmNetworkError) return `${error.message} (${(error.cause as Error | undefined)?.message ?? "network error"})`;
   return error instanceof Error ? error.message : String(error);

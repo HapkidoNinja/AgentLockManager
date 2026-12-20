@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AlmClient, AlmError, AlmNetworkError, LeaseDeniedError, LeaseLostError, pathKey } from "../src/client/client";
+import { AlmClient, AlmError, AlmNetworkError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, pathKey } from "../src/client/client";
 import type { Lease } from "../src/core/types";
 
 // Unit tests for the client with a mocked fetch. The service's rules are tested elsewhere;
@@ -146,6 +146,90 @@ describe("retries", () => {
     });
     await expect(client(m).claim("x", {}, ac.signal)).rejects.toThrow("aborted");
     expect(m.calls).toHaveLength(1);
+  });
+});
+
+const limited = (retryAfterMs = 2500, extra: Record<string, string> = {}) =>
+  new Response(JSON.stringify({ error: "rate_limited", scope: "token", retryAfterMs, message: "Too many requests" }), {
+    status: 429,
+    headers: { "content-type": "application/json", "retry-after": String(Math.ceil(retryAfterMs / 1000)), ...extra },
+  });
+
+describe("rate limits (429)", () => {
+  it("waits for Retry-After and retries with the same nonce and body", async () => {
+    const sleeps: number[] = [];
+    const m = mock((_c, n) => (n < 3 ? limited(2500) : reply({ status: "granted", lease: lease() })));
+    const res = await client(m, { sleep: async (ms) => void sleeps.push(ms) }).claim("migrations");
+    expect(res.status).toBe("granted");
+    expect(m.calls).toHaveLength(3);
+    expect(sleeps).toEqual([2500, 2500]);
+    expect(new Set(m.calls.map((c) => c.body.nonce))).toEqual(new Set(["nonce-1"]));
+  });
+
+  it("falls back to the Retry-After header when the body has no retryAfterMs", async () => {
+    const sleeps: number[] = [];
+    const m = mock((_c, n) => (n === 1 ? new Response("{}", { status: 429, headers: { "retry-after": "3" } }) : reply([])));
+    await client(m, { sleep: async (ms) => void sleeps.push(ms) }).heartbeat();
+    expect(sleeps).toEqual([3000]);
+  });
+
+  it("caps the wait", async () => {
+    const sleeps: number[] = [];
+    const m = mock((_c, n) => (n === 1 ? limited(600_000) : reply([])));
+    await client(m, { maxRetryAfterMs: 5000, sleep: async (ms) => void sleeps.push(ms) }).heartbeat();
+    expect(sleeps).toEqual([5000]);
+  });
+
+  it("gives up after rateLimitRetries and throws RateLimitedError with the service's hint", async () => {
+    const m = mock(() => limited(1200));
+    const err = await client(m, { rateLimitRetries: 2 }).claim("migrations").catch((e) => e);
+    expect(err).toBeInstanceOf(RateLimitedError);
+    expect(err).toBeInstanceOf(AlmError);
+    expect(err).toMatchObject({ status: 429, code: "rate_limited", scope: "token", retryAfterMs: 1200 });
+    expect(m.calls).toHaveLength(3);
+  });
+
+  it("stops waiting when the caller's signal aborts", async () => {
+    const ac = new AbortController();
+    const m = mock(() => limited(60_000));
+    const sleep = (_ms: number, signal?: AbortSignal) =>
+      new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        ac.abort(new Error("stop"));
+      });
+    await expect(client(m, { sleep }).claim("migrations", {}, ac.signal)).rejects.toThrow("stop");
+    expect(m.calls).toHaveLength(1);
+  });
+
+  it("does not use up the network-retry budget", async () => {
+    let n = 0;
+    const m = mock(() => (++n === 1 ? limited(10) : n === 2 ? reply({}, 503) : reply([])));
+    await expect(client(m, { retries: 1 }).heartbeat()).resolves.toEqual([]);
+  });
+});
+
+describe("invalid input and oversized bodies", () => {
+  it("throws InvalidInputError with the field, and never retries", async () => {
+    const m = mock(() => reply({ error: "invalid_input", field: "purpose", message: "purpose is too long" }, 400));
+    const err = await client(m).claim("migrations", { purpose: "x" }).catch((e) => e);
+    expect(err).toBeInstanceOf(InvalidInputError);
+    expect(err).toMatchObject({ status: 400, code: "invalid_input", field: "purpose", message: "purpose is too long" });
+    expect(m.calls).toHaveLength(1);
+  });
+
+  it("throws PayloadTooLargeError on 413, and never retries", async () => {
+    const m = mock(() => reply({ error: "payload_too_large", field: "body", message: "too big" }, 413));
+    const err = await client(m).defineResource({ key: "k", rank: 1 }).catch((e) => e);
+    expect(err).toBeInstanceOf(PayloadTooLargeError);
+    expect(err).toMatchObject({ status: 413, code: "payload_too_large" });
+    expect(m.calls).toHaveLength(1);
+  });
+
+  it("leaves other 400s as plain AlmError", async () => {
+    const m = mock(() => reply({ error: "bad_request", message: "nope" }, 400));
+    const err = await client(m).heartbeat().catch((e) => e);
+    expect(err).not.toBeInstanceOf(InvalidInputError);
+    expect(err).toBeInstanceOf(AlmError);
   });
 });
 
@@ -321,6 +405,54 @@ describe("withLease", () => {
       .catch((e) => e);
     expect(err).toBeInstanceOf(LeaseLostError);
     expect(lostAt).toBeGreaterThanOrEqual(30_000);
+  });
+
+  it("does not treat a 429 on heartbeat as a lost lease while inside the TTL", async () => {
+    let beats = 0;
+    const m = mock(({ path }) => {
+      if (path === "claim") return reply({ status: "granted", lease: lease({ ttlMs: 30_000 }) });
+      if (path === "heartbeat") return ++beats <= 2 ? limited(1000) : reply([lease()]);
+      return reply({ released: true });
+    });
+    const errors: unknown[] = [];
+    await expect(
+      client(m, { rateLimitRetries: 0 }).withLease(
+        "k",
+        async ({ signal }) => {
+          await vi.advanceTimersByTimeAsync(25_000); // two limited beats, then a good one
+          expect(signal.aborted).toBe(false);
+          return "kept";
+        },
+        { onHeartbeatError: (e) => errors.push(e) },
+      ),
+    ).resolves.toBe("kept");
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(errors[0]).toBeInstanceOf(RateLimitedError);
+  });
+
+  it("still gives up when 429s outlast the TTL", async () => {
+    const m = mock(({ path }) => {
+      if (path === "claim") return reply({ status: "granted", lease: lease({ ttlMs: 30_000 }) });
+      if (path === "heartbeat") return limited(1000);
+      return reply({ released: true });
+    });
+    const err = await client(m, { rateLimitRetries: 0 })
+      .withLease("k", () => vi.advanceTimersByTimeAsync(40_000))
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(LeaseLostError);
+    expect(err.reason).toContain("longer than the lease TTL");
+  });
+
+  it("retries a rate-limited claim inside withLease with the same nonce", async () => {
+    let claims = 0;
+    const m = mock(({ path }) => {
+      if (path === "claim") return ++claims === 1 ? limited(10) : reply({ status: "granted", lease: lease() });
+      return path === "heartbeat" ? reply([lease()]) : reply({ released: true });
+    });
+    await client(m).withLease("k", () => "ok");
+    const claimCalls = m.calls.filter((c) => c.path === "claim");
+    expect(claimCalls).toHaveLength(2);
+    expect(claimCalls[0].body.nonce).toBe(claimCalls[1].body.nonce);
   });
 
   it("recovers from a transient heartbeat failure", async () => {
