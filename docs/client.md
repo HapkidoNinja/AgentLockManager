@@ -79,4 +79,6 @@ alm claim path:src/api/ -- sh -c 'alm fence path:src/api/user.ts && ./write-user
 
 Exit codes: the wrapped command's own code; `1` error; `2` usage; `3` lease not granted (held, rank violation, unknown resource, denied takeover); `4` lease lost while the command ran; `5` rate limited (the service kept answering 429 after the client's waits; try again later); `6` fence refused (`alm fence`: superseded, not held or not covering); `130` interrupted.
 
+In PowerShell, a bare `--` passed to a function or script is dropped before the program sees it. If `alm` is a PowerShell function (as in the demo, [demo.md](demo.md)), quote it: `alm claim migrations '--' npm run migrate`. Calling `node src/client/bin.ts` directly keeps a bare `--`.
+
 Refused input (`invalid input in <field>: ...`) and an oversized request (`request too large: ...`) exit `1` with that message on stderr.

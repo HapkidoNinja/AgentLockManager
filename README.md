@@ -180,6 +180,8 @@ Send `Authorization: Bearer <token>`. Agent routes take the agent from the token
 
 A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `upgrade_conflict`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`. Re-claiming a key you hold refreshes the lease. Upgrading it from shared to exclusive succeeds only if no one else holds it at that moment. Otherwise the answer is `upgrade_conflict`, and you release and then claim exclusive. A takeover returns `granted` (with a new fencing token) or `denied` with a `reason`: `rank_violation` (with `requested` and `highestHeld`, like a claim), `heartbeat_fresh`, `probe_not_confirmed`, `no_such_lease` or `unknown_agent`.
 
+**Demo.** Three agents on two machines, from Windows PowerShell: ranked claims, path conflicts, fencing, crash recovery, takeover and the merge check, step by step in [docs/demo.md](docs/demo.md) (harness in `examples/demo/`).
+
 **Merge check.** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes, and it updates itself when that lease is released or expires. Make it a required check to enforce coordination at merge. Setup, permissions and secrets are in [docs/github-app.md](docs/github-app.md).
 
 ## Layout
@@ -190,6 +192,7 @@ src/do/        Durable Object adapter: SQLite store, routes, alarm-driven expiry
 src/dashboard/ live dashboard: page, WebSocket stream (hibernation API)
 src/client/    typed client with withLease, and the `alm` CLI (docs/client.md)
 src/github/    GitHub App merge check: webhook, App auth, check runs (docs/github-app.md)
+examples/demo/ demo harness: three agents on two machines (docs/demo.md)
 src/index.ts   Worker: per-workspace routing (auth is decided in the engine)
 tests/         unit tests (Node), runtime tests (workerd): open mode and operator mode
 docs/          design, roadmap, prior art, planned issues
