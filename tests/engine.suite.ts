@@ -1,5 +1,12 @@
 import { describe, expect, it as vitestIt } from "vitest";
-import { CoordinationEngine, compareOrder } from "../src/core/engine";
+import {
+  CoordinationEngine,
+  EXPIRY_RETRY_MS,
+  MAX_ALARM_DELAY_MS,
+  compareOrder,
+  leaseDueAt,
+  type AlarmPlan,
+} from "../src/core/engine";
 import type { Store } from "../src/core/store";
 import type { ClaimResult, EngineConfig, LeaseMode } from "../src/core/types";
 
@@ -534,6 +541,224 @@ export function engineSuite(
         expect(claimAs(b, "path:anything/at/all.ts").status).toBe("conflict");
         expect(claimAs(a, "path:zzz/").status).toBe("rank_violation");
       });
+    });
+  });
+
+  describe("expiry and the alarm plan (issue 002)", () => {
+    const grant = (agentId: string, key: string, ttlMs?: number) => {
+      const r = engine.claim({ agentId, key, ttlMs, nonce: nonce() });
+      if (r.status !== "granted") throw new Error(`expected a grant, got ${r.status}`);
+      return r.lease;
+    };
+    const events = (name: string) => engine.ledger(0, 100_000).filter((e) => e.event === name);
+
+    it("liveness and the sweep agree to the millisecond, on the service clock", () => {
+      const lease = grant(agent("a"), "migrations", 5 * MIN);
+      const due = lease.heartbeatAt + 5 * MIN;
+      clock = due - 1;
+      expect(engine.state().leases).toHaveLength(1);
+      expect(engine.expireStale().expired).toEqual([]);
+      clock = due;
+      expect(engine.state().leases).toEqual([]);
+      expect(engine.validateFence("migrations", lease.fencingToken)).toBe(false);
+      expect(engine.expireStale().expired.map((l) => l.id)).toEqual([lease.id]);
+    });
+
+    it("expires each lapsed lease exactly once, with one complete ledger row", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      const short = grant(a, "migrations", 5 * MIN);
+      const long = grant(b, "db:schema", 10 * MIN);
+      clock += 6 * MIN;
+      const first = engine.expireStale();
+      expect(first.expired.map((l) => l.id)).toEqual([short.id]);
+      expect(first.nextExpiryAt).toBe(long.heartbeatAt + 10 * MIN);
+      expect(engine.expireStale().expired).toEqual([]); // a retry finds nothing to do
+      expect(events("expire")).toEqual([
+        expect.objectContaining({ ts: clock, agentId: a, key: "migrations", leaseId: short.id, fencingToken: short.fencingToken }),
+      ]);
+    });
+
+    it("a throw mid-sweep rolls back every expiry; the retry expires each lease once", () => {
+      const a = agent("a");
+      grant(a, "migrations", MIN);
+      grant(a, "db:schema", MIN);
+      clock += 2 * MIN;
+      const realDelete = store.deleteLease.bind(store);
+      let calls = 0;
+      store.deleteLease = (id) => {
+        if (++calls === 2) throw new Error("storage hiccup");
+        realDelete(id);
+      };
+      try {
+        expect(() => engine.expireStale()).toThrow("storage hiccup");
+      } finally {
+        store.deleteLease = realDelete;
+      }
+      expect(store.allLeases()).toHaveLength(2);
+      expect(events("expire")).toEqual([]);
+      expect(engine.expireStale().expired).toHaveLength(2);
+      expect(engine.expireStale().expired).toHaveLength(0);
+      expect(events("expire")).toHaveLength(2);
+    });
+
+    it("re-claiming after a lapse logs the old lease's expiry, then grants a new lease", () => {
+      const a = agent("a");
+      const old = grant(a, "migrations", MIN);
+      clock += 2 * MIN;
+      const fresh = grant(a, "migrations");
+      expect(fresh.id).not.toBe(old.id);
+      expect(fresh.fencingToken).toBeGreaterThan(old.fencingToken);
+      expect(engine.ledger(0, 100_000).slice(-2).map((e) => [e.event, e.leaseId])).toEqual([
+        ["expire", old.id],
+        ["claim_granted", fresh.id],
+      ]);
+    });
+
+    it("fencing tokens strictly increase across expiry and takeover", () => {
+      const [a, b, c] = [agent("a"), agent("b"), agent("c")];
+      const first = grant(a, "migrations", MIN);
+      clock += 2 * MIN;
+      engine.expireStale();
+      const second = grant(b, "migrations");
+      clock += 4 * MIN; // stale (more than 3 x 1 min) but still live
+      const taken = engine.takeover({ agentId: c, leaseId: second.id, nonce: nonce(), probeConfirmedFree: true });
+      if (taken.status !== "granted") throw new Error("expected takeover");
+      clock += 16 * MIN;
+      engine.expireStale();
+      const fourth = grant(a, "migrations");
+      const tokens = [first, second, taken.lease, fourth].map((l) => l.fencingToken);
+      expect(tokens).toEqual([...tokens].sort((x, y) => x - y));
+      expect(new Set(tokens).size).toBe(4);
+      expect(tokens.map((t) => engine.validateFence("migrations", t))).toEqual([false, false, false, true]);
+    });
+
+    it("a stored lease with an unusable due time is swept at once and never stalls the alarm", () => {
+      const a = agent("a");
+      store.transaction(() => {
+        store.putLease({
+          id: "nan", key: "migrations", agentId: a, mode: "exclusive", rank: 10,
+          fencingToken: 90, grantedAt: clock, heartbeatAt: clock, ttlMs: Number.NaN,
+        });
+        store.putLease({
+          id: "str", key: "db:schema", agentId: a, mode: "exclusive", rank: 20,
+          fencingToken: 91, grantedAt: clock, heartbeatAt: clock, ttlMs: "soon" as unknown as number,
+        });
+      });
+      expect(engine.state().leases).toEqual([]);
+      expect(engine.planAlarm(null)).toEqual({ action: "set", at: clock }); // wake now and sweep
+      expect(engine.expireStale().expired.map((l) => l.id).sort()).toEqual(["nan", "str"]);
+      expect(engine.planAlarm(null)).toEqual({ action: "keep" });
+    });
+
+    it("never sleeps the alarm longer than MAX_ALARM_DELAY_MS, however long a TTL is", () => {
+      const week = 7 * 24 * 60 * MIN; // the longest TTL a claim accepts
+      grant(agent("a"), "migrations", week);
+      expect(engine.planAlarm(null)).toEqual({ action: "set", at: clock + MAX_ALARM_DELAY_MS });
+      expect(engine.state().nextExpiryAt).toBe(clock + week);
+      // A stored lease from before TTLs were validated is capped the same way.
+      store.transaction(() => store.putLease({
+        id: "legacy", key: "db:schema", agentId: agent("b"), mode: "exclusive", rank: 20,
+        fencingToken: 99, grantedAt: clock, heartbeatAt: clock, ttlMs: 1e300,
+      }));
+      expect(engine.planAlarm(null)).toEqual({ action: "set", at: clock + MAX_ALARM_DELAY_MS });
+    });
+
+    it("plans the alarm: set, keep or delete", () => {
+      expect(engine.planAlarm(null)).toEqual({ action: "keep" });
+      expect(engine.planAlarm(undefined)).toEqual({ action: "delete" });
+      expect(engine.planAlarm(clock + MIN)).toEqual({ action: "delete" });
+      expect(engine.state().nextExpiryAt).toBeUndefined();
+
+      grant(agent("a"), "migrations", 5 * MIN);
+      const due = clock + 5 * MIN;
+      expect(engine.state().nextExpiryAt).toBe(due);
+      expect(engine.planAlarm(null)).toEqual({ action: "set", at: due });
+      expect(engine.planAlarm(undefined)).toEqual({ action: "set", at: due }); // inside the alarm handler
+      expect(engine.planAlarm(due)).toEqual({ action: "keep" });
+      expect(engine.planAlarm(due - MIN)).toEqual({ action: "keep" }); // waking early is harmless
+      expect(engine.planAlarm(due + 1)).toEqual({ action: "set", at: due }); // too late: move it
+      expect(engine.planAlarm(due, { afterFailure: true })).toEqual({ action: "set", at: clock + EXPIRY_RETRY_MS });
+      expect(engine.planAlarm(undefined, { afterFailure: true })).toEqual({ action: "set", at: clock + EXPIRY_RETRY_MS });
+      expect(engine.planAlarm(clock + 1000, { afterFailure: true })).toEqual({ action: "keep" }); // a failure never postpones
+    });
+
+    it("heartbeats and later claims leave an early-enough alarm alone; it re-arms when it fires", () => {
+      const a = agent("a");
+      const start = clock;
+      grant(a, "migrations", 5 * MIN);
+      const armed = start + 5 * MIN;
+      clock = start + 4 * MIN;
+      engine.heartbeat(a); // now due at start + 9 min
+      expect(engine.planAlarm(armed)).toEqual({ action: "keep" });
+      grant(agent("b"), "db:schema", 30 * MIN);
+      expect(engine.planAlarm(armed)).toEqual({ action: "keep" });
+
+      clock = armed; // the alarm fires before anything is due: an early wake-up
+      expect(engine.expireStale().expired).toEqual([]);
+      expect(engine.planAlarm(undefined)).toEqual({ action: "set", at: start + 9 * MIN });
+    });
+
+    it("a lease that lapses between the sweep and the plan still gets a wake-up", () => {
+      grant(agent("a"), "migrations", MIN);
+      expect(engine.expireStale().expired).toEqual([]);
+      clock += 2 * MIN; // time moves on before the alarm is planned
+      expect(engine.planAlarm(null)).toEqual({ action: "set", at: clock });
+    });
+
+    it("simulated history: the alarm never sleeps past a due time, and no lease ends twice", () => {
+      let seed = 7;
+      const rand = (n: number) => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return seed % n;
+      };
+      const agents = [agent("a"), agent("b"), agent("c")];
+      const keys = ["migrations", "db:schema", "deploy:prod"];
+      let alarm: number | null = null;
+      const apply = (plan: AlarmPlan) => {
+        if (plan.action === "set") alarm = plan.at;
+        else if (plan.action === "delete") alarm = null;
+      };
+      const mutate = () => {
+        const who = agents[rand(3)];
+        const held = store.leasesForAgent(who);
+        switch (rand(3)) {
+          case 0:
+            engine.claim({ agentId: who, key: keys[rand(3)], ttlMs: (1 + rand(10)) * MIN, nonce: nonce() });
+            break;
+          case 1:
+            engine.heartbeat(who);
+            break;
+          case 2:
+            if (held[0]) engine.release(who, held[0].id);
+            break;
+        }
+      };
+
+      for (let step = 0; step < 300; step++) {
+        clock += (rand(3) * MIN) / 2;
+        if (alarm !== null && clock >= alarm) {
+          // The alarm fires. A request may commit between its sweep and its plan.
+          for (const l of engine.expireStale().expired) expect(leaseDueAt(l)).toBeLessThanOrEqual(clock);
+          if (rand(2)) mutate();
+          apply(engine.planAlarm(undefined));
+        } else {
+          mutate();
+          engine.expireStale();
+          apply(engine.planAlarm(alarm));
+        }
+        const dues = store.allLeases().map(leaseDueAt);
+        if (dues.length) {
+          expect(alarm).not.toBeNull();
+          expect(alarm!).toBeLessThanOrEqual(Math.max(clock, Math.min(...dues)));
+        }
+      }
+
+      const ends = new Map<string, number>();
+      for (const e of engine.ledger(0, 100_000)) {
+        if ((e.event === "expire" || e.event === "release") && e.leaseId) ends.set(e.leaseId, (ends.get(e.leaseId) ?? 0) + 1);
+      }
+      expect([...ends.values()].filter((n) => n !== 1)).toEqual([]);
+      expect(events("expire").length).toBeGreaterThan(5);
     });
   });
 }

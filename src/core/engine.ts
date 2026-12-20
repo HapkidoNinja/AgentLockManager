@@ -191,6 +191,36 @@ function modesConflict(a: LeaseMode, b: LeaseMode): boolean {
   return a === "exclusive" || b === "exclusive";
 }
 
+// ---------------------------------------------------------------------------
+// Expiry (docs/issues/002)
+//
+// One rule decides both liveness and expiry: a lease is live while dueAt > now, on the
+// service clock, and the sweep removes exactly the leases that are not live. The alarm is
+// only a wake-up: it never says what is due, so one that fires early or twice is harmless.
+// ---------------------------------------------------------------------------
+
+/** After an alarm fails, wake again this soon even if the platform gives up retrying. */
+export const EXPIRY_RETRY_MS = 30_000;
+/** The alarm never sleeps longer than this. A far-off or unrepresentable due time just means a re-plan. */
+export const MAX_ALARM_DELAY_MS = 24 * 60 * 60_000;
+
+/**
+ * When a lease lapses, on the service clock. A due time that is not a number (a malformed
+ * stored lease) counts as already lapsed, so it can neither block anyone nor stall the alarm.
+ */
+export function leaseDueAt(lease: Pick<Lease, "heartbeatAt" | "ttlMs">): number {
+  const due = Number(lease.heartbeatAt) + Number(lease.ttlMs);
+  return Number.isNaN(due) ? -Infinity : due;
+}
+
+/**
+ * What the Durable Object should do with its alarm.
+ *  - set:    write the alarm for `at`.
+ *  - delete: no lease can lapse; clear the alarm.
+ *  - keep:   the alarm already set is at or before the earliest due time; leave it.
+ */
+export type AlarmPlan = { action: "set"; at: number } | { action: "delete" } | { action: "keep" };
+
 /**
  * The coordination rules. Principles:
  *  - The lock is the safety property. Nothing here depends on a message being delivered.
@@ -449,6 +479,9 @@ export class CoordinationEngine {
       const prior = this.store.getNonceResult(req.agentId, req.nonce);
       if (prior) return JSON.parse(prior) as ClaimResult;
 
+      // Lapsed leases are logged as expired before the decision, so a re-claim after a lapse
+      // is a new lease (new id) and the old one still gets its single `expire` row.
+      this.sweepLapsed(this.now());
       const result = this.decideClaim(req);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result));
       return result;
@@ -613,24 +646,72 @@ export class CoordinationEngine {
     return { status: "granted", lease: next, previousHolder: lease.agentId };
   }
 
-  /** Reclaims leases whose heartbeat is older than their TTL. Returns the next expiry time, if any. */
+  /**
+   * Reclaims every lease that is no longer live, logging one `expire` row each, in one
+   * transaction. Idempotent: a lease is deleted with its row, so a retry finds nothing to do,
+   * and a throw rolls back every deletion and row together. Returns the next expiry time, if any.
+   */
   expireStale(): { expired: Lease[]; nextExpiryAt?: number } {
     return this.store.transaction(() => {
-      const t = this.now();
-      const expired: Lease[] = [];
-      let nextExpiryAt: number | undefined;
-      for (const l of this.store.allLeases()) {
-        const due = l.heartbeatAt + l.ttlMs;
-        if (due <= t) {
-          this.store.deleteLease(l.id);
-          this.log({ event: "expire", agentId: l.agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken });
-          expired.push(l);
-        } else if (nextExpiryAt === undefined || due < nextExpiryAt) {
-          nextExpiryAt = due;
-        }
-      }
-      return { expired, nextExpiryAt };
+      const expired = this.sweepLapsed(this.now());
+      return { expired, nextExpiryAt: this.nextExpiryAt() };
     });
+  }
+
+  /** The earliest time a live lease lapses, or undefined if none can. Read-only; for display. */
+  nextExpiryAt(): number | undefined {
+    let next: number | undefined;
+    for (const l of this.liveLeases(this.store.allLeases())) {
+      const due = leaseDueAt(l);
+      if (Number.isFinite(due) && (next === undefined || due < next)) next = due;
+    }
+    return next;
+  }
+
+  /**
+   * Decides the alarm, from the leases as they are now. Call it synchronously after the
+   * caller's last await, so it sees every commit, including ones made while an alarm ran.
+   *
+   * `current` is the alarm already set: a time, null if none is set, or undefined if
+   * unknown or about to be cleared (inside the alarm handler), which forces a write.
+   * An alarm already set at or before the earliest due time is kept: waking early costs one
+   * sweep that finds nothing, then a re-plan, so heartbeats and later claims never rewrite it.
+   * After a failed sweep the alarm is set for EXPIRY_RETRY_MS from now, unless one is set
+   * sooner: a backstop in case the platform stops retrying.
+   */
+  planAlarm(current: number | null | undefined, opts: { afterFailure?: boolean } = {}): AlarmPlan {
+    const t = this.now();
+    const wake = opts.afterFailure ? t + EXPIRY_RETRY_MS : this.nextSweepAt(t);
+    if (wake === undefined) return current === null ? { action: "keep" } : { action: "delete" };
+    const at = Math.min(wake, t + MAX_ALARM_DELAY_MS);
+    if (typeof current === "number" && current <= at) return { action: "keep" }; // never postpone a wake-up
+    return { action: "set", at };
+  }
+
+  /**
+   * When the next sweep is due: the earliest due time of any stored lease, or `t` if one has
+   * already lapsed without being swept (time moves on between a sweep and the plan). Leases
+   * that can never lapse are ignored.
+   */
+  private nextSweepAt(t: number): number | undefined {
+    let next: number | undefined;
+    for (const l of this.store.allLeases()) {
+      const due = leaseDueAt(l);
+      if (due === Infinity) continue;
+      const wake = due > t ? due : t;
+      if (next === undefined || wake < next) next = wake;
+    }
+    return next;
+  }
+
+  /** Deletes the leases that are not live at `t`, each with its `expire` row. Call inside a transaction. */
+  private sweepLapsed(t: number): Lease[] {
+    const lapsed = this.store.allLeases().filter((l) => !(leaseDueAt(l) > t));
+    for (const l of lapsed) {
+      this.store.deleteLease(l.id);
+      this.log({ event: "expire", agentId: l.agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken });
+    }
+    return lapsed;
   }
 
   /** True only if the token belongs to the current holder of the key. Use it to reject stale writers. */
@@ -638,8 +719,9 @@ export class CoordinationEngine {
     return this.liveLeases(this.store.leasesForKey(key)).some((l) => l.fencingToken === fencingToken);
   }
 
-  state() {
-    return { resources: this.store.listResources(), leases: this.liveLeases(this.store.allLeases()) };
+  /** `nextExpiryAt` is when the earliest live lease lapses (service clock), for the dashboard. */
+  state(): { resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number } {
+    return { resources: this.store.listResources(), leases: this.liveLeases(this.store.allLeases()), nextExpiryAt: this.nextExpiryAt() };
   }
 
   ledger(sinceSeq?: number, limit?: number) {
@@ -648,7 +730,7 @@ export class CoordinationEngine {
 
   private liveLeases(leases: Lease[]): Lease[] {
     const t = this.now();
-    return leases.filter((l) => l.heartbeatAt + l.ttlMs > t);
+    return leases.filter((l) => leaseDueAt(l) > t);
   }
 
   /**
