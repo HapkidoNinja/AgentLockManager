@@ -10,3 +10,8 @@ A page per workspace showing live leases (holder, purpose, age, ETA, fencing tok
 - A static page served by the Worker. No framework needed.
 - Read-only. Escape all agent-provided text (issue 011).
 - Show the rank order visually so ordering violations are obvious.
+
+**Notes**
+- Waiting is not queued until issue 013, so "waiters" are shown as recent contenders: agents refused for a conflict on a held resource in the last 10 minutes who have not since been granted it.
+- Agent names come from `agent_registered` events in the ledger tail. Agents registered before the tail show a short id.
+- Browsers cannot set `Authorization` on a WebSocket, so the page sends its token as the subprotocol `bearer.<base64url>`, and the Worker maps it to the header. The Coordinator then authorizes the stream as the `read` operation (issue 004), so any valid token for the workspace may watch. A socket whose token or agent is revoked is closed with code 1008.

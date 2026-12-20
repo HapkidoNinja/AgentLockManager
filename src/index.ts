@@ -1,4 +1,5 @@
 import { Coordinator, json, type Env } from "./do/coordinator";
+import { routeDashboard } from "./dashboard/route";
 
 export { Coordinator };
 
@@ -16,10 +17,18 @@ export { Coordinator };
 //   POST takeover   { leaseId, nonce, probeConfirmedFree }          agent
 //   GET  state                                                      any
 //   GET  ledger?since=<seq>                                         any
+//   GET  live       WebSocket stream for the dashboard (read-only)  any
 // Agent routes take the agent from the token; an agentId in the body must match it.
+// The dashboard page is /dashboard/<workspace>. It sends its token as the WebSocket
+// subprotocol bearer.<base64url>, which routeDashboard turns into the Authorization header.
 // The MCP interface for agents is tracked in docs/issues/003.
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    // Live dashboard (docs/issues/006): serves /dashboard. A /live socket continues below and is
+    // authorized in the Coordinator like GET state; this only moves its token into the header.
+    const dashboard = routeDashboard(request);
+    if (dashboard instanceof Response) return dashboard;
+    request = dashboard ?? request;
     const url = new URL(request.url);
     if (url.pathname === "/" || url.pathname === "/health") {
       return json({ service: "agent-lock-manager", version: "0.1.0" });

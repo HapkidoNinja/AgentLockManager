@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { AccessError, CoordinationEngine, mintToken, readCredential, type Operation } from "../core/engine";
+import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { SqlStore } from "./sql-store";
 
 export interface Env {
@@ -15,6 +16,7 @@ export interface Env {
 const ROUTES: Record<string, Operation> = {
   "GET state": "read",
   "GET ledger": "read",
+  "GET live": "read", // dashboard WebSocket (docs/issues/006): read-only
   "GET tokens": "manage_tokens",
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
@@ -59,6 +61,8 @@ export class Coordinator extends DurableObject<Env> {
 
       let result: unknown;
       switch (key) {
+        case "GET live":
+          return acceptLiveSocket(this.ctx, request, this.engine, credential);
         case "GET state":
           return json(this.engine.state());
         case "GET ledger":
@@ -103,6 +107,7 @@ export class Coordinator extends DurableObject<Env> {
           break;
       }
       await this.scheduleExpiry();
+      broadcastLedger(this.ctx, this.engine); // live dashboard: push what just committed
       return json(result);
     } catch (err) {
       if (err instanceof AccessError) {
@@ -115,6 +120,16 @@ export class Coordinator extends DurableObject<Env> {
   /** Alarm: reclaim leases whose heartbeat outlived their TTL, then re-arm for the next one. */
   async alarm(): Promise<void> {
     await this.scheduleExpiry();
+    broadcastLedger(this.ctx, this.engine);
+  }
+
+  // Live dashboard sockets (WebSocket Hibernation API). Handling lives in src/dashboard/live.ts.
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    onLiveMessage(ws, message, this.engine);
+  }
+
+  webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    onLiveClose(ws, code, reason);
   }
 
   private async scheduleExpiry(): Promise<void> {

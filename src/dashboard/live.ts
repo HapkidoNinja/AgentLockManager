@@ -1,0 +1,199 @@
+import { compareOrder, type CoordinationEngine, type Credential } from "../core/engine";
+import type { LedgerEvent } from "../core/types";
+
+// Live dashboard stream (docs/issues/006), run inside the Coordinator Durable Object.
+//
+// Uses the WebSocket Hibernation API: sockets are accepted with ctx.acceptWebSocket, so
+// the object can be evicted from memory while they stay open. Nothing here lives only
+// in memory. Each socket's ledger cursor is kept in its serialized attachment, so after
+// a wake-up the next broadcast resumes exactly where that socket left off.
+//
+// The stream is read-only. Clients can ask for a fresh snapshot and nothing else, and no
+// message from a client reaches the engine's mutating methods. Like every dashboard, it
+// is a hint: correctness never depends on a frame being delivered (design invariant 1).
+//
+// Access: the Coordinator authorizes the upgrade as the "read" operation, like GET state.
+// The socket keeps the credential it connected with (a token hash, never the secret) in
+// its attachment, and the engine re-checks it before every frame. A socket whose token
+// is revoked, or whose agent is revoked, is closed with 1008 instead of being sent more.
+
+/** Subprotocol the dashboard speaks. Echoed back when the client offers it. */
+export const LIVE_PROTOCOL = "alm.v1";
+
+/** Ledger events sent with the first snapshot. */
+const SNAPSHOT_TAIL = 200;
+const READ_BATCH = 500;
+/** Largest client frame we bother to look at. The only valid one is "resync". */
+const MAX_CLIENT_FRAME = 64;
+
+interface Attachment {
+  /** Highest ledger seq this socket has been sent. */
+  cursor: number;
+  /** What the socket authenticated with, re-checked before every frame. */
+  credential: Credential;
+}
+
+/** Close code for a socket whose credential no longer grants read access. */
+export const CLOSE_REVOKED = 1008;
+
+export type LiveFrame =
+  | ({ type: "snapshot"; events: LedgerEvent[] } & View)
+  | ({ type: "events"; events: LedgerEvent[] } & View);
+
+interface View {
+  /** The service clock at send time, so the page can show ages without trusting its own clock. */
+  serverTime: number;
+  /** In acquisition order: (rank, key). */
+  resources: ReturnType<CoordinationEngine["state"]>["resources"];
+  leases: ReturnType<CoordinationEngine["state"]>["leases"];
+}
+
+/**
+ * Accepts a dashboard WebSocket and sends it the current state plus the ledger tail.
+ * The caller has already authorized `credential` for the "read" operation.
+ */
+export function acceptLiveSocket(ctx: DurableObjectState, request: Request, engine: CoordinationEngine, credential: Credential): Response {
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    return new Response(JSON.stringify({ error: "upgrade_required" }), {
+      status: 426,
+      headers: { "content-type": "application/json", upgrade: "websocket" },
+    });
+  }
+  const { 0: client, 1: server } = new WebSocketPair();
+  ctx.acceptWebSocket(server);
+  sendSnapshot(server, engine, credential);
+
+  const headers = new Headers();
+  if (offeredProtocols(request).includes(LIVE_PROTOCOL)) headers.set("sec-websocket-protocol", LIVE_PROTOCOL);
+  return new Response(null, { status: 101, webSocket: client, headers });
+}
+
+/**
+ * Sends every ledger event committed since each socket's cursor, with the current state.
+ * Call after each committed transaction. Cheap when nobody is watching.
+ */
+export function broadcastLedger(ctx: DurableObjectState, engine: CoordinationEngine): void {
+  const sockets: { ws: WebSocket; a: Attachment }[] = [];
+  for (const ws of ctx.getWebSockets()) {
+    const a = attachmentOf(ws);
+    if (a && mayRead(engine, a.credential)) sockets.push({ ws, a });
+    else closeRevoked(ws);
+  }
+  if (sockets.length === 0) return;
+
+  const events = readSince(engine, Math.min(...sockets.map((s) => s.a.cursor)));
+  if (events.length === 0) return;
+  const last = events[events.length - 1].seq ?? 0;
+  const view = currentView(engine);
+
+  for (const { ws, a } of sockets) {
+    const fresh = events.filter((e) => (e.seq ?? 0) > a.cursor);
+    if (fresh.length === 0) continue;
+    try {
+      ws.send(JSON.stringify({ type: "events", events: fresh, ...view } satisfies LiveFrame));
+      ws.serializeAttachment({ ...a, cursor: last } satisfies Attachment);
+    } catch {
+      // The socket is closing. webSocketClose will run for it.
+    }
+  }
+}
+
+/** Handles a client frame. The only request is "resync"; anything else is ignored. */
+export function onLiveMessage(ws: WebSocket, message: string | ArrayBuffer, engine: CoordinationEngine): void {
+  if (typeof message !== "string" || message.length > MAX_CLIENT_FRAME) return;
+  if (message.trim() !== "resync") return;
+  const a = attachmentOf(ws);
+  if (a && mayRead(engine, a.credential)) sendSnapshot(ws, engine, a.credential);
+  else closeRevoked(ws);
+}
+
+/** Completes the close handshake. Throws nothing: the peer may already be gone. */
+export function onLiveClose(ws: WebSocket, code: number, reason: string): void {
+  try {
+    ws.close(code, reason);
+  } catch {
+    // Already closed, or a reserved code (1005/1006) that cannot be echoed.
+  }
+}
+
+function sendSnapshot(ws: WebSocket, engine: CoordinationEngine, credential: Credential): void {
+  const { events, maxSeq } = ledgerTail(engine, SNAPSHOT_TAIL);
+  ws.serializeAttachment({ cursor: maxSeq, credential } satisfies Attachment);
+  ws.send(JSON.stringify({ type: "snapshot", events, ...currentView(engine) } satisfies LiveFrame));
+}
+
+function currentView(engine: CoordinationEngine): View {
+  const { resources, leases } = engine.state();
+  return {
+    serverTime: Date.now(),
+    resources: [...resources].sort(compareOrder),
+    leases: [...leases].sort((a, b) => compareOrder(a, b) || a.fencingToken - b.fencingToken),
+  };
+}
+
+function attachmentOf(ws: WebSocket): Attachment | undefined {
+  const a = ws.deserializeAttachment() as Partial<Attachment> | null;
+  if (!a || typeof a.cursor !== "number" || !a.credential) return undefined;
+  return { cursor: a.cursor, credential: a.credential };
+}
+
+/** The engine decides, with the same rules as GET state. */
+function mayRead(engine: CoordinationEngine, credential: Credential): boolean {
+  try {
+    engine.authorize(engine.authenticate(credential), "read");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function closeRevoked(ws: WebSocket): void {
+  try {
+    ws.close(CLOSE_REVOKED, "credential no longer valid");
+  } catch {
+    // Already closing.
+  }
+}
+
+function readSince(engine: CoordinationEngine, since: number): LedgerEvent[] {
+  const out: LedgerEvent[] = [];
+  for (let cursor = since; ; ) {
+    const batch = engine.ledger(cursor, READ_BATCH);
+    out.push(...batch);
+    if (batch.length < READ_BATCH) return out;
+    cursor = batch[batch.length - 1].seq ?? cursor;
+  }
+}
+
+/**
+ * The last `n` ledger events and the highest seq, using only engine.ledger(since, limit).
+ * The ledger reads in ascending order, so the highest seq is found by galloping then
+ * bisecting on "is there anything after s?". Each probe is one indexed lookup, so this
+ * costs O(log n) reads however long the ledger grows (retention is docs/issues/020).
+ */
+export function ledgerTail(engine: CoordinationEngine, n: number): { events: LedgerEvent[]; maxSeq: number } {
+  const after = (s: number) => engine.ledger(s, 1).length > 0;
+  if (!after(0)) return { events: [], maxSeq: 0 };
+  let lo = 0; // something exists after lo
+  let hi = 1;
+  while (after(hi)) {
+    lo = hi;
+    hi *= 2;
+  }
+  // Invariant: something after lo, nothing after hi. The highest seq is the smallest such hi.
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (after(mid)) lo = mid;
+    else hi = mid;
+  }
+  const maxSeq = hi;
+  return { events: engine.ledger(Math.max(0, maxSeq - n), n), maxSeq };
+}
+
+/** Subprotocols offered in Sec-WebSocket-Protocol. */
+export function offeredProtocols(request: Request): string[] {
+  return (request.headers.get("sec-websocket-protocol") ?? "")
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+}

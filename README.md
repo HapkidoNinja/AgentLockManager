@@ -60,8 +60,11 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `takeover` | `{ leaseId, nonce, probeConfirmedFree }` | agent |
 | GET | `state` | | any |
 | GET | `ledger?since=<seq>` | | any |
+| GET | `live` | WebSocket upgrade: a snapshot, then ledger events and state after each commit | any |
 
 Send `Authorization: Bearer <token>`. Agent routes take the agent from the token; an `agentId` in the body is optional and must match. Failures are `401 unauthorized`, `403 forbidden` or `403 agent_mismatch`.
+
+**Live dashboard.** Open `http://localhost:8787/dashboard/my-repo`. It shows live leases (holder, purpose, age, heartbeat, ETA, fencing token), recent contenders, holds laid out in acquisition order, and the ledger tail. It is read-only. Any valid token for the workspace (agent, admin or operator) can view it: enter it on the page. The page sends the token as the WebSocket subprotocol `bearer.<base64url token>`, because browsers cannot set an `Authorization` header on a WebSocket. If the token is revoked while the page is open, the stream closes with code 1008.
 
 A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`.
 
@@ -70,6 +73,7 @@ A claim returns `granted`, `conflict` (with the current holders and their ETAs),
 ```
 src/core/      the rules: engine, types, Store interface, in-memory store
 src/do/        Durable Object adapter: SQLite store, routes, alarm-driven expiry
+src/dashboard/ live dashboard: page, WebSocket stream (hibernation API)
 src/index.ts   Worker: per-workspace routing (auth is decided in the engine)
 tests/         unit tests (Node), runtime tests (workerd): open mode and operator mode
 docs/          design, roadmap, prior art, planned issues
