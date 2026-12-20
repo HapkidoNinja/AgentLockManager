@@ -196,6 +196,7 @@ function claimOptions(flags: Map<string, string | true>): ClaimOptions {
 function describeDenied(error: LeaseDeniedError): string {
   const r = error.result;
   if (r.status === "conflict") return `held by ${r.holders.map((h) => `${h.agentId} on ${h.key}`).join(", ")}`;
+  if (r.status === "upgrade_conflict") return `cannot upgrade ${r.key} to exclusive while ${r.holders.map((h) => h.agentId).join(", ")} also hold it. Release your shared lease, then claim exclusive.`;
   if (r.status === "rank_violation") return `rank violation: ${r.requested.key} sorts before ${r.highestHeld.key}, which you hold. Release first.`;
   return r.status;
 }

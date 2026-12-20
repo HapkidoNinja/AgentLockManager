@@ -124,8 +124,11 @@ export const TOOLS = [
     description:
       `Claims a lease on a resource as the agent this connection's token belongs to. ${RANK_RULE} ` +
       "Results: `granted` (with the lease and its fencing token; heartbeat to keep it), `conflict` (someone holds it; wait and retry, or take over a dead holder), " +
-      "`rank_violation` (release first), `unknown_resource`, `mode_not_allowed`. " +
-      `Re-claiming a resource you hold refreshes your lease. ${DATA_RULE}`,
+      "`rank_violation` (release first), `upgrade_conflict`, `unknown_resource`, `mode_not_allowed`. " +
+      "Re-claiming a resource you hold refreshes your lease, and may change its mode. Exclusive to shared always works. " +
+      "Shared to exclusive is granted only if nobody else holds it right now; otherwise the result is `upgrade_conflict`: you keep your shared lease, " +
+      "and must not retry the upgrade while holding it. Release your shared lease, then claim exclusive (in rank order, waiting on `conflict` as usual). " +
+      `${DATA_RULE}`,
     inputSchema: z.object({
       key: resourceKey,
       mode: z.enum(["exclusive", "shared"]).optional().describe("Defaults to exclusive. Shared leases coexist with other shared leases."),

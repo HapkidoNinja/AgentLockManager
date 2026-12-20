@@ -575,18 +575,27 @@ export class CoordinationEngine {
       };
     }
 
+    // Re-claiming a resource the agent already holds refreshes that lease instead of duplicating it.
+    // The sweep above has run, so an existing lease is live.
+    const existing = this.store.leasesForKey(req.key).find((l) => l.agentId === req.agentId);
+    const upgrade = existing?.mode === "shared" && mode === "exclusive";
+
     const others = this.liveLeases(this.overlappingLeases(req.key, path)).filter((l) => l.agentId !== req.agentId);
     const blocking = others.filter((l) => modesConflict(l.mode, mode));
     if (blocking.length > 0) {
+      const holders = blocking.map(({ agentId, key, mode: m, etaAt, heartbeatAt }) => ({ agentId, key, mode: m, etaAt, heartbeatAt }));
+      // An upgrade is a second acquisition of a resource already held, so ranking cannot order
+      // it: two shared holders upgrading would each wait on the other forever. It is granted
+      // only at once, never waited for. The agent keeps its shared lease and is told to release
+      // it and claim exclusive, which is ordinary ranked acquisition (docs/issues/035).
+      if (upgrade) {
+        this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, leaseId: existing.id, detail: "upgrade_conflict" });
+        return { status: "upgrade_conflict", key: req.key, holders };
+      }
       this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: "conflict" });
-      return {
-        status: "conflict",
-        holders: blocking.map(({ agentId, key, mode: m, etaAt, heartbeatAt }) => ({ agentId, key, mode: m, etaAt, heartbeatAt })),
-      };
+      return { status: "conflict", holders };
     }
 
-    // Re-claiming a resource the agent already holds refreshes that lease instead of duplicating it.
-    const existing = this.store.leasesForKey(req.key).find((l) => l.agentId === req.agentId);
     const t = this.now();
     const lease: Lease = {
       id: existing?.id ?? this.newId(),
@@ -603,6 +612,7 @@ export class CoordinationEngine {
     };
     this.store.putLease(lease);
     this.log({ event: "claim_granted", agentId: req.agentId, key: req.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
+    if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: req.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
     return { status: "granted", lease };
   }
 
