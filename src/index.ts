@@ -1,5 +1,6 @@
 import { Coordinator, json, type Env } from "./do/coordinator";
 import { routeDashboard } from "./dashboard/route";
+import { handleGitHubWebhook } from "./github/webhook";
 
 export { Coordinator };
 
@@ -17,11 +18,14 @@ export { Coordinator };
 //   POST takeover   { leaseId, nonce, probeConfirmedFree }          agent
 //   GET  state                                                      any
 //   GET  ledger?since=<seq>                                         any
+//   GET  holders?key=<key>   live leases overlapping a key          any
 //   GET  live       WebSocket stream for the dashboard (read-only)  any
 // Agent routes take the agent from the token; an agentId in the body must match it.
 // The dashboard page is /dashboard/<workspace>. It sends its token as the WebSocket
 // subprotocol bearer.<base64url>, which routeDashboard turns into the Authorization header.
-// The MCP interface for agents is tracked in docs/issues/003.
+// The MCP interface for agents is /mcp/<workspace> (docs/mcp.md).
+// The GitHub App webhook is POST /github/webhook (docs/github-app.md). It exists only when
+// the App's secrets are set, and is authenticated by GitHub's signature, not a bearer token.
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     // Live dashboard (docs/issues/006): serves /dashboard. A /live socket continues below and is
@@ -38,6 +42,9 @@ export default {
     // (docs/issues/003, docs/mcp.md). Its tools translate to the routes above.
     const mcp = url.pathname.match(/^\/mcp\/([A-Za-z0-9._-]{1,128})$/);
     if (mcp) return (await import("./mcp/server")).serveMcp(request, env, mcp[1]);
+
+    // GitHub merge check (docs/issues/007): checks pull requests against path leases.
+    if (url.pathname === "/github/webhook") return handleGitHubWebhook(request, env);
 
     const match = url.pathname.match(/^\/v1\/workspaces\/([A-Za-z0-9._-]{1,128})\/(.+)$/);
     if (!match) return json({ error: "not_found" }, 404);

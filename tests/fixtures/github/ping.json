@@ -1,0 +1,12 @@
+{
+  "zen": "Keep it logically awesome.",
+  "hook_id": 9001,
+  "hook": {
+    "type": "App",
+    "id": 9001,
+    "active": true,
+    "events": ["check_run", "check_suite", "pull_request"],
+    "config": { "content_type": "json", "insecure_ssl": "0", "url": "https://agent-lock-manager.example.workers.dev/github/webhook" },
+    "app_id": 12345
+  }
+}

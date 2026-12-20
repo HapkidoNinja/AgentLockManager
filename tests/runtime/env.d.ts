@@ -6,6 +6,14 @@ declare global {
     interface Env {
       COORDINATOR: DurableObjectNamespace<Coordinator>;
       API_TOKEN?: string;
+      // GitHub App merge check (runtime-operator project only; see vitest.config.ts).
+      GITHUB_WEBHOOK_SECRET?: string;
+      GITHUB_APP_ID?: string;
+      GITHUB_APP_PRIVATE_KEY?: string;
+      GITHUB_API_URL?: string;
+      GITHUB_WORKSPACES?: string;
+      /** Test-only: the public half of GITHUB_APP_PRIVATE_KEY, for the fake GitHub API. */
+      TEST_GITHUB_APP_PUBLIC_KEY?: string;
     }
   }
 }

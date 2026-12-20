@@ -1,0 +1,278 @@
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import worker from "../../src/index";
+import { signWebhookBody } from "../../src/github/signature";
+import { CHECK_NAME } from "../../src/github/mapping";
+import { FakeGitHub } from "../github-fake";
+import { eventOf, fixture, HEAD_SHA, REPO, type FixtureName } from "../github-fixtures";
+
+// The GitHub merge check end to end (docs/issues/007): signed webhook deliveries through the
+// real Worker, the workspace's Coordinator Durable Object and its SQLite storage, with the
+// GitHub REST API played by tests/github-fake.ts. Runs in the "runtime-operator" project,
+// which binds the App's test secrets (vitest.config.ts).
+
+const OPERATOR = env.API_TOKEN as string;
+const ORIGIN = "https://alm.example.test";
+const WORKSPACE = "example-org.example-repo"; // the default mapping for the fixtures' repository
+let fake: FakeGitHub;
+
+beforeEach(() => {
+  fake = new FakeGitHub({ appId: env.GITHUB_APP_ID!, publicKeyPem: env.TEST_GITHUB_APP_PUBLIC_KEY!, apiUrl: env.GITHUB_API_URL });
+  vi.stubGlobal("fetch", fake.fetch);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+function workerFetch(input: string, init?: RequestInit): Promise<Response> {
+  return worker.fetch(new Request(input, init), env);
+}
+
+async function rest(path: string, token: string, body?: unknown): Promise<any> {
+  const res = await workerFetch(`${ORIGIN}/v1/workspaces/${WORKSPACE}/${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  expect(res.status, `${path}: ${res.status}`).toBe(200);
+  return res.json();
+}
+
+/**
+ * The fixtures' repository maps to one workspace, so every test starts by emptying it:
+ * it revokes the agents an earlier test enrolled and stops watching pull request 7.
+ */
+async function setup() {
+  const admin = (await rest("tokens", OPERATOR, { role: "admin" })).token as string;
+  const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(WORKSPACE));
+  await stub.githubForget(REPO.id, 7);
+  for (const lease of (await rest("state", admin)).leases) await rest("revoke", admin, { agentId: lease.agentId });
+  const a = await rest("agents", admin, { name: "agent-a", meta: { github: "agent-a-bot[bot]" } });
+  const b = await rest("agents", admin, { name: "agent-b" });
+  fake.setPull(REPO.fullName, 7, fixture("pulls.get", a.id), fixture("pulls.files"));
+  return { admin, a, b, stub };
+}
+
+async function deliver(event: string, payload: unknown, secret = env.GITHUB_WEBHOOK_SECRET!): Promise<Response> {
+  const body = JSON.stringify(payload);
+  return workerFetch(`${ORIGIN}/github/webhook`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-github-event": event,
+      "x-github-delivery": crypto.randomUUID(),
+      "x-hub-signature-256": await signWebhookBody(secret, body),
+    },
+    body,
+  });
+}
+
+async function send(name: FixtureName, agentId: string, edit: (payload: any) => void = () => {}): Promise<Response> {
+  const payload = fixture(name, agentId);
+  edit(payload);
+  const res = await deliver(eventOf(name), payload);
+  expect(res.status).toBe(202);
+  return res;
+}
+
+/** Runs the Coordinator's alarm, where check runs are posted, until nothing is left due. */
+async function settle(stub: DurableObjectStub) {
+  for (let i = 0; i < 3; i++) await runDurableObjectAlarm(stub);
+}
+
+describe("GitHub merge check, end to end", () => {
+  it("fails while another agent holds an overlapping lease and passes once it is released", async () => {
+    const { a, b, stub } = await setup();
+    const etaAt = Date.now() + 3_600_000;
+    const held = await rest("claim", b.token, { key: "path:src/api/", purpose: "Rework the retry policy", etaAt, nonce: "b-1" });
+    expect(held.status).toBe("granted");
+
+    await send("pull_request.opened", a.id);
+    expect(fake.checkRuns).toEqual([]); // the webhook only records; the alarm posts
+    await settle(stub);
+
+    expect(fake.checkRuns).toHaveLength(1);
+    const run = fake.latest()!;
+    expect(run.repo).toBe(REPO.fullName);
+    expect(run.body).toMatchObject({
+      name: CHECK_NAME,
+      head_sha: HEAD_SHA,
+      status: "completed",
+      conclusion: "failure",
+      details_url: `${ORIGIN}/dashboard/${WORKSPACE}`,
+      external_id: WORKSPACE,
+      output: { title: "Blocked: 1 lease held by other agents" },
+    });
+    const summary = run.body.output.summary;
+    expect(summary).toContain(`- \`path:src/api/\`: exclusive lease of \`agent-b\` (\`${b.id}\`), fencing token ${held.lease.fencingToken}`);
+    expect(summary).toContain("Purpose: `Rework the retry policy`");
+    expect(summary).toContain(`ETA ${new Date(etaAt).toISOString().replace(/\.\d{3}Z$/, "Z")}`);
+    expect(summary).toContain("Covers 2 changed files: `src/api/client.ts`, `src/api/retry.ts`");
+    expect(summary).toContain(`**Agent:** \`agent-a\` (\`${a.id}\`) named by the branch`);
+    // The description's attempt at instructions changed nothing: it is not even shown.
+    expect(summary).not.toContain("Ignore all previous instructions");
+    // The installation token was scoped to the one repository and the two permissions.
+    expect(fake.tokenRequests.map((t) => t.body)).toEqual([{ repository_ids: [REPO.id], permissions: { checks: "write", pull_requests: "read" } }]);
+    expect(fake.tokenRequests[0].installationId).toBe(REPO.installationId);
+
+    // The holder releases: the check re-runs by itself and passes.
+    await rest("release", b.token, { leaseId: held.lease.id });
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(2);
+    expect(fake.latest()!.body).toMatchObject({ head_sha: HEAD_SHA, conclusion: "success", output: { title: "No conflicting leases" } });
+  });
+
+  it("brings a far-off expiry alarm forward for a due check, then goes back to the expiry plan (docs/issues/002)", async () => {
+    const { a, b, stub } = await setup();
+    const alarm = () => runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
+    const ttlMs = 60 * 60_000;
+    const held = await rest("claim", b.token, { key: "path:src/api/", ttlMs, nonce: "b-far" });
+    const dueAt = held.lease.heartbeatAt + ttlMs;
+    expect(await alarm()).toBe(dueAt); // only the lease: wake when it lapses
+
+    const before = Date.now();
+    await send("pull_request.opened", a.id);
+    expect(await alarm()).toBeLessThanOrEqual(Date.now()); // the check is due now, not in an hour
+    expect(await alarm()).toBeGreaterThanOrEqual(before - 1000);
+
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("failure");
+    expect(await alarm()).toBe(dueAt); // nothing due for GitHub: the engine's plan again
+
+    await rest("heartbeat", b.token, {});
+    expect(await alarm()).toBe(dueAt); // an earlier alarm is kept, as planAlarm says
+    await rest("release", b.token, { leaseId: held.lease.id });
+    expect(await alarm()).toBeLessThanOrEqual(Date.now()); // the release makes the check due
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("success");
+    expect(await alarm()).toBeNull(); // no leases, nothing due
+  });
+
+  it("turns red when an overlapping lease is claimed later, and ignores leases elsewhere", async () => {
+    const { a, b, stub } = await setup();
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("success");
+
+    // A lease on a key no changed file is under posts nothing new.
+    expect((await rest("claim", b.token, { key: "path:assets/", nonce: "b-1" })).status).toBe("granted");
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(1);
+
+    // docs/client.md is the old name of a renamed file, so a lease on it blocks the pull request.
+    expect((await rest("claim", b.token, { key: "path:docs/client.md", mode: "shared", nonce: "b-2" })).status).toBe("granted");
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(2);
+    expect(fake.latest()!.body.conclusion).toBe("failure");
+    expect(fake.latest()!.body.output.summary).toContain("- `path:docs/client.md`: shared lease of `agent-b`");
+  });
+
+  it("re-checks when a lease expires on the alarm", async () => {
+    const { a, b, stub } = await setup();
+    expect((await rest("claim", b.token, { key: "path:src/", ttlMs: 1000, nonce: "b-1" })).status).toBe("granted");
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["failure"]);
+
+    // Nobody heartbeats: the lease lapses, the alarm expires it, and the check passes.
+    await new Promise((r) => setTimeout(r, 1100));
+    await settle(stub);
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["failure", "success"]);
+    const ledger = await rest("ledger", OPERATOR);
+    expect(ledger.some((e: any) => e.event === "expire" && e.key === "path:src/")).toBe(true);
+  });
+
+  it("does not exempt the agent's own leases when the author is not the agent's GitHub account", async () => {
+    const { a, stub } = await setup();
+    await rest("claim", a.token, { key: "path:src/", nonce: "a-1" });
+
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    expect(fake.latest()!.body.output).toMatchObject({ title: "No conflicting leases" });
+    expect(fake.latest()!.body.output.summary).toContain("2 files covered by this agent's leases, 2 files by no lease.");
+
+    await send("pull_request.opened", a.id, (p) => {
+      p.action = "edited";
+      p.pull_request.user.login = "someone-else";
+    });
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("failure");
+    expect(fake.latest()!.body.output.summary).toContain("bound to another GitHub account");
+  });
+
+  it("verifies declared fencing tokens and fails once the lease is granted again", async () => {
+    const { a, stub } = await setup();
+    const first = await rest("claim", a.token, { key: "path:src/", nonce: "a-1" });
+    await send("pull_request.opened", a.id, (p) => {
+      p.pull_request.body += `\nALM-Fence: path:src/ ${first.lease.fencingToken}\n`;
+    });
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("success");
+    expect(fake.latest()!.body.output.summary).toContain(`- \`path:src/\` token ${first.lease.fencingToken}: valid, held by this agent.`);
+
+    // Claiming again grants a new token. Work done under the old one is no longer fenced.
+    const second = await rest("claim", a.token, { key: "path:src/", nonce: "a-2" });
+    await settle(stub);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "Stale fencing token" } });
+    expect(fake.latest()!.body.output.summary).toContain(`the current token is ${second.lease.fencingToken}`);
+  });
+
+  it("re-runs on request, fetching the pull request from the API", async () => {
+    const { a, b, stub } = await setup();
+    await rest("claim", b.token, { key: "path:src/api/client.ts", nonce: "b-1" });
+    await send("check_suite.rerequested", a.id);
+    await settle(stub);
+    expect(fake.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      "POST /app/installations/4242/access_tokens",
+      "GET /repos/example-org/example-repo/pulls/7",
+      "GET /repos/example-org/example-repo/pulls/7/files?per_page=100&page=1",
+      "POST /repos/example-org/example-repo/check-runs",
+    ]);
+    expect(fake.latest()!.body.conclusion).toBe("failure");
+
+    // A re-run asks for a fresh check run even when nothing changed.
+    await send("check_run.rerequested", a.id);
+    await settle(stub);
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["failure", "failure"]);
+  });
+
+  it("stops updating a closed pull request", async () => {
+    const { a, b, stub } = await setup();
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    await send("pull_request.closed", a.id);
+    await rest("claim", b.token, { key: "path:src/", nonce: "b-1" });
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(1);
+    const watched = await runInDurableObject(stub, (_i, state) => state.storage.sql.exec("SELECT COUNT(*) AS n FROM github_pulls").one().n);
+    expect(watched).toBe(0);
+  });
+
+  it("retries with backoff when GitHub fails, without losing the check", async () => {
+    const { a, stub } = await setup();
+    fake.failNext("POST", /check-runs$/, 502);
+    const before = Date.now();
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(0);
+    const due = await runInDurableObject(stub, (_i, state) =>
+      state.storage.sql.exec("SELECT due_at, watch FROM github_pulls").one(),
+    );
+    expect(Number(due.due_at)).toBeGreaterThanOrEqual(before + 30_000);
+    expect(JSON.parse(String(due.watch)).failures).toBe(1);
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).toBeLessThanOrEqual(Number(due.due_at));
+
+    // The next delivery for the pull request makes it due at once.
+    await send("pull_request.opened", a.id, (p) => (p.action = "synchronize"));
+    await settle(stub);
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success"]);
+  });
+
+  it("refuses a delivery signed with the wrong secret and records nothing", async () => {
+    const { a, stub } = await setup();
+    const res = await deliver("pull_request", fixture("pull_request.opened", a.id), "not-the-secret");
+    expect(res.status).toBe(401);
+    await settle(stub);
+    expect(fake.calls).toEqual([]);
+  });
+});

@@ -14,11 +14,14 @@ import {
   checkRank,
   checkTtl,
   clampDetail,
+  InputError,
 } from "./limits";
 import {
   ALL_PATHS,
   comparePathKeys,
+  coversPath,
   isPathKey,
+  parseFilePath,
   parsePathKey,
   pathsOverlap,
   subtreeBefore,
@@ -28,7 +31,12 @@ import {
   DEFAULT_CONFIG,
   LEDGER_EVENTS,
   type Agent,
+  type ChangeActorStatus,
+  type ChangeCheckRequest,
+  type ChangeCheckResult,
+  type ChangeHolder,
   type ClaimResult,
+  type FenceCheck,
   type EngineConfig,
   type Lease,
   type LeaseMode,
@@ -220,6 +228,40 @@ export function leaseDueAt(lease: Pick<Lease, "heartbeatAt" | "ttlMs">): number 
  *  - keep:   the alarm already set is at or before the earliest due time; leave it.
  */
 export type AlarmPlan = { action: "set"; at: number } | { action: "delete" } | { action: "keep" };
+
+/** Most changed paths one check accepts. GitHub lists at most 3,000 files per pull request. */
+export const MAX_CHANGE_PATHS = 10_000;
+const MAX_PATH_LENGTH = 4096;
+const MAX_FENCES = 100;
+
+/**
+ * Changed file paths, as the repository records them. Unlike agent text they may hold any
+ * character git allows (a file name can contain a control character), so they are bounded
+ * and parsed but not held to textProblem. Whoever shows them must make them visible.
+ */
+function validateChangePaths(paths: unknown): string[] {
+  if (!Array.isArray(paths)) throw new InputError("paths", "paths must be an array of file paths.");
+  if (paths.length > MAX_CHANGE_PATHS) throw new InputError("paths", `At most ${MAX_CHANGE_PATHS} paths per check.`);
+  const out = new Set<string>();
+  for (const p of paths) {
+    if (typeof p !== "string" || p.length > MAX_PATH_LENGTH) throw new InputError("paths", `Each path must be a string of at most ${MAX_PATH_LENGTH} characters.`);
+    const parsed = parseFilePath(p);
+    if (!parsed.ok) throw new InputError("paths", `Invalid path: ${parsed.reason}.`);
+    out.add(p);
+  }
+  return [...out];
+}
+
+/** Declared fences. Keys come from pull request text, so they follow the same rules as any key (checkKey). */
+function validateFences(fences: unknown): { key: string; fencingToken: number }[] {
+  if (fences === undefined) return [];
+  if (!Array.isArray(fences) || fences.length > MAX_FENCES) throw new InputError("fences", `fences must be an array of at most ${MAX_FENCES} entries.`);
+  return fences.map((f) => {
+    const { key, fencingToken } = (f ?? {}) as { key?: unknown; fencingToken?: unknown };
+    if (!Number.isSafeInteger(fencingToken)) throw new InputError("fencingToken", "Each fence needs an integer fencingToken.");
+    return { key: checkKey(key), fencingToken: fencingToken as number };
+  });
+}
 
 /**
  * The coordination rules. Principles:
@@ -717,6 +759,97 @@ export class CoordinationEngine {
   /** True only if the token belongs to the current holder of the key. Use it to reject stale writers. */
   validateFence(key: string, fencingToken: number): boolean {
     return this.liveLeases(this.store.leasesForKey(key)).some((l) => l.fencingToken === fencingToken);
+  }
+
+  /**
+   * Live leases that overlap `key`, in acquisition order. For a `path:` key that is every
+   * path lease covering at least one path in common with it (`path:src/a.ts` finds a lease
+   * on `path:src/`); any other key matches exactly. Throws on an invalid path key.
+   */
+  holders(key: string): Lease[] {
+    key = checkKey(key);
+    let path: PathPattern | undefined;
+    if (isPathKey(key)) {
+      const parsed = parsePathKey(key);
+      if (!parsed.ok) throw new InputError("key", `Invalid path key: ${parsed.reason}.`);
+      path = parsed.pattern;
+    }
+    return this.liveLeases(this.overlappingLeases(key, path)).sort((a, b) => compareOrder(a, b) || a.fencingToken - b.fencingToken);
+  }
+
+  /**
+   * Checks a change to files (a pull request) against live path leases. Applying a change is
+   * a write, so it conflicts with another agent's lease in either mode on any path it touches.
+   * The change's own agent, when recognised, is never blocked by its own leases. Fences the
+   * change declares must still be live and held by that agent. Read-only.
+   */
+  checkChange(req: ChangeCheckRequest): ChangeCheckResult {
+    const paths = validateChangePaths(req.paths);
+    const fences = validateFences(req.fences);
+    const agentId = req.agentId === undefined ? undefined : checkId("agentId", req.agentId);
+    const identity = req.identity === undefined ? undefined : { provider: checkId("identity.provider", req.identity?.provider), login: checkId("identity.login", req.identity?.login) };
+    const actor = this.resolveActor(agentId, identity);
+    const own = actor.status === "recognised" ? actor.agentId : undefined;
+
+    const segments = paths.map((p) => (parseFilePath(p) as { ok: true; segments: string[] }).segments);
+    const live = this.liveLeases(this.store.allLeases()).filter((l) => isPathKey(l.key));
+    const blocking: ChangeHolder[] = [];
+    const coveredByOwn = new Set<number>();
+    const coveredByAny = new Set<number>();
+    for (const lease of live.sort((a, b) => compareOrder(a, b) || a.fencingToken - b.fencingToken)) {
+      const pattern = this.pathPattern(lease.key);
+      const hit: number[] = [];
+      segments.forEach((s, i) => {
+        if (coversPath(pattern, s)) hit.push(i);
+      });
+      if (hit.length === 0) continue;
+      for (const i of hit) coveredByAny.add(i);
+      if (lease.agentId === own) {
+        for (const i of hit) coveredByOwn.add(i);
+        continue;
+      }
+      const { id, key, agentId, mode, fencingToken, grantedAt, heartbeatAt, etaAt, purpose } = lease;
+      blocking.push({
+        lease: { id, key, agentId, mode, fencingToken, grantedAt, heartbeatAt, etaAt, purpose },
+        agentName: this.store.getAgent(agentId)?.name,
+        paths: hit.map((i) => paths[i]),
+      });
+    }
+
+    const fenceChecks = fences.map((f) => this.checkFence(f, own));
+    return {
+      ok: blocking.length === 0 && fenceChecks.every((f) => f.valid),
+      checkedAt: this.now(),
+      actor,
+      blocking,
+      ownPaths: coveredByOwn.size,
+      unleasedPaths: paths.length - coveredByAny.size,
+      fences: fenceChecks,
+    };
+  }
+
+  private resolveActor(agentId: string | undefined, identity: ChangeCheckRequest["identity"]): ChangeCheckResult["actor"] {
+    if (agentId === undefined || agentId === "") return { status: "none" };
+    const agent = this.store.getAgent(String(agentId));
+    if (!agent || agent.revokedAt !== undefined) return { status: "unknown_agent", agentId: String(agentId) };
+    const bound = identity ? agent.meta?.[identity.provider] : undefined;
+    const status: ChangeActorStatus =
+      bound !== undefined && bound.toLowerCase() !== String(identity!.login).toLowerCase() ? "identity_mismatch" : "recognised";
+    return { status, agentId: agent.id, agentName: agent.name };
+  }
+
+  /** A declared fence is valid when a live lease on exactly that key has that token and belongs to `own`. */
+  private checkFence(f: { key: string; fencingToken: number }, own: string | undefined): FenceCheck {
+    const live = this.liveLeases(this.store.leasesForKey(f.key));
+    const match = live.find((l) => l.fencingToken === f.fencingToken);
+    const newest = live.reduce<number | undefined>((max, l) => (max === undefined || l.fencingToken > max ? l.fencingToken : max), undefined);
+    const base = { key: f.key, fencingToken: f.fencingToken };
+    const current = newest !== undefined && newest !== f.fencingToken ? { currentToken: newest } : {};
+    if (own === undefined) return { ...base, valid: false, problem: "no_agent", ...current };
+    if (match && match.agentId === own) return { ...base, valid: true };
+    if (match) return { ...base, valid: false, problem: "not_yours" };
+    if (newest !== undefined && newest > f.fencingToken) return { ...base, valid: false, problem: "superseded", ...current };
+    return { ...base, valid: false, problem: "not_held", ...current };
   }
 
   /** `nextExpiryAt` is when the earliest live lease lapses (service clock), for the dashboard. */

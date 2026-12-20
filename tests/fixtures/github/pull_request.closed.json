@@ -1,0 +1,22 @@
+{
+  "action": "closed",
+  "number": 7,
+  "pull_request": {
+    "url": "https://api.github.com/repos/example-org/example-repo/pulls/7",
+    "id": 2001,
+    "number": 7,
+    "state": "closed",
+    "title": "Rework the API client",
+    "user": { "login": "agent-a-bot[bot]", "id": 3001, "type": "Bot" },
+    "body": "Reworks request retries in the API client.",
+    "closed_at": "2026-12-19T12:00:00Z",
+    "merged_at": "2026-12-19T12:00:00Z",
+    "head": { "ref": "alm/{{AGENT_A}}/api-client", "sha": "1111111111111111111111111111111111111111" },
+    "base": { "ref": "main", "sha": "0000000000000000000000000000000000000000" },
+    "merged": true,
+    "changed_files": 3
+  },
+  "repository": { "id": 1001, "name": "example-repo", "full_name": "example-org/example-repo", "private": false, "owner": { "login": "example-org", "id": 4001 } },
+  "sender": { "login": "dev-one", "id": 3002, "type": "User" },
+  "installation": { "id": 4242 }
+}

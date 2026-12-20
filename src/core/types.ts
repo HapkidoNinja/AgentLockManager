@@ -110,6 +110,78 @@ export type TakeoverResult =
   | { status: "granted"; lease: Lease; previousHolder: string }
   | { status: "denied"; reason: "heartbeat_fresh" | "probe_not_confirmed" | "no_such_lease" | "unknown_agent" };
 
+/**
+ * A proposed change to files, such as a pull request, checked against live path leases
+ * (CoordinationEngine.checkChange). Read-only: checking claims nothing.
+ */
+export interface ChangeCheckRequest {
+  /** The agent the change claims to belong to. Its own leases never block it. */
+  agentId?: string;
+  /**
+   * Who authored the change in an outside system, as that system authenticated it. If the
+   * agent's `meta` has an entry for the provider (for example `meta.github`), the login must
+   * match it, case-insensitively, or the change is not treated as the agent's.
+   */
+  identity?: { provider: string; login: string };
+  /** Repository-relative file paths, read literally (a `*` in a file name is not a glob). */
+  paths: string[];
+  /** Fencing tokens the change says it was made under: the key of each lease and its token. */
+  fences?: { key: string; fencingToken: number }[];
+}
+
+/**
+ * How the change's claimed agent was resolved.
+ *  - none: the change names no agent.
+ *  - recognised: an active agent, matching the identity if its meta names one.
+ *  - unknown_agent: no active agent has that id.
+ *  - identity_mismatch: the agent is bound to a different login for that provider.
+ * Only a recognised agent's own leases are exempt.
+ */
+export type ChangeActorStatus = "none" | "recognised" | "unknown_agent" | "identity_mismatch";
+
+/** A live lease held by another agent that covers some of the changed paths. */
+export interface ChangeHolder {
+  lease: Pick<Lease, "id" | "key" | "agentId" | "mode" | "fencingToken" | "grantedAt" | "heartbeatAt" | "etaAt" | "purpose">;
+  /** The holder's registered name (text written by an admin or agent: data). */
+  agentName?: string;
+  /** The changed paths this lease covers, in input order. */
+  paths: string[];
+}
+
+export type FenceProblem =
+  /** The change names no recognised agent, so it cannot hold a lease. */
+  | "no_agent"
+  /** A live lease on the key has this token but belongs to another agent. */
+  | "not_yours"
+  /** The key's lease was re-granted or taken over since: a newer token is live. */
+  | "superseded"
+  /** No live lease on the key has this token: released or expired. */
+  | "not_held";
+
+export interface FenceCheck {
+  key: string;
+  fencingToken: number;
+  valid: boolean;
+  problem?: FenceProblem;
+  /** The newest live token on the key, when one exists and differs. */
+  currentToken?: number;
+}
+
+export interface ChangeCheckResult {
+  /** True when no other agent's live lease covers a changed path and every declared fence is valid. */
+  ok: boolean;
+  /** Service time of the check. */
+  checkedAt: number;
+  actor: { status: ChangeActorStatus; agentId?: string; agentName?: string };
+  /** Other agents' live leases covering changed paths, in acquisition order. */
+  blocking: ChangeHolder[];
+  /** Changed paths covered by the actor's own live leases. */
+  ownPaths: number;
+  /** Changed paths no live lease covers. */
+  unleasedPaths: number;
+  fences: FenceCheck[];
+}
+
 export interface EngineConfig {
   /** Expected heartbeat interval. Takeover needs a heartbeat older than staleFactor x this. */
   heartbeatIntervalMs: number;

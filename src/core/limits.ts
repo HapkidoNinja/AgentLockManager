@@ -14,6 +14,12 @@ import type { LeaseMode } from "./types";
 export const LIMITS = {
   /** Largest request body the API or the MCP endpoint reads. */
   bodyBytes: 64 * 1024,
+  /**
+   * Largest GitHub webhook body the merge check reads (docs/issues/007). Pull request payloads
+   * carry the description (up to 65,536 characters) and repository objects, so they need more
+   * than an API request; they are authenticated by signature before they are parsed.
+   */
+  webhookBytes: 1024 * 1024,
   /** Resource keys, including `path:` keys. */
   key: 1024,
   /** Agent names. */
@@ -161,8 +167,15 @@ export function checkRank(rank: unknown): number {
  */
 export function clampDetail(detail: string | undefined): string | undefined {
   if (detail === undefined) return undefined;
-  const clean = detail.replace(new RegExp(`${CONTROL.source}|${INVISIBLE.source}|${LONE_SURROGATE.source}`, "g"), " ");
+  const clean = visibleText(detail);
   return clean.length > LIMITS.detail ? `${clean.slice(0, LIMITS.detail - 1)}…` : clean;
+}
+
+const UNSHOWABLE = new RegExp(`${CONTROL.source}|${INVISIBLE.source}|${LONE_SURROGATE.source}`, "g");
+
+/** `text` with every character textProblem refuses replaced by a space: for showing text from outside, such as GitHub's. */
+export function visibleText(text: string): string {
+  return text.replace(UNSHOWABLE, " ");
 }
 
 /**
@@ -171,10 +184,15 @@ export function clampDetail(detail: string | undefined): string | undefined {
  * length header is cut off too.
  */
 export async function readBoundedText(request: Request, max: number = LIMITS.bodyBytes): Promise<string> {
+  return new TextDecoder().decode(await readBoundedBytes(request, max));
+}
+
+/** readBoundedText's bytes, undecoded: for a body that is verified byte for byte, such as a signed webhook. */
+export async function readBoundedBytes(request: Request, max: number = LIMITS.bodyBytes): Promise<Uint8Array> {
   const tooLarge = () => new InputError("body", `The request body is larger than ${max} bytes.`, "payload_too_large");
   const declared = Number(request.headers.get("content-length") ?? NaN);
   if (Number.isFinite(declared) && declared > max) throw tooLarge();
-  if (!request.body) return "";
+  if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -194,7 +212,7 @@ export async function readBoundedText(request: Request, max: number = LIMITS.bod
     bytes.set(c, offset);
     offset += c.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return bytes;
 }
 
 // ---------------------------------------------------------------------------

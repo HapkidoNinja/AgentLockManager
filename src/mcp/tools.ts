@@ -204,15 +204,13 @@ export const TOOLS = [
     name: "who_holds",
     title: "Who holds a key",
     description:
-      "Lists the live leases on exactly this key. A claim's `conflict` result is the authority on overlaps between path keys; " +
-      `use this tool to look before claiming. ${DATA_RULE}`,
+      "Lists the live leases that would conflict-check against this key: for a path key, every lease on a path key that overlaps it " +
+      "(`path:src/a.ts` finds a lease on `path:src/`); for any other key, leases on exactly that key. " +
+      `Use it to look before claiming; the claim's own result is the authority. ${DATA_RULE}`,
     inputSchema: z.object({ key: resourceKey }),
     annotations: { readOnlyHint: true, openWorldHint: false },
-    toCall: () => ({ method: "GET", path: "state" }),
-    shape: (body: { leases?: { key: string }[] }, { key }) => ({
-      key,
-      leases: (body.leases ?? []).filter((l) => l.key === key),
-    }),
+    toCall: ({ key }) => ({ method: "GET", path: `holders?key=${encodeURIComponent(key)}` }),
+    shape: (body: unknown, { key }) => ({ key, leases: Array.isArray(body) ? body : [] }),
   }),
 
   tool({

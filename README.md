@@ -2,7 +2,7 @@
 
 **Deadlock-free coordination for AI agents, over any shared resource, across every machine.** Runs on Cloudflare Workers and Durable Objects.
 
-> Status: early prototype (v0.1). The coordination engine is complete and tested. The MCP server, dashboard and GitHub merge check are in progress. See the [roadmap](docs/roadmap.md).
+> Status: early prototype (v0.1). The coordination engine, MCP server, live dashboard, CLI client and GitHub merge check are built and tested. Nothing is deployed yet (issue 033). See the [roadmap](docs/roadmap.md).
 
 When several coding agents work on one repository, they collide: two agents edit the same file, run the same migration, or deploy over each other. Today's fixes mostly live on one machine (a lock directory, a local SQLite file, a local MCP server). They stop working when a second laptop, a CI runner or a cloud agent joins.
 
@@ -60,6 +60,7 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `takeover` | `{ leaseId, nonce, probeConfirmedFree }` | agent |
 | GET | `state` | returns `{ resources, leases, nextExpiryAt? }` | any |
 | GET | `ledger?since=<seq>` | | any |
+| GET | `holders?key=<key>` | live leases on the key, or on any path key overlapping it | any |
 | GET | `live` | WebSocket upgrade: a snapshot, then ledger events and state after each commit | any |
 
 Send `Authorization: Bearer <token>`. Agent routes take the agent from the token; an `agentId` in the body is optional and must match. Failures are `401 unauthorized`, `403 forbidden` or `403 agent_mismatch`.
@@ -70,6 +71,8 @@ Send `Authorization: Bearer <token>`. Agent routes take the agent from the token
 
 A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`.
 
+**Merge check.** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes, and it updates itself when that lease is released or expires. Make it a required check to enforce coordination at merge. Setup, permissions and secrets are in [docs/github-app.md](docs/github-app.md).
+
 ## Layout
 
 ```
@@ -77,6 +80,7 @@ src/core/      the rules: engine, types, Store interface, in-memory store
 src/do/        Durable Object adapter: SQLite store, routes, alarm-driven expiry
 src/dashboard/ live dashboard: page, WebSocket stream (hibernation API)
 src/client/    typed client with withLease, and the `alm` CLI (docs/client.md)
+src/github/    GitHub App merge check: webhook, App auth, check runs (docs/github-app.md)
 src/index.ts   Worker: per-workspace routing (auth is decided in the engine)
 tests/         unit tests (Node), runtime tests (workerd): open mode and operator mode
 docs/          design, roadmap, prior art, planned issues

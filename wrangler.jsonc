@@ -12,4 +12,6 @@
   "observability": { "enabled": true }
   // Operator secret: set with `npx wrangler secret put API_TOKEN`. It mints workspace admin tokens.
   // Without it the API is open (local dev only).
+  // GitHub App merge check (docs/github-app.md): secrets GITHUB_WEBHOOK_SECRET, GITHUB_APP_ID and
+  // GITHUB_APP_PRIVATE_KEY, each set with `npx wrangler secret put`. Without them /github/webhook is off.
 }

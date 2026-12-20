@@ -1,0 +1,194 @@
+import { describe, expect, it } from "vitest";
+import { LIMITS } from "../src/core/limits";
+import type { Env } from "../src/do/coordinator";
+import { signWebhookBody } from "../src/github/signature";
+import { handleGitHubWebhook, tasksFor } from "../src/github/webhook";
+import { eventOf, fixture, HEAD_SHA, REPO, type FixtureName } from "./github-fixtures";
+
+// The webhook route in the Worker (docs/issues/007), run in Node against a fake Coordinator
+// namespace. End-to-end runs through the real Durable Object are in tests/runtime-operator.
+
+const SECRET = "test-webhook-secret";
+const ORIGIN = "https://alm.example.test";
+
+function fakeEnv(over: Partial<Env> = {}) {
+  const calls: { workspace: string; method: string; args: unknown[] }[] = [];
+  const namespace = {
+    idFromName: (name: string) => ({ name }),
+    get: (id: { name: string }) => ({
+      githubTrack: async (...args: unknown[]) => void calls.push({ workspace: id.name, method: "githubTrack", args }),
+      githubForget: async (...args: unknown[]) => void calls.push({ workspace: id.name, method: "githubForget", args }),
+    }),
+  };
+  const env = {
+    COORDINATOR: namespace as unknown as Env["COORDINATOR"],
+    GITHUB_WEBHOOK_SECRET: SECRET,
+    GITHUB_APP_ID: "12345",
+    GITHUB_APP_PRIVATE_KEY: "unused here: the Worker never calls GitHub",
+    ...over,
+  } as Env;
+  return { env, calls };
+}
+
+async function deliver(env: Env, event: string, payload: unknown, opts: { secret?: string; signature?: string | null; origin?: string } = {}) {
+  const body = typeof payload === "string" ? payload : JSON.stringify(payload);
+  const headers: Record<string, string> = { "content-type": "application/json", "x-github-event": event, "x-github-delivery": "d-1" };
+  const signature = opts.signature === undefined ? await signWebhookBody(opts.secret ?? SECRET, body) : opts.signature;
+  if (signature !== null) headers["x-hub-signature-256"] = signature;
+  const res = await handleGitHubWebhook(new Request(`${opts.origin ?? ORIGIN}/github/webhook`, { method: "POST", headers, body }), env);
+  return { status: res.status, body: (await res.json()) as any };
+}
+
+const send = (env: Env, name: FixtureName, agentId = "agent-a") => deliver(env, eventOf(name), fixture(name, agentId));
+
+describe("webhook authentication", () => {
+  it("does not exist until the App's secrets are set", async () => {
+    for (const missing of ["GITHUB_WEBHOOK_SECRET", "GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY"] as const) {
+      const { env } = fakeEnv({ [missing]: undefined });
+      expect((await send(env, "pull_request.opened")).status).toBe(404);
+    }
+  });
+
+  it("refuses unsigned, wrongly signed and non-POST deliveries before reading them", async () => {
+    const { env, calls } = fakeEnv();
+    expect((await deliver(env, "pull_request", fixture("pull_request.opened"), { signature: null })).status).toBe(401);
+    expect((await deliver(env, "pull_request", fixture("pull_request.opened"), { secret: "wrong" })).status).toBe(401);
+    expect((await deliver(env, "pull_request", "{not json", { signature: "sha256=" + "0".repeat(64) })).status).toBe(401);
+    const get = await handleGitHubWebhook(new Request(`${ORIGIN}/github/webhook`), env);
+    expect(get.status).toBe(405);
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses oversized bodies, by Content-Length or as they stream, and signed bodies that are not JSON", async () => {
+    const { env, calls } = fakeEnv();
+    const declared = await handleGitHubWebhook(
+      new Request(`${ORIGIN}/github/webhook`, { method: "POST", headers: { "content-length": String(LIMITS.webhookBytes + 1) }, body: "x" }),
+      env,
+    );
+    expect(declared.status).toBe(413);
+    expect(await declared.json()).toMatchObject({ error: "payload_too_large", field: "body" });
+
+    // No length header: the shared reader counts bytes as they arrive and stops past the cap.
+    const chunk = new Uint8Array(64 * 1024).fill(0x20);
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (sent > LIMITS.webhookBytes) return c.close();
+        sent += chunk.byteLength;
+        c.enqueue(chunk);
+      },
+    });
+    const streamed = await handleGitHubWebhook(new Request(`${ORIGIN}/github/webhook`, { method: "POST", body: stream, duplex: "half" } as RequestInit), env);
+    expect(streamed.status).toBe(413);
+
+    expect((await deliver(env, "pull_request", "{not json")).status).toBe(400);
+    expect(calls).toEqual([]);
+  });
+
+  it("accepts a signed delivery larger than the API's 64 KiB body cap", async () => {
+    const { env, calls } = fakeEnv();
+    const payload = fixture("pull_request.opened") as any;
+    payload.pull_request.body = `${payload.pull_request.body ?? ""}\n\n${"Long description. ".repeat(6000)}`;
+    expect(JSON.stringify(payload).length).toBeGreaterThan(LIMITS.bodyBytes);
+    const res = await deliver(env, "pull_request", payload);
+    expect(res.status).toBe(202);
+    expect(calls.map((c) => c.method)).toEqual(["githubTrack"]);
+  });
+
+  it("ignores whitespace around the stored secret", async () => {
+    const { env } = fakeEnv({ GITHUB_WEBHOOK_SECRET: `${SECRET}\r\n` });
+    expect((await send(env, "ping")).status).toBe(200);
+  });
+
+  it("answers GitHub's ping", async () => {
+    const { env, calls } = fakeEnv();
+    expect(await send(env, "ping")).toEqual({ status: 200, body: { ok: true, event: "ping" } });
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("webhook routing", () => {
+  it("hands an opened pull request to its workspace's Coordinator with what the check needs", async () => {
+    const { env, calls } = fakeEnv();
+    const res = await send(env, "pull_request.opened");
+    expect(res).toEqual({ status: 202, body: { ok: true, event: "pull_request", action: "opened", tasks: 1 } });
+    expect(calls).toEqual([
+      {
+        workspace: "example-org.example-repo",
+        method: "githubTrack",
+        args: [
+          {
+            ref: { workspace: "example-org.example-repo", repoId: REPO.id, repo: REPO.fullName, number: 7, installationId: REPO.installationId },
+            facts: {
+              number: 7, state: "open", headSha: HEAD_SHA, headRef: "alm/agent-a/api-client", author: "agent-a-bot[bot]",
+              changedFiles: 3, agent: { source: "branch", agentId: "agent-a" }, fences: [],
+            },
+            detailsUrl: `${ORIGIN}/dashboard/example-org.example-repo`,
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("checks again on synchronize, reopened, edited and ready_for_review, and ignores other actions", async () => {
+    const { env, calls } = fakeEnv();
+    for (const action of ["synchronize", "reopened", "edited", "ready_for_review", "labeled", "assigned"]) {
+      await deliver(env, "pull_request", { ...fixture("pull_request.opened"), action });
+    }
+    expect(calls.map((c) => c.method)).toEqual(["githubTrack", "githubTrack", "githubTrack", "githubTrack"]);
+  });
+
+  it("forgets a closed pull request", async () => {
+    const { env, calls } = fakeEnv();
+    await send(env, "pull_request.closed");
+    expect(calls).toEqual([{ workspace: "example-org.example-repo", method: "githubForget", args: [REPO.id, 7] }]);
+  });
+
+  it("re-runs on check_suite and check_run re-requests, fetching the pull request afresh", async () => {
+    const { env, calls } = fakeEnv();
+    await send(env, "check_suite.rerequested");
+    await send(env, "check_run.rerequested");
+    for (const c of calls) {
+      expect(c.method).toBe("githubTrack");
+      expect(c.args[0]).toEqual({
+        ref: { workspace: "example-org.example-repo", repoId: REPO.id, repo: REPO.fullName, number: 7, installationId: REPO.installationId },
+        detailsUrl: `${ORIGIN}/dashboard/example-org.example-repo`,
+      });
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  it("ignores check_suite.requested, other apps' check runs, and unrelated events", async () => {
+    const { env, calls } = fakeEnv();
+    await deliver(env, "check_suite", { ...fixture("check_suite.rerequested"), action: "requested" });
+    const other = fixture("check_run.rerequested");
+    other.check_run.name = "Some other check";
+    await deliver(env, "check_run", other);
+    const res = await deliver(env, "issues", { action: "opened", repository: fixture("pull_request.opened").repository, installation: { id: 4242 } });
+    expect(res).toMatchObject({ status: 202, body: { tasks: 0, note: "issues events need no check" } });
+    expect(calls).toEqual([]);
+  });
+
+  it("uses GITHUB_WORKSPACES and skips repositories it does not list", async () => {
+    const listed = fakeEnv({ GITHUB_WORKSPACES: JSON.stringify({ "example-org/example-repo": "team" }) });
+    await send(listed.env, "pull_request.opened");
+    expect(listed.calls[0].workspace).toBe("team");
+
+    const unlisted = fakeEnv({ GITHUB_WORKSPACES: JSON.stringify({ "other/repo": "team" }) });
+    expect((await send(unlisted.env, "pull_request.opened")).body).toMatchObject({ tasks: 0, note: "repository not mapped to a workspace" });
+    expect(unlisted.calls).toEqual([]);
+
+    const broken = fakeEnv({ GITHUB_WORKSPACES: "{oops" });
+    expect((await send(broken.env, "pull_request.opened")).status).toBe(500);
+  });
+
+  it("leaves out details_url for a non-https origin", () => {
+    const { tasks } = tasksFor("pull_request", fixture("pull_request.opened"), {}, "http://localhost:8787");
+    expect(tasks[0]).toMatchObject({ kind: "track" });
+    expect((tasks[0] as any).request.detailsUrl).toBeUndefined();
+  });
+
+  it("tolerates payloads without a repository or installation", () => {
+    expect(tasksFor("pull_request", { action: "opened" }, {}, ORIGIN)).toEqual({ tasks: [], note: "no repository or installation in payload" });
+  });
+});

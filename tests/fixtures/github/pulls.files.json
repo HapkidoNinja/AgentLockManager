@@ -1,0 +1,5 @@
+[
+  { "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "filename": "src/api/client.ts", "status": "modified", "additions": 30, "deletions": 2, "changes": 32 },
+  { "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "filename": "src/api/retry.ts", "status": "added", "additions": 10, "deletions": 0, "changes": 10 },
+  { "sha": "cccccccccccccccccccccccccccccccccccccccc", "filename": "docs/api.md", "previous_filename": "docs/client.md", "status": "renamed", "additions": 1, "deletions": 1, "changes": 2 }
+]
