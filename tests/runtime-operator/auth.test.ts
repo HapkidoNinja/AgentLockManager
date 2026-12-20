@@ -148,6 +148,19 @@ describe("agent tokens", () => {
     }
   });
 
+  it("claim path resources as their own agent, with overlap across agents", async () => {
+    const { w, adminToken, a, b } = await setup();
+    const dir = await w.post("claim", a.token, { key: "path:src/", nonce: "p1" });
+    expect(dir.body).toMatchObject({ status: "granted", lease: { agentId: a.id, key: "path:src/" } });
+    const inside = await w.post("claim", b.token, { key: "path:src/a.ts", nonce: "p2" });
+    expect(inside.body).toMatchObject({ status: "conflict", holders: [{ agentId: a.id, key: "path:src/" }] });
+    const mismatch = await w.post("claim", b.token, { agentId: a.id, key: "path:lib/x.ts", nonce: "p3" });
+    expect(mismatch.status).toBe(403);
+    expect(mismatch.body.error).toBe("agent_mismatch");
+    expect((await w.post("claim", adminToken, { key: "path:lib/x.ts", nonce: "p4" })).status).toBe(403);
+    expect((await w.post("claim", b.token, { key: "path:../x", nonce: "p5" })).body.status).toBe("invalid_key");
+  });
+
   it("cannot release another agent's lease", async () => {
     const { w, a, b } = await setup();
     const claim = await w.post("claim", a.token, { key: "migrations", nonce: "n1" });
