@@ -102,8 +102,9 @@ describe("readCredential", () => {
   });
 
   it("recognises the operator secret and nothing else as operator", async () => {
-    expect(await readCredential("Bearer op-secret", "op-secret")).toEqual({ kind: "operator" });
-    expect(await readCredential("bearer   op-secret", "op-secret")).toEqual({ kind: "operator" });
+    const opHash = await hashToken("op-secret");
+    expect(await readCredential("Bearer op-secret", "op-secret")).toEqual({ kind: "operator", hash: opHash });
+    expect(await readCredential("bearer   op-secret", "op-secret")).toEqual({ kind: "operator", hash: opHash });
     const other = await readCredential("Bearer op-secreT", "op-secret");
     expect(other.kind).toBe("token");
   });
@@ -121,7 +122,7 @@ describe("authenticate", () => {
     expect(engine.authenticate(a.credential)).toEqual({ role: "agent", tokenId: a.tokenId, agentId: a.agentId });
     const admin = await adminCredential();
     expect(engine.authenticate(admin.credential)).toEqual({ role: "admin", tokenId: admin.tokenId });
-    expect(engine.authenticate({ kind: "operator" })).toEqual({ role: "operator" });
+    expect(engine.authenticate({ kind: "operator", hash: "" })).toEqual({ role: "operator" });
     expect(engine.authenticate({ kind: "open" })).toEqual({ role: "open" });
   });
 

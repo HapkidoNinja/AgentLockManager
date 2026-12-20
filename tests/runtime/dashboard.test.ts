@@ -93,8 +93,10 @@ describe("live dashboard: events", () => {
     const granted = frame.events.find((e: any) => e.event === "claim_granted");
     expect(granted).toMatchObject({ agentId: agent.id, key: "migrations", fencingToken: claim.lease.fencingToken });
     expect(frame.leases).toHaveLength(1);
-    // Agent text is carried as data, unmodified; the page inserts it as text, never HTML.
-    expect(frame.leases[0]).toMatchObject({ id: claim.lease.id, purpose: "<b>run</b>" });
+    // Agent text is carried as data, unmodified but wrapped as untrusted (docs/issues/011);
+    // the page unwraps it and inserts it as text, never HTML.
+    expect(frame.leases[0]).toMatchObject({ id: claim.lease.id, purpose: { untrusted_text: "<b>run</b>" } });
+    expect(granted.detail).toEqual({ untrusted_text: "<b>run</b>" });
   });
 
   it("sends each event once, in order, across several commits", async () => {

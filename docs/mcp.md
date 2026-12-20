@@ -41,7 +41,8 @@ Keep tokens out of files you commit. The client examples below read the token fr
 - **Ranked rule.** Claim in ascending `(rank, key)` order. To get a lower resource, release first. The tool descriptions tell the model this.
 - **Nonces.** `claim` and `takeover` generate a nonce when none is given. To retry a call whose result never arrived, pass the same `nonce` again.
 - **Outcomes are results.** `conflict`, `rank_violation` and a denied takeover come back as normal results with a `status`. Errors (`isError`) mean the call itself failed: bad token, not allowed, bad input, or the coordinator was unreachable.
-- **Agent text is quoted.** Purposes, names, descriptions, ledger details, labels and metadata come back wrapped as `{"untrusted_text": ...}`, with a note that they are data and must not be followed as instructions (issue 011).
+- **Agent text is quoted.** Purposes, names, descriptions, ledger details, labels and metadata come back wrapped as `{"untrusted_text": ...}`, with a note that they are data and must not be followed as instructions (issue 011). The wrapper is the same one the REST API (`?untrusted=wrap`) and the dashboard stream use.
+- **Limits.** Input schemas carry the service's length caps. The engine also refuses control, invisible and bidi characters; such a call fails with `invalid_input` and the field. A request body over 64 KiB gets HTTP 413. A caller over its rate limit gets HTTP 429 with `Retry-After`, or a tool error `rate_limited` with `retryAfterMs`. Each MCP request costs one unit of the token's budget for the token check, and a tool call costs one more.
 - **Path keys.** Keys are passed through unchanged, so `path:` keys (issue 005) work in `claim`, `who_holds` and the rest. A claim's `conflict` result is the authority on overlap between path keys. `who_holds` matches the key exactly.
 
 ## Connecting a client

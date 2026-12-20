@@ -1,7 +1,8 @@
 // The dashboard page (docs/issues/006). One static document, no framework, no build step.
 //
 // Safety: every value that comes from agents (names, purposes, keys, ledger details) is
-// inserted with textContent or as a Text node, never as HTML (docs/issues/011). The
+// inserted with textContent or as a Text node, never as HTML (docs/issues/011). Frames
+// carry agent text wrapped as { untrusted_text }, which the script unwraps on arrival. The
 // Content-Security-Policy allows only this page's own nonce-tagged script and style,
 // and connections back to this origin. The page is read-only: it never sends anything
 // but "resync" over the socket.
@@ -139,6 +140,17 @@ const PAGE = /* html */ `<!DOCTYPE html>
     });
     return n;
   }
+  // Agent text arrives wrapped as { untrusted_text: ... } (docs/issues/011). The wrapper marks it
+  // as data on the wire; here it is unwrapped and, like everything else, shown only as text.
+  function unwrap(v) {
+    if (Array.isArray(v)) return v.map(unwrap);
+    if (v === null || typeof v !== "object") return v;
+    var keys = Object.keys(v);
+    if (keys.length === 1 && keys[0] === "untrusted_text") return v.untrusted_text;
+    var out = {};
+    keys.forEach(function (k) { out[k] = unwrap(v[k]); });
+    return out;
+  }
   function replace(node, children) { node.replaceChildren.apply(node, children); }
 
   function serverNow() { return Date.now() + skew; }
@@ -193,6 +205,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       var frame;
       try { frame = JSON.parse(msg.data); } catch (e) { return; }
       if (!frame || (frame.type !== "snapshot" && frame.type !== "events")) return;
+      frame = unwrap(frame);
       if (frame.type === "snapshot") { events = []; }
       events = events.concat(Array.isArray(frame.events) ? frame.events : []).slice(-MAX_EVENTS);
       events.forEach(function (e) { if (e.event === "agent_registered" && e.agentId) names.set(e.agentId, String(e.detail || "")); });

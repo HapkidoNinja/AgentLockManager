@@ -1,5 +1,21 @@
 import type { Store } from "./store";
 import {
+  checkDescription,
+  checkEta,
+  checkId,
+  checkKey,
+  checkLabel,
+  checkMeta,
+  checkMode,
+  checkModes,
+  checkName,
+  checkNonce,
+  checkPurpose,
+  checkRank,
+  checkTtl,
+  clampDetail,
+} from "./limits";
+import {
   ALL_PATHS,
   comparePathKeys,
   isPathKey,
@@ -80,7 +96,8 @@ const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", 
 export type Credential =
   | { kind: "open" }
   | { kind: "missing" }
-  | { kind: "operator" }
+  /** The deployment secret. `hash` is its SHA-256, so a kept credential can be re-checked after rotation. */
+  | { kind: "operator"; hash: string }
   | { kind: "token"; hash: string };
 
 export type AccessErrorCode = "unauthorized" | "forbidden" | "agent_mismatch";
@@ -125,7 +142,7 @@ export async function readCredential(authorization: string | null | undefined, o
   if (!authorization) return operatorToken ? { kind: "missing" } : { kind: "open" };
   if (!match) return { kind: "token", hash: "" };
   const hash = await hashToken(match[1]);
-  if (operatorToken && equalHashes(hash, await hashToken(operatorToken))) return { kind: "operator" };
+  if (operatorToken && equalHashes(hash, await hashToken(operatorToken))) return { kind: "operator", hash };
   return { kind: "token", hash };
 }
 
@@ -199,15 +216,24 @@ export class CoordinationEngine {
     if (!(LEDGER_EVENTS as readonly string[]).includes(event.event)) {
       throw new Error(`Unknown ledger event '${event.event}'`);
     }
-    this.store.appendLedger({ ...event, ts: this.now() });
+    this.store.appendLedger({ ...event, detail: clampDetail(event.detail), ts: this.now() });
   }
 
   /**
    * Defines a resource. `path:` keys need no definition; defining one only sets its modes
    * or description, and its rank must be omitted or equal `config.pathRank`.
    */
-  defineResource(spec: ResourceSpec): ResourceSpec {
-    if (spec.key && isPathKey(spec.key)) {
+  defineResource(input: ResourceSpec): ResourceSpec {
+    // Only known fields are kept, each validated (docs/issues/011).
+    let spec: ResourceSpec = {
+      key: checkKey(input.key),
+      rank: input.rank,
+      modes: checkModes(input.modes),
+      description: checkDescription(input.description),
+    };
+    if (spec.modes === undefined) delete spec.modes;
+    if (spec.description === undefined) delete spec.description;
+    if (isPathKey(spec.key)) {
       const parsed = parsePathKey(spec.key);
       if (!parsed.ok) throw new Error(`Invalid path key: ${parsed.reason}.`);
       if (spec.rank !== undefined && spec.rank !== this.config.pathRank) {
@@ -215,7 +241,7 @@ export class CoordinationEngine {
       }
       spec = { ...spec, rank: this.config.pathRank };
     }
-    if (!spec.key || !Number.isFinite(spec.rank)) throw new Error("A resource needs a key and a numeric rank.");
+    checkRank(spec.rank);
     return this.store.transaction(() => {
       const stored: ResourceSpec = { modes: ["exclusive", "shared"], ...spec };
       this.store.putResource(stored);
@@ -225,6 +251,8 @@ export class CoordinationEngine {
   }
 
   registerAgent(name: string, meta?: Record<string, string>): Agent {
+    name = checkName(name);
+    meta = checkMeta(meta);
     return this.store.transaction(() => {
       const agent: Agent = { id: this.newId(), name, meta, registeredAt: this.now() };
       this.store.putAgent(agent);
@@ -235,6 +263,9 @@ export class CoordinationEngine {
 
   /** Registers an agent and issues its first agent token, in one transaction. */
   enrollAgent(name: string, meta: Record<string, string> | undefined, tokenHash: string, label?: string): { agent: Agent; token: TokenInfo } {
+    name = checkName(name);
+    meta = checkMeta(meta);
+    label = checkLabel(label);
     return this.store.transaction(() => {
       const agent: Agent = { id: this.newId(), name, meta, registeredAt: this.now() };
       this.store.putAgent(agent);
@@ -271,6 +302,27 @@ export class CoordinationEngine {
   }
 
   /**
+   * Re-checks a credential kept from an earlier request, such as a dashboard socket's.
+   * An operator or open-mode credential was resolved against the deployment secret of its
+   * time, so it is checked again against the current one: `operatorHash` is the SHA-256 of
+   * the API_TOKEN now configured, or undefined when none is. Rotating the secret ends every
+   * operator credential issued under the old one; setting one ends open-mode credentials.
+   * Workspace tokens are looked up again, as in authenticate().
+   */
+  reauthenticate(credential: Credential, operatorHash: string | undefined): Principal {
+    if (credential.kind === "open" && operatorHash !== undefined) {
+      throw new AccessError("unauthorized", "A bearer token is now required.");
+    }
+    if (credential.kind === "operator") {
+      const hash = (credential as { hash?: unknown }).hash;
+      if (operatorHash === undefined || typeof hash !== "string" || !equalHashes(hash, operatorHash)) {
+        throw new AccessError("unauthorized", "The operator token has changed.");
+      }
+    }
+    return this.authenticate(credential);
+  }
+
+  /**
    * Decides whether a principal may perform an operation, and as which agent.
    * For agent operations the acting agent comes from the token; a claimed agentId (from the
    * request body) must match it. Only open development mode trusts the claimed agentId.
@@ -298,11 +350,13 @@ export class CoordinationEngine {
   issueToken(req: { role: TokenRole; tokenHash: string; agentId?: string; label?: string }): TokenInfo {
     if (req.role !== "admin" && req.role !== "agent") throw new Error("role must be 'admin' or 'agent'.");
     if (req.role === "admin" && req.agentId !== undefined) throw new Error("An admin token is not bound to an agent.");
+    const label = checkLabel(req.label);
+    const agentId = req.agentId === undefined ? undefined : checkId("agentId", req.agentId);
     return this.store.transaction(() => {
-      if (req.role === "agent" && (!req.agentId || !this.isActiveAgent(req.agentId))) {
+      if (req.role === "agent" && (!agentId || !this.isActiveAgent(agentId))) {
         throw new Error("An agent token needs the id of an active agent.");
       }
-      return this.putToken(req.role, req.tokenHash, req.agentId, req.label);
+      return this.putToken(req.role, req.tokenHash, agentId, label);
     });
   }
 
@@ -315,6 +369,7 @@ export class CoordinationEngine {
    * released too: nobody is left who could heartbeat them. Revoking a revoked token is a no-op.
    */
   revokeToken(tokenId: string): { token: TokenInfo; released: Lease[] } | undefined {
+    tokenId = checkId("tokenId", tokenId);
     return this.store.transaction(() => {
       const token = this.store.getToken(tokenId);
       if (!token) return undefined;
@@ -331,6 +386,7 @@ export class CoordinationEngine {
 
   /** Revokes an agent: all its tokens, all its leases, and any future claim or takeover. */
   revokeAgent(agentId: string): { agent: Agent; tokens: TokenInfo[]; released: Lease[] } | undefined {
+    agentId = checkId("agentId", agentId);
     return this.store.transaction(() => {
       const agent = this.store.getAgent(agentId);
       if (!agent) return undefined;
@@ -378,7 +434,17 @@ export class CoordinationEngine {
 
   // ----- Coordination -----
 
-  claim(req: ClaimRequest): ClaimResult {
+  claim(input: ClaimRequest): ClaimResult {
+    // Validated before the transaction, so text that breaks a limit never reaches the ledger.
+    const req: ClaimRequest = {
+      agentId: checkId("agentId", input.agentId),
+      key: checkKey(input.key),
+      mode: checkMode(input.mode),
+      ttlMs: checkTtl(input.ttlMs),
+      etaAt: checkEta(input.etaAt),
+      purpose: checkPurpose(input.purpose),
+      nonce: checkNonce(input.nonce),
+    };
     return this.store.transaction(() => {
       const prior = this.store.getNonceResult(req.agentId, req.nonce);
       if (prior) return JSON.parse(prior) as ClaimResult;
@@ -467,6 +533,8 @@ export class CoordinationEngine {
 
   /** Refreshes every lease the agent holds. Heartbeats are state writes, never messages. */
   heartbeat(agentId: string, etaAt?: number): Lease[] {
+    agentId = checkId("agentId", agentId);
+    etaAt = checkEta(etaAt);
     return this.store.transaction(() => {
       const t = this.now();
       const leases = this.liveLeases(this.store.leasesForAgent(agentId));
@@ -481,6 +549,8 @@ export class CoordinationEngine {
   }
 
   release(agentId: string, leaseId: string): boolean {
+    agentId = checkId("agentId", agentId);
+    leaseId = checkId("leaseId", leaseId);
     return this.store.transaction(() => {
       const lease = this.store.getLease(leaseId);
       if (!lease || lease.agentId !== agentId) return false;
@@ -495,7 +565,13 @@ export class CoordinationEngine {
    * the heartbeat is stale beyond staleFactor x interval, AND an independent probe
    * confirms the resource is free. Either alone is not evidence.
    */
-  takeover(req: TakeoverRequest): TakeoverResult {
+  takeover(input: TakeoverRequest): TakeoverResult {
+    const req: TakeoverRequest = {
+      agentId: checkId("agentId", input.agentId),
+      leaseId: checkId("leaseId", input.leaseId),
+      nonce: checkNonce(input.nonce),
+      probeConfirmedFree: input.probeConfirmedFree === true,
+    };
     return this.store.transaction(() => {
       const prior = this.store.getNonceResult(req.agentId, req.nonce);
       if (prior) return JSON.parse(prior) as TakeoverResult;

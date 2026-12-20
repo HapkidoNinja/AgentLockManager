@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import { AccessError, CoordinationEngine, mintToken, readCredential, type Operation } from "../core/engine";
+import { AccessError, CoordinationEngine, hashToken, mintToken, readCredential, type Operation, type Principal } from "../core/engine";
+import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
+import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { SqlStore } from "./sql-store";
 
@@ -35,6 +37,9 @@ const ROUTES: Record<string, Operation> = {
  */
 export class Coordinator extends DurableObject<Env> {
   private readonly engine: CoordinationEngine;
+  /** Per-token and per-workspace request limits (docs/issues/011). In memory: a guard, not a safety property. */
+  private limiter = new RateLimiter();
+  private operatorHashCache?: { token: string; hash: string };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -47,16 +52,23 @@ export class Coordinator extends DurableObject<Env> {
     const key = `${request.method} ${route}`;
     const op = ROUTES[key];
     if (!op) return json({ error: "not_found" }, 404);
+    // Agent text is marked in every reply's headers, and wrapped in the body on request (docs/issues/011).
+    const wrap = url.searchParams.get("untrusted") === "wrap";
+    const reply = (data: unknown) => json(wrap ? quoteUntrusted(data) : data, 200, UNTRUSTED_HEADER);
 
     try {
       // Every await happens first. From authenticate() to the end of the operation the
       // code is synchronous, so a revocation cannot land between the check and the change.
       const credential = await readCredential(request.headers.get("authorization"), this.env.API_TOKEN);
-      const text = request.method === "POST" ? await request.text() : "";
+      const text = request.method === "POST" ? await readBoundedText(request) : "";
       const minted = key === "POST agents" || key === "POST tokens" ? await mintToken() : undefined;
+      const operatorHash = await this.operatorHash();
 
       const principal = this.engine.authenticate(credential);
-      const body = (text ? JSON.parse(text) : {}) as Record<string, any>;
+      // Only authenticated requests count, so callers without a valid token cannot use up a workspace's budget.
+      const limited = this.limiter.take(rateKey(principal));
+      if (!limited.ok) return rateLimited(limited);
+      const body = parseBody(text);
       const { agentId } = this.engine.authorize(principal, op, body.agentId);
 
       let result: unknown;
@@ -64,11 +76,11 @@ export class Coordinator extends DurableObject<Env> {
         case "GET live":
           return acceptLiveSocket(this.ctx, request, this.engine, credential);
         case "GET state":
-          return json(this.engine.state());
+          return reply(this.engine.state());
         case "GET ledger":
-          return json(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
+          return reply(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
         case "GET tokens":
-          return json(this.engine.listTokens());
+          return reply(this.engine.listTokens());
         case "POST tokens": {
           const info = this.engine.issueToken({ role: body.role, agentId: body.agentId, label: body.label, tokenHash: minted!.hash });
           result = { ...info, token: minted!.token };
@@ -84,7 +96,7 @@ export class Coordinator extends DurableObject<Env> {
           result = this.engine.defineResource(body as any);
           break;
         case "POST agents": {
-          const { agent, token } = this.engine.enrollAgent(String(body.name ?? ""), body.meta, minted!.hash, body.label);
+          const { agent, token } = this.engine.enrollAgent(body.name, body.meta, minted!.hash, body.label);
           result = { ...agent, token: minted!.token, tokenId: token.id };
           break;
         }
@@ -107,11 +119,14 @@ export class Coordinator extends DurableObject<Env> {
           break;
       }
       await this.scheduleExpiry();
-      broadcastLedger(this.ctx, this.engine); // live dashboard: push what just committed
-      return json(result);
+      broadcastLedger(this.ctx, this.engine, operatorHash); // live dashboard: push what just committed
+      return reply(result);
     } catch (err) {
       if (err instanceof AccessError) {
         return json({ error: err.code, message: err.message }, err.code === "unauthorized" ? 401 : 403);
+      }
+      if (err instanceof InputError) {
+        return json({ error: err.code, field: err.field, message: err.message }, err.code === "payload_too_large" ? 413 : 400);
       }
       return json({ error: "bad_request", message: (err as Error).message }, 400);
     }
@@ -120,16 +135,28 @@ export class Coordinator extends DurableObject<Env> {
   /** Alarm: reclaim leases whose heartbeat outlived their TTL, then re-arm for the next one. */
   async alarm(): Promise<void> {
     await this.scheduleExpiry();
-    broadcastLedger(this.ctx, this.engine);
+    broadcastLedger(this.ctx, this.engine, await this.operatorHash());
   }
 
   // Live dashboard sockets (WebSocket Hibernation API). Handling lives in src/dashboard/live.ts.
-  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
-    onLiveMessage(ws, message, this.engine);
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const operatorHash = await this.operatorHash();
+    onLiveMessage(ws, message, this.engine, operatorHash, (p) => this.limiter.take(rateKey(p)).ok);
   }
 
   webSocketClose(ws: WebSocket, code: number, reason: string): void {
     onLiveClose(ws, code, reason);
+  }
+
+  /**
+   * SHA-256 of the API_TOKEN this object sees now, or undefined in open mode. Live sockets are
+   * re-checked against it, so rotating the secret closes sockets opened with the old one (1008).
+   */
+  private async operatorHash(): Promise<string | undefined> {
+    const token = this.env.API_TOKEN;
+    if (!token) return undefined;
+    if (this.operatorHashCache?.token !== token) this.operatorHashCache = { token, hash: await hashToken(token) };
+    return this.operatorHashCache.hash;
   }
 
   private async scheduleExpiry(): Promise<void> {
@@ -139,11 +166,35 @@ export class Coordinator extends DurableObject<Env> {
   }
 }
 
+/** The rate-limit bucket for a principal: one per workspace token, one for the operator, one for open mode. */
+function rateKey(p: Principal): string {
+  return p.role === "admin" || p.role === "agent" ? `token:${p.tokenId}` : p.role;
+}
+
+function rateLimited(d: Extract<RateDecision, { ok: false }>): Response {
+  return json(
+    { error: "rate_limited", scope: d.scope, retryAfterMs: d.retryAfterMs, message: `Too many requests for this ${d.scope}. Retry later.` },
+    429,
+    { "retry-after": String(Math.ceil(d.retryAfterMs / 1000)) },
+  );
+}
+
+/** A JSON object body, or {} when there is none. */
+function parseBody(text: string): Record<string, any> {
+  if (!text) return {};
+  const body = JSON.parse(text) as unknown;
+  if (body === null || typeof body !== "object" || Array.isArray(body)) throw new InputError("body", "The body must be a JSON object.");
+  return body as Record<string, any>;
+}
+
+/** Names the fields whose values agents wrote; add `?untrusted=wrap` to get them wrapped as `{ "untrusted_text": ... }`. */
+const UNTRUSTED_HEADER = { "x-untrusted-fields": UNTRUSTED_FIELDS.join(", ") };
+
 function requireFields(body: Record<string, unknown>, fields: string[]) {
   const missing = fields.filter((f) => body[f] === undefined || body[f] === "");
   if (missing.length) throw new Error(`Missing field(s): ${missing.join(", ")}`);
 }
 
-export function json(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
+export function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...headers } });
 }

@@ -189,3 +189,39 @@ describe("MCP server wiring", () => {
     expect(result.structuredContent).toMatchObject({ error: "unavailable", status: 503 });
   });
 });
+
+describe("MCP input limits and rate limits (docs/issues/011)", () => {
+  it("takes its schema caps from the core limits", async () => {
+    const { LIMITS } = await import("../src/core/limits");
+    expect(() => translate("claim", { key: "k", purpose: "p".repeat(LIMITS.purpose) })).not.toThrow();
+    expect(() => translate("claim", { key: "k", purpose: "p".repeat(LIMITS.purpose + 1) })).toThrow();
+    expect(() => translate("register", { name: "n".repeat(LIMITS.name + 1) })).toThrow();
+    expect(() => translate("register", { name: "a", meta: { k: "v".repeat(LIMITS.metaValue + 1) } })).toThrow();
+    expect(() => translate("release", { leaseId: "l".repeat(LIMITS.id + 1) })).toThrow();
+  });
+
+  it("shares the untrusted wrapper with the core module", async () => {
+    const core = await import("../src/core/untrusted");
+    expect(quoteUntrusted).toBe(core.quoteUntrusted);
+  });
+
+  it("reports a rate-limited call as an error result with the wait", () => {
+    const result = toToolResult(def("claim"), {}, {
+      status: 429,
+      body: { error: "rate_limited", scope: "token", retryAfterMs: 1500, message: "Too many requests for this token. Retry later." },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toEqual({
+      error: "rate_limited",
+      status: 429,
+      message: "Too many requests for this token. Retry later.",
+      retryAfterMs: 1500,
+    });
+  });
+
+  it("reports refused input with the service's field message", () => {
+    const result = toToolResult(def("claim"), {}, { status: 400, body: { error: "invalid_input", field: "purpose", message: "purpose: control characters are not allowed." } });
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toBe("claim failed: invalid_input: purpose: control characters are not allowed.");
+  });
+});
