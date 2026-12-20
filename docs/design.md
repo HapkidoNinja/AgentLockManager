@@ -57,10 +57,13 @@ Keys under `path:` name files and directories. Two path leases conflict when som
 agent (MCP / HTTP) ──▶ Worker (routing) ──▶ Durable Object per workspace
                                             ├─ CoordinationEngine (rules, authn/authz)
                                             ├─ SqlStore (SQLite, transactionSync)
-                                            └─ alarm → expireStale() → re-arm
+                                            ├─ alarm → expireStale() → re-arm
+                                            └─ dashboard sockets (hibernation API)
 ```
 
 The engine is runtime-agnostic and tested with an in-memory store. The Durable Object is a thin adapter. Three Vitest projects run the tests: `unit` (Node, in-memory store), `runtime` (workerd, real SQLite, open mode) and `runtime-operator` (workerd with `API_TOKEN` bound, covering every auth path over HTTP).
+
+**Live dashboard (issue 006).** `GET /v1/workspaces/<ws>/live` upgrades to a WebSocket accepted with the hibernation API. The Coordinator authorizes it as the `read` operation, exactly like `GET state`, so any valid credential for the workspace may watch. Browsers cannot set `Authorization` on a WebSocket, so the page sends its token as the subprotocol `bearer.<base64url>`, and the Worker moves it into the header. The socket's attachment keeps its credential (the token hash, never the secret). The engine re-checks it before every frame, and closes a socket whose token or agent has been revoked with code 1008. After each request that may have committed, and after each alarm, the object sends every socket the ledger events it has not yet seen, with the current state. Each socket's cursor (the last seq it was sent) lives in its serialized attachment, so nothing is lost when the object hibernates. The stream is read-only, and like every dashboard it is a hint (invariant 1). The page at `/dashboard/<ws>` is a static shell with no data. It renders agent text only as text nodes, under a nonce-based CSP.
 
 ## Known limitations (v0.1)
 

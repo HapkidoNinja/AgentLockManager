@@ -1,0 +1,352 @@
+// The dashboard page (docs/issues/006). One static document, no framework, no build step.
+//
+// Safety: every value that comes from agents (names, purposes, keys, ledger details) is
+// inserted with textContent or as a Text node, never as HTML (docs/issues/011). The
+// Content-Security-Policy allows only this page's own nonce-tagged script and style,
+// and connections back to this origin. The page is read-only: it never sends anything
+// but "resync" over the socket.
+//
+// The HTML carries no workspace data, so serving it needs no credentials. All data comes
+// over the live WebSocket, which passes the Worker's auth check.
+
+export function renderDashboardPage(): Response {
+  const nonce = crypto.randomUUID().replace(/-/g, "");
+  const html = PAGE.replaceAll("__NONCE__", nonce);
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "content-security-policy": [
+        "default-src 'none'",
+        `script-src 'nonce-${nonce}'`,
+        `style-src 'nonce-${nonce}'`,
+        "connect-src 'self'",
+        "base-uri 'none'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+      ].join("; "),
+    },
+  });
+}
+
+const PAGE = /* html */ `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Lock Manager · live</title>
+<style nonce="__NONCE__">
+  :root { color-scheme: light dark; --fg:#1d1f23; --muted:#6a6f78; --bg:#fff; --panel:#f5f6f8; --line:#dde0e5;
+          --ok:#1d7a3e; --warn:#a35d00; --bad:#b3261e; --accent:#2f5bd3; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg:#e6e8eb; --muted:#9aa0a9; --bg:#15171a; --panel:#1e2125; --line:#33373d;
+            --ok:#5cc27f; --warn:#e3a246; --bad:#ff7b72; --accent:#7aa2ff; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; }
+  form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); }
+  button { font: inherit; padding: 4px 12px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--fg); cursor: pointer; }
+  .status { margin-left: auto; color: var(--muted); }
+  .status.live { color: var(--ok); }
+  .status.down { color: var(--bad); }
+  main { padding: 16px 20px; display: grid; gap: 24px; }
+  section h2 { font-size: 14px; margin: 0 0 4px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  section p.hint { margin: 0 0 8px; color: var(--muted); font-size: 12px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; font-size: 12px; color: var(--muted); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .data { unicode-bidi: isolate; overflow-wrap: anywhere; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .chip { display: inline-block; margin: 0 6px 4px 0; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); max-width: 42em; }
+  .chip .purpose { display: block; color: var(--muted); max-height: 3em; overflow: hidden; }
+  .chip.lapsed { opacity: .55; border-style: dashed; }
+  .order { display: inline-block; min-width: 2em; padding: 0 6px; border-radius: 10px; background: var(--accent); color: var(--bg); text-align: center; font-weight: 600; }
+  .grid td, .grid th { text-align: center; }
+  .grid td.agent, .grid th.agent { text-align: left; }
+  .cell-held { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); font-weight: 600; }
+  .cell-refused { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); font-weight: 600; }
+  tr.ev-claim_granted td.ev, tr.ev-release td.ev { color: var(--ok); }
+  tr.ev-claim_denied td.ev, tr.ev-takeover_denied td.ev { color: var(--bad); }
+  tr.ev-takeover td.ev, tr.ev-expire td.ev { color: var(--warn); }
+  tr.violation { background: color-mix(in srgb, var(--bad) 12%, transparent); }
+  .empty { color: var(--muted); font-style: italic; }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Agent Lock Manager</h1>
+  <form id="connect">
+    <label>Workspace <input id="workspace" name="workspace" required pattern="[A-Za-z0-9._\\-]{1,128}" autocomplete="off" spellcheck="false"></label>
+    <label>Token <input id="token" name="token" type="password" autocomplete="off" placeholder="if required"></label>
+    <button type="submit">Connect</button>
+  </form>
+  <span id="status" class="status">not connected</span>
+</header>
+<main>
+  <section>
+    <h2>Resources in acquisition order</h2>
+    <p class="hint">Agents must claim top to bottom: a claim is refused unless the resource comes after everything the agent already holds. Waiting is not queued yet, so "recent contenders" are agents refused for a conflict who have not since got the lease.</p>
+    <div class="scroll"><table>
+      <thead><tr><th class="num">Order</th><th class="num">Rank</th><th>Resource</th><th>Holders</th><th>Recent contenders</th></tr></thead>
+      <tbody id="resources"><tr><td colspan="5" class="empty">No data yet.</td></tr></tbody>
+    </table></div>
+  </section>
+  <section>
+    <h2>Holds by agent</h2>
+    <p class="hint">Columns follow the acquisition order. Green cells are held (fencing token shown); a red cell is a claim refused for breaking the order since the agent's last grant there.</p>
+    <div class="scroll"><table class="grid">
+      <thead id="grid-head"></thead>
+      <tbody id="grid-body"></tbody>
+    </table></div>
+  </section>
+  <section>
+    <h2>Ledger</h2>
+    <p class="hint"><label><input type="checkbox" id="show-heartbeats"> show heartbeats</label> · newest first · times are the service clock, shown in your time zone</p>
+    <div class="scroll"><table>
+      <thead><tr><th class="num">Seq</th><th>Time</th><th>Event</th><th>Agent</th><th>Resource</th><th class="num">Fence</th><th>Detail</th></tr></thead>
+      <tbody id="ledger"><tr><td colspan="7" class="empty">No data yet.</td></tr></tbody>
+    </table></div>
+  </section>
+</main>
+<script nonce="__NONCE__">
+"use strict";
+(function () {
+  var MAX_EVENTS = 500;
+  var CONTENDER_WINDOW_MS = 10 * 60 * 1000;
+  var WORKSPACE_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+  var socket = null, retryTimer = null, retries = 0, everOpened = false;
+  var view = null, events = [], names = new Map(), skew = 0;
+
+  function $(id) { return document.getElementById(id); }
+
+  // Builds DOM from text only. Strings become Text nodes, so agent text is never parsed as HTML.
+  function el(tag, cls, children, title) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (title) n.title = title;
+    (children || []).forEach(function (c) {
+      if (c === null || c === undefined) return;
+      n.append(c instanceof Node ? c : document.createTextNode(String(c)));
+    });
+    return n;
+  }
+  function replace(node, children) { node.replaceChildren.apply(node, children); }
+
+  function serverNow() { return Date.now() + skew; }
+  function short(id) { return id ? String(id).slice(0, 8) : ""; }
+  function agentLabel(id) {
+    if (!id) return "";
+    var name = names.get(id);
+    return name ? name + " (" + short(id) + ")" : short(id);
+  }
+  function ago(ts) {
+    if (typeof ts !== "number") return "";
+    var s = Math.round((serverNow() - ts) / 1000);
+    if (s < 0) return "in " + dur(-s);
+    return dur(s) + " ago";
+  }
+  function until(ts) {
+    var s = Math.round((ts - serverNow()) / 1000);
+    return s >= 0 ? "in " + dur(s) : dur(-s) + " overdue";
+  }
+  function dur(s) {
+    if (s < 60) return s + "s";
+    if (s < 3600) return Math.floor(s / 60) + "m " + (s % 60) + "s";
+    return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
+  }
+  function time(ts) { return typeof ts === "number" ? new Date(ts).toLocaleTimeString() : ""; }
+  function b64url(text) {
+    var bytes = new TextEncoder().encode(text), bin = "";
+    bytes.forEach(function (b) { bin += String.fromCharCode(b); });
+    return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+  }
+
+  function setStatus(text, cls) { var s = $("status"); s.textContent = text; s.className = "status " + (cls || ""); }
+
+  function workspaceFromPath() {
+    var m = location.pathname.match(/^\\/dashboard\\/([^/]+)\\/?$/);
+    if (!m) return "";
+    try { var ws = decodeURIComponent(m[1]); return WORKSPACE_RE.test(ws) ? ws : ""; } catch (e) { return ""; }
+  }
+
+  function connect(workspace, token) {
+    if (socket) { socket.onclose = null; socket.close(); socket = null; }
+    clearTimeout(retryTimer);
+    var url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host +
+      "/v1/workspaces/" + encodeURIComponent(workspace) + "/live";
+    var protocols = ["alm.v1"];
+    if (token) protocols.push("bearer." + b64url(token));
+    setStatus("connecting…");
+    var ws = new WebSocket(url, protocols);
+    socket = ws;
+    ws.onopen = function () { retries = 0; everOpened = true; setStatus("live", "live"); };
+    ws.onmessage = function (msg) {
+      var frame;
+      try { frame = JSON.parse(msg.data); } catch (e) { return; }
+      if (!frame || (frame.type !== "snapshot" && frame.type !== "events")) return;
+      if (frame.type === "snapshot") { events = []; }
+      events = events.concat(Array.isArray(frame.events) ? frame.events : []).slice(-MAX_EVENTS);
+      events.forEach(function (e) { if (e.event === "agent_registered" && e.agentId) names.set(e.agentId, String(e.detail || "")); });
+      view = { resources: frame.resources || [], leases: frame.leases || [] };
+      if (typeof frame.serverTime === "number") skew = frame.serverTime - Date.now();
+      render();
+    };
+    ws.onclose = function () {
+      if (socket !== ws) return;
+      socket = null;
+      var delay = Math.min(30000, 1000 * Math.pow(2, retries++));
+      setStatus((everOpened ? "disconnected" : "could not connect: check the workspace and token") +
+        ", retrying in " + Math.round(delay / 1000) + "s", "down");
+      retryTimer = setTimeout(function () { connect(workspace, token); }, delay);
+    };
+  }
+
+  function render() {
+    if (!view) return;
+    renderResources();
+    renderGrid();
+    renderLedger();
+  }
+
+  function leasesByKey() {
+    var map = new Map();
+    view.leases.forEach(function (l) { if (!map.has(l.key)) map.set(l.key, []); map.get(l.key).push(l); });
+    return map;
+  }
+
+  // Latest grant (claim_granted or takeover) per agent and key, by ledger seq.
+  function lastGrants() {
+    var map = new Map();
+    events.forEach(function (e) {
+      if ((e.event === "claim_granted" || e.event === "takeover") && e.agentId && e.key) map.set(e.agentId + "\\u0000" + e.key, e.seq || 0);
+    });
+    return map;
+  }
+
+  function contenders(key, holders, grants) {
+    var latest = new Map();
+    events.forEach(function (e) {
+      if (e.event !== "claim_denied" || e.key !== key || e.detail !== "conflict" || !e.agentId) return;
+      if (holders.some(function (l) { return l.agentId === e.agentId; })) return;
+      if ((grants.get(e.agentId + "\\u0000" + key) || 0) > (e.seq || 0)) return;
+      if (serverNow() - e.ts > CONTENDER_WINDOW_MS) return;
+      latest.set(e.agentId, e);
+    });
+    return Array.from(latest.values());
+  }
+
+  function renderResources() {
+    var body = $("resources"), byKey = leasesByKey(), grants = lastGrants();
+    if (!view.resources.length) { replace(body, [el("tr", null, [el("td", "empty", ["No resources defined."])])]); body.firstChild.firstChild.colSpan = 5; return; }
+    replace(body, view.resources.map(function (r, i) {
+      var holders = byKey.get(r.key) || [];
+      var holderCell = holders.length ? holders.map(function (l) {
+        var lapsed = l.heartbeatAt + l.ttlMs <= serverNow();
+        var bits = [l.mode, "fence #" + l.fencingToken, "held " + dur(Math.max(0, Math.round((serverNow() - l.grantedAt) / 1000))), "heartbeat " + ago(l.heartbeatAt)];
+        if (typeof l.etaAt === "number") bits.push("ETA " + until(l.etaAt));
+        if (lapsed) bits.push("lapsed");
+        return el("span", "chip" + (lapsed ? " lapsed" : ""), [
+          el("strong", "data", [agentLabel(l.agentId)]), " · ", bits.join(" · "),
+          l.purpose ? el("span", "purpose data", [l.purpose], l.purpose) : null,
+        ]);
+      }) : [el("span", "muted", ["free"])];
+      var cont = contenders(r.key, holders, grants);
+      var contCell = cont.length ? cont.map(function (e) {
+        return el("span", "chip", [el("span", "data", [agentLabel(e.agentId)]), " · refused " + ago(e.ts)]);
+      }) : [el("span", "muted", ["none"])];
+      return el("tr", null, [
+        el("td", "num", [el("span", "order", [String(i + 1)])]),
+        el("td", "num", [String(r.rank)]),
+        el("td", "data mono", [r.key], r.description || ""),
+        el("td", null, holderCell),
+        el("td", null, contCell),
+      ]);
+    }));
+  }
+
+  function renderGrid() {
+    var head = $("grid-head"), body = $("grid-body");
+    var agents = [], seen = new Set(), grants = lastGrants();
+    view.leases.forEach(function (l) { if (!seen.has(l.agentId)) { seen.add(l.agentId); agents.push(l.agentId); } });
+    // Refused out-of-order claims since that agent's last grant on the key.
+    var refused = new Map();
+    events.forEach(function (e) {
+      if (e.event !== "claim_denied" || !e.agentId || !e.key || String(e.detail || "").indexOf("rank_violation") !== 0) return;
+      if ((grants.get(e.agentId + "\\u0000" + e.key) || 0) > (e.seq || 0)) return;
+      if (serverNow() - e.ts > CONTENDER_WINDOW_MS) return;
+      if (!seen.has(e.agentId)) { seen.add(e.agentId); agents.push(e.agentId); }
+      refused.set(e.agentId + "\\u0000" + e.key, e);
+    });
+    replace(head, [el("tr", null, [el("th", "agent", ["Agent"])].concat(view.resources.map(function (r, i) {
+      return el("th", "data mono", [String(i + 1) + ". " + r.key], "rank " + r.rank);
+    })))]);
+    if (!agents.length) {
+      var td = el("td", "empty agent", ["No agent holds anything."]); td.colSpan = view.resources.length + 1;
+      replace(body, [el("tr", null, [td])]);
+      return;
+    }
+    var held = new Map();
+    view.leases.forEach(function (l) { held.set(l.agentId + "\\u0000" + l.key, l); });
+    replace(body, agents.map(function (a) {
+      return el("tr", null, [el("td", "agent data", [agentLabel(a)])].concat(view.resources.map(function (r) {
+        var k = a + "\\u0000" + r.key, l = held.get(k), bad = refused.get(k);
+        if (l) return el("td", "cell-held", ["#" + l.fencingToken], l.mode + (l.purpose ? ": " + l.purpose : ""));
+        if (bad) return el("td", "cell-refused", ["refused"], String(bad.detail || ""));
+        return el("td", "muted", [""]);
+      })));
+    }));
+  }
+
+  function renderLedger() {
+    var body = $("ledger"), showHb = $("show-heartbeats").checked;
+    var rows = events.filter(function (e) { return showHb || e.event !== "heartbeat"; }).slice().reverse();
+    if (!rows.length) { var td = el("td", "empty", ["No events yet."]); td.colSpan = 7; replace(body, [el("tr", null, [td])]); return; }
+    replace(body, rows.map(function (e) {
+      var violation = e.event === "claim_denied" && String(e.detail || "").indexOf("rank_violation") === 0;
+      var tr = el("tr", "ev-" + String(e.event).replace(/[^a-z_]/g, "") + (violation ? " violation" : ""), [
+        el("td", "num", [String(e.seq || "")]),
+        el("td", "num", [time(e.ts)], typeof e.ts === "number" ? new Date(e.ts).toISOString() : ""),
+        el("td", "ev mono", [String(e.event)]),
+        el("td", "data", [agentLabel(e.agentId)], e.agentId || ""),
+        el("td", "data mono", [e.key || ""]),
+        el("td", "num", [e.fencingToken === undefined ? "" : String(e.fencingToken)]),
+        el("td", "data", [e.detail || ""]),
+      ]);
+      return tr;
+    }));
+  }
+
+  $("show-heartbeats").addEventListener("change", render);
+  $("connect").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var workspace = $("workspace").value.trim(), token = $("token").value;
+    if (!WORKSPACE_RE.test(workspace)) { setStatus("invalid workspace name", "down"); return; }
+    try { sessionStorage.setItem("alm.token." + workspace, token); } catch (e) {}
+    if (workspaceFromPath() !== workspace) history.replaceState(null, "", "/dashboard/" + encodeURIComponent(workspace));
+    retries = 0; everOpened = false; view = null; events = []; names = new Map();
+    connect(workspace, token);
+  });
+  setInterval(function () { if (view) { renderResources(); } }, 1000);
+
+  var initial = workspaceFromPath();
+  if (initial) {
+    $("workspace").value = initial;
+    var saved = "";
+    try { saved = sessionStorage.getItem("alm.token." + initial) || ""; } catch (e) {}
+    $("token").value = saved;
+    connect(initial, saved);
+  }
+})();
+</script>
+</body>
+</html>
+`;
