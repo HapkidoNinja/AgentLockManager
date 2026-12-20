@@ -1,6 +1,7 @@
 import { describe, expect, it as vitestIt } from "vitest";
 import { CoordinationEngine, compareOrder } from "../src/core/engine";
 import type { Store } from "../src/core/store";
+import type { ClaimResult, EngineConfig, LeaseMode } from "../src/core/types";
 
 /**
  * Engine behaviour cases, shared by every Store implementation. tests/engine.test.ts runs
@@ -248,4 +249,291 @@ export function engineSuite(
     });
   });
 
+  describe("path resources", () => {
+    const claimAs = (agentId: string, key: string, mode: LeaseMode = "exclusive", ttlMs?: number): ClaimResult =>
+      engine.claim({ agentId, key, mode, ttlMs, nonce: nonce() });
+
+    /** Replaces the engine with one over the same store but a different config. */
+    const withConfig = (config: Partial<EngineConfig>) => {
+      engine = new CoordinationEngine(store, () => clock, () => `id${++ids}`, {
+        heartbeatIntervalMs: MIN,
+        staleFactor: 3,
+        defaultTtlMs: 15 * MIN,
+        ...config,
+      });
+    };
+
+    describe("implicit resources", () => {
+      it("can be claimed without being defined, at config.pathRank", () => {
+        const a = agent("a");
+        const r = claimAs(a, "path:src/api/user.ts");
+        expect(r.status).toBe("granted");
+        if (r.status === "granted") expect(r.lease.rank).toBe(engine.config.pathRank);
+        expect(engine.state().resources.map((s) => s.key)).not.toContain("path:src/api/user.ts");
+      });
+
+      it("refuses malformed path keys with a reason, without granting or throwing", () => {
+        const a = agent("a");
+        const r = claimAs(a, "path:src/../secrets/");
+        expect(r).toEqual({ status: "invalid_key", key: "path:src/../secrets/", reason: expect.stringContaining("..") });
+        const denied = engine.ledger().filter((e) => e.event === "claim_denied");
+        expect(denied.at(-1)?.detail).toMatch(/^invalid_key/);
+        expect(engine.state().leases).toHaveLength(0);
+      });
+
+      it("answers a retried invalid claim from the nonce", () => {
+        const a = agent("a");
+        const r1 = engine.claim({ agentId: a, key: "path:/abs", nonce: "same" });
+        const r2 = engine.claim({ agentId: a, key: "path:/abs", nonce: "same" });
+        expect(r2).toEqual(r1);
+        expect(engine.ledger().filter((e) => e.event === "claim_denied")).toHaveLength(1);
+      });
+
+      it("still requires other keys to be defined", () => {
+        expect(claimAs(agent("a"), "src/a.ts").status).toBe("unknown_resource");
+      });
+    });
+
+    describe("prefix overlap", () => {
+      it("a directory lease blocks claims beneath it", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        expect(claimAs(a, "path:src/api/").status).toBe("granted");
+        const r = claimAs(b, "path:src/api/user.ts");
+        expect(r.status).toBe("conflict");
+        if (r.status === "conflict") expect(r.holders).toEqual([expect.objectContaining({ agentId: a, key: "path:src/api/" })]);
+        expect(claimAs(b, "path:src/api/v2/deep/x.ts").status).toBe("conflict");
+      });
+
+      it("a lease beneath a directory blocks claiming the directory", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        expect(claimAs(a, "path:src/api/user.ts").status).toBe("granted");
+        const r = claimAs(b, "path:src/api/");
+        expect(r.status).toBe("conflict");
+        if (r.status === "conflict") expect(r.holders[0].key).toBe("path:src/api/user.ts");
+        expect(claimAs(b, "path:src/").status).toBe("conflict");
+        expect(claimAs(b, "path:**").status).toBe("conflict");
+      });
+
+      it("siblings and look-alike names do not conflict", () => {
+        const [a, b, c, d] = [agent("a"), agent("b"), agent("c"), agent("d")];
+        expect(claimAs(a, "path:src/").status).toBe("granted");
+        expect(claimAs(b, "path:src-old/x.ts").status).toBe("granted");
+        expect(claimAs(b, "path:srcs/").status).toBe("granted");
+        expect(claimAs(c, "path:lib/a.ts").status).toBe("granted");
+        expect(claimAs(d, "path:lib/a.ts.bak").status).toBe("granted");
+      });
+
+      it("a key without a trailing slash is one path, not the directory's contents", () => {
+        const [a, b, c] = [agent("a"), agent("b"), agent("c")];
+        expect(claimAs(a, "path:src/api").status).toBe("granted");
+        expect(claimAs(b, "path:src/api/user.ts").status).toBe("granted");
+        // The directory key covers the entry itself, so it does meet the plain key.
+        expect(claimAs(c, "path:src/api/").status).toBe("conflict");
+      });
+
+      it("a lapsed lease stops blocking overlapping claims", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        claimAs(a, "path:src/", "exclusive", 5 * MIN);
+        clock += 6 * MIN;
+        expect(claimAs(b, "path:src/a.ts").status).toBe("granted");
+      });
+
+      it("releasing the directory frees what is beneath it", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        const r = claimAs(a, "path:src/");
+        if (r.status !== "granted") throw new Error("expected grant");
+        expect(claimAs(b, "path:src/a.ts").status).toBe("conflict");
+        engine.release(a, r.lease.id);
+        expect(claimAs(b, "path:src/a.ts").status).toBe("granted");
+      });
+    });
+
+    describe("shared and exclusive across overlapping paths", () => {
+      const cases: [LeaseMode, LeaseMode, "granted" | "conflict"][] = [
+        ["shared", "shared", "granted"],
+        ["shared", "exclusive", "conflict"],
+        ["exclusive", "shared", "conflict"],
+        ["exclusive", "exclusive", "conflict"],
+      ];
+
+      for (const [first, second, expected] of cases) {
+        it(`held ${first} on the directory, then ${second} beneath it -> ${expected}`, () => {
+          const [a, b] = [agent("a"), agent("b")];
+          expect(claimAs(a, "path:src/", first).status).toBe("granted");
+          expect(claimAs(b, "path:src/a.ts", second).status).toBe(expected);
+        });
+
+        it(`held ${first} beneath, then ${second} on the directory -> ${expected}`, () => {
+          const [a, b] = [agent("a"), agent("b")];
+          expect(claimAs(a, "path:src/a.ts", first).status).toBe("granted");
+          expect(claimAs(b, "path:src/", second).status).toBe(expected);
+        });
+      }
+
+      it("reports only the holders whose mode conflicts", () => {
+        const [a, b, c] = [agent("a"), agent("b"), agent("c")];
+        claimAs(a, "path:src/", "shared");
+        claimAs(b, "path:src/a.ts", "shared");
+        expect(claimAs(c, "path:src/a.ts", "shared").status).toBe("granted");
+        const r = claimAs(agent("d"), "path:src/a.ts", "exclusive");
+        expect(r.status).toBe("conflict");
+        if (r.status === "conflict") expect(r.holders.map((h) => h.agentId).sort()).toEqual([a, b, c].sort());
+      });
+    });
+
+    describe("glob overlap", () => {
+      it("a glob blocks the files it matches and nothing else", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        expect(claimAs(a, "path:src/**/*.test.ts").status).toBe("granted");
+        expect(claimAs(b, "path:src/api/user.test.ts").status).toBe("conflict");
+        expect(claimAs(b, "path:src/user.test.ts").status).toBe("conflict");
+        expect(claimAs(b, "path:src/api/user.ts").status).toBe("granted");
+      });
+
+      it("a held file blocks a glob that matches it", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        expect(claimAs(a, "path:src/api/user.test.ts").status).toBe("granted");
+        expect(claimAs(b, "path:src/**/*.test.ts").status).toBe("conflict");
+        expect(claimAs(b, "path:src/**/*.js").status).toBe("granted");
+      });
+
+      it("a glob and a directory that could share a file conflict", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        expect(claimAs(a, "path:src/api/").status).toBe("granted");
+        expect(claimAs(b, "path:src/**/*.test.ts").status).toBe("conflict");
+        expect(claimAs(b, "path:lib/**/*.test.ts").status).toBe("granted");
+      });
+
+      it("shared globs coexist; exclusive meets shared as a conflict", () => {
+        const [a, b, c] = [agent("a"), agent("b"), agent("c")];
+        expect(claimAs(a, "path:**/*.md", "shared").status).toBe("granted");
+        expect(claimAs(b, "path:docs/*.md", "shared").status).toBe("granted");
+        expect(claimAs(c, "path:docs/intro.md", "exclusive").status).toBe("conflict");
+      });
+    });
+
+    describe("ranking", () => {
+      it("allows path claims in segment order and refuses going back", () => {
+        const a = agent("a");
+        expect(claimAs(a, "path:docs/a.md").status).toBe("granted");
+        expect(claimAs(a, "path:src/a.ts").status).toBe("granted");
+        expect(claimAs(a, "path:src/b.ts").status).toBe("granted");
+        expect(claimAs(a, "path:src-old/").status).toBe("granted");
+        const r = claimAs(a, "path:lib/x.ts");
+        expect(r.status).toBe("rank_violation");
+        if (r.status === "rank_violation") expect(r.highestHeld.key).toBe("path:src-old/");
+      });
+
+      it("a directory is followed by its sibling, not its contents", () => {
+        // src/ spans all of src/, so src-old/ comes after it and src/a.ts cannot.
+        const a = agent("a");
+        expect(claimAs(a, "path:src/").status).toBe("granted");
+        expect(claimAs(a, "path:src/a.ts").status).toBe("rank_violation");
+        expect(claimAs(a, "path:src-old/").status).toBe("granted");
+      });
+
+      it("refuses claiming a directory over a file already held inside it", () => {
+        const a = agent("a");
+        expect(claimAs(a, "path:src/a.ts").status).toBe("granted");
+        expect(claimAs(a, "path:src/").status).toBe("rank_violation");
+      });
+
+      it("gives a glob the span of its literal prefix", () => {
+        const a = agent("a");
+        expect(claimAs(a, "path:src/**/*.test.ts").status).toBe("granted");
+        // Disjoint in fact, but inside the glob's span: another agent's src/ lease could
+        // otherwise sit between the two and close a cycle.
+        expect(claimAs(a, "path:src/zzz.ts").status).toBe("rank_violation");
+        expect(claimAs(a, "path:test/").status).toBe("granted");
+      });
+
+      it("makes the nested two-agent deadlock impossible", () => {
+        // Depth-then-key ranking would allow this cycle: a holds a/, b holds b/,
+        // a waits for b/c (depth 2), b waits for a/x (depth 2).
+        const [a, b] = [agent("a"), agent("b")];
+        expect(claimAs(a, "path:a/").status).toBe("granted");
+        expect(claimAs(b, "path:b/").status).toBe("granted");
+        expect(claimAs(a, "path:b/c").status).toBe("conflict"); // a waits on b, legitimately
+        expect(claimAs(b, "path:a/x").status).toBe("rank_violation"); // b may not wait on a
+      });
+
+      it("never lets two agents wait on each other over overlapping shared leases", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        expect(claimAs(a, "path:src/", "shared").status).toBe("granted");
+        expect(claimAs(b, "path:src/", "shared").status).toBe("granted");
+        // Upgrading part of a shared directory would let each wait on the other's share.
+        expect(claimAs(a, "path:src/a.ts", "exclusive").status).toBe("rank_violation");
+        expect(claimAs(b, "path:src/b.ts", "exclusive").status).toBe("rank_violation");
+      });
+
+      it("claiming keys sorted by compareOrder always passes the ranking check", () => {
+        const a = agent("a");
+        const keys = ["path:src/b.ts", "deploy:prod", "path:docs/", "path:src-old/x", "migrations", "path:src/a/z.ts"];
+        const rank = (key: string) => (key.startsWith("path:") ? engine.config.pathRank : key === "migrations" ? 10 : 30);
+        const sorted = [...keys].sort((x, y) => compareOrder({ key: x, rank: rank(x) }, { key: y, rank: rank(y) }));
+        for (const key of sorted) expect(claimAs(a, key).status, key).toBe("granted");
+      });
+
+      it("re-claiming a held path key refreshes it", () => {
+        const a = agent("a");
+        const first = claimAs(a, "path:src/");
+        const again = claimAs(a, "path:src/");
+        if (first.status !== "granted" || again.status !== "granted") throw new Error("expected grants");
+        expect(again.lease.id).toBe(first.lease.id);
+        expect(again.lease.fencingToken).toBeGreaterThan(first.lease.fencingToken);
+      });
+    });
+
+    describe("rank among other resources", () => {
+      it("places every path resource at pathRank (default 0, before migrations)", () => {
+        const a = agent("a");
+        expect(claimAs(a, "migrations").status).toBe("granted");
+        const r = claimAs(a, "path:src/a.ts");
+        expect(r.status).toBe("rank_violation");
+        if (r.status === "rank_violation") expect(r.requested.rank).toBe(0);
+      });
+
+      it("follows a configured pathRank", () => {
+        withConfig({ pathRank: 25 });
+        const a = agent("a");
+        expect(claimAs(a, "migrations").status).toBe("granted"); // 10
+        expect(claimAs(a, "path:src/a.ts").status).toBe("granted"); // 25
+        expect(claimAs(a, "deploy:prod").status).toBe("granted"); // 30
+        expect(claimAs(a, "path:src/b.ts").status).toBe("rank_violation");
+      });
+    });
+
+    describe("definitions", () => {
+      it("lets a definition restrict modes, at pathRank", () => {
+        const spec = engine.defineResource({ key: "path:infra/", rank: engine.config.pathRank, modes: ["exclusive"] });
+        expect(spec.rank).toBe(engine.config.pathRank);
+        const a = agent("a");
+        expect(claimAs(a, "path:infra/", "shared").status).toBe("mode_not_allowed");
+        expect(claimAs(a, "path:infra/", "exclusive").status).toBe("granted");
+      });
+
+      it("refuses a different rank or a malformed key", () => {
+        expect(() => engine.defineResource({ key: "path:infra/", rank: 99 })).toThrow(/rank 0/);
+        expect(() => engine.defineResource({ key: "path:../infra", rank: 0 })).toThrow(/Invalid path key/);
+      });
+
+      it("uses config.pathRank even if a different rank was stored earlier", () => {
+        store.transaction(() => store.putResource({ key: "path:legacy/", rank: 99, modes: ["exclusive", "shared"] }));
+        const a = agent("a");
+        const r = claimAs(a, "path:legacy/");
+        expect(r.status).toBe("granted");
+        if (r.status === "granted") expect(r.lease.rank).toBe(engine.config.pathRank);
+      });
+
+      it("treats a stored lease whose key no longer parses as covering every path", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        store.transaction(() => store.putLease({
+          id: "old", key: "path:../x", agentId: a, mode: "exclusive", rank: 0,
+          fencingToken: 1, grantedAt: clock, heartbeatAt: clock, ttlMs: MIN,
+        }));
+        expect(claimAs(b, "path:anything/at/all.ts").status).toBe("conflict");
+        expect(claimAs(a, "path:zzz/").status).toBe("rank_violation");
+      });
+    });
+  });
 }

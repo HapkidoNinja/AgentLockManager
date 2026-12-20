@@ -109,6 +109,27 @@ describe("endpoints", () => {
     expect(res.body.status).not.toBe("granted");
   });
 
+  it("claims path resources without defining them, with prefix overlap", async () => {
+    const { w, a, b } = await setup();
+    const dir = await w.post("claim", { agentId: a, key: "path:src/api/", nonce: "p1" });
+    expect(dir.body.status).toBe("granted");
+    const inside = await w.post("claim", { agentId: b, key: "path:src/api/user.ts", nonce: "p2" });
+    expect(inside.status).toBe(200);
+    expect(inside.body).toMatchObject({ status: "conflict", holders: [{ agentId: a, key: "path:src/api/" }] });
+    expect((await w.post("claim", { agentId: b, key: "path:src/**/*.md", nonce: "p3" })).body.status).toBe("conflict");
+    expect((await w.post("claim", { agentId: b, key: "path:lib/x.ts", nonce: "p4" })).body.status).toBe("granted");
+  });
+
+  it("refuses malformed path keys", async () => {
+    const { w, a } = await setup();
+    const res = await w.post("claim", { agentId: a, key: "path:../etc", nonce: "p1" });
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("invalid_key");
+    const def = await w.post("resources", { key: "path:infra/", rank: 99 });
+    expect(def.status).toBe(400);
+    expect(def.body.message).toContain("rank");
+  });
+
   it("reads the ledger, honouring since", async () => {
     const { w, a } = await setup();
     await w.post("claim", { agentId: a, key: "migrations", nonce: "n1" });
