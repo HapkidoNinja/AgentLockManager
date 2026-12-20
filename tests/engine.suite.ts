@@ -478,6 +478,24 @@ export function engineSuite(
         expect(r).toMatchObject({ status: "denied", reason: "rank_violation", highestHeld: { key: "migrations", rank: 10 } });
       });
 
+      it("cannot get around upgrade_conflict; release, take over, then upgrade (issue 035)", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        const dead = grantTo(a, "migrations", "shared");
+        const mine = grantTo(b, "migrations", "shared");
+        clock += 4 * MIN;
+        engine.heartbeat(b); // a is stale, b is alive
+        const upgrade = { agentId: b, key: "migrations", mode: "exclusive" as const };
+        expect(engine.claim({ ...upgrade, nonce: nonce() }).status).toBe("upgrade_conflict");
+        expect(engine.takeover({ agentId: b, leaseId: dead.id, nonce: nonce(), probeConfirmedFree: true })).toMatchObject({ status: "denied", reason: "rank_violation" });
+
+        expect(engine.release(b, mine.id)).toBe(true);
+        const taken = engine.takeover({ agentId: b, leaseId: dead.id, nonce: nonce(), probeConfirmedFree: true });
+        expect(taken).toMatchObject({ status: "granted", previousHolder: a, lease: { mode: "shared" } });
+        const r = engine.claim({ ...upgrade, nonce: nonce() });
+        expect(r).toMatchObject({ status: "granted", lease: { key: "migrations", agentId: b, mode: "exclusive" } });
+        expect(engine.state().leases.map((l) => [l.agentId, l.mode])).toEqual([[b, "exclusive"]]);
+      });
+
       it("lets an agent take over its own stale lease when nothing it holds sorts after it", () => {
         const a = agent("a");
         const own = grantTo(a, "migrations");
