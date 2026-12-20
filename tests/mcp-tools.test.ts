@@ -45,6 +45,16 @@ describe("MCP tool definitions", () => {
     }
   });
 
+  it("teaches that takeover follows the ranked rule (docs/issues/034)", () => {
+    expect(def("takeover").description).toMatch(/ranked rule applies/);
+    expect(def("takeover").description).toMatch(/`rank_violation` \(release what sorts after it first\)/);
+    const refused = { status: "denied", reason: "rank_violation", requested: { key: "migrations", rank: 10 }, highestHeld: { key: "db:schema", rank: 20 } };
+    const result = toToolResult(def("takeover"), {}, { status: 200, body: refused });
+    expect(result.isError).toBeUndefined();
+    expect(result.structuredContent).toEqual(refused);
+    expect((result.content[0] as { text: string }).text.split("\n")[0]).toBe("takeover: denied");
+  });
+
   it("marks read tools read-only and takeover destructive", () => {
     for (const name of ["state", "who_holds", "validate_fence", "ledger"]) expect(def(name).annotations.readOnlyHint).toBe(true);
     expect(def("takeover").annotations.destructiveHint).toBe(true);

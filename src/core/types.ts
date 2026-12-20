@@ -114,7 +114,9 @@ export type ClaimResult =
 
 export type TakeoverResult =
   | { status: "granted"; lease: Lease; previousHolder: string }
-  | { status: "denied"; reason: "heartbeat_fresh" | "probe_not_confirmed" | "no_such_lease" | "unknown_agent" };
+  | { status: "denied"; reason: "heartbeat_fresh" | "probe_not_confirmed" | "no_such_lease" | "unknown_agent" }
+  /** The taker holds a live lease that does not lie wholly before the one it asked for (ranked acquisition). */
+  | { status: "denied"; reason: "rank_violation"; requested: { key: string; rank: number }; highestHeld: { key: string; rank: number } };
 
 /**
  * A proposed change to files, such as a pull request, checked against live path leases

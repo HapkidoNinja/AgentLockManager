@@ -10,7 +10,7 @@ Agent Lock Manager is one authority per workspace, hosted at the edge, that ever
 
 - **Ranked, deadlock-free acquisition.** Every resource has a rank, and an agent may only acquire resources that rank after everything it already holds. Circular waits cannot form.
 - **Leases, not locks.** Every hold has a heartbeat and a hard TTL. A crashed agent's lease expires on a Durable Object alarm. It does not wait for a human.
-- **Safe takeover.** A lease can be taken over only when its heartbeat is stale **and** an independent probe confirms the resource is free. Fencing tokens stop the old holder's late writes.
+- **Safe takeover.** A lease can be taken over only when its heartbeat is stale **and** an independent probe confirms the resource is free, and only in ranked order, like a claim. Fencing tokens stop the old holder's late writes.
 - **One clock.** The service stamps every grant and heartbeat. Clients never supply times.
 - **A ledger that can't drift.** Each state change and its ledger entry commit in the same SQLite transaction. The event vocabulary is closed.
 - **Safe retries.** Every mutating call carries a nonce. A retry returns the original answer.
@@ -70,7 +70,7 @@ Send `Authorization: Bearer <token>`. Agent routes take the agent from the token
 
 **Live dashboard.** Open `http://localhost:8787/dashboard/my-repo`. It shows live leases (holder, purpose, age, heartbeat, ETA, fencing token), recent contenders, holds laid out in acquisition order, and the ledger tail. It is read-only. Any valid token for the workspace (agent, admin or operator) can view it: enter it on the page. The page sends the token as the WebSocket subprotocol `bearer.<base64url token>`, because browsers cannot set an `Authorization` header on a WebSocket. If the token is revoked while the page is open, the stream closes with code 1008.
 
-A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `upgrade_conflict`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`. Re-claiming a key you hold refreshes the lease. Upgrading it from shared to exclusive succeeds only if no one else holds it at that moment. Otherwise the answer is `upgrade_conflict`, and you release and then claim exclusive.
+A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `upgrade_conflict`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`. Re-claiming a key you hold refreshes the lease. Upgrading it from shared to exclusive succeeds only if no one else holds it at that moment. Otherwise the answer is `upgrade_conflict`, and you release and then claim exclusive. A takeover returns `granted` (with a new fencing token) or `denied` with a `reason`: `rank_violation` (with `requested` and `highestHeld`, like a claim), `heartbeat_fresh`, `probe_not_confirmed`, `no_such_lease` or `unknown_agent`.
 
 **Merge check.** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes, and it updates itself when that lease is released or expires. Make it a required check to enforce coordination at merge. Setup, permissions and secrets are in [docs/github-app.md](docs/github-app.md).
 

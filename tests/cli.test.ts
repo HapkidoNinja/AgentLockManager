@@ -157,6 +157,13 @@ describe("other commands", () => {
     expect(h.requests[0].body).toMatchObject({ leaseId: "L9", probeConfirmedFree: true });
   });
 
+  it("takeover refused for ranking exits 3 and prints the reason (docs/issues/034)", async () => {
+    const refused = { status: "denied", reason: "rank_violation", requested: { key: "migrations", rank: 10 }, highestHeld: { key: "db:schema", rank: 20 } };
+    const h = harness(() => reply(refused));
+    expect(await runCli(["takeover", "L9", "--probe-confirmed-free"], h.io)).toBe(3);
+    expect(JSON.parse(h.out.join(""))).toEqual(refused);
+  });
+
   it("reports service errors with exit 1", async () => {
     const h = harness(() => reply({ error: "unauthorized", message: "Bad token." }, 401));
     expect(await runCli(["state"], h.io)).toBe(1);

@@ -31,7 +31,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 | `claim` | agent | Claim a lease on a resource (`key`, optional `mode`, `ttlSeconds`, `purpose`). |
 | `heartbeat` | agent | Refresh every live lease you hold. Call it about once a minute. |
 | `release` | agent | Release one of your leases (`leaseId`). |
-| `takeover` | agent | Take over a dead holder's lease (`leaseId`, `probeConfirmedFree`). |
+| `takeover` | agent | Take over a dead holder's lease (`leaseId`, `probeConfirmedFree`). Follows the ranked rule, like `claim`. |
 | `state` | any | Resources and live leases. |
 | `who_holds` | any | Live leases on a key, or on any path key that overlaps it. |
 | `validate_fence` | any | Whether a write to a key may go ahead under a fencing token (`key`, `fencingToken`): valid when a live lease with that token covers the key. Names the lease, or says why the token is refused. |
@@ -39,7 +39,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 | `define_resource` | admin | Define a resource and its rank. |
 | `register` | admin | Register an agent and return its first token. |
 
-- **Ranked rule.** Claim in ascending `(rank, key)` order. To get a lower resource, release first. The tool descriptions tell the model this.
+- **Ranked rule.** Claim in ascending `(rank, key)` order. To get a lower resource, release first. A takeover follows the same rule and is denied with reason `rank_violation` otherwise. The tool descriptions tell the model this.
 - **Nonces.** `claim` and `takeover` generate a nonce when none is given. To retry a call whose result never arrived, pass the same `nonce` again.
 - **Outcomes are results.** `conflict`, `rank_violation`, `upgrade_conflict` and a denied takeover come back as normal results with a `status`. Errors (`isError`) mean the call itself failed: bad token, not allowed, bad input, or the coordinator was unreachable.
 - **Agent text is quoted.** Purposes, names, descriptions, ledger details, labels and metadata come back wrapped as `{"untrusted_text": ...}`, with a note that they are data and must not be followed as instructions (issue 011). The wrapper is the same one the REST API (`?untrusted=wrap`) and the dashboard stream use.
