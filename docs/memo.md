@@ -8,9 +8,9 @@ Teams now run several coding agents at once: in terminals on two laptops, in CI,
 
 Agent Lock Manager is a coordination service with one authority per workspace. It is built on Cloudflare Workers and Durable Objects. Agents take **leases** on resources: files and directories (`path:` keys), or anything else a team names. The rules are textbook distributed-systems techniques: ranked acquisition for deadlock freedom, leases with heartbeats and TTLs, safe takeover, fencing tokens, and a transactional ledger. A **GitHub merge check** blocks a pull request while another agent holds a lease on a file the pull request changes.
 
-The v0.1 prototype is built, tested, deployed to Cloudflare, and installed on its own repository. There the merge check is a required status check on `main`. It is not yet a product. It has no self-service tenancy, no OAuth or SSO, no billing, no fair queue and no server-side probes. Several limitations are documented and still open, among them merge queues and case-insensitive paths.
+The v0.1 prototype is built and tested. It is deployed to Cloudflare and enforces coordination on its own repository, where the merge check is a required status check on `main`. It is not yet a product. It has no multi-tenancy (#49), no OAuth or SSO (#50), no billing, no fair queue and no server-side probes. Several limitations are documented and still open, among them merge queues (#51) and case-insensitive paths (#37).
 
-The recommendation is to pursue it as a hosted product, at a small scope: a hosted workspace per repository, with MCP and a merge check, priced per workspace with agent tiers. The source-available license (FSL-1.1-ALv2) lets teams self-host for free and keeps the hosted offering with the licensor. The sections below give the evidence and the gaps.
+The recommendation is to pursue it as a hosted product, at a small scope: a hosted workspace per repository, with MCP and a merge check. It would be free for small teams, paid per workspace with included agents, and enterprise on request. The license (FSL-1.1-ALv2) is source-available today and lets teams self-host for free. Each version converts to Apache 2.0 after two years, and the project is open to partnership terms for a hosted offering. The sections below give the evidence and the gaps.
 
 > **Placeholder: demo video.** `[[DEMO VIDEO LINK: three agents on two machines, issue #8]]`
 >
@@ -106,11 +106,11 @@ Each step is useful by itself, and none requires changing the agents' vendor. An
 
 ## 5. What's missing to be a product
 
-### Tenancy, identity and billing (not yet tracked as issues)
+### Tenancy, identity and billing
 
-- **Flat workspace namespace.** A workspace is whatever name appears in the URL, and one operator secret can act in every workspace. A hosted service needs accounts and organizations, workspace creation with ownership, names scoped per tenant (for example `idFromName(tenant + "/" + workspace)`), and an operator role that is not a single shared secret.
-- **One GitHub App per deployment.** Today the App is created "only on this account". By default each installed repository maps to the workspace `<owner>.<repo>`. A public, multi-tenant App must map each installation to the tenant that owns it, so one tenant's installation can never read or block another tenant's workspace.
-- **OAuth and SSO.** MCP clients send workspace bearer tokens, and tokens never expire on their own ([design.md, Known limitations](design.md#known-limitations-v01)). Teams will expect OAuth for MCP and SSO for the dashboard and admin actions, through Cloudflare Access or the Workers OAuth Provider ([Cloudflare MCP authorization](https://developers.cloudflare.com/agents/model-context-protocol/authorization)).
+- **Flat workspace namespace.** A workspace is whatever name appears in the URL, and one operator secret can act in every workspace. A hosted service needs accounts and organizations, workspace creation with ownership, names scoped per tenant (for example `idFromName(tenant + "/" + workspace)`), and an operator role that is not a single shared secret. Tracked in #49.
+- **One GitHub App per deployment.** Today the App is created "only on this account". By default each installed repository maps to the workspace `<owner>.<repo>`. A public, multi-tenant App must map each installation to the tenant that owns it, so one tenant's installation can never read or block another tenant's workspace (#49).
+- **OAuth and SSO.** MCP clients send workspace bearer tokens, and tokens never expire on their own ([design.md, Known limitations](design.md#known-limitations-v01)). Teams will expect OAuth for MCP and SSO for the dashboard and admin actions, through Cloudflare Access or the Workers OAuth Provider ([Cloudflare MCP authorization](https://developers.cloudflare.com/agents/model-context-protocol/authorization)). Tracked in #50.
 - **Read scoping.** Any agent token can read the whole workspace state and ledger, including other agents' purposes. On a public repository, the merge check's output is visible to anyone who can see the repository.
 - **Metering and billing.** There is nothing to count usage with or charge against yet. Analytics is issue #24.
 - **Edge abuse controls.** Rate limits count authenticated requests per workspace. Anonymous floods are left to Cloudflare's WAF or a rate-limiting binding.
@@ -129,6 +129,9 @@ Each step is useful by itself, and none requires changing the agents' vendor. An
 | #19 Reachability | Detects agents that have gone dark before their TTL runs out. |
 | #20 Retention | The nonce table and ledger grow without bound. Each heartbeat adds a ledger row, so the ledger grows by about 1,440 rows per agent-day, and storage cost and scan time grow with it. |
 | #37 Path case and Unicode | Keys are case-sensitive and not normalized, so on Windows and macOS `src/A.ts` and `src/a.ts` don't conflict. Issue #37 adds NFC normalization and a per-workspace case setting. |
+| #49 Multi-tenancy and per-tenant isolation | Tenant-scoped workspaces, per-tenant administrators, GitHub installations mapped to their tenant, per-tenant limits, data export and deletion. |
+| #50 OAuth and SSO | SSO for operators and admins, OAuth for agents over MCP, and token expiry, without persisting bearer tokens. |
+| #51 Merge queues | The merge check handles `merge_group` events, so it can be required in repositories that use a merge queue. |
 
 ### M3: later (open issues)
 
@@ -136,7 +139,7 @@ Blackout windows for actors outside the system (#21), declared and tainting prop
 
 ### Other documented limitations
 
-- **Merge queues are not supported.** The check doesn't handle `merge_group` events. A merge queue waits for required checks on its own commit, so making this check required there would stall the queue ([GitHub: managing a merge queue](https://docs.github.com/en/enterprise-server@3.19/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue), [github-app.md, Limitations](github-app.md#limitations)). Large teams that use merge queues are exactly the target buyers, so this is the first gap to close after tenancy.
+- **Merge queues are not supported yet (#51).** The check doesn't handle `merge_group` events. A merge queue waits for required checks on its own commit, so making this check required there would stall the queue ([GitHub: managing a merge queue](https://docs.github.com/en/enterprise-server@3.19/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue), [github-app.md, Limitations](github-app.md#limitations)). Large teams that use merge queues are exactly the target buyers, so this is the first gap to close after tenancy.
 - **The check lags lease changes by seconds.** It is a guard at merge, not the safety property.
 - **Pull request size.** GitHub lists at most 3,000 changed files, and a larger pull request fails the check.
 - **Fork pull requests.** **Re-run** does nothing on a fork pull request, so the author has to push again.
@@ -154,7 +157,15 @@ The issue names three units. Each maps to something the service already tracks:
 | **Per agent** (registered and active in the period) | Agent registry and tokens | Tracks value: more agents, more collisions avoided | Agents are cheap to create, so it needs a fair "active" definition |
 | **Per lease-hour** | Ledger (grant to release or expire) | Pure usage pricing, close to the platform's own cost | Hard for buyers to predict, and it penalizes careful long holds |
 
-Suggested starting point, to be tested with users: a **free tier** (one workspace, a few agents, no SSO), then a **team tier priced per workspace with an included number of active agents**, and **enterprise** with SSO, Access, audit export and a retention SLA. Track lease-hours for capacity planning, but don't bill on them at first. `[[PRICE POINTS: to be set after design-partner interviews]]`
+The direction, to be tested with design partners:
+
+- **Free for small teams.**
+- **Paid per workspace, with agents included.** The workspace is the unit a team installs and reasons about, and the included agents cover the value that grows with agent count.
+- **Enterprise on request:** SSO and Access, audit export, retention and an SLA.
+
+Lease-hours are tracked for capacity planning, not billed.
+
+**The cost argument.** The service's own costs are small and track usage (section 3). A workspace is one Durable Object, which uses no compute while idle (only its stored data is billed), and dashboard sockets hibernate. Its steady load is about one heartbeat a minute per active agent, plus claims, releases and merge checks. That leaves a free tier that is cheap to offer, and a paid tier whose price reflects the value of avoided collisions, not the cost of running it.
 
 ## 7. Competitive landscape
 
@@ -162,7 +173,7 @@ Agent coordination is an active area, and several projects came first ([prior-ar
 
 - **[MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail)** ([Rust rewrite](https://github.com/Dicklesworthstone/mcp_agent_mail_rust)): agent-to-agent messaging plus advisory file reservations over MCP. The Rust version adds an optional pre-commit hook that blocks commits to files other agents have reserved. It is the closest in spirit, and it runs on one host.
 - **[coord](https://github.com/amittell/coord)** ([`coord-mcp-server` on PyPI](https://pypi.org/project/coord-mcp-server/)): a coordination service for teams of agent sessions on one codebase, with an HTTP API, MCP and a dashboard. It has file claims, and newer versions add symbol-scope claims.
-- **[CoordinationHub](https://pypi.org/project/coordinationhub/0.7.1/)**: an MCP server with lock tools, declarative coordination graphs and file ownership.
+- **[CoordinationHub](https://pypi.org/project/coordinationhub/)**: an MCP server with lock tools, declarative coordination graphs and file ownership.
 - **[Helix Agents](https://agents-abf5c3.gitlab.io/guide/distributed-coordination.html)**: a framework whose lock managers include a Durable Object one. It is a library inside one framework, not a shared service.
 - **Many small MCP lock servers** (for example [mcp-lock-manager](https://glama.ai/mcp/servers/maxwellplanck/mcp-lock-manager) and [mcp-mcp-locks](https://glama.ai/mcp/servers/mattbaylor/mcp-mcp-locks)), plus Tirith, task-graph-mcp, Befall and Marcus (see [prior-art.md](prior-art.md)).
 - **Adjacent features in agent products.** Claude Code agent teams use file locking for claiming tasks within one local team ([docs](https://code.claude.com/docs/en/agent-teams)). Copilot, Codex and Cursor isolate each task in its own branch or sandbox. None of these coordinate across vendors or machines.
@@ -187,9 +198,9 @@ The core techniques (resource ordering, leases, fencing, multi-granularity locki
 | **Vendors build it in.** Each agent vendor adds its own locking. | High likelihood. Medium impact: each vendor's locks cover only its own agents. | Stay vendor-neutral, MCP-first, and enforce at merge, which covers every vendor and humans too. |
 | **Agents don't claim.** The model forgets to call `claim`, or ignores a conflict. | High likelihood, high impact. | The merge check catches unclaimed overlaps at merge. The CLI wraps commands so a claim isn't the model's choice. MCP tool descriptions state the rules. Measure the claim rate. `[[USAGE NUMBERS: share of merged PRs whose files were claimed]]` |
 | **Too much friction.** Ranked acquisition refuses out-of-order claims, and conflicts aren't queued. | Medium. | Clear `rank_violation` answers that name the conflicting hold, a documented order (claiming non-overlapping keys in `(rank, key)` order always passes the ranking check), the fair queue (#13), and ETAs (#14). |
-| **Security of a shared authority.** Tokens leak, or agent text carries prompt injection. | Medium likelihood, high impact. | Hashed tokens, revocation, rate limits, and untrusted-text wrapping are in place. OAuth or SSO, token expiry and read scoping are still needed (section 5). |
+| **Security of a shared authority.** Tokens leak, or agent text carries prompt injection. | Medium likelihood, high impact. | Hashed tokens, revocation, rate limits, and untrusted-text wrapping are in place. OAuth or SSO and token expiry (#50), tenant isolation (#49) and read scoping are still needed (section 5). |
 | **Platform dependence.** Durable Objects are Cloudflare-only. | Certain, medium impact. | The engine is runtime-agnostic, with a store interface and an in-memory store that runs in tests. Another adapter is possible but not planned. |
-| **Merge queue gap** blocks large teams. | Medium. | `merge_group` support is a prerequisite for enterprise. |
+| **Merge queue gap** blocks large teams. | Medium. | `merge_group` support (#51) is a prerequisite for enterprise. |
 | **License confusion.** Buyers read "source-available" as open source, or fear lock-in. | Low to medium. | Plain-language summary in the README, and Apache-2.0 conversion after two years (section 9). |
 | **Unbounded storage** from the ledger and nonces. | Certain over time, low impact in the short term. | Retention (#20) before general availability. |
 
@@ -198,17 +209,17 @@ The core techniques (resource ordering, leases, fencing, multi-granularity locki
 The project is licensed under **[FSL-1.1-ALv2](../LICENSE.md)**, the Functional Source License with an Apache 2.0 future license. FSL is a "fair source" license that Sentry introduced in 2023. It is not OSI-approved ([SPDX entry](https://spdx.org/licenses/FSL-1.1-ALv2.html), [fsl.software](https://fsl.software/)), so it should be called source-available, not open source.
 
 - **Self-hosting is free.** Any purpose other than a *Competing Use* is permitted. That includes internal use, non-commercial education and research, and professional services to a licensee. A team can deploy its own copy to its own Cloudflare account with `npm run deploy`.
-- **Hosted commercial offerings stay with the licensor.** A Competing Use is making the software available to others in a commercial product or service that substitutes for it, or that offers the same or substantially similar functionality. A third party therefore cannot run it as a paid hosted service without a separate agreement.
+- **Hosted commercial offerings are reserved to the licensor.** A Competing Use is making the software available to others in a commercial product or service that substitutes for it, or that offers the same or substantially similar functionality.
 - **Each release converts.** Two years after a release is made available, that release is also available under Apache 2.0. Buyers get a guaranteed exit, and the hosted product has to keep earning its place with newer features and operations.
 
 **How this fits a hosted product.** The hosted service sells operation, tenancy, SSO, retention and the multi-tenant GitHub App. The code stays inspectable, which matters for something that sits in front of merges and holds agents' tokens. Self-hosters are not lost revenue. They are the adoption funnel and a source of feedback.
 
 **What it means for a partner such as Cloudflare.**
-- Cloudflare customers can self-host on their own accounts today, and a Deploy to Cloudflare button is planned (issue #9). Every self-hosted workspace runs on Workers and Durable Objects in the customer's account.
-- For Cloudflare to offer it *as its own hosted product* (for example as a managed template or a feature of its agents platform), it would need a commercial license or partnership agreement with the licensor, since that would be a Competing Use. A Cloudflare-hosted offering would also be the strongest distribution channel.
-- After two years each release is Apache 2.0, so a partner's long-term risk is bounded.
+- **Source-available today.** Every line can be read, audited and run. Cloudflare customers can self-host on their own accounts now, and a Deploy to Cloudflare button is planned (issue #9). Every self-hosted workspace runs on Workers and Durable Objects in the customer's account.
+- **Apache 2.0 over time.** Each version converts to Apache 2.0 two years after its release, so a partner's long-term position is assured.
+- **Open to partnership terms for a hosted offering.** The project welcomes working with a platform partner on a hosted offering, for example as a managed template or as part of an agents platform. The platform is already the one it runs on, and a partner-hosted offering would be the strongest distribution channel.
 
-This section describes the license as written. It is not legal advice, and any partnership would need its own agreement.
+This section describes the license as written. It is not legal advice.
 
 ## 10. Roadmap
 
@@ -221,15 +232,16 @@ Short and sequenced. Each step depends on the one before.
 
    Run the service on this repository and on two or three design partners' repositories, and collect real numbers. `[[USAGE NUMBERS]]`
 2. **Product foundations (next).**
-   - Tenancy: accounts, tenant-scoped workspaces, a multi-tenant GitHub App.
-   - OAuth for MCP and Access or SSO for the dashboard.
-   - Token expiry, retention (#20), and path normalization (#37).
+   - Fix the flaky merge check alarm test (#48), so CI is a reliable gate.
+   - Multi-tenancy: accounts, tenant-scoped workspaces, a multi-tenant GitHub App (#49).
+   - OAuth for MCP, SSO for operators, and token expiry (#50).
+   - Retention (#20) and path normalization (#37).
 3. **v1.1 (M2).**
-   - Merge queue support.
+   - Merge queue support (#51).
    - Fair queue with ETAs (#13, #14).
    - Probe webhooks (#16), reachability (#19), and the sequence allocator (#15).
    - Escalation (#17) and the gate-verified merge check (#18).
-4. **Hosted beta.** Free and team tiers, metering from contention analytics (#24), and a status page.
+4. **Hosted beta.** Free for small teams and paid per workspace, with metering from contention analytics (#24) and a status page.
 5. **Later (M3).** Blackout windows (#21), declared properties (#22), and the reconciler (#23).
 
 ## Sources
@@ -241,6 +253,6 @@ Short and sequenced. Each step depends on the one before.
 - Cloudflare: [What are Durable Objects?](https://developers.cloudflare.com/durable-objects/concepts/what-are-durable-objects/), [Rules of Durable Objects](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects), [SQL storage API](https://developers.cloudflare.com/durable-objects/api/sql-storage), [Alarms API](https://developers.cloudflare.com/durable-objects/api/alarms), [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing), [SQLite storage billing changelog](https://developers.cloudflare.com/changelog/2025-12-12-durable-objects-sqlite-storage-billing), [Build a remote MCP server](https://developers.cloudflare.com/agents/model-context-protocol/guides/remote-mcp-server/), [MCP authorization](https://developers.cloudflare.com/agents/model-context-protocol/authorization), [Secure MCP servers with Access](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/).
 - GitHub: [Managing a merge queue](https://docs.github.com/en/enterprise-server@3.19/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
 - Agent tools and practice: [Claude Code agent teams](https://code.claude.com/docs/en/agent-teams), [Best background coding agents in 2026](https://alexcloudstar.com/blog/best-background-coding-agents-2026/), [Two AI coding agents (DZone)](https://dzone.com/articles/two-ai-coding-agents), [Parallel agent conflicts (flaviocopes.com)](https://flaviocopes.com/parallel-agent-conflicts/), [Git worktrees for parallel agents (Augment Code)](https://augmentcode.com/guides/git-worktrees-parallel-ai-agent-execution).
-- Coordination projects: [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail), [MCP Agent Mail (Rust)](https://github.com/Dicklesworthstone/mcp_agent_mail_rust), [coord](https://github.com/amittell/coord), [coord-mcp-server](https://pypi.org/project/coord-mcp-server/), [CoordinationHub](https://pypi.org/project/coordinationhub/0.7.1/), [Helix Agents distributed coordination](https://agents-abf5c3.gitlab.io/guide/distributed-coordination.html), [mcp-lock-manager](https://glama.ai/mcp/servers/maxwellplanck/mcp-lock-manager), [mcp-mcp-locks](https://glama.ai/mcp/servers/mattbaylor/mcp-mcp-locks).
+- Coordination projects: [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail), [MCP Agent Mail (Rust)](https://github.com/Dicklesworthstone/mcp_agent_mail_rust), [coord](https://github.com/amittell/coord), [coord-mcp-server](https://pypi.org/project/coord-mcp-server/), [CoordinationHub](https://pypi.org/project/coordinationhub/), [Helix Agents distributed coordination](https://agents-abf5c3.gitlab.io/guide/distributed-coordination.html), [mcp-lock-manager](https://glama.ai/mcp/servers/maxwellplanck/mcp-lock-manager), [mcp-mcp-locks](https://glama.ai/mcp/servers/mattbaylor/mcp-mcp-locks).
 - Distributed locking: [Kleppmann, "How to do distributed locking"](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html), [etcd concurrency API](https://etcd.io/docs/v3.4/dev-guide/api_concurrency_reference_v3/), and the foundations in [prior-art.md](prior-art.md#foundations).
 - License: [SPDX: FSL-1.1-ALv2](https://spdx.org/licenses/FSL-1.1-ALv2.html), [fsl.software](https://fsl.software/).
