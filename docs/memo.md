@@ -19,7 +19,7 @@ Three levels of maturity, kept distinct throughout:
 
 | Level | What it is | Standing |
 |---|---|---|
-| **Exists today** | A deployed coordination service with expiring leases, takeover of stale holders, fencing tokens that downstream systems can check, MCP access for agents, a CLI, a live dashboard, and a GitHub merge check. The merge check is required on this repository's `main`. | [Fact] |
+| **Exists today** | A deployed coordination service with expiring leases, takeover of stale holders, fencing tokens that downstream systems can check, a workspace-wide escalation for destructive operations, MCP access for agents, a CLI, a live dashboard, and a GitHub merge check. The merge check is required on this repository's `main`. | [Fact] |
 | **Proposed product** | A hosted, vendor-neutral coordination service for teams running several agents, sold per workspace. | [Plan] |
 | **Could emerge** | A broader control plane for how agents interact with shared engineering infrastructure (see [Vision](#11-vision-not-built)). | Vision only |
 
@@ -59,15 +59,16 @@ Three levels of maturity, kept distinct throughout:
 All of the following is built, tested and merged **[Fact]**:
 
 - **A coordination service** on Cloudflare Workers and Durable Objects, deployed to the owner's Cloudflare account. It enforces coordination on this repository, where the **Agent Lock Manager** merge check is a required status check on `main`.
-- **Leases on any resource**: files and directories, or named resources such as `migrations` or `deploy:staging`. Every lease has a heartbeat and an expiry, so a crashed agent's hold lapses without human help.
+- **Leases on any resource**: files and directories (Unicode-normalized, and case-insensitive where a workspace chooses), or named resources such as `migrations` or `deploy:staging`. Every lease has a heartbeat and an expiry, so a crashed agent's hold lapses without human help.
 - **Deadlock-free acquisition** by a fixed resource order, so agents holding several resources cannot wait on each other in a cycle.
-- **Takeover and fencing.** A lease can be taken over only when its heartbeat is stale and the taker asserts that a probe found the resource free. The service does not independently verify that probe today; server-side probes are future work. Every grant carries an increasing token, and the service answers whether a write under a token may go ahead. That stops late writes only where the downstream system checks the token when it writes.
-- **A ledger** of every change, committed together with the change, and safe retries of every write.
+- **Takeover and fencing.** A lease can be taken over only when its heartbeat is stale and a probe confirms the resource is free. Where a probe is configured, the service calls it and only its signed answer counts; elsewhere the taker's assertion counts, labelled client-asserted. Every grant carries an increasing token, and the service answers whether a write under a token may go ahead. That stops late writes only where the downstream system checks the token when it writes.
+- **Escalation for destructive operations.** Before a force-push, destructive migration or production deploy, an agent can ask for the whole workspace: new work stops, current holders finish, then every other claim, takeover and merge is refused until it ends. It has a short TTL and its own fencing token.
+- **A ledger** of every change, committed together with the change, and safe retries of every write. Administrative actions name the credential that made them, and per-workspace retention bounds its size.
 - **Agent access** through MCP (any MCP client, such as Claude Code or Cursor), a CLI that wraps commands (`alm claim migrations -- npm run migrate`), a typed client and an HTTP API.
 - **A live dashboard** showing who holds what, and why.
-- **GitHub enforcement.** A pull request cannot merge while another agent holds a lease on a file it changes. The check updates itself when leases change.
+- **GitHub enforcement.** A pull request cannot merge while another agent holds a lease on a file it changes, or, where the workspace requires it, before a passing gate result (tests and lint) is recorded for its exact head commit. The check updates itself when leases change.
 - **Self-hosting** through a Deploy to Cloudflare button, designed for the free plan. It has not yet been verified end to end with a fresh account.
-- **Scale of the build.** About 5,300 lines of TypeScript and 692 automated tests, including runtime tests against real Durable Object storage and a fake GitHub API (counting method in [Appendix A](#appendix-a-what-is-built)).
+- **Scale of the build.** About 7,900 lines of TypeScript and 1,013 automated tests, including runtime tests against real Durable Object storage and a fake GitHub API (counting method in [Appendix A](#appendix-a-what-is-built)).
 
 It is **not** yet a multi-tenant hosted service with SSO, billing and support. The techniques are decades old and credited in [prior-art.md](prior-art.md). For the design invariants see [Appendix A](#appendix-a-what-is-built), and for why Durable Objects fit see [Appendix B](#appendix-b-why-cloudflare-durable-objects).
 
@@ -111,7 +112,7 @@ The likely motion is **bottom-up adoption by a team, then expansion by the platf
 **The moat is a hypothesis to validate, not a claim.** It rests on three properties, each of which a vendor could copy, but none of which a single vendor is motivated to provide for its competitors:
 
 1. **Cross-vendor, cross-machine authority.** One place where every agent, person and CI job claims, whoever built the agent. A shared service alone is not unique (coord is one). The combination with the next two is the bet, and it holds only if teams really mix vendors. *Validate:* count vendors per design-partner team.
-2. **Non-file resources.** Deploys, migrations, environments and pipelines are outside the repository host's merge point. *Validate:* the share of leases on non-file resources.
+2. **Non-file resources.** Deploys, migrations, environments and pipelines are outside the repository host's merge point. The built escalation is the concrete case: one agent's destructive operation stops every other participating agent, whatever its vendor, and every guarded merge. It proves the mechanism, not the need. *Validate:* the share of leases on non-file resources, and how often partners escalate.
 3. **Fencing** that downstream systems check, so safety does not rest on agents behaving. It protects only systems that are wired to check. *Validate:* whether any partner wires a deploy or migration system to check tokens.
 
 If teams standardise on one vendor with good-enough coordination, the thesis weakens sharply (a [kill signal](#validation-criteria-and-kill-signals)).
@@ -125,13 +126,13 @@ The pitch is **maintained coordination infrastructure**, not a locking algorithm
 | Cross-machine authority | Run and secure a reachable service for laptops, CI and vendor sandboxes | Hosted. One endpoint per workspace. |
 | Agent integrations | Write and maintain an MCP server, CLI and client for each agent tool, and follow MCP's changes | MCP, CLI, client and HTTP included and kept current |
 | Lease management | Heartbeats, expiry, clock handling, idempotent retries | Built and tested **[Fact]** |
-| Crash recovery | Detect dead holders without stealing from slow ones | Expiry and stale-heartbeat takeover **[Fact]**; server-side probes **[Plan]** |
+| Crash recovery | Detect dead holders without stealing from slow ones | Expiry, stale-heartbeat takeover and signed server-side probes of the team's own endpoints **[Fact]** |
 | Fencing | Tokens, plus a validation API for downstream systems | Built **[Fact]**; downstream systems must call it |
 | GitHub integration | An App, webhook security, check runs, re-checks when leases change | Built **[Fact]** |
 | Security and identity | Tokens, revocation, rate limits, prompt-injection hygiene, and later SSO | Tokens and hygiene built **[Fact]**, SSO planned **[Plan]** |
 | Reliability and ownership | On-call, upgrades, incident response, audits | The vendor operates the service, handles upgrades and incident response, and provides the agreed reliability commitments **[Plan]** |
 
-**The evidence on scope** [Fact]: a first version of the core alone is about 5,300 lines and 692 tests. [Hypothesis]: the larger cost is years of upkeep, on-call and security review for a tool that is not the team's product. The pilots must test whether buyers accept this.
+**The evidence on scope** [Fact]: a first version of the core alone is about 7,900 lines and 1,013 tests. [Hypothesis]: the larger cost is years of upkeep, on-call and security review for a tool that is not the team's product. The pilots must test whether buyers accept this.
 
 ## 6. Pricing and business model
 
@@ -201,21 +202,17 @@ Two or more of these across the partners means stop, or narrow the product, befo
 Ordered by what blocks the next step (issues in [Appendix C](#appendix-c-gaps-and-documented-limitations)).
 
 1. **Before design-partner pilots:**
-   - the demo;
+   - the demo video (the demo itself is built);
    - measurement of the validation metrics;
-   - a reliable CI gate (one flaky test);
    - a workspace per partner on the existing deployment.
 2. **Before charging anyone:**
-   - **Multi-tenancy and per-tenant isolation.** Today one deployment has one operator and a flat namespace of workspaces.
+   - **Multi-tenancy and per-tenant isolation.** Today one deployment has one operator and a flat namespace of workspaces. In progress (issue 49), not built.
    - **SSO for operators and OAuth for agents**, plus expiring tokens.
    - **Merge queue support.** Large teams use merge queues, and the check cannot be required in one yet.
    - **Data retention.** Built: the ledger and nonce table are bounded per workspace (issue 20). Archiving old ledger rows is not.
    - **Billing.**
 3. **Driven by pilot evidence, not before:**
    - a fair wait queue and estimated waits;
-   - server-side probes for takeover;
-   - escalation for destructive operations;
-   - case-insensitive paths for Windows and macOS teams;
    - analytics.
 
 ### Security and reliability risks
@@ -226,9 +223,9 @@ Core product risks, not all solved before the pilots, which run on the project's
   - The CLI and client fail closed. Without a grant the command does not start, and if heartbeats fail for longer than the lease's TTL, the CLI stops the command.
   - An agent using MCP gets a tool error, and whether it stops is up to the agent, which in practice may mean it carries on.
   - The merge check fails closed on a new push: if the Worker misses the webhook, GitHub does not redeliver it automatically [Evidence: [GitHub](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries)], so a required check stays pending.
-  - The merge check can fail open after a lease change: if posting to GitHub fails eight times, the last result posted stays, even a pass, until a later event retries it.
+  - After a lease change, the merge check retries posting to GitHub indefinitely. After eight failures it replaces a pass it cannot keep current with a failing run; if GitHub accepts nothing, the last result stands until it answers.
 - **Recovery from inconsistent state.** Each change commits with its ledger row, and a malformed lease counts as lapsed. But there is no export, restore, or reconciliation against git yet.
-- **Tenant boundaries.** Each workspace keeps its own tokens, but one operator secret spans every workspace. Multi-tenant isolation is not built.
+- **Tenant boundaries.** Each workspace keeps its own tokens, but one operator secret spans every workspace. Multi-tenant isolation is in progress, not built.
 - **Auditability of overrides.** Admin and operator actions are now attributed in the ledger (the admin token's id, or `operator`), though a row names a credential, not a person.
 - **A compromised operator credential** controls every workspace. It can mint admin tokens, issue tokens for existing agents and act as them, revoke agents (releasing their leases), and read all state. Rotating the secret closes dashboard sockets opened with it, but tokens minted with it stay valid until they are revoked.
 
@@ -236,9 +233,9 @@ Core product risks, not all solved before the pilots, which run on the project's
 
 | Phase | Gate to pass | Work |
 |---|---|---|
-| **0. Prepare** (now to 2027-02-22) [Plan] | Demo recorded; three partners committed | Demo video; validation metrics; fix the flaky test; recruit partners |
+| **0. Prepare** (now to 2027-02-22) [Plan] | Demo recorded; three partners committed | Demo video; validation metrics; recruit partners |
 | **1. Validate** (8–12 weeks) [Plan] | The proof criteria in section 8 are met and no more than one kill signal appears | History, watch-only, then enforcement; review of prevented conflicts; willingness-to-pay interviews; aim for one paid pilot |
-| **2. Foundations** (only if phase 1 passes) [Plan] | Partners can be charged safely | Multi-tenancy, SSO and OAuth, merge queues, retention, billing |
+| **2. Foundations** (only if phase 1 passes) [Plan] | Partners can be charged safely | Multi-tenancy, SSO and OAuth, merge queues, ledger archiving, billing |
 | **3. Hosted beta** [Plan] | Paying teams beyond the partners | Free and paid tiers, status page, support process |
 | **4. Expand** [Plan] | Evidence of demand for each feature | Features from section 9's third group, in the order pilots ask for them |
 
@@ -251,7 +248,7 @@ If phase 1 fails, the fallback is to keep the self-hosted project as a tool, not
 If coordination proves valuable, it could grow into a **control plane for how agents interact with shared engineering infrastructure**:
 
 - policies on which agents may touch which resources, and when;
-- human approval for destructive operations;
+- human approval for destructive operations (today an agent escalates on its own decision);
 - a single audit trail across vendors;
 - blackout windows;
 - integrations that make deploy, migration and release systems check leases and tokens themselves.
@@ -267,13 +264,13 @@ Whether anyone wants this is unknown.
 Design invariants, condensed from [design.md](design.md#invariants):
 
 1. **The lock is the safety property.** Messages, dashboards and the merge check are hints.
-2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim must lie strictly after everything the agent holds. Path keys take up spans of the order. Shared-to-exclusive upgrades are refused unless they can be granted at once (#35). Takeovers pass the same ranking check (#34).
+2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim must lie strictly after everything the agent holds. Path keys take up spans of the order. Shared-to-exclusive upgrades are refused unless they can be granted at once (#35). Takeovers pass the same ranking check (#34). The workspace escalation sorts before every resource, so only an agent holding nothing may ask for it, and holders are never stopped mid-sequence (#17).
 3. **Leases expire.** A lease is live while `heartbeatAt + ttlMs > now`. A lapsed lease blocks no one, even before the alarm sweeps it.
-4. **Takeover needs two signals:** a heartbeat older than `staleFactor × interval` (3 × 60 s by default) and a probe confirming the resource is free. The probe result is a flag the client asserts (`probeConfirmedFree`); server-side probes are #16. The taker must also pass the ranking check.
-5. **Fencing.** Every grant or takeover issues a strictly increasing token. `POST fence` is a read-only check: valid when a live lease with that token covers the key, including a covering path lease (#36). It protects a write only if the downstream system calls it at write time. Ideally that system also rejects tokens lower than the highest it has seen.
+4. **Takeover needs two signals:** a heartbeat older than `staleFactor × interval` (3 × 60 s by default) and a probe confirming the resource is free. Where an admin has configured a probe for the key, the service calls that https endpoint (HMAC-signed, bounded timeout and retries, SSRF-checked URL) and only its signed answer counts. Elsewhere the client's `probeConfirmedFree` counts, labelled client-asserted in the result and the ledger (#16). The taker must also pass the ranking check.
+5. **Fencing.** Every grant or takeover, and an escalation when it becomes active, issues a strictly increasing token. An active escalation's token covers every key. `POST fence` is a read-only check: valid when a live lease with that token covers the key, including a covering path lease (#36). It protects a write only if the downstream system calls it at write time. Ideally that system also rejects tokens lower than the highest it has seen.
 6. **One clock.** The service stamps every time.
-7. **Transactional ledger.** Each change and its ledger row commit in one SQLite transaction. The engine accepts only events from a closed list of 13.
-8. **Idempotent mutations.** `claim` and `takeover` take a nonce.
+7. **Transactional ledger.** Each change and its ledger row commit in one SQLite transaction. The engine accepts only events from a closed list of 24. Administrative rows name the acting credential: an admin token's id, or `operator` (#56). Retention prunes rows by age and count in small batches from the alarm, never rows a live lease or the merge check still needs, and logs each prune (#20).
+8. **Idempotent mutations.** `claim`, `takeover` and `escalate` take a nonce, honoured for a retry window (24 hours by default).
 9. **Agent text is data.** It is bounded and validated on input, and wrapped as `untrusted_text` on output (#11).
 10. **Identity comes from the credential**, never from the request body.
 
@@ -283,20 +280,25 @@ Design invariants, condensed from [design.md](design.md#invariants):
 - `alm` CLI and typed client ([client.md](client.md)).
 - Live dashboard over a hibernating WebSocket.
 - Operator, admin and agent tokens, stored as hashes. Revoking an agent's last token releases its leases. Per-token and per-workspace rate limits.
+- Per-workspace settings: path case, merge gate, retention. Admins configure probes per key prefix.
+
+**Paths** (#37). Keys and changed-file names are compared in NFC, one function for every comparison. Case is a workspace setting: `sensitive` by default, as git compares, or `insensitive` for Windows and macOS checkouts.
 
 **Merge check** ([github-app.md](github-app.md)):
 - Each changed file, and the old name of a renamed one, is checked as `path:<file>`.
 - Another agent's live lease covering the file fails the check.
 - The pull request's own agent, named by branch or an `ALM-Agent:` line, and bound to a GitHub login with `meta.github`, is exempt from its own leases.
 - An `ALM-Fence:` line fails the check if the lease was superseded.
-- It re-checks when overlapping leases change. GitHub I/O runs in the Durable Object's alarm.
+- Green gate (#18): agents record a gate result for an exact commit SHA. With `mergeGate: required` (default `off`), the check passes only when results for the head SHA from the change's own agent or a designated CI agent have all passed.
+- An active escalation held by another agent fails every pull request (#17).
+- It re-checks when overlapping leases, gate results, settings or escalations change. GitHub I/O runs in the Durable Object's alarm, retried without giving up; after eight failures a pass it cannot keep current is replaced by a failing run, if GitHub accepts one (#57).
 - The webhook is verified by HMAC and reaches the Durable Object over RPC.
 
 **Tests.** Three Vitest projects: Node with an in-memory store; workerd with real SQLite in open mode; workerd with the operator secret and a fake GitHub API. CI runs typecheck, tests and a Worker bundle.
 
-**How the figures were counted** (2026-12-20, on `main` at `dea49ad`):
-- Tests: a fresh `npm run check` reported 692 tests in 31 files, all passing.
-- Lines: `wc -l` over the 24 tracked `src/**/*.ts` files gives 5,278 lines, or 3,860 without blank and comment-only lines.
+**How the figures were counted** (2026-12-20, on `main` at `f8dfdc0`):
+- Tests: `npm run check` runs 1,013 tests in 43 files, all passing in CI.
+- Lines: `wc -l` over the 28 tracked `src/**/*.ts` files gives 7,866 lines, or 5,637 without blank and comment-only lines.
 
 ## Appendix B: Why Cloudflare Durable Objects
 
@@ -304,7 +306,7 @@ Design invariants, condensed from [design.md](design.md#invariants):
 |---|---|---|
 | One serialized authority per workspace, reachable from anywhere | Durable Objects: globally unique, addressable by name, one request at a time ([docs](https://developers.cloudflare.com/durable-objects/concepts/what-are-durable-objects/)) | `idFromName(workspace)`; no consensus cluster to run |
 | State and history that agree | SQLite storage with synchronous transactions ([SQL API](https://developers.cloudflare.com/durable-objects/api/sql-storage)) | Change and ledger row in one transaction |
-| Expiry without people | Alarms, at least once, with retries ([Alarms API](https://developers.cloudflare.com/durable-objects/api/alarms)) | Sweep lapsed leases, post merge checks, re-arm. Treated as a wake-up, not as a clock. |
+| Expiry without people | Alarms, at least once, with retries ([Alarms API](https://developers.cloudflare.com/durable-objects/api/alarms)) | Sweep lapsed leases, prune the ledger, post merge checks, re-arm. Treated as a wake-up, not as a clock. |
 | Live views with no idle cost | WebSocket hibernation | Dashboard |
 | MCP for agents | Agents SDK `createMcpHandler` ([guide](https://developers.cloudflare.com/agents/model-context-protocol/guides/remote-mcp-server/)) | Stateless, so no tokens are persisted |
 | SSO and OAuth (planned) | Cloudflare Access, Workers OAuth Provider ([Access for MCP](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/), [MCP authorization](https://developers.cloudflare.com/agents/model-context-protocol/authorization)) | Not used yet (#50) |
@@ -315,24 +317,24 @@ One object per unit of coordination matches Cloudflare's own guidance, and a sin
 
 | Gap | Issue | Priority (section 9) |
 |---|---|---|
-| Demo: three agents on two machines | #8 | Before pilots |
-| Flaky merge check alarm test | #48 | Before pilots |
-| Multi-tenancy and per-tenant isolation | #49 | Before charging |
+| Demo video (the demo, #8, is built) | none | Before pilots |
+| Multi-tenancy and per-tenant isolation (in progress) | #49 | Before charging |
 | OAuth and SSO; token expiry | #50 | Before charging |
 | Merge queues (`merge_group`) | #51 | Before charging |
 | Ledger archiving to R2 and paginated ledger reads (retention itself is built: age and row limits, a nonce window; each heartbeat still adds a row, about 1,440 per agent-day, until pruned) | #20 | Before charging |
 | Contention analytics (also the pilot metrics) | #24 | Pilot metrics first, product analytics later |
 | Fair wait queue; ETAs to waiters | #13, #14 | Evidence-driven |
-| Probe webhooks for takeover | #16 | Evidence-driven |
-| Escalation for destructive operations; gate-verified merge check | #17, #18 | Evidence-driven |
-| Sequence allocator; reachability | #15, #19 | Evidence-driven |
-| Path case and Unicode normalization | #37 | Evidence-driven (sooner if partners use Windows or macOS) |
+| Sequence allocator | #15 | Evidence-driven |
+| Reachability: agents gone dark (in review, not on `main`) | #19 | Evidence-driven |
 | Blackout windows, declared properties, reconciler | #21, #22, #23 | Vision |
 
 Other documented limitations ([design.md](design.md#known-limitations-v01), [github-app.md](github-app.md#limitations)):
 - Any agent token can read the whole workspace, and merge check output is public on public repositories.
 - Anonymous floods are left to Cloudflare's edge protections.
 - Homoglyphs are accepted.
+- Probes are webhooks the team hosts, with no built-in checks. Without one, takeover rests on the client's assertion.
+- Any agent may escalate, and a drain lasts as long as current holders take.
+- The ledger `actor` names a credential, not a person.
 - Overlap checks and sweeps are linear in live leases.
 - The merge check lags lease changes by seconds, fails pull requests over 3,000 files, and cannot be re-run on fork pull requests.
 - File names containing `[` or `{` can be locked only through a parent directory or a glob.
