@@ -16,6 +16,8 @@ export interface CheckInput {
   files: { count: number; complete: boolean };
   /** The engine's answer, or why there is none. */
   outcome: { result: ChangeCheckResult } | { error: string };
+  /** Live leases in the whole workspace. At 0 the check says so: the agents may be using another workspace (issue 107). */
+  liveLeases?: number;
 }
 
 export interface RenderedCheck {
@@ -226,6 +228,12 @@ export function renderCheck(input: CheckInput): RenderedCheck {
   if ((escalated || blocked || staleFences.length || !complete) && gateBlocks) title += `; ${GATE_TITLES[gate.status].toLowerCase()}`;
 
   lines.push(`Checked ${plural(files.count, "changed file")} against the live leases of workspace ${code(workspace)}.`, "");
+  if (input.liveLeases === 0) {
+    lines.push(
+      "**No live leases:** nobody held a lease in this workspace when this check ran, so none could block this pull request. If your agents were holding leases, they are claiming in another workspace or tenant, and this check does not see them.",
+      "",
+    );
+  }
   if (!complete) {
     lines.push(
       `**Incomplete:** GitHub lists at most 3,000 files of a pull request, and this one changes ${facts.changedFiles ?? "more"}. Files that were not listed cannot be checked, so the check fails. Split the pull request.`,

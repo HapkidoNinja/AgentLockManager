@@ -61,6 +61,14 @@ describe("renderCheck", () => {
     expect(r.summary).toContain("1 file covered by this agent's leases, 2 files by no lease.");
   });
 
+  it("says when the workspace has no live lease at all, without changing the verdict or its digest (docs/issues/107)", () => {
+    const none = render(result(), { liveLeases: 0 });
+    const some = render(result(), { liveLeases: 2 });
+    expect(none.summary).toContain("**No live leases:** nobody held a lease in this workspace when this check ran");
+    expect(some.summary).not.toContain("No live leases");
+    expect([none.conclusion, none.title, none.decision]).toEqual([some.conclusion, some.title, some.decision]);
+  });
+
   it("names each blocking holder with its purpose, ETA and the files it covers", () => {
     const r = render(result({ ok: false, blocking: [holder("rework retries")] }));
     expect(r.conclusion).toBe("failure");
