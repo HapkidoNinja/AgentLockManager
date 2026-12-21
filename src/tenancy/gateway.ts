@@ -119,6 +119,8 @@ const TENANT_SEGMENT = "[a-z0-9-]{1,40}";
 export const TENANT_WORKSPACE_ROUTE = new RegExp(`^/v1/tenants/(${TENANT_SEGMENT})/workspaces/([A-Za-z0-9._-]{1,128})/(.+)$`);
 const ACTION = "[a-z]+(?:-[a-z]+)*";
 const TENANT_ROUTE = new RegExp(`^/v1/tenants(?:/(${TENANT_SEGMENT})(?:/(${ACTION})(?:/(${ACTION}))?)?)?/?$`);
+/** DELETE /v1/tenants/<tenant>/workspaces/<workspace> (docs/issues/071). The workspace's own routes have an operation after it. */
+const WORKSPACE_ROUTE = new RegExp(`^/v1/tenants/(${TENANT_SEGMENT})/workspaces/([A-Za-z0-9._-]{1,128})/?$`);
 
 /** Routes authorized by a one-time code in the body, not a bearer credential (docs/issues/070). */
 const CODE_ROUTES: Record<string, string> = { "POST :tenant/enroll": "code", "POST :tenant/recover": "recoveryCode" };
@@ -158,6 +160,8 @@ async function callerOf(env: Env, request: Request, tenantId?: string): Promise<
 /** Serves /v1/tenants and /v1/tenants/<tenant>/... other than a tenant's workspace routes. Undefined: not a tenant route. */
 export async function handleTenantRoute(request: Request, env: Env): Promise<Response | undefined> {
   const url = new URL(request.url);
+  const ws = url.pathname.match(WORKSPACE_ROUTE);
+  if (ws && request.method === "DELETE") return deleteWorkspace(request, env, ws[1], ws[2]);
   const m = url.pathname.match(TENANT_ROUTE);
   if (!m) return undefined;
   const [, tenantId, a, b] = m;
@@ -206,6 +210,11 @@ export async function handleTenantRoute(request: Request, env: Env): Promise<Res
         return reply(await registryStub.createWorkspace(tenantId, body.name, by), 201);
       case "GET :tenant/events":
         return reply(await registryStub.events(tenantId, Number(url.searchParams.get("since") ?? 0), by));
+      case "DELETE :tenant": {
+        // Deletion (docs/issues/071): the operator or the tenant's administrator. Never the default tenant.
+        const refusal = refuseDefaultTenant(env, tenantId);
+        return refusal ?? reply(await registryStub.deleteTenant(tenantId, by));
+      }
       default:
         return json({ error: "not_found" }, 404);
     }
@@ -213,5 +222,18 @@ export async function handleTenantRoute(request: Request, env: Env): Promise<Res
     if (err instanceof InputError) return json({ error: err.code, field: err.field, message: err.message }, err.code === "payload_too_large" ? 413 : 400);
     return json({ error: "bad_request", message: (err as Error).message }, 400);
   }
+}
+
+/** The default tenant is never deleted through the tenant routes: 404 where it does not exist (hosted mode), 403 elsewhere. */
+function refuseDefaultTenant(env: Env, tenantId: string): Response | undefined {
+  if (tenantId !== DEFAULT_TENANT) return undefined;
+  return isHosted(env) ? json({ error: "not_found" }, 404) : json({ error: "forbidden", message: "The default tenant and its workspaces cannot be deleted through these routes." }, 403);
+}
+
+/** DELETE /v1/tenants/<tenant>/workspaces/<workspace> (docs/issues/071): the tenant's administrator, with its current credential. */
+async function deleteWorkspace(request: Request, env: Env, tenantId: string, workspace: string): Promise<Response> {
+  const by = await callerOf(env, request, tenantId);
+  if (by instanceof Response) return by;
+  return refuseDefaultTenant(env, tenantId) ?? reply(await registry(env).deleteWorkspace(tenantId, workspace, by));
 }
 

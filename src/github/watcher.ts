@@ -120,12 +120,14 @@ export class GitHubWatcher {
   /**
    * Changed files are stored in NFC (issue 037), so a case-sensitive workspace can find the files
    * under a key's literal prefix with an exact range scan. Rows stored before that are rewritten
-   * once, guarded by a flag in github_meta.
+   * once, guarded by a flag in github_meta. A workspace with no stored files has nothing to rewrite
+   * and gets no flag, so an empty (or purged, docs/issues/071) workspace stores no row at all.
    */
   private normalizeStoredPaths(): void {
     if (this.sql.exec("SELECT 1 FROM github_meta WHERE name = 'paths_nfc'").toArray().length > 0) return;
     this.storage.transactionSync(() => {
       const rows = this.sql.exec("SELECT repo_id, number, path FROM github_pull_files").toArray() as { repo_id: number; number: number; path: string }[];
+      if (rows.length === 0) return; // every row written from now on is NFC already
       for (const r of rows) {
         const nfc = r.path.normalize("NFC");
         if (nfc === r.path) continue;

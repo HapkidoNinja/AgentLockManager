@@ -284,6 +284,9 @@ describe("the tenant-route matrix", () => {
     "POST :t/recover",
     "POST :t/recovery-code",
     "POST :t/rotate",
+    // Deletion (docs/issues/071). The workspace is created again before each call, so every refusal is of a real one.
+    "DELETE :t/workspaces/doomed",
+    "DELETE :t",
   ] as const;
   type RouteKey = (typeof ROUTE_KEYS)[number];
 
@@ -305,6 +308,8 @@ describe("the tenant-route matrix", () => {
     "POST :t/recover": 401,
     "POST :t/recovery-code": 401,
     "POST :t/rotate": 401,
+    "DELETE :t/workspaces/doomed": 401,
+    "DELETE :t": 401,
   };
   const NONE: Record<RouteKey, number> = { ...OTHER, "POST :t/suspend": 401, "POST :t/resume": 401, "POST :t/enrollment": 401, "POST :t/installations": 401, "POST :t/installations/remove": 401 };
   const OPERATOR_EXPECT: Record<RouteKey, number> = {
@@ -323,19 +328,24 @@ describe("the tenant-route matrix", () => {
     "POST :t/recover": 401,
     "POST :t/recovery-code": 403,
     "POST :t/rotate": 403,
+    "DELETE :t/workspaces/doomed": 403, // no access to a tenant's workspaces
+    "DELETE :t": 200, // tenant lifecycle is the operator's (run against a tenant of its own, so the victim survives the matrix)
   };
+  // A credential in its grace period may not delete: deletion cannot be undone.
   const GRACE: Record<RouteKey, number> = { ...OTHER, "GET :t": 200, "GET :t/workspaces": 200, "POST :t/workspaces": 201, "GET :t/events": 200 };
-  const CURRENT: Record<RouteKey, number> = { ...GRACE, "POST :t/recovery-code": 409, "POST :t/rotate": 200 };
+  const CURRENT: Record<RouteKey, number> = { ...GRACE, "POST :t/recovery-code": 409, "POST :t/rotate": 200, "DELETE :t/workspaces/doomed": 200, "DELETE :t": 200 };
 
   it("gives each caller exactly the documented status on each route", async () => {
     const victim = await enrolledTenant();
     const other = await enrolledTenant();
     // A rotation, so the victim has a current credential and one in its grace period.
-    const current = (await post(`/v1/tenants/${victim.id}/rotate`, victim.cred)).body.credential as string;
+    let current = (await post(`/v1/tenants/${victim.id}/rotate`, victim.cred)).body.credential as string;
     expect((await post(`/v1/tenants/${victim.id}/workspaces`, current, { name: "main" })).status).toBe(201);
     const wsAdmin = (await post(`/v1/tenants/${victim.id}/workspaces/main/tokens`, current, { role: "admin" })).body.token as string;
     const agent = (await post(`/v1/tenants/${victim.id}/workspaces/main/agents`, wsAdmin, { name: "matrix" })).body.token as string;
     const installation = 870000 + counter;
+    // The operator's DELETE :t is aimed at a tenant of its own; the victim's own current credential deletes the victim, last.
+    const sacrifice = await createTenant(newId("sacrifice"));
 
     const callers: [Caller, Record<RouteKey, number>][] = [
       [{ name: "none", token: () => undefined }, NONE],
@@ -365,15 +375,27 @@ describe("the tenant-route matrix", () => {
       "POST :t/recover": () => ({ recoveryCode: "almrecover_not-the-code" }),
       "POST :t/recovery-code": () => ({}),
       "POST :t/rotate": () => ({}),
+      "DELETE :t/workspaces/doomed": () => undefined,
+      "DELETE :t": () => undefined,
     };
 
     const mismatches: string[] = [];
+    const run = async (caller: Caller, expected: Record<RouteKey, number>, key: RouteKey) => {
+      const [method, route] = key.split(" ");
+      const tenantId = key === "DELETE :t" && caller.name === "operator" ? sacrifice.id : victim.id;
+      const path = route.startsWith(":t") ? `/v1/tenants/${tenantId}${route.slice(2)}` : route;
+      if (key === "DELETE :t/workspaces/doomed") expect((await post(`/v1/tenants/${victim.id}/workspaces`, current, { name: "doomed" })).status).toBe(201);
+      const body = bodies[key]();
+      const r = await call(method, path, caller.token(), body);
+      // The current credential's own rotation replaces it: carry on with the new one, as the tenant would.
+      if (key === "POST :t/rotate" && expected === CURRENT && r.status === 200) current = r.body.credential as string;
+      return { r, path };
+    };
     for (const [caller, expected] of callers) {
       for (const key of ROUTE_KEYS) {
-        const [method, route] = key.split(" ");
-        const path = route.startsWith(":t") ? `/v1/tenants/${victim.id}${route.slice(2)}` : route;
-        const body = bodies[key]();
-        const r = await call(method, path, caller.token(), body);
+        // The victim's own deletion of itself comes after the checks below, which need it.
+        if (key === "DELETE :t" && expected === CURRENT) continue;
+        const { r } = await run(caller, expected, key);
         if (r.status !== expected[key]) mismatches.push(`${caller.name} ${key}: ${r.status}, expected ${expected[key]} ${JSON.stringify(r.body)}`);
         // Secrets only in the replies that issue them.
         const text = JSON.stringify(r.body);
@@ -388,5 +410,15 @@ describe("the tenant-route matrix", () => {
     const events = (await get(`/v1/tenants/${victim.id}/events`, OPERATOR)).body as any[];
     expect(events.filter((e) => e.event === "tenant_credential_rotated").every((e) => e.actor.role === "tenant_admin")).toBe(true);
     expect(events.some((e) => e.event === "tenant_credential_recovered")).toBe(false);
+    // Only the current credential deleted "doomed", each time; the operator deleted only its own tenant.
+    expect(events.filter((e) => e.event === "workspace_deleted").map((e) => e.actor)).toEqual([{ role: "tenant_admin", tenantId: victim.id }]);
+    expect(events.some((e) => e.event === "tenant_deletion_started")).toBe(false);
+    expect((await get(`/v1/tenants/${sacrifice.id}`, OPERATOR)).status).toBe(404);
+
+    // Last: the victim's current credential deletes the victim.
+    const { r } = await run(callers.at(-1)![0], CURRENT, "DELETE :t");
+    expect(r.status, JSON.stringify(r.body)).toBe(CURRENT["DELETE :t"]);
+    expect(JSON.stringify(r.body)).not.toMatch(/almt_|almrecover_|almenroll_/);
+    expect((await get(`/v1/tenants/${victim.id}`, OPERATOR)).status).toBe(404);
   });
 });

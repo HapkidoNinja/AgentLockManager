@@ -1,4 +1,4 @@
-import type { TenantEvent, TenantRecord, TenantStore, WorkspaceRecord } from "../core/tenancy";
+import type { PendingInstallation, TenantEvent, TenantEventName, TenantRecord, TenantStore, WorkspaceRecord } from "../core/tenancy";
 
 // TenantStore backed by the registry Durable Object's SQLite storage (docs/issues/049).
 // transaction() uses transactionSync, so a tenant change and its event commit together.
@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS installations (installation_id INTEGER PRIMARY KEY, t
 CREATE INDEX IF NOT EXISTS installations_tenant ON installations(tenant_id);
 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_tenant ON events(tenant_id, seq);
+CREATE TABLE IF NOT EXISTS pending_installations (installation_id INTEGER PRIMARY KEY, record TEXT NOT NULL);
 `;
 
 export class TenantSqlStore implements TenantStore {
@@ -72,5 +73,35 @@ export class TenantSqlStore implements TenantStore {
         ? this.rows<{ seq: number; body: string }>("SELECT seq, body FROM events WHERE seq > ? ORDER BY seq LIMIT ?", sinceSeq, limit)
         : this.rows<{ seq: number; body: string }>("SELECT seq, body FROM events WHERE tenant_id = ? AND seq > ? ORDER BY seq LIMIT ?", tenantId, sinceSeq, limit);
     return rows.map((r) => ({ ...(JSON.parse(r.body) as TenantEvent), seq: Number(r.seq) }));
+  }
+
+  // Deletion (docs/issues/071).
+  deleteTenant(id: string) {
+    this.storage.sql.exec("DELETE FROM tenants WHERE id = ?", id);
+  }
+  deleteWorkspace(tenantId: string, name: string) {
+    this.storage.sql.exec("DELETE FROM workspaces WHERE tenant_id = ? AND name = ?", tenantId, name);
+  }
+  deleteEventsExcept(tenantId: string, keep: TenantEventName) {
+    this.storage.sql.exec("DELETE FROM events WHERE tenant_id = ? AND event <> ?", tenantId, keep);
+  }
+  latestEventSeq(tenantId: string, event: TenantEventName) {
+    const v = this.rows<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events WHERE tenant_id = ? AND event = ?", tenantId, event)[0]?.seq;
+    return v === null || v === undefined ? undefined : Number(v);
+  }
+
+  // GitHub installations no tenant owns yet (docs/issues/071, for the installation lifecycle of docs/issues/076).
+  getPendingInstallation(installationId: number) {
+    const r = this.rows<{ record: string }>("SELECT record FROM pending_installations WHERE installation_id = ?", installationId)[0];
+    return r ? (JSON.parse(r.record) as PendingInstallation) : undefined;
+  }
+  putPendingInstallation(record: PendingInstallation) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO pending_installations (installation_id, record) VALUES (?, ?)", record.installationId, JSON.stringify(record));
+  }
+  deletePendingInstallation(installationId: number) {
+    this.storage.sql.exec("DELETE FROM pending_installations WHERE installation_id = ?", installationId);
+  }
+  listPendingInstallations() {
+    return this.rows<{ record: string }>("SELECT record FROM pending_installations ORDER BY installation_id").map((r) => JSON.parse(r.record) as PendingInstallation);
   }
 }
