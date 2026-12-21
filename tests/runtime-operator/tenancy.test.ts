@@ -9,7 +9,7 @@ import { ROUTES } from "../../src/do/coordinator";
 import { signWebhookBody } from "../../src/github/signature";
 import { FakeGitHub } from "../github-fake";
 import { eventOf, fixture, REPO } from "../github-fixtures";
-import { b64url, frames } from "../runtime/live-frames";
+import { frames, openWithTicket } from "../runtime/live-frames";
 
 // Tenants (docs/issues/049) through the real Worker, tenant registry, Coordinators and SQLite, with the
 // operator secret bound as in a deployment. The heart of this file is the cross-tenant matrix: every
@@ -471,9 +471,9 @@ describe("cross-tenant isolation over MCP", () => {
 });
 
 describe("cross-tenant isolation over the dashboard WebSocket", () => {
-  it("opens a tenant's own socket with a workspace token, in the subprotocol as the page sends it", async () => {
+  it("opens a tenant's own socket with a workspace token, by ticket as the page does", async () => {
     const t = await makeTenant();
-    const res = await workerFetch(`${ORIGIN}${t.base}/live`, { headers: { upgrade: "websocket", "sec-websocket-protocol": `alm.v1, bearer.${b64url(t.agent.token)}` } });
+    const res = await openWithTicket(workerFetch, `${ORIGIN}${t.base}`, t.agent.token);
     expect(res.status).toBe(101);
     const snap = await frames(res).next();
     expect(snap.type).toBe("snapshot");
@@ -484,14 +484,11 @@ describe("cross-tenant isolation over the dashboard WebSocket", () => {
   it("refuses another tenant's tokens, the operator and a tenant administrator before the socket opens", async () => {
     const a = await makeTenant();
     const b = await makeTenant();
-    const open = (path: string, token: string | undefined, how: "header" | "protocol") =>
-      workerFetch(`${ORIGIN}${path}/live`, {
-        headers: {
-          upgrade: "websocket",
-          ...(token === undefined ? {} : how === "header" ? { authorization: `Bearer ${token}` } : { "sec-websocket-protocol": `alm.v1, bearer.${b64url(token)}` }),
-        },
-      });
-    for (const how of ["header", "protocol"] as const) {
+    const open = (path: string, token: string | undefined, how: "header" | "ticket") =>
+      how === "ticket" && token !== undefined
+        ? openWithTicket(workerFetch, `${ORIGIN}${path}`, token)
+        : workerFetch(`${ORIGIN}${path}/live`, { headers: { upgrade: "websocket", ...(token === undefined ? {} : { authorization: `Bearer ${token}` }) } });
+    for (const how of ["header", "ticket"] as const) {
       for (const token of [undefined, "alm_made_up", b.agent.token, b.admin.token, b.cred, OPERATOR, a.cred]) {
         const r = await open(a.base, token, how);
         expect(refused({ status: r.status } as Reply), `${how} ${token?.slice(0, 8)}: ${r.status}`).toBe(true);
@@ -499,7 +496,7 @@ describe("cross-tenant isolation over the dashboard WebSocket", () => {
       }
     }
     // The other tenant's token on this tenant's page path is no better: the page only builds the same URL.
-    expect((await open(`/v1/tenants/${a.id}/workspaces/main`, a.agent.token, "protocol")).status).toBe(101);
+    expect((await open(`/v1/tenants/${a.id}/workspaces/main`, a.agent.token, "ticket")).status).toBe(101);
   });
 
   it("serves the dashboard page for a tenant's workspace, as a static shell with no data", async () => {

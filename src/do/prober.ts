@@ -7,7 +7,7 @@
 //   short backoff. Other answers are final.
 // - Redirects are never followed, and the answer is read up to 4 KiB.
 // - The answer must be signed with the workspace's probe secret and echo the request's probeId.
-// - The secret and signatures are never logged. Logs name only the probe's prefix, host and error.
+// - The secret and signatures are never logged. Logs carry only the lease and probe ids and the error (docs/issues/079).
 //
 // No Cloudflare imports: the unit tests run this file in Node with a fake fetch.
 
@@ -47,8 +47,9 @@ export async function callProbe(spec: ProbeSpec, secret: string | undefined, sub
   const fetchFn: FetchLike = options.fetch ?? ((input, init) => fetch(input, init));
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const base = { prefix: spec.prefix, host: probeHost(spec.url) };
+  const probeId = options.newId?.() ?? crypto.randomUUID();
   const fail = (error: ProbeErrorCode, attempts: number, latencyMs: number, status?: number): ProbeCheck => {
-    console.warn("probe: no usable answer", { prefix: spec.prefix, host: base.host, error, status, attempts });
+    console.warn("probe: no usable answer", { leaseId: subject.lease.id, probeId, error, status, attempts });
     return { ...base, verdict: "error", latencyMs, attempts, error, ...(status !== undefined ? { status } : {}) };
   };
 
@@ -56,7 +57,6 @@ export async function callProbe(spec: ProbeSpec, secret: string | undefined, sub
   if (probeUrlProblem(spec.url, options.allowLocal)) return fail("blocked_url", 0, 0);
   if (!secret) return fail("no_secret", 0, 0);
 
-  const probeId = options.newId?.() ?? crypto.randomUUID();
   const { lease, taker } = subject;
   const request: ProbeRequestBody = {
     version: PROBE_PROTOCOL_VERSION,

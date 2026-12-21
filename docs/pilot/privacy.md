@@ -52,19 +52,19 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 
 ## Logs
 
-Logs are kept by Cloudflare for **at most 7 days** and are not removed early when you delete a workspace or tenant.
+Logs are kept by Cloudflare for **at most 7 days** and are not removed early when you delete a workspace or tenant. Our own log lines (L1 to L8) hold ids, counts and error details, not names, file paths, tokens or the text your agents write. "Error details" are the kind of error and where in our code it happened.
 
 | Id | What | Why |
 |---|---|---|
-| L1 | Refused cross-tenant requests: tenant ids, workspace name, reason | Security |
+| L1 | Refused cross-tenant requests: tenant ids, an internal workspace id, reason | Security |
 | L2 | Failed consistency checks: a count and rule names | Reliability |
-| L3 | Results of our own test runs, in staging only | Reliability |
-| L4 | Workspace errors: error text, retry count | Fixing faults |
-| L5 | Failed probes: key prefix (can be a **path**), host, error | Fixing faults |
-| L6 | Account registry errors: error text, counts | Fixing faults |
-| L7 | Failed merge checks: **repository name**, pull request number, error text | Fixing faults |
-| L8 | GitHub delivery errors: tenant id or configuration error | Fixing faults |
-| L9 | Cloudflare's record of each request: address requested (with tenant and workspace name), method, status, headers and connection data, which can include your **IP address** and approximate location. Not the content of requests or replies | Security and fixing faults |
+| L3 | Results of our own test runs, in staging only, and alerts we could not send | Reliability |
+| L4 | Workspace errors: error details, retry count | Fixing faults |
+| L5 | Failed probes: lease and probe ids, error | Fixing faults |
+| L6 | Account registry errors: error details, counts | Fixing faults |
+| L7 | Failed merge checks: GitHub's **repository id**, pull request number, error details | Fixing faults |
+| L8 | GitHub deliveries and resyncs: tenant id, GitHub's installation and **repository ids**, counts, error details | Fixing faults |
+| L9 | Cloudflare's record of each request: address requested (with tenant and workspace name), method, status, headers and connection data, which can include your **IP address** and approximate location. Credentials are masked, and query strings are left out. Not the content of requests or replies | Security and fixing faults |
 | L10 | Timing of our own test runs, in staging only; no data about you. Kept three months | Reliability |
 
 ## What we handle but do not store
@@ -76,6 +76,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | M3 | Your tokens, credentials and codes as you send them, and once when we issue them. We store only hashes |
 | M4 | Short-lived GitHub access tokens for your repository |
 | M5 | Request counts, to limit rates |
+| M6 | A single-use ticket that opens your dashboard's live view, for up to 30 seconds |
 
 ## Copies outside the service
 

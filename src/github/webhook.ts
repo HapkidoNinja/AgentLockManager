@@ -14,7 +14,7 @@ import type { Env } from "../do/coordinator";
 import type { PullRequestData } from "./api";
 import { CHECK_NAME, derivedWorkspace, pullFacts, workspaceFor, type PullRef } from "./mapping";
 import { DEFAULT_TENANT, doNameFor } from "../core/tenancy";
-import { opsEvent } from "../ops/events";
+import { errorFields, opsEvent } from "../ops/events";
 import { HOUR_MS, MAX_SIGNATURE_FAILURES_PER_HOUR } from "../ops/signature-failures";
 import { registry } from "../tenancy/gateway";
 import { verifyWebhookSignature } from "./signature";
@@ -123,7 +123,7 @@ async function reportSignatureFailure(env: Env): Promise<void> {
   try {
     await registry(env).githubSignatureFailed();
   } catch (err) {
-    console.error("github: counting a signature failure failed", { error: String(err) });
+    console.error("github: counting a signature failure failed", errorFields(err));
   }
 }
 
@@ -184,7 +184,7 @@ async function handleInstallationEvent(event: string, payload: any, env: Env): P
     opsEvent("github_installation", { action, installation: id, tenant: bound?.tenantId, forgotten });
     return answer({ forgotten });
   } catch (err) {
-    console.error(`github: ${event}.${action} for installation ${id} failed: ${(err as Error).message}`);
+    console.error("github: applying an installation change failed", { event, action, installation: id, ...errorFields(err) });
     return reply({ error: "internal", message: "The installation change was not fully applied. Redeliver it." }, 500);
   }
 }
@@ -236,7 +236,7 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
 
   const { tasks, note, error } = tasksFor(event, payload, env, new URL(request.url).origin, tenant);
   if (error) {
-    console.error(`github: ${error}`);
+    console.error("github: GITHUB_WORKSPACES is not valid for a delivery's repository", { installation: installationId, repoId: payload.repository.id });
     return reply({ error: "bad_config", message: error }, 500);
   }
   let refused = 0;

@@ -45,5 +45,13 @@ export function frames(res: Response) {
   return { ws, next, until, closed, pending: () => queue.length };
 }
 
-/** Base64url without padding, as the dashboard page encodes tokens. */
-export const b64url = (s: string) => btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+/**
+ * Opens a dashboard socket as the page does (docs/issues/079): swaps the token for a ticket, then connects with it.
+ * `base` is the workspace's URL. A refused ticket request is returned as it is, so a test can check its status.
+ */
+export async function openWithTicket(send: (url: string, init?: RequestInit) => Promise<Response>, base: string, token: string): Promise<Response> {
+  const res = await send(`${base}/live/ticket`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+  if (!res.ok) return res;
+  const { ticket } = (await res.json()) as { ticket: string };
+  return send(`${base}/live?ticket_token=${ticket}`, { headers: { upgrade: "websocket", "sec-websocket-protocol": "alm.v1" } });
+}
