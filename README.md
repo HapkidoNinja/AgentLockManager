@@ -60,7 +60,7 @@ See [docs/demo.md](docs/demo.md).
 
 Click **Deploy to Cloudflare** above. Cloudflare copies this repository into your GitHub or GitLab account, builds it with Workers Builds, and deploys a Worker named `agent-lock-manager` (you can rename it on the setup page). A free account is enough: the Durable Object uses the SQLite storage backend.
 
-**Set `API_TOKEN`, or your API is open to anyone.** `API_TOKEN` is the operator secret. The setup page should ask for it. If it is empty or unset, the Worker fails closed: every route except `/health` answers 503 `not_configured`. (Local development can opt in to an open mode, where every route is open and agent routes trust the `agentId` in the body, with `ALLOW_OPEN_MODE=true` in `.dev.vars`. Never set that on a deployment.) Generate a value and set it, or check that it is set, from a clone of your copy of the repository:
+**Set `API_TOKEN`, or the Worker serves nothing.** `API_TOKEN` is the operator secret. The setup page should ask for it. If it is empty or unset, the Worker fails closed: every route except `/health` answers 503 `not_configured`. (Local development can opt in to an open mode, where every route is open and agent routes trust the `agentId` in the body, with `ALLOW_OPEN_MODE=true` in `.dev.vars`. Never set that on a deployment.) Generate a value and set it, or check that it is set, from a clone of your copy of the repository:
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"   # a new secret

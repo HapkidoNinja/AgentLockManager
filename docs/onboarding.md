@@ -31,7 +31,7 @@ Also: **a lease whose holder stops sending heartbeats can be taken over.** After
 
 | Role | Holds | Does |
 |---|---|---|
-| **Operator** (runs the deployment) | the `API_TOKEN` secret | creates tenants, binds GitHub installations, suspends tenants. Cannot read or change a tenant's workspaces, and never receives a tenant's credential. |
+| **Operator** (runs the deployment) | the `API_TOKEN` secret | creates tenants, binds GitHub installations, suspends tenants. The secret cannot read or change a tenant's workspaces, and the operator never receives a tenant's credential. Whoever controls the deployment's Cloudflare account **can** read tenant data: that account runs the code and holds the storage. |
 | **Tenant administrator** (the partner) | the tenant credential (`almt_...`) and recovery code (`almrecover_...`) | creates workspaces, changes settings, registers and revokes agents. |
 | **GitHub organization owner** (the partner) | GitHub | installs the App and makes the check required. |
 | **Developer** (the partner) | an agent token (`alm_...`) | connects Claude Code or the CLI. |
@@ -376,7 +376,7 @@ See GitHub delivery responses in the App's **Advanced → Recent Deliveries** (o
 | Routine rotation | `POST $T/rotate` with the current credential. The old one keeps working for 24 hours. |
 | Credential lost or stolen | `POST $T/recover {"recoveryCode":"almrecover_..."}`. It returns a new credential and a new recovery code, and every older credential stops working at once. Store both. |
 | Tenant created before enrollment existed | Get its one recovery code: `POST $T/recovery-code` with its credential. |
-| Credential **and** recovery code lost | The operator cannot reset them. The tenant is deleted and onboarded again. Tenant deletion is not in the current code ([#71](https://github.com/HapkidoNinja/AgentLockManager/issues/71)); until it is, the operator suspends the old tenant, unbinds its installation (`POST $T/installations/remove`), and creates a new tenant under a new id. |
+| Credential **and** recovery code lost | The operator cannot reset them. The tenant is deleted and onboarded again: the operator sends `DELETE $T` with the operator secret, which removes every workspace, the installation bindings and the credentials ([deletion](design.md#deletion)). This cannot be undone through the API. Then onboard the tenant again from step 1, including its installation; the same tenant id is free. |
 | Agent token leaked | Revoke it (step 5), then issue another. |
 | Operator secret leaked | The operator sets a new one with `npx wrangler secret put API_TOKEN`. It does not open an enrolled tenant's workspaces, but its holder can suspend tenants and bind installations. |
 

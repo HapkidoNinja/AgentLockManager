@@ -17,9 +17,9 @@ export interface Env {
   /** The tenant registry (docs/issues/049): one Durable Object, reached over RPC from the Worker only. */
   TENANTS: DurableObjectNamespace<TenantRegistry>;
   /**
-   * Operator secret for the deployment. It creates, suspends and rotates tenants, and it administers the
-   * default tenant's workspaces (those that existed before tenants). It has no access to a tenant's
-   * workspaces. Unset means open local development: no token is required.
+   * Operator secret for the deployment. It creates, suspends and deletes tenants (never rotating their
+   * credentials), and administers the default tenant's workspaces (those that existed before tenants), not a
+   * tenant's. Unset: every route but the health check answers 503, unless ALLOW_OPEN_MODE is set (local only).
    */
   API_TOKEN?: string;
   // GitHub App merge check (docs/github-app.md). Secrets, set with `wrangler secret put`.
