@@ -18,7 +18,8 @@
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.bin.json",
     "test": "vitest run",
     "check": "npm run typecheck && npm test",
-    "alm": "node src/client/bin.ts"
+    "alm": "node src/client/bin.ts",
+    "build:cli": "node scripts/pack-cli.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.0",

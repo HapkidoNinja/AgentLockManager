@@ -57,7 +57,23 @@ const result = await alm.withLease(
 
 ## CLI
 
-Needs Node 22.18 or newer, which runs the TypeScript sources directly.
+### Install from a release tarball
+
+Each release (a `v*` tag) attaches `agent-lock-manager-cli-<version>.tgz` to its GitHub Release. It holds the CLI built to plain JavaScript, has no dependencies and needs **Node 20 or newer**. No TypeScript, no clone.
+
+```
+# download the tarball from the Release page, then:
+npm install -g ./agent-lock-manager-cli-<version>.tgz     # or: npm install ./agent-lock-manager-cli-<version>.tgz && npx alm ...
+alm --version
+export ALM_URL=https://<your-worker> ALM_WORKSPACE=my-repo ALM_TOKEN=alm_...
+alm claim migrations --ttl 10m -- npm run migrate
+```
+
+It is not published to npm. To build one yourself: `npm run build:cli` writes `build/agent-lock-manager-cli-<version>.tgz` (`scripts/pack-cli.mjs`, `tsconfig.build.json`). The release workflow (`.github/workflows/release.yml`) refuses a tag that does not match the `version` in `package.json`.
+
+### From a clone
+
+Needs Node 22.18 or newer, which runs the TypeScript sources directly. The examples below use `npm run alm --`; with the tarball, type `alm` instead.
 
 ```
 export ALM_URL=https://<your-worker> ALM_WORKSPACE=my-repo ALM_TOKEN=alm_...
@@ -67,6 +83,7 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 
 | Command | What it does |
 |---|---|
+| `alm --version` | Prints the release version. Needs no URL or workspace. |
 | `alm claim <key> [--ttl 10m] [--mode exclusive\|shared] [--purpose text] [--wait 30s] [--heartbeat 30s] -- <command...>` | Holds the lease while the command runs. Heartbeats in the background, releases afterwards, and exits with the command's exit code. |
 | `alm claim <key> [options]` | One claim, no command. Prints the result. The lease lapses without heartbeats. |
 | `alm heartbeat` | Refreshes your leases. |

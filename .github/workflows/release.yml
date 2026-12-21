@@ -1,0 +1,45 @@
+name: Release
+
+# On a v* tag: build the alm CLI to JavaScript and attach the npm pack tarball to a GitHub Release.
+# It is not published to npm. Push the tag yourself; nothing here creates one.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # create the Release and upload the tarball
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Tag matches package.json
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $version" >&2
+            exit 1
+          fi
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:cli
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Smoke test on Node 20
+        run: |
+          dir=$(mktemp -d)
+          cd "$dir" && npm init -y >/dev/null
+          npm install "$GITHUB_WORKSPACE"/build/agent-lock-manager-cli-*.tgz
+          node --version
+          test "$(npx alm --version)" = "${GITHUB_REF_NAME#v}"
+      - name: Create the Release with the tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" build/agent-lock-manager-cli-*.tgz --title "$GITHUB_REF_NAME" --generate-notes

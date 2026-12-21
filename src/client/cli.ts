@@ -28,11 +28,14 @@ export interface CliIo {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Aborts on Ctrl-C or SIGTERM. */
   signal?: AbortSignal;
+  /** The release version, printed by `alm --version`. The entry point reads it from package.json. */
+  version?: string;
 }
 
 export const USAGE = `alm: client for Agent Lock Manager
 
 Usage:
+  alm --version
   alm claim <key> [--ttl 10m] [--mode exclusive|shared] [--purpose text] [--wait 30s] [--heartbeat 30s] [-- command args...]
   alm heartbeat
   alm release <leaseId>
@@ -85,7 +88,7 @@ interface Parsed {
 }
 
 const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason"]);
-const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help"]);
+const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help", "version"]);
 
 function parseArgs(argv: string[]): Parsed {
   const flags = new Map<string, string | true>();
@@ -114,6 +117,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
   const out = (value: unknown) => io.stdout(`${JSON.stringify(value, null, 2)}\n`);
   try {
     const p = parseArgs(argv);
+    if (p.flags.has("version") || p.command === "version") {
+      io.stdout(`${io.version ?? "unknown"}\n`);
+      return 0;
+    }
     if (!p.command || p.flags.has("help") || p.command === "help") {
       io.stdout(USAGE);
       return p.command || p.flags.has("help") ? 0 : 2;
