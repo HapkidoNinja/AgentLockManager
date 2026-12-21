@@ -369,7 +369,8 @@ export function engineSuite(
       const { b, lease } = setup();
       clock += 4 * MIN;
       const r = engine.takeover({ agentId: b, leaseId: lease.id, nonce: nonce(), probeConfirmedFree: false });
-      expect(r).toEqual({ status: "denied", reason: "probe_not_confirmed" });
+      expect(r).toEqual({ status: "denied", reason: "probe_not_confirmed", probe: { source: "client", confirmed: false } });
+      expect(engine.ledger(0, 100_000).at(-1)).toMatchObject({ event: "takeover_denied", detail: "probe_not_confirmed", probe: { source: "client", confirmed: false } });
     });
 
     it("is granted with both conditions and fences out the old holder", () => {
@@ -379,6 +380,9 @@ export function engineSuite(
       expect(r.status).toBe("granted");
       if (r.status !== "granted") return;
       expect(r.previousHolder).toBe(a);
+      // No probe is configured for the key, so the probe is labelled client-asserted, in the result and the ledger.
+      expect(r.probe).toEqual({ source: "client", confirmed: true });
+      expect(engine.ledger(0, 100_000).at(-1)).toMatchObject({ event: "takeover", detail: `from ${a}`, probe: { source: "client", confirmed: true } });
       expect(r.lease.fencingToken).toBeGreaterThan(lease.fencingToken);
       expect(engine.validateFence("migrations", lease.fencingToken)).toBe(false);
       expect(engine.validateFence("migrations", r.lease.fencingToken)).toBe(true);

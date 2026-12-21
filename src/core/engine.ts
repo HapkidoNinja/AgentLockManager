@@ -34,6 +34,22 @@ import {
   type PathPattern,
 } from "./paths";
 import {
+  checkProbePrefix,
+  checkProbeRetries,
+  checkProbeTimeout,
+  checkProbeUrl,
+  combineProbeOutcomes,
+  describeServerProbe,
+  probeCovers,
+  sameProbePrefix,
+  probeHost,
+  PROBE_LIMITS,
+  type ProbeEvidence,
+  type ProbeInfo,
+  type ProbeOutcome,
+  type ProbeSpec,
+} from "./probes";
+import {
   DEFAULT_CONFIG,
   LEDGER_EVENTS,
   type Agent,
@@ -71,8 +87,22 @@ export interface TakeoverRequest {
   agentId: string;
   leaseId: string;
   nonce: string;
-  /** Result of an independent check that the resource is actually free. */
-  probeConfirmedFree: boolean;
+  /**
+   * The taker's own claim that it checked the resource is free. Counts only where no probe is
+   * configured for the key (then the evidence is labelled client-asserted). Where one is, the
+   * service's probe decides and this is ignored (docs/issues/016).
+   */
+  probeConfirmedFree?: boolean;
+}
+
+/**
+ * What the adapter must do before deciding a takeover: call these probes, then pass their
+ * outcomes to takeover(). `secret` signs the requests; it never leaves the adapter.
+ */
+export interface TakeoverProbePlan {
+  lease: Lease;
+  probes: ProbeSpec[];
+  secret: string | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -105,7 +135,8 @@ export type Operation =
   | "claim"
   | "heartbeat"
   | "release"
-  | "takeover";
+  | "takeover"
+  | "manage_probes";
 
 const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover"]);
 
@@ -359,6 +390,79 @@ export class CoordinationEngine {
       const token = this.putToken("agent", tokenHash, agent.id, label);
       return { agent, token };
     });
+  }
+
+  // ----- Server-side probes (docs/issues/016) -----
+
+  /**
+   * Defines or replaces the probe for a prefix. The first probe in a workspace also issues the
+   * workspace's probe secret, which is returned here once and never again (rotateProbeSecret
+   * issues a new one). Neither the secret nor the probe URL goes into the ledger: only the host.
+   * Another spelling of a path prefix (NFD, or a case variant in an insensitive workspace)
+   * replaces that probe, keeping its key as first written, like a path resource definition.
+   */
+  defineProbe(input: { prefix?: unknown; url?: unknown; timeoutMs?: unknown; retries?: unknown }): { probe: ProbeInfo; secret?: string } {
+    let prefix = checkProbePrefix(input.prefix, this.pathOptions());
+    const url = checkProbeUrl(input.url, this.config.allowLocalProbes);
+    const timeoutMs = checkProbeTimeout(input.timeoutMs);
+    const retries = checkProbeRetries(input.retries);
+    return this.store.transaction(() => {
+      const existing = this.store.listProbes();
+      const same = this.findProbe(prefix);
+      if (same) prefix = same.prefix;
+      if (!same && existing.length >= PROBE_LIMITS.maxProbes) {
+        throw new InputError("prefix", `A workspace has at most ${PROBE_LIMITS.maxProbes} probes. Remove one first.`);
+      }
+      const spec: ProbeSpec = { prefix, url, timeoutMs, retries, definedAt: this.now() };
+      this.store.putProbe(spec);
+      this.log({ event: "probe_defined", key: prefix, detail: `host=${probeHost(url)} timeout=${timeoutMs}ms retries=${retries}` });
+      const secret = this.store.getProbeSecret() === undefined ? this.issueProbeSecret() : undefined;
+      return { probe: { ...spec, host: probeHost(url) }, ...(secret ? { secret } : {}) };
+    });
+  }
+
+  /**
+   * Removes the probe for this prefix (any spelling of a path prefix). Takeovers it covered fall
+   * back to client-asserted probes.
+   */
+  removeProbe(prefix: unknown): boolean {
+    const key = checkProbePrefix(prefix, this.pathOptions());
+    return this.store.transaction(() => {
+      const probe = this.findProbe(key);
+      if (!probe) return false;
+      this.store.deleteProbe(probe.prefix);
+      this.log({ event: "probe_removed", key: probe.prefix });
+      return true;
+    });
+  }
+
+  /** Issues a new probe secret for the workspace and returns it once. Every probe must switch to it. */
+  rotateProbeSecret(): { secret: string } {
+    return this.store.transaction(() => ({ secret: this.issueProbeSecret() }));
+  }
+
+  /** The configured probes, with their hosts. Never the secret. */
+  listProbes(): ProbeInfo[] {
+    return this.store.listProbes().map((p) => ({ ...p, host: probeHost(p.url) }));
+  }
+
+  /** The probes that cover `key`: by string prefix, or for path keys by overlap under the workspace's path rules. */
+  probesFor(key: string): ProbeSpec[] {
+    const opts = this.pathOptions();
+    return this.store.listProbes().filter((p) => probeCovers(p.prefix, key, opts));
+  }
+
+  private findProbe(prefix: string): ProbeSpec | undefined {
+    const opts = this.pathOptions();
+    return this.store.listProbes().find((p) => sameProbePrefix(p.prefix, prefix, opts));
+  }
+
+  private issueProbeSecret(): string {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    const secret = "almprobe_" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    this.store.putProbeSecret(secret);
+    this.log({ event: "probe_secret_issued" });
+    return secret;
   }
 
   // ----- Identity and access -----
@@ -665,28 +769,55 @@ export class CoordinationEngine {
    * the heartbeat is stale beyond staleFactor x interval, AND an independent probe
    * confirms the resource is free. Either alone is not evidence. A takeover is an
    * acquisition, so it must also follow the ranked order (`rank_violation` otherwise).
+   *
+   * Where probes are configured for the key, only the service's probes count: `probes` holds
+   * the outcomes the adapter got by calling them (see planTakeover), and the client's
+   * `probeConfirmedFree` is ignored. Where none is configured, `probeConfirmedFree` decides and
+   * the result says it was client-asserted. Never pass `probes` built from request data.
    */
-  takeover(input: TakeoverRequest): TakeoverResult {
-    const req: TakeoverRequest = {
-      agentId: checkId("agentId", input.agentId),
-      leaseId: checkId("leaseId", input.leaseId),
-      nonce: checkNonce(input.nonce),
-      probeConfirmedFree: input.probeConfirmedFree === true,
-    };
+  takeover(input: TakeoverRequest, probes: ProbeOutcome[] = []): TakeoverResult {
+    const req = this.checkTakeoverRequest(input);
     return this.store.transaction(() => {
       const prior = this.store.getNonceResult(req.agentId, req.nonce);
       if (prior) return JSON.parse(prior) as TakeoverResult;
 
-      const result = this.decideTakeover(req);
+      const result = this.decideTakeover(req, probes);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result));
       return result;
     });
   }
 
-  private decideTakeover(req: TakeoverRequest): TakeoverResult {
-    if (!this.isActiveAgent(req.agentId)) return { status: "denied", reason: "unknown_agent" };
+  /**
+   * Read-only: which probes the service must call before deciding this takeover. Undefined when
+   * the takeover will be decided without calling one: the nonce was used before, the taker or the
+   * lease is unknown, the ranking check refuses it, the heartbeat is fresh, or no probe covers the
+   * key. Call takeover() with the outcomes afterwards: it checks everything again, so a heartbeat,
+   * release or probe change that lands while the probes run is never missed.
+   */
+  planTakeover(input: TakeoverRequest): TakeoverProbePlan | undefined {
+    const req = this.checkTakeoverRequest(input);
+    if (this.store.getNonceResult(req.agentId, req.nonce)) return undefined;
+    const pre = this.takeoverPreconditions(req);
+    if (!pre.ok) return undefined;
+    const probes = this.probesFor(pre.lease.key);
+    if (probes.length === 0) return undefined;
+    return { lease: pre.lease, probes, secret: this.store.getProbeSecret() };
+  }
+
+  private checkTakeoverRequest(input: TakeoverRequest): Required<TakeoverRequest> {
+    return {
+      agentId: checkId("agentId", input.agentId),
+      leaseId: checkId("leaseId", input.leaseId),
+      nonce: checkNonce(input.nonce),
+      probeConfirmedFree: input.probeConfirmedFree === true,
+    };
+  }
+
+  /** Everything a takeover needs besides the probe, in order. A refusal carries its ledger row. */
+  private takeoverPreconditions(req: Required<TakeoverRequest>): { ok: true; lease: Lease } | { ok: false; result: TakeoverResult; event?: Omit<LedgerEvent, "ts"> } {
+    if (!this.isActiveAgent(req.agentId)) return { ok: false, result: { status: "denied", reason: "unknown_agent" } };
     const lease = this.store.getLease(req.leaseId);
-    if (!lease) return { status: "denied", reason: "no_such_lease" };
+    if (!lease) return { ok: false, result: { status: "denied", reason: "no_such_lease" } };
 
     // Ranked acquisition covers takeover too: the taken-over lease must lie entirely after
     // every other live lease the taker holds, the same span check as a claim. Only the lease
@@ -697,29 +828,55 @@ export class CoordinationEngine {
     const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
     const highest = this.highestOf(offending);
     if (highest) {
-      this.log({
-        event: "takeover_denied",
-        agentId: req.agentId,
-        key: lease.key,
-        leaseId: lease.id,
-        detail: `rank_violation: holds ${highest.key}@${highest.rank}`,
-      });
       return {
-        status: "denied",
-        reason: "rank_violation",
-        requested: { key: requested.key, rank: requested.rank },
-        highestHeld: { key: highest.key, rank: highest.rank },
+        ok: false,
+        result: {
+          status: "denied",
+          reason: "rank_violation",
+          requested: { key: requested.key, rank: requested.rank },
+          highestHeld: { key: highest.key, rank: highest.rank },
+        },
+        event: { event: "takeover_denied", agentId: req.agentId, key: lease.key, leaseId: lease.id, detail: `rank_violation: holds ${highest.key}@${highest.rank}` },
       };
     }
 
     const staleAfter = this.config.heartbeatIntervalMs * this.config.staleFactor;
     if (this.now() - lease.heartbeatAt <= staleAfter) {
-      this.log({ event: "takeover_denied", agentId: req.agentId, key: lease.key, leaseId: lease.id, detail: "heartbeat_fresh" });
-      return { status: "denied", reason: "heartbeat_fresh" };
+      return {
+        ok: false,
+        result: { status: "denied", reason: "heartbeat_fresh" },
+        event: { event: "takeover_denied", agentId: req.agentId, key: lease.key, leaseId: lease.id, detail: "heartbeat_fresh" },
+      };
     }
-    if (!req.probeConfirmedFree) {
-      this.log({ event: "takeover_denied", agentId: req.agentId, key: lease.key, leaseId: lease.id, detail: "probe_not_confirmed" });
-      return { status: "denied", reason: "probe_not_confirmed" };
+    return { ok: true, lease };
+  }
+
+  private decideTakeover(req: Required<TakeoverRequest>, outcomes: ProbeOutcome[]): TakeoverResult {
+    const pre = this.takeoverPreconditions(req);
+    if (!pre.ok) {
+      if (pre.event) this.log(pre.event);
+      return pre.result;
+    }
+    const { lease } = pre;
+    const row = { agentId: req.agentId, key: lease.key, leaseId: lease.id };
+
+    // The second signal (invariant 4). The service's own probes, where configured, decide alone.
+    const configured = this.probesFor(lease.key);
+    let probe: ProbeEvidence;
+    if (configured.length > 0) {
+      const evidence = combineProbeOutcomes(configured, outcomes);
+      if (evidence.verdict !== "free") {
+        this.log({ event: "takeover_denied", ...row, detail: describeServerProbe(evidence), probe: evidence });
+        return { status: "denied", reason: evidence.verdict === "busy" ? "probe_busy" : "probe_failed", probe: evidence };
+      }
+      probe = evidence;
+    } else {
+      const evidence = { source: "client", confirmed: req.probeConfirmedFree } as const;
+      if (!evidence.confirmed) {
+        this.log({ event: "takeover_denied", ...row, detail: "probe_not_confirmed", probe: evidence });
+        return { status: "denied", reason: "probe_not_confirmed", probe: evidence };
+      }
+      probe = evidence;
     }
 
     const t = this.now();
@@ -734,8 +891,8 @@ export class CoordinationEngine {
     };
     this.store.deleteLease(lease.id);
     this.store.putLease(next);
-    this.log({ event: "takeover", agentId: req.agentId, key: lease.key, leaseId: next.id, fencingToken: next.fencingToken, detail: `from ${lease.agentId}` });
-    return { status: "granted", lease: next, previousHolder: lease.agentId };
+    this.log({ event: "takeover", agentId: req.agentId, key: lease.key, leaseId: next.id, fencingToken: next.fencingToken, detail: `from ${lease.agentId}`, probe });
+    return { status: "granted", lease: next, previousHolder: lease.agentId, probe };
   }
 
   /**

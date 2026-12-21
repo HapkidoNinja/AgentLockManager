@@ -187,8 +187,11 @@ export async function readBoundedText(request: Request, max: number = LIMITS.bod
   return new TextDecoder().decode(await readBoundedBytes(request, max));
 }
 
-/** readBoundedText's bytes, undecoded: for a body that is verified byte for byte, such as a signed webhook. */
-export async function readBoundedBytes(request: Request, max: number = LIMITS.bodyBytes): Promise<Uint8Array> {
+/**
+ * readBoundedText's bytes, undecoded: for a body that is verified byte for byte, such as a signed
+ * webhook. Works on a Response too (a probe's answer, docs/issues/016).
+ */
+export async function readBoundedBytes(request: Pick<Request, "headers" | "body">, max: number = LIMITS.bodyBytes): Promise<Uint8Array> {
   const tooLarge = () => new InputError("body", `The request body is larger than ${max} bytes.`, "payload_too_large");
   const declared = Number(request.headers.get("content-length") ?? NaN);
   if (Number.isFinite(declared) && declared > max) throw tooLarge();

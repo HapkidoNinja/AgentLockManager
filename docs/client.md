@@ -46,7 +46,8 @@ const result = await alm.withLease(
   if (!check.valid) throw new Error(`stale write: ${check.problem}`);
   ```
 - **Path keys.** `pathKey("src/api/")` returns `path:src/api/`; any key is passed through unchanged, and the service validates it and decides overlap ([design.md](design.md#path-resources)).
-- Admin helpers: `defineResource`, `registerAgent`, `revoke`. Reads: `state`, `ledger`.
+- **Takeover and probes.** `takeover({ leaseId, probeConfirmedFree? })` returns the service's answer. Its `probe` says whether the service's own probe confirmed the resource free (`source: "server"`, with `verdict`, `latencyMs` and one `check` per probe) or the client asserted it (`source: "client"`). Where a probe covers the key, `probeConfirmedFree` is ignored and a probe that says busy or does not answer refuses the takeover (`probe_busy`, `probe_failed`). See [design.md](design.md#probes).
+- Admin helpers: `defineResource`, `registerAgent`, `revoke`, and for probes `defineProbe` (the first returns the workspace's probe `secret`, once), `listProbes`, `removeProbe`, `rotateProbeSecret`. Reads: `state`, `ledger`.
 
 ## CLI
 
@@ -63,7 +64,7 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm claim <key> [options]` | One claim, no command. Prints the result. The lease lapses without heartbeats. |
 | `alm heartbeat` | Refreshes your leases. |
 | `alm release <leaseId>` | Releases one lease. |
-| `alm takeover <leaseId> --probe-confirmed-free` | Asks for a takeover. Only pass the flag if you checked that the resource is free. |
+| `alm takeover <leaseId> [--probe-confirmed-free]` | Asks for a takeover. Prints the result, and on stderr how the resource was confirmed free: by the service's probe (with its latency) or client-asserted. Where the workspace has a probe for the resource, the service asks it and ignores the flag. Elsewhere, only pass the flag if you checked that the resource is free. |
 | `alm state`, `alm ledger [--since N]` | Print JSON. |
 | `alm fence [<key> [<token>]]` | Asks whether a write to `<key>` may go ahead under `<token>`. Prints the result as JSON. Exits `0` when valid, `6` when refused, with the reason on stderr. |
 

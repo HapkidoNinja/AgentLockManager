@@ -1,5 +1,5 @@
 import type { Store } from "../core/store";
-import type { Agent, Lease, LedgerEvent, ResourceSpec, TokenRecord } from "../core/types";
+import type { Agent, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "../core/types";
 
 // Store backed by a Durable Object's SQLite storage. transaction() uses
 // transactionSync, so the engine's state change and its ledger line commit together.
@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS nonces (agent_id TEXT NOT NULL, nonce TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS probes (prefix TEXT PRIMARY KEY, spec TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
 export class SqlStore implements Store {
@@ -117,5 +119,19 @@ export class SqlStore implements Store {
     return this.rows<{ seq: number; ts: number; event: string; body: string }>(
       "SELECT seq, ts, event, body FROM ledger WHERE seq > ? ORDER BY seq LIMIT ?", sinceSeq, limit,
     ).map((r) => ({ seq: r.seq, ts: r.ts, event: r.event, ...JSON.parse(r.body) }) as LedgerEvent);
+  }
+
+  listProbes() {
+    return this.rows<{ spec: string }>("SELECT spec FROM probes ORDER BY prefix").map((r) => JSON.parse(r.spec) as ProbeSpec);
+  }
+  putProbe(spec: ProbeSpec) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO probes (prefix, spec) VALUES (?, ?)", spec.prefix, JSON.stringify(spec));
+  }
+  deleteProbe(prefix: string) { this.storage.sql.exec("DELETE FROM probes WHERE prefix = ?", prefix); }
+  getProbeSecret() {
+    return this.rows<{ value: string }>("SELECT value FROM secrets WHERE name = 'probe'")[0]?.value;
+  }
+  putProbeSecret(secret: string) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO secrets (name, value) VALUES ('probe', ?)", secret);
   }
 }

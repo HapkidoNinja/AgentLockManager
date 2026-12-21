@@ -88,7 +88,7 @@ describe("takeover ranking through the Worker (issue 034)", () => {
 
     // In order now: granted, with a fencing token above every earlier one.
     const taken = await w.post("takeover", { ...attempt, nonce: "t2" });
-    expect(taken.body).toMatchObject({ status: "granted", previousHolder: a, lease: { key: "migrations", agentId: b } });
+    expect(taken.body).toMatchObject({ status: "granted", previousHolder: a, lease: { key: "migrations", agentId: b }, probe: { source: "client", confirmed: true } });
     expect(taken.body.lease.fencingToken).toBeGreaterThan(high.fencingToken);
     const takenFrame = await live.until(hasEvent("takeover"));
     expect(takenFrame.events.find((e: any) => e.event === "takeover")).toMatchObject({
@@ -97,6 +97,7 @@ describe("takeover ranking through the Worker (issue 034)", () => {
       leaseId: taken.body.lease.id,
       fencingToken: taken.body.lease.fencingToken,
       detail: { untrusted_text: `from ${a}` },
+      probe: { source: "client", confirmed: true },
     });
     expect(takenFrame.leases.map((l: Lease) => [l.key, l.agentId, l.fencingToken])).toEqual([["migrations", b, taken.body.lease.fencingToken]]);
 

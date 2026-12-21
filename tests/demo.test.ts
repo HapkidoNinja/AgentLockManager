@@ -14,6 +14,7 @@ import {
   parseArgs,
   parseState,
   runSetup,
+  setupProbe,
   stateDir,
   verifyBeat,
   verifyExpiryRegrant,
@@ -22,8 +23,11 @@ import {
   verifyRankRefusal,
   verifyTakeover,
   withNames,
+  withServerProbe,
   type DemoState,
 } from "../examples/demo/lib";
+import { answerDemoProbe } from "../examples/demo/probe";
+import { PROBE_HEADERS, signProbeRequest, verifyProbeAnswer } from "../src/core/probe-protocol";
 import commonPs1 from "../examples/demo/common.ps1?raw";
 import dashboardTokenPs1 from "../examples/demo/dashboard-token.ps1?raw";
 import joinPs1 from "../examples/demo/join.ps1?raw";
@@ -249,6 +253,32 @@ describe("beat verifiers", () => {
     expect(verifyBeat("5", events.slice(0, 2)).ok).toBe(false);
   });
 
+  it("beat 5, part 3: adds the server probe's busy refusal and probe-verified takeover, only when present", () => {
+    const base = { ok: true, summary: "c-3 took over deploy:staging.", excerpt: [] };
+    const server = (verdict: "free" | "busy") => ({ source: "server" as const, verdict, latencyMs: 30, checks: [] });
+    const events = [
+      ev({ event: "claim_granted", agentId: "b-2", key: "db:schema", leaseId: "l0", fencingToken: 19 }),
+      ev({ event: "takeover_denied", agentId: "c-3", key: "db:schema", leaseId: "l0", detail: "rank_violation: holds deploy:staging@30" }),
+    ];
+    expect(withServerProbe(base, events, "db:schema")).toBe(base); // optional: nothing to add
+    events.push(ev({ event: "takeover_denied", agentId: "c-3", key: "db:schema", leaseId: "l0", detail: "probe_busy: db:", probe: server("busy") }));
+    expect(withServerProbe(base, events, "db:schema").summary).toBe("c-3 took over deploy:staging. The service's probe said db:schema was busy, so c-3 was refused.");
+    events.push(ev({ event: "takeover", agentId: "c-3", key: "db:schema", leaseId: "l3", fencingToken: 23, detail: "from b-2", probe: server("free") }));
+    const r = withServerProbe(base, events, "db:schema");
+    expect(r.summary).toMatch(/was refused\. Once it said free, c-3 took over db:schema with token 23\.$/);
+    expect(r.excerpt.map((e) => e.event)).toEqual(["takeover_denied", "takeover"]);
+    // A client-asserted takeover is not this step.
+    const client = [ev({ event: "takeover", agentId: "c-3", key: "db:schema", leaseId: "l4", fencingToken: 24, probe: { source: "client", confirmed: true } })];
+    expect(withServerProbe(base, client, "db:schema")).toBe(base);
+    expect(withServerProbe({ ok: false, summary: "no", excerpt: [] }, events, "db:schema").ok).toBe(false);
+  });
+
+  it("labels how a takeover's resource was confirmed free", () => {
+    const line = (probe: LedgerEvent["probe"]) => formatEvent(ev({ event: "takeover", agentId: "c-3", key: "db:schema", fencingToken: 5, detail: "from b-2", probe }));
+    expect(line({ source: "client", confirmed: true })).toMatch(/probe=client-asserted$/);
+    expect(line({ source: "server", verdict: "free", latencyMs: 120, checks: [] })).toMatch(/probe=server:free\(120ms\)$/);
+  });
+
   it("beat 6: the lease that blocks the pull request, and its end", () => {
     const key = `path:${SANDBOX_FILE}`;
     const events = [ev({ event: "claim_granted", agentId: "b-2", key, leaseId: "l1", fencingToken: 30 })];
@@ -261,6 +291,58 @@ describe("beat verifiers", () => {
     const line = formatEvent(ev({ event: "claim_granted", agentId: "b-2", key: "migrations", fencingToken: 4, detail: "run\u0007 it \"now\"" }), { "b-2": "laptop-bravo" });
     expect(line).toMatch(/claim_granted\s+laptop-bravo\s+migrations {2}token=4 {2}detail="run\\u0007 it \\"now\\""$/);
     expect(withNames("a-1 then b-2", { "a-1": "laptop-alpha", "b-2": "laptop-bravo" })).toBe("laptop-alpha then laptop-bravo");
+  });
+});
+
+describe("beat 5, part 3: the demo probe", () => {
+  const secret = "almprobe_demo-test";
+  const request = { version: 1, probeId: "p1", prefix: "db:", key: "db:schema", leaseId: "l0", holder: "b-2", taker: "c-3", fencingToken: 19, heartbeatAt: 1, requestedAt: 2 };
+  async function signed(body = JSON.stringify(request), key = secret, ts = String(Date.now())) {
+    return { [PROBE_HEADERS.timestamp]: ts, [PROBE_HEADERS.signature]: await signProbeRequest(key, ts, body) };
+  }
+
+  it("answers signed requests from its switch, with a signed answer", async () => {
+    const body = JSON.stringify(request);
+    const busy = await answerDemoProbe({ secret, busy: true, headers: await signed(body), body });
+    expect(busy.status).toBe(200);
+    expect(JSON.parse(busy.body)).toMatchObject({ probeId: "p1", free: false });
+    expect(await verifyProbeAnswer(secret, busy.body, busy.headers[PROBE_HEADERS.signature])).toBe(true);
+    expect(busy.log).toBe("db:schema (lease l0, holder b-2, asked for c-3): busy");
+    const free = await answerDemoProbe({ secret, busy: false, headers: await signed(body), body });
+    expect(JSON.parse(free.body)).toMatchObject({ probeId: "p1", free: true });
+  });
+
+  it("refuses unsigned, wrongly signed, stale and unreadable requests, and never logs the secret", async () => {
+    const body = JSON.stringify(request);
+    expect((await answerDemoProbe({ secret, busy: false, headers: {}, body })).status).toBe(401);
+    expect((await answerDemoProbe({ secret, busy: false, headers: await signed(body, "another-secret"), body })).status).toBe(401);
+    expect((await answerDemoProbe({ secret, busy: false, headers: await signed(body, secret, String(Date.now() - 10 * 60_000)), body })).status).toBe(401);
+    const junk = "not json";
+    const unreadable = await answerDemoProbe({ secret, busy: false, headers: await signed(junk), body: junk });
+    expect(unreadable.status).toBe(400);
+    for (const r of [unreadable, await answerDemoProbe({ secret, busy: true, headers: await signed(body), body })]) expect(`${r.log}${r.body}`).not.toContain(secret);
+  });
+
+  it("points the service's probe at the demo probe, and issues a new secret only if this machine lacks one", async () => {
+    const calls: { path: string; body: any }[] = [];
+    let issued = false;
+    const fetch = async (input: string, init?: RequestInit) => {
+      const path = new URL(input).pathname.split("/").slice(4).join("/");
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ path, body });
+      if (path === "probes") {
+        const first = !issued;
+        issued = true;
+        return new Response(JSON.stringify({ probe: { ...body, host: "demo.trycloudflare.com" }, ...(first ? { secret: "almprobe_first" } : {}) }));
+      }
+      return new Response(JSON.stringify({ secret: "almprobe_rotated" }));
+    };
+    const opts = { url: "https://alm.example.test", workspace: "owner.repo", adminToken: "admin", probeUrl: "https://demo.trycloudflare.com", prefix: "db:", fetch };
+    expect(await setupProbe({ ...opts, haveSecret: false })).toEqual({ host: "demo.trycloudflare.com", secret: "almprobe_first", rotated: false });
+    expect(await setupProbe({ ...opts, haveSecret: true })).toEqual({ host: "demo.trycloudflare.com", rotated: false });
+    expect(await setupProbe({ ...opts, haveSecret: false })).toEqual({ host: "demo.trycloudflare.com", secret: "almprobe_rotated", rotated: true });
+    expect(calls.map((c) => c.path)).toEqual(["probes", "probes", "probes", "probes/secret"]);
+    expect(calls[0].body).toEqual({ prefix: "db:", url: "https://demo.trycloudflare.com", timeoutMs: 5000, retries: 1 });
   });
 });
 

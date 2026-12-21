@@ -9,6 +9,7 @@
 // to files outside the repository (see stateDir in lib.ts). Nothing here prints a secret.
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { AlmClient } from "../../src/client/client.ts";
@@ -30,12 +31,14 @@ import {
   readLedger,
   runRetire,
   runSetup,
+  setupProbe,
   stateDir,
   verifyBeat,
   withNames,
   type Beat,
   type DemoState,
 } from "./lib.ts";
+import { answerDemoProbe } from "./probe.ts";
 
 const USAGE = `alm-demo: driver for the Agent Lock Manager demo (docs/demo.md)
 
@@ -50,6 +53,11 @@ const USAGE = `alm-demo: driver for the Agent Lock Manager demo (docs/demo.md)
   who <key>                               MCP who_holds
   verify <1-6>                            check the ledger for a beat and print the excerpt
   merge-pr [--agent laptop-alpha]         print the commands that open the beat 6 pull request
+  probe-serve [--port 8788]               run the demo probe on this machine (beat 5, part 3), until Ctrl-C
+  probe-setup --probe-url <https url> [--prefix db:]
+                                          make the service call that probe for <prefix> (admin; stores the probe secret)
+  probe busy|free                         set what the demo probe answers
+  probe-remove [--prefix db:]             stop the service calling the probe for <prefix> (admin)
   dashboard                               print the dashboard URL
   reset                                   release every lease of every agent with a token on this machine
   retire                                  revoke the demo agents and admin token, delete this machine's demo files
@@ -91,6 +99,8 @@ async function main(argv: string[]): Promise<number> {
   }
   const tokenPath = (name: string) => join(dir, `${name}.token`);
   const pidPath = (name: string) => join(dir, `${name}.hold.pid`);
+  const probeSecretPath = join(dir, "probe.secret");
+  const probeBusyPath = join(dir, "probe.busy");
   const loadState = (): DemoState => {
     if (!existsSync(statePath)) throw new Error(`No demo state at ${statePath}. Run setup.ps1 (machine 1) or join.ps1 (machine 2) first.`);
     return parseState(readFileSync(statePath, "utf8"));
@@ -278,6 +288,73 @@ async function main(argv: string[]): Promise<number> {
     case "dashboard":
       out(`${url}/dashboard/${workspace}`);
       return 0;
+
+    // ----- Beat 5, part 3: the service's own probe (#16) -----
+
+    case "probe-serve": {
+      const port = Number(args.flags.port ?? "8788");
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new UsageError("--port must be a port number.");
+      const server = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        req.on("data", (c: Buffer) => {
+          size += c.length;
+          if (size > 64 * 1024) req.destroy();
+          else chunks.push(c);
+        });
+        req.on("end", async () => {
+          // Read on every request, so probe-setup and probe busy|free apply without a restart.
+          const secret = existsSync(probeSecretPath) ? readFileSync(probeSecretPath, "utf8").trim() : "";
+          if (!secret) {
+            res.writeHead(503, { "content-type": "text/plain" }).end("no probe secret yet: run alm-demo probe-setup");
+            err("probe: no secret yet (run alm-demo probe-setup); answered 503");
+            return;
+          }
+          const headers = Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k, Array.isArray(v) ? v[0] : v]));
+          const reply = await answerDemoProbe({ secret, busy: existsSync(probeBusyPath), headers, body: Buffer.concat(chunks).toString("utf8") });
+          res.writeHead(reply.status, reply.headers).end(reply.body);
+          out(`${new Date().toISOString().slice(11, 19)}Z  probe: ${withNames(reply.log, names())}`);
+        });
+      });
+      server.listen(port, "127.0.0.1");
+      err(`alm-demo: demo probe on http://localhost:${port}/, answering ${existsSync(probeBusyPath) ? "busy" : "free"}. Ctrl-C stops it.`);
+      err(`Expose it over https, for example: cloudflared tunnel --url http://localhost:${port}`);
+      await new Promise<void>((resolve) => {
+        for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => server.close(() => resolve()));
+      });
+      return 0;
+    }
+
+    case "probe-setup": {
+      const probeUrl = need(args.flags["probe-url"], "--probe-url <the https URL of the demo probe, such as a tunnel's>");
+      const adminPath = join(dir, "admin.token");
+      if (!existsSync(adminPath)) throw new Error(`No admin token on this machine (${adminPath}). Run probe-setup where setup ran.`);
+      const prefix = args.flags.prefix ?? "db:";
+      const result = await setupProbe({ url, workspace, adminToken: readFileSync(adminPath, "utf8").trim(), probeUrl, prefix, haveSecret: existsSync(probeSecretPath) });
+      if (result.secret) writeSecret(probeSecretPath, result.secret);
+      out(`The service now asks the probe at ${result.host} before any takeover of a key under ${prefix}.`);
+      out(result.secret ? `Stored the workspace's probe secret in ${dir} (not printed)${result.rotated ? "; it was rotated, so other probes of this workspace need the new one" : ""}.` : "Kept the probe secret already stored on this machine.");
+      return 0;
+    }
+
+    case "probe": {
+      const mode = positional[0];
+      if (mode !== "busy" && mode !== "free") throw new UsageError("Give busy or free.");
+      mkdirSync(dir, { recursive: true });
+      if (mode === "busy") writeFileSync(probeBusyPath, "busy\n");
+      else rmSync(probeBusyPath, { force: true });
+      out(`The demo probe now answers ${mode}.`);
+      return 0;
+    }
+
+    case "probe-remove": {
+      const adminPath = join(dir, "admin.token");
+      if (!existsSync(adminPath)) throw new Error(`No admin token on this machine (${adminPath}). Run probe-remove where setup ran.`);
+      const prefix = args.flags.prefix ?? "db:";
+      const admin = new AlmClient({ baseUrl: url, workspace, token: readFileSync(adminPath, "utf8").trim() });
+      out((await admin.removeProbe(prefix)) ? `Removed the probe for ${prefix}. Takeovers there are client-asserted again.` : `No probe for ${prefix}.`);
+      return 0;
+    }
 
     case "reset": {
       const state = loadState();

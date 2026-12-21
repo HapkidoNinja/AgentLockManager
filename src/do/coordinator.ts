@@ -4,6 +4,7 @@ import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { GitHubWatcher, type TrackRequest } from "../github/watcher";
+import { runProbes } from "./prober";
 import { SqlStore } from "./sql-store";
 
 export interface Env {
@@ -24,6 +25,11 @@ export interface Env {
   GITHUB_WORKSPACES?: string;
   /** Optional API base URL, for GitHub Enterprise Server. Defaults to https://api.github.com. */
   GITHUB_API_URL?: string;
+  /**
+   * "true" also allows probe URLs on loopback hosts (http or https, any port), so a probe on the
+   * same machine works with `npm run dev`. Local development only; never set it on a deployment.
+   */
+  ALLOW_LOCAL_PROBES?: string;
 }
 
 /** Route -> operation. Who may perform each operation is decided by the engine. */
@@ -44,6 +50,11 @@ const ROUTES: Record<string, Operation> = {
   "POST heartbeat": "heartbeat",
   "POST release": "release",
   "POST takeover": "takeover",
+  // Server-side probes (docs/issues/016): admin only. A probe's secret is returned once, when issued.
+  "GET probes": "manage_probes",
+  "POST probes": "manage_probes",
+  "POST probes/remove": "manage_probes",
+  "POST probes/secret": "manage_probes",
 };
 
 /**
@@ -61,7 +72,7 @@ export class Coordinator extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.engine = new CoordinationEngine(new SqlStore(ctx.storage));
+    this.engine = new CoordinationEngine(new SqlStore(ctx.storage), Date.now, undefined, { allowLocalProbes: allowLocalProbes(env) });
     this.github = new GitHubWatcher(ctx.storage, this.engine, env);
   }
 
@@ -78,6 +89,7 @@ export class Coordinator extends DurableObject<Env> {
     try {
       // Every await happens first. From authenticate() to the end of the operation the
       // code is synchronous, so a revocation cannot land between the check and the change.
+      // The one exception, a takeover that calls probes, authenticates again after them.
       const credential = await readCredential(request.headers.get("authorization"), this.env.API_TOKEN);
       const text = request.method === "POST" ? await readBoundedText(request) : "";
       const minted = key === "POST agents" || key === "POST tokens" ? await mintToken() : undefined;
@@ -140,10 +152,32 @@ export class Coordinator extends DurableObject<Env> {
           requireFields({ ...body, agentId }, ["agentId", "leaseId"]);
           result = { released: this.engine.release(agentId!, body.leaseId) };
           break;
-        case "POST takeover":
+        case "POST takeover": {
           requireFields({ ...body, agentId }, ["agentId", "leaseId", "nonce"]);
-          // probeConfirmedFree is client-asserted in the prototype. Server-side probes: docs/issues/016.
-          result = this.engine.takeover({ ...(body as any), agentId, probeConfirmedFree: body.probeConfirmedFree === true });
+          const req = { agentId: agentId!, leaseId: body.leaseId, nonce: body.nonce, probeConfirmedFree: body.probeConfirmedFree === true };
+          // Where a probe covers the key, the service asks it (docs/issues/016). The engine says which
+          // probes; the outcomes come only from calling them, never from the request body.
+          const plan = this.engine.planTakeover(req);
+          let outcomes;
+          if (plan) {
+            outcomes = await runProbes(plan.probes, plan.secret, { lease: plan.lease, taker: req.agentId }, { allowLocal: allowLocalProbes(this.env) });
+            // Requests ran while the probes were awaited, so check the credential again: a revocation
+            // that landed meanwhile must still stop this takeover. From here on it is synchronous again.
+            this.engine.authorize(this.engine.authenticate(credential), op, body.agentId);
+          }
+          result = this.engine.takeover(req, outcomes);
+          break;
+        }
+        case "GET probes":
+          return reply(this.engine.listProbes());
+        case "POST probes":
+          result = this.engine.defineProbe(body);
+          break;
+        case "POST probes/remove":
+          result = { removed: this.engine.removeProbe(body.prefix) };
+          break;
+        case "POST probes/secret":
+          result = this.engine.rotateProbeSecret();
           break;
       }
       await this.afterCommit(operatorHash);
@@ -286,6 +320,10 @@ export class Coordinator extends DurableObject<Env> {
     if (plan.action === "set") await this.ctx.storage.setAlarm(plan.at);
     else if (plan.action === "delete") await this.ctx.storage.deleteAlarm();
   }
+}
+
+function allowLocalProbes(env: Env): boolean {
+  return env.ALLOW_LOCAL_PROBES === "true" || env.ALLOW_LOCAL_PROBES === "1";
 }
 
 /** The rate-limit bucket for a principal: one per workspace token, one for the operator, one for open mode. */

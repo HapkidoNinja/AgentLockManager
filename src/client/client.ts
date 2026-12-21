@@ -12,9 +12,9 @@
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
 // Types come from src/core/types.ts as type-only imports (erased at runtime).
 
-import type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ResourceSpec, TakeoverResult } from "../core/types";
+import type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult } from "../core/types";
 
-export type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ResourceSpec, TakeoverResult };
+export type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -127,9 +127,26 @@ export interface ClaimOptions {
 
 export interface TakeoverOptions {
   leaseId: string;
-  /** Whether you checked that the resource is really free. The service still requires a stale heartbeat. */
-  probeConfirmedFree: boolean;
+  /**
+   * Whether you checked that the resource is really free. Counts only where the workspace has no
+   * probe configured for the key; the result's `probe` then says `source: "client"`. Where one is
+   * configured, the service asks the probe itself and ignores this (docs/design.md, "Probes").
+   * The service always requires a stale heartbeat too.
+   */
+  probeConfirmedFree?: boolean;
   nonce?: string;
+}
+
+/** A probe definition (`POST probes`, admin). See docs/design.md, "Probes". */
+export interface ProbeDefinition {
+  /** A key prefix (`db:`), or a path key (`path:src/api/`) that covers the path keys it overlaps. */
+  prefix: string;
+  /** Public https URL the service POSTs signed requests to. */
+  url: string;
+  /** Per attempt, 500 to 10 000 ms. Default 3000. */
+  timeoutMs?: number;
+  /** Extra attempts after a timeout, network error, 429 or 5xx, 0 to 2. Default 1. */
+  retries?: number;
 }
 
 export interface WithLeaseOptions extends ClaimOptions {
@@ -246,6 +263,30 @@ export class AlmClient {
     signal?: AbortSignal,
   ): Promise<{ id: string; name: string; token: string; tokenId: string }> {
     return this.request("POST", "agents", input, signal);
+  }
+
+  /**
+   * Defines or replaces the probe for a prefix. The workspace's first probe also issues the probe
+   * secret, returned here once as `secret`: give it to the probe endpoint, which signs its answers
+   * with it. It is never shown again; `rotateProbeSecret` issues a new one.
+   */
+  defineProbe(probe: ProbeDefinition, signal?: AbortSignal): Promise<{ probe: ProbeInfo; secret?: string }> {
+    return this.request("POST", "probes", probe, signal);
+  }
+
+  /** The configured probes (without the secret). */
+  listProbes(signal?: AbortSignal): Promise<ProbeInfo[]> {
+    return this.request("GET", "probes", undefined, signal);
+  }
+
+  /** Removes the probe for exactly this prefix. */
+  async removeProbe(prefix: string, signal?: AbortSignal): Promise<boolean> {
+    return (await this.request<{ removed: boolean }>("POST", "probes/remove", { prefix }, signal)).removed;
+  }
+
+  /** Issues a new probe secret for the workspace, returned once. Every probe endpoint must switch to it. */
+  rotateProbeSecret(signal?: AbortSignal): Promise<{ secret: string }> {
+    return this.request("POST", "probes/secret", {}, signal);
   }
 
   /** Revokes one token, or an agent (all its tokens and leases). */

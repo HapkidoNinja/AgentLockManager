@@ -1,12 +1,13 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../../src/client/cli";
 import { AlmClient } from "../../src/client/client";
 import { CoordinationEngine } from "../../src/core/engine";
 import { SqlStore } from "../../src/do/sql-store";
 import worker from "../../src/index";
-import { RESOURCES, SANDBOX_DIR, SANDBOX_FILE, readLedger, runRetire, runSetup, verifyBeat, type Beat } from "../../examples/demo/lib";
+import { RESOURCES, SANDBOX_DIR, SANDBOX_FILE, readLedger, runRetire, runSetup, setupProbe, verifyBeat, type Beat } from "../../examples/demo/lib";
+import { answerDemoProbe } from "../../examples/demo/probe";
 
 // Runs in the "runtime-operator" project: API_TOKEN is bound, as in the deployment. Drives the
 // demo's setup and its six beats (docs/demo.md) against the real Worker, Durable Object, SQLite
@@ -50,6 +51,8 @@ async function mcpTool(ws: string, token: string, name: string, args: Record<str
     await client.close();
   }
 }
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("demo harness against the Worker", () => {
   it("sets up the workspace and plays beats 1 to 6", async () => {
@@ -139,9 +142,13 @@ describe("demo harness against the Worker", () => {
     await inObject(ws, (instance, state) => {
       instance.engine = new CoordinationEngine(new SqlStore(state.storage), () => Date.now() + 4 * 60_000);
     });
-    expect(await charlie.takeover({ leaseId: hung.lease.id, probeConfirmedFree: false })).toEqual({ status: "denied", reason: "probe_not_confirmed" });
+    expect(await charlie.takeover({ leaseId: hung.lease.id, probeConfirmedFree: false })).toEqual({
+      status: "denied",
+      reason: "probe_not_confirmed",
+      probe: { source: "client", confirmed: false },
+    });
     const taken = await charlie.takeover({ leaseId: hung.lease.id, probeConfirmedFree: true });
-    expect(taken).toMatchObject({ status: "granted", previousHolder: id["laptop-bravo"] });
+    expect(taken).toMatchObject({ status: "granted", previousHolder: id["laptop-bravo"], probe: { source: "client", confirmed: true } });
     if (taken.status !== "granted") throw new Error("unreachable");
     expect(taken.lease.fencingToken).toBeGreaterThan(hung.lease.fencingToken);
     expect(await verify("5")).toMatchObject({ ok: true, summary: expect.stringMatching(/no rank_violation refusal/) });
@@ -154,9 +161,41 @@ describe("demo harness against the Worker", () => {
     expect(v5).toMatchObject({ ok: true, summary: expect.stringMatching(/refused db:schema: rank_violation: holds deploy:staging@30/) });
     expect(v5.excerpt.map((e) => e.event)).toEqual(["claim_granted", "takeover_denied", "takeover_denied", "takeover", "takeover_denied"]);
     await charlie.release(taken.lease.id);
-    // Bravo wakes up: it holds only db:schema now, and releases it.
-    expect((await bravo.heartbeat()).map((l) => l.key)).toEqual(["db:schema"]);
-    await bravo.release(hungLow.lease.id);
+
+    // Beat 5, part 3 (optional, #16): the service asks the demo probe itself before a takeover of db:.
+    // The probe's public URL (a tunnel, live) reaches examples/demo/probe.ts through a stubbed fetch.
+    const PROBE_URL = "https://demo-probe.example.com/";
+    const probeState = { secret: "", busy: true };
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input as RequestInfo, init);
+      if (!req.url.startsWith(PROBE_URL)) throw new Error(`unexpected fetch to ${req.url}`);
+      const reply = await answerDemoProbe({ ...probeState, headers: Object.fromEntries(req.headers), body: await req.text() });
+      return new Response(reply.body, { status: reply.status, headers: reply.headers });
+    });
+    const probe = await setupProbe({ url: ORIGIN, workspace: ws, adminToken: setup.adminToken, probeUrl: PROBE_URL, prefix: "db:", haveSecret: false, fetch: workerFetch });
+    expect(probe).toMatchObject({ host: "demo-probe.example.com", rotated: false, secret: expect.stringMatching(/^almprobe_/) });
+    probeState.secret = probe.secret!;
+    const charlieEnv = { ALM_URL: ORIGIN, ALM_WORKSPACE: ws, ALM_TOKEN: setup.agentTokens["cloud-charlie"] };
+    const busy = await alm(["takeover", hungLow.lease.id, "--probe-confirmed-free"], charlieEnv);
+    expect(busy.code).toBe(3);
+    expect(JSON.parse(busy.stdout)).toMatchObject({ status: "denied", reason: "probe_busy", probe: { source: "server", verdict: "busy" } });
+    expect(busy.stderr).toContain("probe says the resource is in use (db:)");
+    probeState.busy = false;
+    const viaProbe = await alm(["takeover", hungLow.lease.id], charlieEnv);
+    expect(viaProbe.code).toBe(0);
+    const grantedByProbe = JSON.parse(viaProbe.stdout);
+    expect(grantedByProbe).toMatchObject({ status: "granted", previousHolder: id["laptop-bravo"], probe: { source: "server", verdict: "free", checks: [{ host: "demo-probe.example.com" }] } });
+    expect(viaProbe.stderr).toContain("the service's probe confirmed the resource free (demo-probe.example.com");
+    const v5probe = await verify("5");
+    expect(v5probe.summary).toMatch(/The service's probe said db:schema was busy, so .* was refused\. Once it said free, .* took over db:schema with token \d+\.$/);
+    expect(v5probe.excerpt.slice(-2).map((e) => [e.event, e.probe?.source])).toEqual([["takeover_denied", "server"], ["takeover", "server"]]);
+    await charlie.release(grantedByProbe.lease.id);
+    expect(await admin.removeProbe("db:")).toBe(true);
+    vi.unstubAllGlobals();
+
+    // Bravo wakes up: charlie took over both its leases, so it holds nothing.
+    expect(await bravo.heartbeat()).toEqual([]);
+    expect(await bravo.release(hungLow.lease.id)).toBe(false);
 
     // Beat 6: bravo's lease on the sandbox file blocks a change that alpha's pull request makes,
     // because setup bound alpha to the login that authors it; after the release the change passes.
