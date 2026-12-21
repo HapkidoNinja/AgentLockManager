@@ -73,6 +73,7 @@ const BASE_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
 const READ_BATCH = 500;
 const LEASE_EVENTS: ReadonlySet<string> = new Set(["claim_granted", "release", "expire", "takeover"]);
+const ESCALATION_EVENTS: ReadonlySet<string> = new Set(["escalation_requested", "escalation_granted", "escalation_ended"]);
 /** The commit a `gate_result` ledger row is for: the engine writes the SHA first in its detail. */
 const GATE_SHA = /^([0-9a-f]{40}|[0-9a-f]{64})(?: |$)/;
 /** The digest of the failing run posted when a watch keeps failing. It never equals a real decision's. */
@@ -186,8 +187,8 @@ export class GitHubWatcher {
     if (events.length === 0) return;
     this.setCursor(events[events.length - 1].seq ?? this.cursor());
 
-    // A settings change (path case, merge gate) can change every answer.
-    if (events.some((e) => e.event === "settings_changed")) {
+    // A settings change (path case, merge gate) or a workspace escalation (issue 017) can change every answer.
+    if (events.some((e) => e.event === "settings_changed" || ESCALATION_EVENTS.has(e.event))) {
       this.sql.exec("UPDATE github_pulls SET mark = mark + 1, due_at = COALESCE(due_at, ?)", this.now());
       return;
     }

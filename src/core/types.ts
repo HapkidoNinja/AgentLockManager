@@ -65,8 +65,35 @@ export interface Lease {
   ttlMs: number;
   /** Optional estimate of when the holder expects to release, for waiters. */
   etaAt?: number;
+  /** What the holder is doing. On an escalation lease, its required reason. */
   purpose?: string;
+  /** Present only on the workspace escalation lease (issue 017, key `ESCALATION_KEY`). */
+  escalation?: EscalationInfo;
 }
+
+/**
+ * The workspace escalation (issue 017): one exclusive hold over the whole workspace, for a
+ * destructive operation.
+ *  - pending: requested, waiting for other agents' leases to drain. Agents that hold nothing
+ *    may not start; agents that hold leases may finish. Its fencing token is 0 (none yet).
+ *  - active: no other agent holds a live lease. Every other claim and takeover is refused, the
+ *    merge check blocks every other agent's change, and its fencing token covers every key.
+ */
+export type EscalationState = "pending" | "active";
+
+export interface EscalationInfo {
+  state: EscalationState;
+  /** Service time of the first request. `grantedAt` is when it became active (or the request, while pending). */
+  requestedAt: number;
+}
+
+/** The reserved key of the workspace escalation lease. No resource definition or claim may use it. */
+export const ESCALATION_KEY = "alm:escalation";
+/** The escalation sorts before every resource: it is acquired first, so only by an agent holding nothing. */
+export const ESCALATION_RANK = Number.MIN_SAFE_INTEGER;
+
+/** Another agent's live lease, as conflict and escalation results show it. */
+export type LeaseHolder = Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">;
 
 /** The ledger's closed vocabulary. Anything else is rejected. */
 export const LEDGER_EVENTS = [
@@ -91,6 +118,11 @@ export const LEDGER_EVENTS = [
   "probe_removed",
   "probe_secret_issued",
   "gate_result",
+  // Workspace escalation (docs/issues/017). Its end also has the usual `release` or `expire` row first.
+  "escalation_requested",
+  "escalation_granted",
+  "escalation_denied",
+  "escalation_ended",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -139,12 +171,37 @@ export type ClaimResult =
   | { status: "unknown_resource"; key: string }
   | { status: "invalid_key"; key: string; reason: string }
   | { status: "unknown_agent"; agentId: string }
-  | { status: "mode_not_allowed"; key: string; mode: LeaseMode };
+  | { status: "mode_not_allowed"; key: string; mode: LeaseMode }
+  /**
+   * A workspace escalation (issue 017) refuses the claim: it is active and someone else's, or it is
+   * pending and the claimant holds no live lease (only agents already holding leases may go on, so
+   * they can finish and drain). `escalation` is its lease. Retry after it ends.
+   */
+  | { status: "escalated"; escalation: Lease };
+
+/** The reply to `escalate` (issue 017). */
+export type EscalationResult =
+  /** Active: no other agent holds a live lease. `lease.fencingToken` covers every key until it ends. */
+  | { status: "granted"; lease: Lease }
+  /**
+   * Requested, waiting for these leases of other agents to drain. New claims by agents holding
+   * nothing are refused meanwhile. Heartbeat to keep it, and call escalate again (a new nonce)
+   * to become active once they are gone. Release it to give up.
+   */
+  | { status: "pending"; lease: Lease; waitingOn: LeaseHolder[] }
+  /** Another agent's escalation is live. Escalations are never queued: retry after it ends. */
+  | { status: "escalation_conflict"; escalation: Lease }
+  /** The agent holds live leases. The escalation is first in the order: release them first. */
+  | { status: "rank_violation"; requested: { key: string; rank: number }; highestHeld: { key: string; rank: number } }
+  | { status: "unknown_agent"; agentId: string };
 
 export type TakeoverResult =
   /** `probe` says whether the service's probes confirmed the resource free, or the client asserted it. */
   | { status: "granted"; lease: Lease; previousHolder: string; probe: ProbeEvidence }
-  | { status: "denied"; reason: "heartbeat_fresh" | "no_such_lease" | "unknown_agent" }
+  /** `escalation_lease`: the workspace escalation cannot be taken over; it lapses after its short TTL. */
+  | { status: "denied"; reason: "heartbeat_fresh" | "no_such_lease" | "unknown_agent" | "escalation_lease" }
+  /** A workspace escalation refuses it, by the same rule as a claim (issue 017). */
+  | { status: "denied"; reason: "escalated"; escalation: Lease }
   /** No probe is configured for the key, and the taker did not assert `probeConfirmedFree`. */
   | { status: "denied"; reason: "probe_not_confirmed"; probe: Extract<ProbeEvidence, { source: "client" }> }
   /**
@@ -257,6 +314,22 @@ export interface ChangeCheckResult {
   fences: FenceCheck[];
   /** The green gate for `headSha` (issue 018). Absent when the request gave no `headSha`. */
   gate?: GateCheck;
+  /** The live workspace escalation (issue 017), if any. Absent when there is none. */
+  escalation?: ChangeEscalation;
+}
+
+/**
+ * A live workspace escalation, as the merge check sees it (issue 017). An active escalation held
+ * by another agent blocks every change (`blocks`). A pending one is shown but blocks nothing:
+ * a holder may need its change merged to finish and release, which is what the escalation waits for.
+ */
+export interface ChangeEscalation {
+  lease: Pick<Lease, "id" | "agentId" | "fencingToken" | "grantedAt" | "heartbeatAt" | "etaAt" | "purpose"> & { state: EscalationState; requestedAt: number };
+  agentName?: string;
+  /** Held by the change's own recognised agent. */
+  own: boolean;
+  /** True when it is active and not the change's own: the change may not merge. */
+  blocks: boolean;
 }
 
 /** What a gate run reported for a commit: tests and lint still running, all passed, or something failed. */
@@ -340,6 +413,10 @@ export interface EngineConfig {
    * the Durable Object sets it from ALLOW_LOCAL_PROBES.
    */
   allowLocalProbes: boolean;
+  /** TTL of a workspace escalation (issue 017) when the request gives none. */
+  escalationTtlMs: number;
+  /** The longest TTL an escalation may ask for. Short, so a dead escalator frees the workspace soon. */
+  escalationMaxTtlMs: number;
 }
 
 export const DEFAULT_CONFIG: EngineConfig = {
@@ -348,6 +425,8 @@ export const DEFAULT_CONFIG: EngineConfig = {
   defaultTtlMs: 15 * 60_000,
   pathRank: 0,
   allowLocalProbes: false,
+  escalationTtlMs: 5 * 60_000,
+  escalationMaxTtlMs: 10 * 60_000,
 };
 
 // ---------------------------------------------------------------------------

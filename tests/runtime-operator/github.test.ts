@@ -577,6 +577,34 @@ describe("GitHub merge check, end to end", () => {
     expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success", "failure", "failure", "success"]);
   });
 
+  it("follows a workspace escalation: shown while pending, blocking while active, clear once ended (docs/issues/017)", async () => {
+    const { a, b, stub } = await setup();
+    await useFutureClock(stub); // issue 48: see useFutureClock
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("success");
+
+    // a holds a lease elsewhere, so b's escalation waits. Pending does not block merging.
+    const held = await rest("claim", a.token, { key: "path:assets/", nonce: "a-1" });
+    const pending = await rest("escalate", b.token, { reason: "force-push main", nonce: "b-1" });
+    expect(pending.status).toBe("pending");
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(2);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "success", output: { title: "No conflicting leases" } });
+    expect(fake.latest()!.body.output.summary).toContain("**Pending.**");
+
+    // Drained: active. Every other agent's change is blocked, though no lease covers its files.
+    await rest("release", a.token, { leaseId: held.lease.id });
+    expect((await rest("escalate", b.token, { reason: "force-push main", nonce: "b-2" })).status).toBe("granted");
+    await settle(stub);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "Blocked: workspace escalated by another agent" } });
+    expect(fake.latest()!.body.output.summary).toContain("- Reason: `force-push main`");
+
+    await rest("release", b.token, { leaseId: pending.lease.id });
+    await settle(stub);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "success", output: { title: "No conflicting leases" } });
+  });
+
   it("refuses a delivery signed with the wrong secret and records nothing", async () => {
     const { a, stub } = await setup();
     const res = await deliver("pull_request", fixture("pull_request.opened", a.id), "not-the-secret");

@@ -102,8 +102,8 @@ describe("admin tokens", () => {
     const { w, adminToken, a } = await setup();
     expect((await w.get("state", adminToken)).status).toBe(200);
     expect((await w.post("tokens", adminToken, { role: "admin" })).status).toBe(200);
-    for (const route of ["claim", "heartbeat", "release", "takeover"]) {
-      const res = await w.post(route, adminToken, { agentId: a.id, key: "migrations", leaseId: "l", nonce: "n" });
+    for (const route of ["claim", "heartbeat", "release", "takeover", "escalate"]) {
+      const res = await w.post(route, adminToken, { agentId: a.id, key: "migrations", leaseId: "l", nonce: "n", reason: "r" });
       expect(res.status).toBe(403);
     }
   });
@@ -142,8 +142,8 @@ describe("agent tokens", () => {
 
   it("refuse a body agentId naming another agent", async () => {
     const { w, a, b } = await setup();
-    for (const route of ["claim", "heartbeat", "release", "takeover"]) {
-      const res = await w.post(route, a.token, { agentId: b.id, key: "migrations", leaseId: "l", nonce: "n" });
+    for (const route of ["claim", "heartbeat", "release", "takeover", "escalate"]) {
+      const res = await w.post(route, a.token, { agentId: b.id, key: "migrations", leaseId: "l", nonce: "n", reason: "r" });
       expect(res.status).toBe(403);
       expect(res.body.error).toBe("agent_mismatch");
     }

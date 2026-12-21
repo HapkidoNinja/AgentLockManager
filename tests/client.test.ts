@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AlmClient, AlmError, AlmNetworkError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, pathKey } from "../src/client/client";
+import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, pathKey } from "../src/client/client";
 import type { Lease } from "../src/core/types";
 
 // Unit tests for the client with a mocked fetch. The service's rules are tested elsewhere;
@@ -566,5 +566,81 @@ describe("withLease", () => {
     });
     expect(releasedEarly).toBe(false);
     expect(order).toEqual(["claim", "heartbeat", "release"]);
+  });
+});
+
+describe("escalation (docs/issues/017)", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const esc = (over: Partial<Lease> = {}): Lease =>
+    lease({ id: "E1", key: "alm:escalation", rank: Number.MIN_SAFE_INTEGER, fencingToken: 0, ttlMs: 300_000, purpose: "drop tables", escalation: { state: "pending", requestedAt: 0 }, ...over });
+  const active = esc({ fencingToken: 99, escalation: { state: "active", requestedAt: 0 } });
+  const pending = { status: "pending", lease: esc(), waitingOn: [{ agentId: "a2", key: "migrations", mode: "exclusive", heartbeatAt: 0 }] };
+  /** Sleeping moves the fake clock, so the client's heartbeat schedule sees time pass. */
+  const ticking = { sleep: async (ms: number) => void vi.advanceTimersByTime(ms) };
+
+  it("escalate sends the reason, options and a nonce, and returns refusals as results", async () => {
+    const m = mock(() => reply({ status: "escalation_conflict", escalation: active }));
+    const r = await client(m).escalate("drop tables", { ttlMs: 120_000 });
+    expect(r.status).toBe("escalation_conflict");
+    expect(m.calls[0]).toMatchObject({ method: "POST", path: "escalate", body: { reason: "drop tables", ttlMs: 120_000, nonce: "nonce-1" } });
+    expect(m.calls[0].body).not.toHaveProperty("agentId");
+  });
+
+  it("withEscalation waits while pending, heartbeating, then runs fn with the active token and releases", async () => {
+    let asks = 0;
+    const m = mock(({ path }) => {
+      if (path === "escalate") return reply(++asks < 60 ? pending : { status: "granted", lease: active });
+      if (path === "heartbeat") return reply([esc()]);
+      return reply({ released: true });
+    });
+    const seen: number[] = [];
+    const out = await client(m, ticking).withEscalation("drop tables", ({ fencingToken }) => (seen.push(fencingToken), "ok"), { waitMs: 600_000, pollMs: 2000 });
+    expect(out).toBe("ok");
+    expect(seen).toEqual([99]);
+    const p = m.calls.map((c) => c.path);
+    expect(p.filter((x) => x === "escalate")).toHaveLength(60);
+    // 59 polls 2 s apart is about two minutes: a heartbeat every third of the 5-minute TTL (100 s).
+    expect(p.filter((x) => x === "heartbeat")).toHaveLength(1);
+    expect(p.at(-1)).toBe("release");
+    expect(m.calls.at(-1)?.body).toEqual({ leaseId: "E1" });
+    // Each attempt has its own nonce: a pending answer is stored under the nonce.
+    expect(new Set(m.calls.filter((c) => c.path === "escalate").map((c) => c.body.nonce)).size).toBe(60);
+  });
+
+  it("gives up after waitMs, releases the pending escalation and throws EscalationDeniedError", async () => {
+    const m = mock(({ path }) => (path === "escalate" ? reply(pending) : path === "heartbeat" ? reply([esc()]) : reply({ released: true })));
+    let ran = false;
+    const err = await client(m, ticking)
+      .withEscalation("drop tables", () => void (ran = true), { waitMs: 10_000, pollMs: 2000 })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(EscalationDeniedError);
+    expect(err.result.status).toBe("pending");
+    expect(ran).toBe(false);
+    expect(m.calls.at(-1)).toMatchObject({ path: "release", body: { leaseId: "E1" } });
+  });
+
+  it("does not wait on a rank violation, and releases nothing it does not hold", async () => {
+    const m = mock(() => reply({ status: "rank_violation", requested: { key: "alm:escalation", rank: 0 }, highestHeld: { key: "migrations", rank: 10 } }));
+    const err = await client(m).withEscalation("x", () => 1, { waitMs: 60_000 }).catch((e) => e);
+    expect(err).toBeInstanceOf(EscalationDeniedError);
+    expect(m.calls.map((c) => c.path)).toEqual(["escalate"]);
+  });
+
+  it("releases a pending escalation when the caller aborts while waiting", async () => {
+    const ac = new AbortController();
+    let asks = 0;
+    const m = mock(({ path }) => {
+      if (path === "escalate" && ++asks === 3) ac.abort(new Error("stop"));
+      return path === "escalate" ? reply(pending) : reply({ released: true });
+    });
+    const sleep = async (ms: number, signal?: AbortSignal) => {
+      if (signal?.aborted) throw signal.reason;
+      vi.advanceTimersByTime(ms);
+    };
+    const err = await client(m, { sleep }).withEscalation("x", () => 1, { waitMs: 600_000, signal: ac.signal }).catch((e) => e);
+    expect(err.message).toBe("stop");
+    expect(m.calls.at(-1)).toMatchObject({ path: "release", body: { leaseId: "E1" } });
   });
 });

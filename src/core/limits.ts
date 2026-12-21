@@ -106,6 +106,11 @@ export const checkPurpose = (v: unknown) => optionalText("purpose", v, LIMITS.pu
 export const checkDescription = (v: unknown) => optionalText("description", v, LIMITS.description);
 export const checkLabel = (v: unknown) => optionalText("label", v, LIMITS.label);
 export const checkNonce = (v: unknown): string => checkString("nonce", v, { max: LIMITS.nonce });
+/** An escalation's reason (issue 017): required, one line, as long as a purpose. Stored as the lease's purpose. */
+export const checkReason = (v: unknown): string => {
+  if (v === undefined || v === null) throw new InputError("reason", "reason is required: say what destructive operation needs the workspace.");
+  return checkString("reason", v, { max: LIMITS.purpose, trimmed: true });
+};
 /** A gate result's note (issue 018), such as a CI run link. One line, like a description. */
 export const checkGateDetail = (v: unknown) => optionalText("detail", v, LIMITS.description);
 /** A full git commit SHA: 40 hex digits (SHA-1) or 64 (SHA-256). Returned lowercase. */

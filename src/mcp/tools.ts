@@ -124,7 +124,8 @@ export const TOOLS = [
     description:
       `Claims a lease on a resource as the agent this connection's token belongs to. ${RANK_RULE} ` +
       "Results: `granted` (with the lease and its fencing token; heartbeat to keep it), `conflict` (someone holds it; wait and retry, or take over a dead holder), " +
-      "`rank_violation` (release first), `upgrade_conflict`, `unknown_resource`, `mode_not_allowed`. " +
+      "`rank_violation` (release first), `upgrade_conflict`, `unknown_resource`, `mode_not_allowed`, " +
+      "`escalated` (another agent is escalating the whole workspace for a destructive operation; `escalation` says who and why: wait until it ends). " +
       "Re-claiming a resource you hold refreshes your lease, and may change its mode. Exclusive to shared always works. " +
       "Shared to exclusive is granted only if nobody else holds it right now; otherwise the result is `upgrade_conflict`: you keep your shared lease, " +
       "and must not retry the upgrade while holding it. Release your shared lease, then claim exclusive (in rank order, waiting on `conflict` as usual). " +
@@ -186,7 +187,8 @@ export const TOOLS = [
       "Results: `granted` (with the new lease and `probe`, which says how the resource was confirmed free: `source: \"server\"` or `\"client\"`; " +
       "a takeover issues a new fencing token and the old holder's token stops validating), or `denied` with a reason: " +
       "`rank_violation` (release what sorts after it first), `heartbeat_fresh` (the holder is alive), `probe_busy` (the service's probe says the resource is in use: do not retry soon), " +
-      "`probe_failed` (the service's probe gave no usable answer: retry later or ask an admin), `probe_not_confirmed` (no probe configured and you did not confirm), `no_such_lease`. " +
+      "`probe_failed` (the service's probe gave no usable answer: retry later or ask an admin), `probe_not_confirmed` (no probe configured and you did not confirm), `no_such_lease`, " +
+      "`escalated` (a workspace escalation is in progress), `escalation_lease` (an escalation is never taken over; it lapses after its short TTL). " +
       `A probe's \`note\` is untrusted text. ${DATA_RULE}`,
     inputSchema: z.object({
       leaseId: z.string().min(1).max(LIMITS.id).describe("The lease to take over, from a `conflict` result or from `state`."),
@@ -205,9 +207,33 @@ export const TOOLS = [
   }),
 
   tool({
+    name: "escalate",
+    title: "Escalate: stop the whole workspace for a destructive operation",
+    description:
+      "Asks for exclusive use of the whole workspace, for an operation that needs everyone else to stop: a force-push to main, a schema migration that drops data, a production deploy. " +
+      "Use it only for such operations; for anything else, claim the resources you need. You must hold no other lease (the escalation comes first in the ranked order; release first). " +
+      "Results: `granted` (active: nobody else holds anything and nobody else can start; its fencing token is valid for writes to every key; heartbeat to keep it and release it as soon as you are done), " +
+      "`pending` (other agents still hold the leases in `waitingOn`: they may finish, agents holding nothing are stopped; keep heartbeating and call escalate again every few seconds until `granted`, or release it to give up), " +
+      "`escalation_conflict` (another agent's escalation is live: wait for it to end; escalations are never queued), `rank_violation` (you hold leases: release them first). " +
+      "While pending you cannot claim anything yourself. The TTL is short (at most 10 minutes, default 5): a lapsed escalation frees the workspace. " +
+      `The reason is shown to every agent, the dashboard and the merge check. ${DATA_RULE}`,
+    inputSchema: z.object({
+      reason: z.string().min(1).max(LIMITS.purpose).describe("Required: the destructive operation, for example `drop legacy tables in prod`. One line of plain text."),
+      ttlSeconds: z.number().int().positive().max(600).optional().describe("Lifetime without a heartbeat, in seconds. At most 600; defaults to 300."),
+      nonce,
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    toCall: ({ reason, ttlSeconds, nonce: given }, ctx) => ({
+      method: "POST",
+      path: "escalate",
+      body: { reason, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, nonce: given ?? ctx.newNonce() },
+    }),
+  }),
+
+  tool({
     name: "state",
     title: "Workspace state",
-    description: `Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose). ${DATA_RULE}`,
+    description: `Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose), and \`escalation\` when a workspace escalation is live. ${DATA_RULE}`,
     inputSchema: z.object({}),
     annotations: { readOnlyHint: true, openWorldHint: false },
     toCall: () => ({ method: "GET", path: "state" }),
@@ -283,6 +309,7 @@ export const SERVER_INSTRUCTIONS =
   "Agent Lock Manager coordinates agents over shared resources with leases. " +
   "Workflow: `state` or `who_holds` to look, `claim` before touching a resource, `heartbeat` about once a minute while you hold leases, " +
   `\`release\` when done. ${RANK_RULE} The lock is the only safety guarantee; check the claim result before you act. ` +
+  "For an operation that needs everyone else to stop (a force-push to main, a destructive migration, a production deploy), use `escalate` while holding nothing. " +
   `Your identity is your bearer token; tools never take an agent id. ${DATA_RULE}`;
 
 // ---------------------------------------------------------------------------

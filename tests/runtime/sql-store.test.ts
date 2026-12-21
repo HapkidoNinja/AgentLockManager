@@ -5,6 +5,7 @@ import { SqlStore } from "../../src/do/sql-store";
 import { actorSuite } from "../actor.suite";
 import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
+import { escalationSuite } from "../escalation.suite";
 import { fenceSuite } from "../fence.suite";
 import { pathNormalizationSuite } from "../path-normalization.suite";
 import { probeSuite } from "../probe.suite";
@@ -57,6 +58,12 @@ describe("retention over SqlStore", () =>
 
 describe("ledger actor over SqlStore", () =>
   actorSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("escalation over SqlStore", () =>
+  escalationSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

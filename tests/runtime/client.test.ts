@@ -200,3 +200,37 @@ describe("fence against the real Worker", () => {
     await expect(a.client.fence("migrations", 1.5)).rejects.toMatchObject({ name: "InvalidInputError", field: "fencingToken" });
   });
 });
+
+describe("withEscalation against the real Worker (docs/issues/017)", () => {
+  it("waits while another agent finishes, runs with a token valid for every key, then releases", async () => {
+    const { admin, agents } = await setup("holder", "escalator", "newcomer");
+    const [holder, escalator, newcomer] = agents;
+    const held = await holder.client.claim("migrations");
+    expect(held.status).toBe("granted");
+
+    const order: string[] = [];
+    const running = escalator.client.withEscalation(
+      "drop the legacy tables",
+      async ({ fencingToken, lease }) => {
+        order.push("escalated");
+        expect(lease.escalation?.state).toBe("active");
+        expect((await admin.fence("db:schema", fencingToken)).valid).toBe(true);
+        expect((await newcomer.client.claim("db:schema")).status).toBe("escalated");
+        return fencingToken;
+      },
+      { waitMs: 10_000, pollMs: 20, ttlMs: 60_000 },
+    );
+    await delay(60);
+    // Still pending: the newcomer holds nothing and may not start; the holder may finish.
+    expect((await newcomer.client.claim("db:schema")).status).toBe("escalated");
+    expect((await holder.client.claim("db:schema")).status).toBe("granted");
+    order.push("drained");
+    for (const l of (await admin.state()).leases.filter((x) => x.agentId === holder.id)) await holder.client.release(l.id);
+
+    const token = await running;
+    expect(order).toEqual(["drained", "escalated"]);
+    expect(token).toBeGreaterThan((held as { lease: { fencingToken: number } }).lease.fencingToken);
+    expect((await admin.state()).escalation).toBeUndefined();
+    expect((await newcomer.client.claim("db:schema")).status).toBe("granted");
+  });
+});

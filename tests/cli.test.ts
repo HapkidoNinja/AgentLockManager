@@ -325,3 +325,44 @@ describe("limit errors", () => {
     expect(h.requests).toHaveLength(1);
   });
 });
+
+describe("alm escalate (docs/issues/017)", () => {
+  const esc: Lease = { id: "E1", key: "alm:escalation", agentId: "a1", mode: "exclusive", rank: Number.MIN_SAFE_INTEGER, fencingToken: 77, grantedAt: 0, heartbeatAt: 0, ttlMs: 300_000, purpose: "drop", escalation: { state: "active", requestedAt: 0 } };
+
+  it("runs the command once active, with the token and ALM_ESCALATION, then releases", async () => {
+    const h = harness((path) => (path === "escalate" ? reply({ status: "granted", lease: esc }) : path === "release" ? reply({ released: true }) : reply([esc])));
+    expect(await runCli(["escalate", "--reason", "drop legacy tables", "--ttl", "2m", "--", "npm", "run", "migrate"], h.io)).toBe(0);
+    expect(h.requests[0]).toMatchObject({ path: "escalate", body: { reason: "drop legacy tables", ttlMs: 120_000 } });
+    expect(h.ran).toEqual([{ command: "npm", args: ["run", "migrate"], env: { ALM_RESOURCE_KEY: "alm:escalation", ALM_LEASE_ID: "E1", ALM_FENCING_TOKEN: "77", ALM_ESCALATION: "1" } }]);
+    expect(h.requests.at(-1)).toMatchObject({ path: "release", body: { leaseId: "E1" } });
+    expect(h.err.join("")).toContain("workspace escalated (fencing token 77)");
+  });
+
+  it("needs --reason", async () => {
+    const h = harness(() => reply({}));
+    expect(await runCli(["escalate", "--", "x"], h.io)).toBe(2);
+    expect(h.requests).toEqual([]);
+  });
+
+  it("exits 3 and runs nothing when another escalation is live", async () => {
+    const h = harness(() => reply({ status: "escalation_conflict", escalation: { ...esc, agentId: "a2" } }));
+    expect(await runCli(["escalate", "--reason", "r", "--", "x"], h.io)).toBe(3);
+    expect(h.ran).toEqual([]);
+    expect(h.err.join("")).toContain("a2 already holds the workspace escalation (active)");
+  });
+
+  it("without a command prints one attempt: 0 for granted or pending, 3 for a refusal", async () => {
+    const pending = harness(() => reply({ status: "pending", lease: { ...esc, fencingToken: 0, escalation: { state: "pending", requestedAt: 0 } }, waitingOn: [] }));
+    expect(await runCli(["escalate", "--reason", "r"], pending.io)).toBe(0);
+    expect(JSON.parse(pending.out.join("")).status).toBe("pending");
+    const held = harness(() => reply({ status: "rank_violation", requested: { key: "alm:escalation", rank: 0 }, highestHeld: { key: "migrations", rank: 10 } }));
+    expect(await runCli(["escalate", "--reason", "r"], held.io)).toBe(3);
+    expect(held.err.join("")).toContain("release your leases first");
+  });
+
+  it("explains a claim refused by an escalation", async () => {
+    const h = harness(() => reply({ status: "escalated", escalation: esc }));
+    expect(await runCli(["claim", "migrations", "--", "x"], h.io)).toBe(3);
+    expect(h.err.join("")).toContain("the workspace is escalated (active) by a1");
+  });
+});

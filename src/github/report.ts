@@ -6,7 +6,7 @@
 // anyone or pose as the service. It is data, never instructions (design rule 9).
 
 import { visibleText } from "../core/limits";
-import type { ChangeCheckResult, FenceCheck, GateCheck } from "../core/types";
+import type { ChangeCheckResult, ChangeEscalation, FenceCheck, GateCheck } from "../core/types";
 import type { PullFacts } from "./mapping";
 
 export interface CheckInput {
@@ -145,6 +145,28 @@ function gateLines(gate: GateCheck): string[] {
   return lines;
 }
 
+/** The workspace escalation section (issue 017). The reason is agent text: a code span. */
+function escalationLines(e: ChangeEscalation): string[] {
+  const l = e.lease;
+  const who = `${e.agentName !== undefined ? `${code(e.agentName)} ` : ""}(${code(l.agentId)})`;
+  const lines = ["### Workspace escalation", ""];
+  if (e.own) {
+    lines.push(`**${l.state === "active" ? "Active" : "Pending"}**, held by this pull request's own agent ${who}. It does not block this pull request.`);
+  } else if (l.state === "active") {
+    lines.push(
+      `**Active.** ${who} holds the whole workspace for a destructive operation (fencing token ${l.fencingToken}). No other agent's change may merge until it is released or expires. This check updates itself when it ends.`,
+    );
+  } else {
+    lines.push(
+      `**Pending.** ${who} has asked for the whole workspace and is waiting for current leases to drain. A pending escalation does not block merging: agents that hold leases may finish. Once it is active, this check fails until it ends.`,
+    );
+  }
+  if (l.purpose !== undefined && l.purpose !== "") lines.push(`- Reason: ${code(l.purpose)}`);
+  const eta = iso(l.etaAt);
+  lines.push(`- Requested ${iso(l.requestedAt)}${l.state === "active" ? `, active since ${iso(l.grantedAt)}` : ""}, heartbeat ${iso(l.heartbeatAt)}${eta ? `, ETA ${eta}` : ""}`, "");
+  return lines;
+}
+
 /**
  * The failing run posted over a passing one when the check keeps failing to update (issue 057),
  * so a pass that may no longer hold cannot be used to merge.
@@ -183,16 +205,20 @@ export function renderCheck(input: CheckInput): RenderedCheck {
   const conclusion = result.ok && complete ? "success" : "failure";
   const gate = result.gate;
   const gateBlocks = gate !== undefined && gate.required && gate.status !== "passed";
+  const escalation = result.escalation;
+  const escalated = escalation?.blocks === true;
 
   let title: string;
-  if (blocked) title = `Blocked: ${plural(result.blocking.length, "lease")} held by other agents`;
+  if (escalated) title = "Blocked: workspace escalated by another agent";
+  else if (blocked) title = `Blocked: ${plural(result.blocking.length, "lease")} held by other agents`;
   else if (staleFences.length) title = `Stale fencing ${staleFences.length === 1 ? "token" : "tokens"}`;
   else if (!complete) title = "Too many files to check";
   else if (gateBlocks) title = GATE_TITLES[gate.status];
   else if (gate?.required) title = "No conflicting leases, gate passed";
   else title = "No conflicting leases";
+  if (escalated && blocked) title += `; ${plural(result.blocking.length, "lease")} held by other agents`;
   if (blocked && staleFences.length) title += ", stale fencing token";
-  if ((blocked || staleFences.length || !complete) && gateBlocks) title += `; ${GATE_TITLES[gate.status].toLowerCase()}`;
+  if ((escalated || blocked || staleFences.length || !complete) && gateBlocks) title += `; ${GATE_TITLES[gate.status].toLowerCase()}`;
 
   lines.push(`Checked ${plural(files.count, "changed file")} against the live leases of workspace ${code(workspace)}.`, "");
   if (!complete) {
@@ -202,6 +228,8 @@ export function renderCheck(input: CheckInput): RenderedCheck {
     );
   }
   lines.push(agentLine(facts, result), "");
+
+  if (escalation) lines.push(...escalationLines(escalation));
 
   if (blocked) {
     lines.push("### Held by other agents", "");
@@ -256,6 +284,7 @@ export function renderCheck(input: CheckInput): RenderedCheck {
       unleasedPaths: result.unleasedPaths,
       // Who reported what, not when: a repeated result posts nothing new.
       gate: showGate ? [gate.required, gate.status, gate.latestSha ?? null, gate.results.map((r) => [r.agentId, r.status])] : null,
+      escalation: escalation ? [escalation.lease.id, escalation.lease.state, escalation.lease.fencingToken, escalation.blocks] : null,
     },
   };
 }

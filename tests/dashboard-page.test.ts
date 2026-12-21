@@ -64,6 +64,14 @@ describe("dashboard page script", () => {
     expect(title(null)).toBe("");
   });
 
+  it("has the escalation banner (docs/issues/017), hidden until an escalation lease arrives, and renders it as text", async () => {
+    const { html } = await servedPage();
+    expect(html).toMatch(/<section id="escalation" class="escalation" hidden>/);
+    const script = inlineScripts(html).map((s) => s.body).join("\n");
+    expect(script).toContain("function renderEscalation()");
+    expect(script).not.toMatch(/innerHTML|insertAdjacentHTML|outerHTML/);
+  });
+
   it("catches a broken string literal (the check itself works)", () => {
     expect(() => new Function('var s = ["a", "b"].join("\n");')).toThrow(SyntaxError);
   });
