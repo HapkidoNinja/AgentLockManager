@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { LIMITS, RateLimiter } from "../../src/core/limits";
 import worker from "../../src/index";
 import { frames } from "./live-frames";
@@ -10,6 +10,13 @@ import { frames } from "./live-frames";
 
 const ORIGIN = "https://example.test";
 let counter = 0;
+
+// The first /mcp request in a test file loads src/mcp/server.ts, the MCP SDK and zod through
+// Vitest's module runner: about 1.3 s alone and several times that with every Vitest project
+// running at once. Load it once here, so the MCP tests below time only their own requests.
+beforeAll(async () => {
+  await import("../../src/mcp/server");
+});
 
 function workspace() {
   const name = `lim-${++counter}`;
@@ -30,7 +37,7 @@ function workspace() {
     name,
     url,
     stub,
-    get: (p: string) => call("GET", p),
+    get: (p: string, h?: Record<string, string>) => call("GET", p, undefined, h),
     post: (p: string, b: unknown, h?: Record<string, string>) => call("POST", p, b, h),
     open: () => worker.fetch(new Request(url("live"), { headers: { upgrade: "websocket" } }), env),
   };
@@ -129,25 +136,30 @@ describe("rate limits (open mode: one caller)", () => {
     expect((await w.get("state")).body.leases).toEqual([]);
   });
 
-  // The first MCP call in this file loads the MCP SDK into the isolate. With every Vitest project
-  // running at once that alone took 2.7–5 s, against the default 5 s limit.
-  it("applies to the MCP endpoint too, as HTTP 429", { timeout: 15_000 }, async () => {
+  // The MCP endpoint checks a caller's bearer with the Coordinator before any MCP exchange
+  // (src/mcp/server.ts), so an exhausted caller gets HTTP 429 there and no McpServer is built.
+  // Without a bearer that check is skipped and the refusal is a tool error inside HTTP 200
+  // (mapped in tests/mcp-tools.test.ts). The bucket is exhausted with one REST call and refills
+  // at 0.01 per second, so nothing here waits on or races the clock.
+  it("applies to the MCP endpoint too, as HTTP 429", async () => {
     const { w } = await setup();
+    const { token } = (await w.post("agents", { name: "caller" })).body;
+    const auth = { authorization: `Bearer ${token}` };
     await runInDurableObject(w.stub(), (instance) => {
       (instance as any).limiter = new RateLimiter({ perToken: { burst: 1, perSecond: 0.01 }, perWorkspace: { burst: 100, perSecond: 100 } });
     });
-    await w.get("state");
-    // Open mode sends no bearer, so the MCP probe is skipped; the tool call itself is refused.
+    expect((await w.get("state", auth)).status).toBe(200);
     const res = await worker.fetch(
       new Request(`${ORIGIN}/mcp/${w.name}`, {
         method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+        headers: { ...auth, "content-type": "application/json", accept: "application/json, text/event-stream" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "state", arguments: {} } }),
       }),
       env,
     );
-    const text = await res.text();
-    expect(text).toContain("rate_limited");
+    expect(res.status).toBe(429);
+    expect(Number(res.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect(await res.json()).toMatchObject({ error: "rate_limited" });
   });
 });
 
