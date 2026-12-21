@@ -5,14 +5,16 @@
 //   alm claim path:src/api/ --purpose "refactor"          one claim, no command (prints the lease)
 //   alm heartbeat | release <leaseId> | takeover <leaseId> --probe-confirmed-free
 //   alm state | ledger [--since N]
+//   alm fence [<key> [<token>]]                           may a write go ahead under this token?
 //
 // Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (or --url, --workspace). The token is read only from
 // the environment, so it never shows up in a process list.
 //
 // Exit codes: the wrapped command's own code; 0 ok; 1 error; 2 usage; 3 lease not granted;
-// 4 lease lost while the command ran; 5 rate limited (after the client's own waits); 130 interrupted.
+// 4 lease lost while the command ran; 5 rate limited (after the client's own waits); 6 fence refused;
+// 130 interrupted.
 
-import { AlmClient, AlmError, AlmNetworkError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type LeaseMode } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type FenceValidation, type LeaseMode } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -35,13 +37,17 @@ Usage:
   alm takeover <leaseId> --probe-confirmed-free
   alm state
   alm ledger [--since N]
+  alm fence [<key> [<token>]]
 
 With "-- command", claim holds the lease while the command runs, heartbeats in the background,
 and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
+fence asks the service whether a write to <key> may go ahead under <token>. Inside such a
+command, the key defaults to ALM_RESOURCE_KEY and the token to ALM_FENCING_TOKEN.
 
 Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
 Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
-Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 5 rate limited; 130 interrupted.
+Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 5 rate limited;
+6 fence refused; 130 interrupted.
 `;
 
 class UsageError extends Error {}
@@ -161,6 +167,16 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       case "ledger":
         out(await client.ledger(Number(str(p.flags.get("since")) ?? 0), io.signal));
         return 0;
+      case "fence": {
+        if (p.positional.length > 2) throw new UsageError("fence takes at most a key and a token.");
+        const key = need(p.positional[0] ?? io.env.ALM_RESOURCE_KEY, "a resource key (or run inside alm claim -- command, which sets ALM_RESOURCE_KEY)");
+        const token = parseToken(need(p.positional[1] ?? io.env.ALM_FENCING_TOKEN, "a fencing token (or run inside alm claim -- command, which sets ALM_FENCING_TOKEN)"));
+        const result = await client.fence(key, token, io.signal);
+        out(result);
+        if (result.valid) return 0;
+        io.stderr(`alm: fence refused: ${describeFence(result)}\n`);
+        return 6;
+      }
       default:
         throw new UsageError(`Unknown command: ${p.command}.`);
     }
@@ -191,6 +207,20 @@ function claimOptions(flags: Map<string, string | true>): ClaimOptions {
   const mode = str(flags.get("mode"));
   if (mode !== undefined && mode !== "exclusive" && mode !== "shared") throw new UsageError("--mode must be exclusive or shared.");
   return { ttlMs: ttl ? parseDuration(ttl) : undefined, mode: mode as LeaseMode | undefined, purpose: str(flags.get("purpose")) };
+}
+
+/** A fencing token is a whole number. Whether it is valid for a write is the service's call. */
+function parseToken(text: string): number {
+  if (!/^\d+$/.test(text.trim())) throw new UsageError(`Not a fencing token: ${text}. Give a whole number.`);
+  return Number(text.trim());
+}
+
+function describeFence(r: FenceValidation): string {
+  const current = r.currentToken === undefined ? "" : ` (current token ${r.currentToken})`;
+  if (r.problem === "superseded") return `token ${r.fencingToken} on ${r.key} is superseded${current}`;
+  if (r.problem === "not_covering") return `token ${r.fencingToken} belongs to the lease on ${r.lease?.key}, which covers only part of ${r.key}${current}`;
+  if (r.problem === "not_held") return `no live lease on ${r.key} has token ${r.fencingToken} (released or expired)${current}`;
+  return `${r.problem ?? "invalid"}${current}`;
 }
 
 function describeDenied(error: LeaseDeniedError): string {
