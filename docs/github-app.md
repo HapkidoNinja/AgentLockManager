@@ -60,7 +60,7 @@ On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App*
 | Repository permissions → **Pull requests** | **Read-only** |
 | Repository permissions → Metadata | Read-only (mandatory, preselected) |
 | Every other repository, organization and account permission | No access |
-| Subscribe to events | **Check run**, **Check suite**, **Pull request** |
+| Subscribe to events | **Check run**, **Check suite**, **Pull request**. `installation` and `installation_repositories` are not in this list and need no tick: GitHub sends them to every GitHub App (see [Lifecycle and resync](#lifecycle-and-resync)). |
 | Where can this GitHub App be installed? | **Only on this account** for your own repositories. **Any account** if other organizations will install it, such as tenants of a shared deployment; then also set `HOSTED_MODE` or `GITHUB_REQUIRE_TENANT`, so a delivery from an unbound installation is refused (see [Tenants](#tenants)). |
 
 Contents permission is not needed: the check reads the file list from the pull request API. Source code is not stored; diff text passes through memory when file names are listed, because GitHub's reply carries each file's diff and the service keeps only the names. The green gate (issue 018) needs no further permission or event: gate results are recorded with the Agent Lock Manager API, not read from GitHub's commit statuses or check runs.
@@ -95,6 +95,7 @@ Then delete the downloaded `.pem`, or move it into a password manager. You can g
 | `GITHUB_APP_PRIVATE_KEY` | yes | The private key PEM, as downloaded (PKCS#1, `BEGIN RSA PRIVATE KEY`) or converted to PKCS#8 (`BEGIN PRIVATE KEY`). A value with literal `\n` escapes is accepted. |
 | `GITHUB_WORKSPACES` | no | A JSON object from repository to workspace, for example `{"owner/repo": "my-workspace"}`. When set, only the repositories listed are checked. When unset, every repository the App is installed on uses the workspace `<owner>.<repo>`. It maps workspaces of the default tenant only; an installation a tenant owns ignores it (see [Tenants](#tenants)). Not a secret, so it can also go in `vars` in `wrangler.jsonc`. |
 | `GITHUB_REQUIRE_TENANT` | no | `true` rejects (403 `unknown_installation`) a delivery from an installation no tenant owns. Unset, such an installation belongs to the default tenant, as before tenants. Set it once every installation you serve is bound to a tenant. `HOSTED_MODE=true` forces it. Not a secret. |
+| `ALERT_WEBHOOK_URL` | no | An https URL that accepts `POST {"text": "..."}` (a Slack incoming webhook works). It receives the alerts under [Lifecycle and resync](#lifecycle-and-resync). Unset, they are only logged. |
 | `GITHUB_API_URL` | no | The REST API base for GitHub Enterprise Server, for example `https://github.example.com/api/v3`. Defaults to `https://api.github.com`. |
 
 Until all three required secrets are set, `/github/webhook` returns 404 and nothing else changes.
@@ -128,6 +129,9 @@ Troubleshooting:
 | Deliveries get 500 `bad_config` | `GITHUB_WORKSPACES` is not a valid JSON object of valid workspace names. |
 | Deliveries get 202, but no check appears | `npx wrangler tail` shows `github:` lines. Usually a wrong App ID or key (the token exchange fails with 401), the App not installed on the repository, or a missing permission. |
 | Check says "No gate result for this commit" or "Gate result is for another commit" | The workspace's `mergeGate` is `required`, and nobody counted recorded a gate for the head SHA. Record one with the pull request agent's token or a CI agent's (`meta.gate` `ci`), using the full 40-character SHA of the head commit. |
+| Alert: "deliveries failed signature verification" | More than 10 in an hour. Usually the webhook secret was changed on one side only. Fix it, then resync to recover the events that were refused. |
+| Alert: "the merge check failed to update 8 times in a row" | The same cause as the next line. One alert per run of failures. |
+| An open pull request has no check, though deliveries work | Its delivery was lost. The hourly resync picks it up, or `POST /v1/tenants/<tenant>/github/resync` does so now. |
 | Check says "Could not re-check leases" | GitHub failed 8 times in a row while the check tried to update. `npx wrangler tail` shows the `github:` errors. It keeps retrying every 15 minutes; push, edit or **Re-run** to retry at once. |
 | Check says "Agent: none" | The branch is not `alm/<id>/...` and the description has no `ALM-Agent:` line, or the id is not an active agent in the mapped workspace, or the agent's `meta.github` is another account than the author, or `requireGithubBinding` is on and the agent has no `meta.github`. |
 
@@ -140,7 +144,7 @@ GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordina
 ```
 
 - **Signature first.** The Worker computes the HMAC-SHA256 of the raw body with the webhook secret and compares it with `X-Hub-Signature-256` in constant time before it parses anything. Bodies over 1 MiB are refused with 413, using the same bounded reader as the API (whose own cap is 64 KiB; a pull request event can carry a 65,536-character description).
-- **RPC, not HTTP.** The Worker hands each pull request to its workspace's Coordinator through Durable Object RPC (`githubTrack`, `githubForget`). Those methods are not HTTP routes, so no API client can reach them; GitHub is authenticated by the signature alone. The calls name the tenant, and a workspace that belongs to another tenant refuses them.
+- **RPC, not HTTP.** The Worker hands each pull request to its workspace's Coordinator through Durable Object RPC (`githubTrack`, `githubForget`). An uninstall, a repository removal and a resync use `githubForgetInstallation` and `githubResync` in the same way. Those methods are not HTTP routes, so no API client can reach them; GitHub is authenticated by the signature alone. The calls name the tenant, and a workspace that belongs to another tenant refuses them.
 - **Posting from the alarm.** The Coordinator stores the pull request (its head SHA, agent claim, fences and changed files) in its own tables beside the engine's, and makes it due. Its alarm then does the GitHub I/O: an installation token limited to the one repository and the two permissions, the pull request and its files when needed, the engine's `checkChange`, and a new check run if the outcome changed. A failure is retried with backoff (30 seconds, doubling, up to 15 minutes) for as long as the pull request is watched, and the next delivery for the pull request retries it at once. After 8 failures in a row, if the last run posted passed, the Coordinator posts a failing "Could not re-check leases" run over it when GitHub accepts that, so a pass that may be stale cannot be used to merge (issue 057). Nothing on the agents' request path waits for GitHub.
 - **Lease changes.** After every commit the Coordinator reads the new ledger events. A grant, release, expiry or takeover on a path key makes due every watched pull request with a changed file under that key. Ledger retention never deletes a row the watcher has not read: the watcher's cursor is the line it may not cross ([design.md](design.md#retention)).
 - **Gate results.** The merge check passes the head SHA to `checkChange`, which looks up the gate results recorded for exactly that commit. A `gate_result` ledger row makes due every watched pull request whose head is that commit. Retention keeps the `gate_result` rows of every commit a pull request is still watched at.
@@ -148,7 +152,7 @@ GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordina
 
 ## Security notes
 
-- The App's private key and webhook secret live only in Worker secrets. Installation tokens are fetched for each sync, scoped to one repository and the Checks and Pull requests permissions, and never stored.
+- The App's private key and webhook secret live only in Worker secrets. Installation tokens are fetched for each sync, scoped to one repository and the Checks and Pull requests permissions, and never stored. A resync uses a second kind, also never stored: read-only (Pull requests), over the repositories the installation can access.
 - **Check output is visible to anyone who can see the repository.** On a public repository that means agent names and ids, lease keys, purposes and ETAs are public. Keep secrets out of lease purposes.
 - Pull request text is data (design rule 9). Only the branch name and the exact `ALM-Agent:` and `ALM-Fence:` lines are read, as an id, a key and a number. Agent names, purposes, keys and file names appear in the output only inside code spans, where Markdown, HTML, links and @mentions do nothing.
 - Without `meta.github` bindings the pull request's agent is asserted, not authenticated. The check then protects cooperating agents from collisions, but it is not an access control. Turn on `requireGithubBinding` to refuse unbound agents.
@@ -163,12 +167,45 @@ Issue 049. A signature shows that a delivery came from GitHub, not whose reposit
 - A delivery from an installation no tenant owns is handled as before tenants, in the default tenant's workspaces, unless `GITHUB_REQUIRE_TENANT` is `true`, which rejects it. An installation bound to a tenant can never reach the default tenant's workspaces or another tenant's.
 - A suspended tenant's deliveries are ignored.
 
+## Lifecycle and resync
+
+Issue 076.
+
+**Installing and uninstalling.** GitHub reports these with `installation` and `installation_repositories` events, which every GitHub App receives without subscribing.
+
+| On GitHub | What the service does |
+|---|---|
+| The App is installed, or installed again | Records the installation as **pending**. GitHub gives a reinstalled App a **new** installation id, so the old binding does not carry over. The operator lists pending installations with `GET /v1/github/installations/pending` and binds one with `POST /v1/tenants/<tenant>/installations`. A delivery never binds an installation by itself. |
+| The App is uninstalled | Forgets every pull request watched through that installation, then unbinds it from its tenant (tenant event `installation_deleted`, actor `github`). If a workspace cannot be reached the delivery is answered 500 and the installation stays bound: redeliver it from **Advanced → Recent Deliveries**. |
+| Repositories are removed from the installation | Forgets those repositories' pull requests. The installation stays bound. |
+| Repositories are added | Nothing at once. Their open pull requests are picked up by their next event or the next resync. |
+
+Once the App is gone, or a repository is removed from it, the service cannot change the check runs it posted there. GitHub keeps showing the last result on each commit, a pass included, until a new commit or a reinstall and resync. Remove the App only after you stop relying on the check.
+
+**Resync.** GitHub does not retry a delivery that failed. A resync recovers from lost ones. It lists the open pull requests of every repository the installation can access, starts watching those it missed, and fetches again those that differ from what is stored or are no longer open. It runs:
+
+- **hourly**, from the Worker's cron (`7 * * * *` in `wrangler.jsonc`), for every installation. It also records an unowned installation as pending;
+- **on request**: `POST /v1/tenants/<tenant>/github/resync` with the tenant administrator's credential, at most once a minute. For the default tenant, the operator calls it as `/v1/tenants/default/github/resync`. The reply counts `installations`, `repositories`, `openPulls`, `tracked`, `refreshed`, `skipped` (the workspace already watches 500) and `failures`. If any part failed the reply is 502 with the same counts.
+
+Run one after binding an installation, so pull requests that were already open get their check. A resync only adds work. It never forgets a pull request or posts a result because of a list, so a failed or partial one cannot turn a check green. It lists at most the 500 most recently updated open pull requests of a repository. Check runs it starts from the cron have no dashboard link until the next event for the pull request.
+
+**Alerts** go to `ALERT_WEBHOOK_URL`, and to the logs either way:
+
+- a merge check that failed to update 8 times in a row: one alert per run of failures, and again only after it has recovered and failed anew (log: `ops_event` `merge_check_stuck`);
+- more than 10 deliveries in an hour with a bad or missing signature: at most one alert an hour (log: `security_event` `github_signature_failures`).
+
+An alert the webhook does not accept is tried again at the next failure.
+
+**Upgrading an App created before issue 076.** The permissions do not change, so no installation has to approve anything. In the App's settings, check that the subscribed events are still the three in step 1. Set `ALERT_WEBHOOK_URL` if you want the alerts.
+
 ## Limitations
 
 - **Merge queues are not supported yet.** The check runs on pull request events and lease changes, not on `merge_group` events. Don't make it required in a merge queue: GitHub would wait for a check this App never posts on the merge group's commit.
 - **A short window.** A lease granted moments before a merge may not have updated the check yet. The update follows within seconds.
 - **Large pull requests.** GitHub lists at most 3,000 changed files, so a larger pull request fails the check.
 - **Path spelling.** Changed file names and lease keys are compared in NFC, so a file name in NFD (as some macOS tools write it) matches a lease on the NFC spelling, and the other way round. Case is compared as the workspace's `pathCase` setting says: `sensitive` by default, as git compares, so a lease on `path:src/api.ts` does not block a change to `src/Api.ts`. Workspaces whose checkouts live on case-insensitive file systems can set it to `insensitive` (`POST settings {"pathCase":"insensitive"}` with an admin token). An `ALM-Fence:` key matches its lease under any such spelling. See [design.md](design.md#path-resources).
+- **All repositories narrowed to selected.** When an installation goes from all repositories to selected ones, GitHub does not say which were removed. Their watched pull requests are not forgotten; they fail to update and alert once.
+- **A lost uninstall.** If the `installation.deleted` delivery itself is lost, the binding and the watches stay, and the watches fail and alert. Redeliver it, or unbind the installation by hand.
 - **Forks.** Pull requests from forks are checked on every event, but **Re-run** on a fork pull request does nothing, because GitHub sends no pull request with that event. Push again instead.
 
 ## Local development

@@ -4,6 +4,7 @@ import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { verifyStore } from "../core/invariants";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
+import type { ResyncRequest, ResyncResult } from "../github/resync";
 import { GitHubWatcher, type TrackRequest } from "../github/watcher";
 import { DEFAULT_TENANT, TENANT_ADMIN_HEADER, TENANT_HEADER, tenantOfDoName } from "../core/tenancy";
 import { opsEvent, securityEvent } from "../ops/events";
@@ -103,7 +104,7 @@ export class Coordinator extends DurableObject<Env> {
     this.engine = new CoordinationEngine(this.store, Date.now, undefined, { allowLocalProbes: allowLocalProbes(this.env) });
     this.tenant = this.ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
     if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
-    this.github = new GitHubWatcher(this.ctx.storage, this.engine, this.env);
+    this.github = new GitHubWatcher(this.ctx.storage, this.engine, this.env, {}, this.ctx.id.name);
     this.limiter = new RateLimiter();
   }
 
@@ -334,6 +335,31 @@ export class Coordinator extends DurableObject<Env> {
     this.github.forget(repoId, number);
     await this.afterCommit(await this.operatorHash());
     return true;
+  }
+
+  /**
+   * Forgets the watches of an installation that was removed, or only those of `repoIds` when repositories were
+   * removed from it (docs/issues/076). Returns how many, or false for another tenant's workspace. A suspended
+   * tenant's are forgotten too. A workspace never used has none, and is left untouched.
+   */
+  async githubForgetInstallation(installationId: number, repoIds: number[] | undefined, tenantId: string = DEFAULT_TENANT): Promise<number | false> {
+    if (!this.tenant) return 0;
+    const refusal = this.checkTenant(tenantId === DEFAULT_TENANT ? null : tenantId, "rpc");
+    if (refusal && !this.tenant.suspended) return false;
+    if (this.tenant.tenantId !== tenantId) return false;
+    const forgotten = this.github.forgetInstallation(installationId, repoIds);
+    await this.afterCommit(await this.operatorHash());
+    return forgotten;
+  }
+
+  /** Compares one repository's open pull requests, as GitHub lists them, with the watches (docs/issues/076). False for another tenant's workspace. */
+  async githubResync(request: ResyncRequest, tenantId: string = DEFAULT_TENANT): Promise<ResyncResult | false> {
+    // Nothing open and never used: do not bring a default-tenant workspace into being for it.
+    if (!this.tenant && tenantId === DEFAULT_TENANT && request.pulls.length === 0) return { tracked: 0, refreshed: 0, skipped: 0 };
+    if (!this.acceptsTenant(tenantId)) return false;
+    const result = this.github.resync(request);
+    await this.afterCommit(await this.operatorHash());
+    return result;
   }
 
   // Tenancy (docs/issues/049). RPC only, like the GitHub calls: the registry binds a workspace when it is created.

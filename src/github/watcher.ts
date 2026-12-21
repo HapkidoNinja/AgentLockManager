@@ -24,15 +24,20 @@ import type { CoordinationEngine } from "../core/engine";
 import { ALL_PATHS, canonicalPath, coversPath, isPathKey, parseFilePath, parsePathKey, type PathPattern } from "../core/paths";
 import type { LedgerEvent } from "../core/types";
 import { ledgerTail } from "../dashboard/live";
+import { sendAlert } from "../ops/canary";
+import { opsEvent } from "../ops/events";
 import { GitHubClient, MAX_LISTED_FILES, type FetchLike } from "./api";
 import { CHECK_NAME, changedPaths, pullFacts, type PullFacts, type PullRef } from "./mapping";
 import { renderCheck, renderUnverified } from "./report";
+import type { ResyncRequest, ResyncResult } from "./resync";
 
 /** The GitHub App settings the Coordinator reads (docs/github-app.md). */
 export interface GitHubEnv {
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
   GITHUB_API_URL?: string;
+  /** Where the alert for a merge check that keeps failing goes (docs/issues/076). Unset: it is only logged. */
+  ALERT_WEBHOOK_URL?: string;
 }
 
 /** What the webhook handler asks the Coordinator to check. */
@@ -55,6 +60,8 @@ interface Watch {
   /** Post even if the decision is unchanged (a webhook asked for a fresh run). */
   force: boolean;
   failures: number;
+  /** An alert went out for the present run of failures (docs/issues/076). Cleared by a success. */
+  alerted?: boolean;
 }
 
 interface Row {
@@ -72,6 +79,8 @@ export const MAX_FAILURES = 8;
 const BASE_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
 const READ_BATCH = 500;
+/** Pull requests an alert names. The rest are counted. */
+const MAX_NAMED = 10;
 const LEASE_EVENTS: ReadonlySet<string> = new Set(["claim_granted", "release", "expire", "takeover"]);
 const ESCALATION_EVENTS: ReadonlySet<string> = new Set(["escalation_requested", "escalation_granted", "escalation_ended"]);
 /** The commit a `gate_result` ledger row is for: the engine writes the SHA first in its detail. */
@@ -101,6 +110,12 @@ function agentIdOf(facts: PullFacts): string | undefined {
   return facts.agent.source === "branch" || facts.agent.source === "trailer" ? facts.agent.agentId : undefined;
 }
 
+/** Whether a watch still describes the pull request GitHub lists. The list has no count of changed files, so that is not compared. */
+function sameFacts(a: PullFacts, b: PullFacts): boolean {
+  const key = (f: PullFacts) => JSON.stringify([f.state, f.headSha, f.headRef, f.author, f.agent, f.fences]);
+  return key(a) === key(b);
+}
+
 export class GitHubWatcher {
   private readonly sql: SqlStorage;
   private readonly now: () => number;
@@ -110,6 +125,8 @@ export class GitHubWatcher {
     private readonly engine: CoordinationEngine,
     private readonly env: GitHubEnv,
     private readonly deps: { fetch?: FetchLike; now?: () => number } = {},
+    /** The Durable Object's name, which has the tenant in it: names the workspace in alerts. */
+    private readonly workspaceName?: string,
   ) {
     this.sql = storage.sql;
     this.now = deps.now ?? Date.now;
@@ -162,6 +179,7 @@ export class GitHubWatcher {
         posted: current?.watch.posted,
         force: true,
         failures: 0,
+        alerted: current?.watch.alerted, // still the same outage until something succeeds
       };
       this.sql.exec(
         `INSERT INTO github_pulls (repo_id, number, watch, due_at, mark, updated_at) VALUES (?, ?, ?, ?, ?, ?)
@@ -174,6 +192,69 @@ export class GitHubWatcher {
   /** Stops watching a pull request (it was closed). */
   forget(repoId: number, number: number): void {
     this.storage.transactionSync(() => this.remove(repoId, number));
+  }
+
+  /** Forgets every watch of an installation, or only those of `repoIds` (docs/issues/076). Returns how many. */
+  forgetInstallation(installationId: number, repoIds?: number[]): number {
+    return this.storage.transactionSync(() => {
+      const only = repoIds && new Set(repoIds);
+      const rows = (
+        this.sql.exec("SELECT repo_id, number FROM github_pulls WHERE json_extract(watch, '$.ref.installationId') = ?", installationId).toArray() as { repo_id: number; number: number }[]
+      ).filter((r) => !only || only.has(r.repo_id));
+      for (const r of rows) this.remove(r.repo_id, r.number);
+      return rows.length;
+    });
+  }
+
+  /**
+   * Compares the pull requests GitHub lists as open in one repository with the watches, to recover deliveries
+   * that were lost (docs/issues/076): one not watched is tracked, and one that differs, or is no longer listed,
+   * is made due to be fetched again. The list itself decides nothing (issue 057): no watch is removed and no check
+   * is posted because of it, and a failing watch keeps its count. Never evicts a watch to make room.
+   */
+  resync({ repo, pulls, complete, detailsUrl }: ResyncRequest): ResyncResult {
+    return this.storage.transactionSync(() => {
+      const result: ResyncResult = { tracked: 0, refreshed: 0, skipped: 0 };
+      const listed = new Set<number>();
+      for (const facts of pulls) {
+        listed.add(facts.number);
+        const ref: PullRef = { ...repo, number: facts.number };
+        const row = this.read(repo.repoId, facts.number);
+        if (!row) {
+          if (this.countWatches() >= MAX_WATCHES) {
+            result.skipped++;
+            continue;
+          }
+          this.track({ ref, detailsUrl });
+          result.tracked++;
+          continue;
+        }
+        const { ref: was, facts: known } = row.watch;
+        const moved = was.installationId !== ref.installationId || was.repo !== ref.repo;
+        // Without facts it is due to be fetched already.
+        if (moved || (known && !sameFacts(known, facts))) {
+          this.refetch(row, ref);
+          result.refreshed++;
+        }
+      }
+      if (complete) {
+        const rows = this.sql.exec("SELECT number FROM github_pulls WHERE repo_id = ?", repo.repoId).toArray() as { number: number }[];
+        for (const { number } of rows) {
+          const row = listed.has(number) ? undefined : this.read(repo.repoId, number);
+          if (!row?.watch.facts) continue;
+          this.refetch(row, row.watch.ref);
+          result.refreshed++;
+        }
+      }
+      return result;
+    });
+  }
+
+  /** Makes a watch due now and drops what is known of its pull request, so the next sync asks GitHub. */
+  private refetch(row: Row, ref: PullRef): void {
+    this.write(ref.repoId, ref.number, { ...row.watch, ref, facts: undefined, files: undefined }, this.now());
+    // A sync already under way must not mark it settled with what it read before.
+    this.sql.exec("UPDATE github_pulls SET mark = mark + 1 WHERE repo_id = ? AND number = ?", ref.repoId, ref.number);
   }
 
   // ----- Lease changes -----
@@ -280,6 +361,32 @@ export class GitHubWatcher {
       const row = this.read(repoId, number);
       if (row) await this.sync(row, client, tokens);
     }
+    await this.alertStuck(due);
+  }
+
+  /**
+   * Alerts once for each run of MAX_FAILURES failures (docs/issues/076), with one message for all the pull requests
+   * that got there in this flush. A watch counts as alerted once the message is delivered (or there is nowhere to
+   * send it), so one the webhook did not take is repeated at the next retry.
+   */
+  private async alertStuck(synced: (readonly [number, number])[]): Promise<void> {
+    const stuck = synced.flatMap(([repoId, number]) => {
+      const watch = this.read(repoId, number)?.watch;
+      return watch && watch.failures >= MAX_FAILURES && !watch.alerted ? [watch] : [];
+    });
+    if (stuck.length === 0) return;
+    const workspace = this.workspaceName ?? stuck[0].ref.workspace;
+    const named = stuck.slice(0, MAX_NAMED).map((w) => `${w.ref.repo}#${w.ref.number}`).join(", ");
+    const more = stuck.length > MAX_NAMED ? ` and ${stuck.length - MAX_NAMED} more` : "";
+    opsEvent("merge_check_stuck", { workspace, pulls: stuck.length, failures: MAX_FAILURES });
+    const text = `Agent Lock Manager: the merge check failed to update ${MAX_FAILURES} times in a row in workspace ${workspace} for ${named}${more}. It keeps retrying every ${MAX_BACKOFF_MS / 60_000} minutes. See the Worker's logs for the GitHub errors.`;
+    if (this.env.ALERT_WEBHOOK_URL && !(await sendAlert(this.env, text))) return;
+    this.storage.transactionSync(() => {
+      for (const { ref } of stuck) {
+        const row = this.read(ref.repoId, ref.number);
+        if (row && row.watch.failures > 0) this.write(ref.repoId, ref.number, { ...row.watch, alerted: true }, row.dueAt);
+      }
+    });
   }
 
   private async sync(row: Row, client: GitHubClient, tokens: Map<string, Promise<string>>): Promise<void> {
@@ -342,11 +449,11 @@ export class GitHubWatcher {
         const current = this.read(ref.repoId, ref.number);
         if (!current) return; // closed meanwhile
         if (current.mark === row.mark) {
-          this.write(ref.repoId, ref.number, { ...w, facts, files, posted, force: false, failures: 0 }, null);
+          this.write(ref.repoId, ref.number, { ...w, facts, files, posted, force: false, failures: 0, alerted: undefined }, null);
           if (listed) this.replacePaths(ref.repoId, ref.number, listed);
         } else {
           // Something changed while posting: it stays due and is checked again. Record what GitHub now shows.
-          this.write(ref.repoId, ref.number, { ...current.watch, posted, failures: 0 }, current.dueAt ?? this.now());
+          this.write(ref.repoId, ref.number, { ...current.watch, posted, failures: 0, alerted: undefined }, current.dueAt ?? this.now());
         }
       });
     } catch (err) {
@@ -436,8 +543,12 @@ export class GitHubWatcher {
     return this.sql.exec("SELECT 1 FROM github_pulls LIMIT 1").toArray().length > 0;
   }
 
+  private countWatches(): number {
+    return Number((this.sql.exec("SELECT COUNT(*) AS n FROM github_pulls").toArray()[0] as { n: number }).n);
+  }
+
   private evictForRoom(): void {
-    const count = Number((this.sql.exec("SELECT COUNT(*) AS n FROM github_pulls").toArray()[0] as { n: number }).n);
+    const count = this.countWatches();
     if (count < MAX_WATCHES) return;
     const oldest = this.sql.exec("SELECT repo_id, number FROM github_pulls ORDER BY updated_at LIMIT ?", count - MAX_WATCHES + 1).toArray() as { repo_id: number; number: number }[];
     for (const r of oldest) {
