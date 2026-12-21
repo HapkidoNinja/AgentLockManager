@@ -7,10 +7,11 @@ There is no staging environment and nothing watches the hosted service. Add both
 
 **Do**
 - A wrangler `staging` env.
-- A 5-minute cron canary in a canary tenant (claim, fence, release, registry path).
+- A 5-minute cron canary in a canary tenant (claim, fence, release, registry path), in `env.staging` only. It probes `CANARY_TARGET_URL`, so staging can watch production from outside it.
 - Availability and latency in Workers Analytics Engine, and an alert webhook.
 - A read-only `GET state/verify` that checks invariants: fencing tokens rise strictly, no overlapping live exclusive leases, ledger sequence gaps explained.
-- Structured `security_event` and `ops_event` logs, with every layer-2 tenant refusal as a `security_event`.
+- Structured `security_event` and `ops_event` logs (`src/ops/events.ts`), with every layer-2 tenant refusal in the Coordinator (HTTP and RPC, so the webhook path too) as a `security_event`.
+- The runbook for staging, secrets and the drill: `docs/operations.md`.
 
 **Acceptance**
 - Stopping the target alerts within 10 minutes.

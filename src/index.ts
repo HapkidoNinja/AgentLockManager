@@ -4,6 +4,7 @@ import { routeDashboard } from "./dashboard/route";
 import { handleGitHubWebhook } from "./github/webhook";
 import { isHosted, isNotConfigured, isSecured } from "./core/config";
 import { DEFAULT_TENANT } from "./core/tenancy";
+import { runScheduledCanary, type CanaryEnv } from "./ops/canary";
 import { forward, handleTenantRoute, routeToWorkspace, TENANT_WORKSPACE_ROUTE } from "./tenancy/gateway";
 
 export { Coordinator, TenantRegistry };
@@ -38,6 +39,7 @@ export { Coordinator, TenantRegistry };
 //   GET  state                                                      any
 //   GET  ledger?since=<seq>                                         any
 //   GET  holders?key=<key>   live leases overlapping a key          any
+//   GET  verify     read-only invariant check (docs/issues/075)     any
 //   POST fence      { key, fencingToken }  may a write go ahead?    any
 //   GET  live       WebSocket stream for the dashboard (read-only)  any
 // Agent routes take the agent from the token; an agentId in the body must match it.
@@ -51,7 +53,9 @@ function isDefaultTenantPath(pathname: string): boolean {
   return /^\/v1\/workspaces(\/|$)/.test(pathname) || /^\/(?:mcp|dashboard)\/(?:default\/)?[^/]+\/?$/.test(pathname);
 }
 
-export default {
+// Scheduled work (docs/issues/075): the canary, from the cron in `env.staging` (wrangler.jsonc). The production
+// configuration has no cron, so `scheduled` never runs there.
+const worker = {
   async fetch(request: Request, env: Env): Promise<Response> {
     // Live dashboard (docs/issues/006): serves /dashboard. A /live socket continues below and is
     // authorized in the Coordinator like GET state; this only moves its token into the header.
@@ -102,4 +106,9 @@ export default {
     if (!routed.ok) return routed.response;
     return forward(routed.routed, request, operation, url.search);
   },
-} satisfies ExportedHandler<Env>;
+  async scheduled(_controller: ScheduledController, env: Env & CanaryEnv, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runScheduledCanary(env, (request) => worker.fetch(request, env)));
+  },
+} satisfies ExportedHandler<Env & CanaryEnv>;
+
+export default worker;
