@@ -124,6 +124,8 @@ export const LEDGER_EVENTS = [
   "probe_removed",
   "probe_secret_issued",
   "gate_result",
+  // Pilot metrics (docs/issues/087): a merge check verdict for a commit, written when it first changes.
+  "merge_check",
   // Workspace escalation (docs/issues/017). Its end also has the usual `release` or `expire` row first.
   "escalation_requested",
   "escalation_granted",
@@ -614,4 +616,39 @@ export type ProbeEvidence =
 export interface ProbeOutcome {
   spec: Pick<ProbeSpec, "prefix" | "url">;
   check: ProbeCheck;
+}
+
+// ----- Pilot metrics (docs/issues/087). Computed in metrics.ts. -----
+
+/** The counts for a period: a week, or the whole window. Definitions: docs/pilot/metrics.md. */
+export interface MetricCounts {
+  claimsGranted: number;
+  /** Claims refused because another agent held the resource. Contention, not confirmed prevention. */
+  conflictsRefused: number;
+  upgradeConflicts: number;
+  rankViolations: number;
+  takeovers: { serverProbed: number; clientAsserted: number };
+  escalations: { requested: number; granted: number };
+  mergeChecks: { passed: number; blockedByLeases: number; failedOther: number };
+  gateResults: { passed: number; failed: number; pending: number };
+  activeAgents: number;
+  /** Lease holds that ended in the period. */
+  holds: number;
+  medianHoldMs: number | null;
+}
+
+export interface MetricsReport {
+  /** Service time. */
+  generatedAt: number;
+  /** Whole UTC days, today included. */
+  window: { days: number; from: number; to: number };
+  /**
+   * The earliest time the counts reach back to. Later than `window.from`, the window is only partly
+   * measured: the workspace is younger, or those rows were pruned before metrics existed. Null when
+   * nothing has been recorded.
+   */
+  coveredFrom: number | null;
+  totals: MetricCounts;
+  /** Calendar weeks (Monday, UTC), oldest first, clipped to the window. */
+  weeks: (MetricCounts & { weekOf: string; from: number; to: number })[];
 }

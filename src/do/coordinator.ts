@@ -48,6 +48,7 @@ export interface Env {
 export const ROUTES: Record<string, Operation> = {
   "GET state": "read",
   "GET ledger": "read",
+  "GET metrics": "read_metrics", // pilot metrics (docs/issues/087): counts only, ?days= up to 90; admin or operator
   "GET live": "watch", // dashboard WebSocket (docs/issues/006): read-only, and not for a tenant administrator
   "GET holders": "read",
   "GET verify": "read", // invariant check (docs/issues/075): read-only
@@ -160,6 +161,8 @@ export class Coordinator extends DurableObject<Env> {
           return read(this.engine.state());
         case "GET ledger":
           return read(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
+        case "GET metrics":
+          return read(this.engine.metrics(url.searchParams.get("days") ?? undefined));
         case "GET holders":
           return read(this.engine.holders(url.searchParams.get("key") ?? ""));
         case "GET verify": {

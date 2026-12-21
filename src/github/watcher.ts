@@ -16,11 +16,14 @@
 //    A watch that keeps failing is never dropped (issue 057): it is retried every 15 minutes,
 //    and a passing check run it can no longer keep current is replaced by a failing one if
 //    GitHub accepts it, so a stale pass cannot merge.
+//  - Each time a commit's verdict changes (passed, blocked by leases, failed) the posting also
+//    writes one `merge_check` ledger row, for the pilot metrics (issue 087).
 //
 // The rules are the engine's. This module only stores, schedules and posts. GitHub
 // credentials are read from the environment for each flush and are never stored.
 
 import type { CoordinationEngine } from "../core/engine";
+import { mergeVerdict, type MergeVerdict } from "../core/metrics";
 import { ALL_PATHS, canonicalPath, coversPath, isPathKey, parseFilePath, parsePathKey, type PathPattern } from "../core/paths";
 import type { LedgerEvent } from "../core/types";
 import { ledgerTail } from "../dashboard/live";
@@ -51,7 +54,7 @@ interface Watch {
   files?: { sha: string; count: number; complete: boolean };
   detailsUrl?: string;
   /** The last check run posted: for which SHA, with which decision. `conclusion` is absent on watches stored before issue 057. */
-  posted?: { sha: string; digest: string; checkRunId: number; conclusion?: "success" | "failure" };
+  posted?: { sha: string; digest: string; checkRunId: number; conclusion?: "success" | "failure"; verdict?: MergeVerdict };
   /** Post even if the decision is unchanged (a webhook asked for a fresh run). */
   force: boolean;
   failures: number;
@@ -324,7 +327,11 @@ export class GitHubWatcher {
       const rendered = renderCheck({ workspace: ref.workspace, facts, files: { count: files.count, complete: files.complete }, outcome });
       const digest = await sha256Hex(JSON.stringify(rendered.decision));
 
+      const verdict = mergeVerdict("result" in outcome ? outcome.result : undefined);
+
       let posted = w.posted;
+      /** Set when this run is the commit's first verdict, or a different one: it goes in the ledger. */
+      let changed: MergeVerdict | undefined;
       if (w.force || !posted || posted.sha !== facts.headSha || posted.digest !== digest) {
         const run = await client.createCheckRun(auth, ref.repo, {
           name: CHECK_NAME,
@@ -335,12 +342,25 @@ export class GitHubWatcher {
           external_id: ref.workspace,
           output: { title: rendered.title, summary: rendered.summary },
         });
-        posted = { sha: facts.headSha, digest, checkRunId: run.id, conclusion: rendered.conclusion };
+        if (posted?.sha !== facts.headSha || posted.verdict !== verdict) changed = verdict;
+        posted = { sha: facts.headSha, digest, checkRunId: run.id, conclusion: rendered.conclusion, verdict };
       }
 
       this.storage.transactionSync(() => {
         const current = this.read(ref.repoId, ref.number);
-        if (!current) return; // closed meanwhile
+        // Gone: closed meanwhile, or the workspace was deleted (issue 071), and nothing may be written into that.
+        if (!current) return;
+        // With the watch's new state, so a verdict is recorded once.
+        if (changed) {
+          const result = "result" in outcome ? outcome.result : undefined;
+          this.engine.recordMergeCheck({
+            sha: facts.headSha,
+            pr: ref.number,
+            verdict: changed,
+            agentId: result?.actor.status === "recognised" ? result.actor.agentId : undefined,
+            blocking: result?.blocking.length ?? 0,
+          });
+        }
         if (current.mark === row.mark) {
           this.write(ref.repoId, ref.number, { ...w, facts, files, posted, force: false, failures: 0 }, null);
           if (listed) this.replacePaths(ref.repoId, ref.number, listed);
@@ -396,7 +416,7 @@ export class GitHubWatcher {
         external_id: ref.workspace,
         output: { title: rendered.title, summary: rendered.summary },
       });
-      return { sha: posted.sha, digest: UNVERIFIED, checkRunId: run.id, conclusion: rendered.conclusion };
+      return { sha: posted.sha, digest: UNVERIFIED, checkRunId: run.id, conclusion: rendered.conclusion, verdict: posted.verdict };
     } catch (err) {
       console.error(`github: could not mark ${ref.repo}#${ref.number} unverified: ${(err as Error).message}`);
       return undefined;

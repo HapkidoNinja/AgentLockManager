@@ -80,6 +80,7 @@ async function makeTenant(): Promise<Tenant> {
 const OPS: [string, string, unknown?][] = [
   ["GET", "state"],
   ["GET", "ledger?since=0"],
+  ["GET", "metrics?days=30"],
   ["GET", "live"],
   ["GET", "holders?key=res:a"],
   ["GET", "verify"],

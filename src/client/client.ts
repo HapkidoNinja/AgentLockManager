@@ -12,9 +12,9 @@
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
 // Types come from src/core/types.ts as type-only imports (erased at runtime).
 
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, KeyOrder, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, KeyOrder, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -324,6 +324,14 @@ export class AlmClient {
    */
   reachability(agentId?: string, signal?: AbortSignal): Promise<ReachabilityView> {
     return this.request("GET", agentId === undefined ? "reachability" : `reachability?agentId=${encodeURIComponent(agentId)}`, undefined, signal);
+  }
+
+  /**
+   * The pilot metrics (`GET metrics`, docs/pilot/metrics.md): counts per week and in total for the
+   * last `days` UTC days (default 7, at most 90). Needs an admin token, not an agent's.
+   */
+  metrics(days?: number, signal?: AbortSignal): Promise<MetricsReport> {
+    return this.request("GET", days === undefined ? "metrics" : `metrics?days=${encodeURIComponent(String(days))}`, undefined, signal);
   }
 
   /** Up to 500 events after `sinceSeq`. */

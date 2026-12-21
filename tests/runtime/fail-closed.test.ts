@@ -11,6 +11,7 @@ const unconfigured = { ...env, API_TOKEN: undefined, ALLOW_OPEN_MODE: undefined 
 
 const ROUTES: Array<[string, string]> = [
   ["GET", "/v1/workspaces/main/state"],
+  ["GET", "/v1/workspaces/main/metrics"],
   ["POST", "/v1/workspaces/main/claim"],
   ["GET", "/v1/workspaces/main/live"],
   ["GET", "/v1/tenants"],

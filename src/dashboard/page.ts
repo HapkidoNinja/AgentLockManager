@@ -8,7 +8,8 @@
 // but "resync" over the socket.
 //
 // The HTML carries no workspace data, so serving it needs no credentials. All data comes
-// over the live WebSocket, which passes the Worker's auth check.
+// over the live WebSocket, which passes the Worker's auth check, except the pilot metrics
+// (docs/issues/087): those need an admin token, so the page fetches GET metrics with it.
 
 export function renderDashboardPage(): Response {
   const nonce = crypto.randomUUID().replace(/-/g, "");
@@ -50,7 +51,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--line); }
   header h1 { font-size: 16px; margin: 0 8px 0 0; }
   form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  input { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); }
+  input, select { font: inherit; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); color: var(--fg); }
   button { font: inherit; padding: 4px 12px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); color: var(--fg); cursor: pointer; }
   .status { margin-left: auto; color: var(--muted); }
   .status.live { color: var(--ok); }
@@ -141,6 +142,15 @@ const PAGE = /* html */ `<!DOCTYPE html>
     </table></div>
   </section>
   <section>
+    <h2>Pilot metrics</h2>
+    <p class="hint">Last <select id="metrics-days" aria-label="Days of metrics"><option value="7">7</option><option value="30">30</option><option value="90">90</option></select> UTC days, by week from Monday. Needs an admin token. A refused claim or blocked merge is evidence of contention, not a confirmed prevented conflict.</p>
+    <p class="hint" id="metrics-note">Not loaded.</p>
+    <div class="scroll"><table>
+      <thead id="metrics-head"></thead>
+      <tbody id="metrics-body"></tbody>
+    </table></div>
+  </section>
+  <section>
     <h2>Ledger</h2>
     <p class="hint"><label><input type="checkbox" id="show-heartbeats"> show heartbeats</label> · newest first · times are the service clock, shown in your time zone</p>
     <div class="scroll"><table>
@@ -159,6 +169,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   function pathOf(target) { return target.split("/").map(encodeURIComponent).join("/"); }
 
   var socket = null, retryTimer = null, retries = 0, everOpened = false;
+  var target = null, metricsAsked = 0;
   var view = null, events = [], names = new Map(), skew = 0;
 
   function $(id) { return document.getElementById(id); }
@@ -224,17 +235,76 @@ const PAGE = /* html */ `<!DOCTYPE html>
     try { var ws = m[1].split("/").map(decodeURIComponent).join("/"); return WORKSPACE_RE.test(ws) ? ws : ""; } catch (e) { return ""; }
   }
 
+  function apiBase(workspace) {
+    return workspace.indexOf("/") < 0 ? "/v1/workspaces/" + encodeURIComponent(workspace) : "/v1/tenants/" + encodeURIComponent(workspace.split("/")[0]) + "/workspaces/" + encodeURIComponent(workspace.split("/")[1]);
+  }
+
+  // Pilot metrics (docs/issues/087): counts only, read with the same token as the live view.
+  function clearMetrics(note) {
+    $("metrics-note").textContent = note;
+    replace($("metrics-head"), []);
+    replace($("metrics-body"), []);
+  }
+  function loadMetrics() {
+    if (!target) return;
+    var asked = ++metricsAsked;
+    var headers = target.token ? { authorization: "Bearer " + target.token } : {};
+    var url = apiBase(target.workspace) + "/metrics?days=" + encodeURIComponent($("metrics-days").value);
+    Promise.resolve().then(function () { return fetch(url, { headers: headers, cache: "no-store" }); }).then(function (res) {
+      if (res.status === 401 || res.status === 403) return { refused: true };
+      if (!res.ok) throw new Error(String(res.status));
+      return res.json();
+    }).then(function (data) {
+      if (asked !== metricsAsked) return; // a newer request, or another workspace
+      if (data.refused) clearMetrics("Connect with an admin token to see the pilot metrics.");
+      else renderMetrics(data);
+    }).catch(function () {
+      if (asked === metricsAsked) $("metrics-note").textContent = "Could not load the pilot metrics.";
+    });
+  }
+  function renderMetrics(m) {
+    var rows = [
+      ["Claims granted", function (c) { return c.claimsGranted; }],
+      ["Conflicts refused", function (c) { return c.conflictsRefused; }],
+      ["Upgrade conflicts", function (c) { return c.upgradeConflicts; }],
+      ["Rank violations", function (c) { return c.rankViolations; }],
+      ["Takeovers, server-probed", function (c) { return c.takeovers.serverProbed; }],
+      ["Takeovers, client-asserted", function (c) { return c.takeovers.clientAsserted; }],
+      ["Escalations requested", function (c) { return c.escalations.requested; }],
+      ["Escalations granted", function (c) { return c.escalations.granted; }],
+      ["Merge checks blocked by leases", function (c) { return c.mergeChecks.blockedByLeases; }],
+      ["Merge checks failed, other", function (c) { return c.mergeChecks.failedOther; }],
+      ["Merge checks passed", function (c) { return c.mergeChecks.passed; }],
+      ["Gate results passed", function (c) { return c.gateResults.passed; }],
+      ["Gate results failed", function (c) { return c.gateResults.failed; }],
+      ["Gate results pending", function (c) { return c.gateResults.pending; }],
+      ["Active agents", function (c) { return c.activeAgents; }],
+      ["Lease holds ended", function (c) { return c.holds; }],
+      ["Median hold time", function (c) { return c.medianHoldMs === null ? "none" : dur(Math.round(c.medianHoldMs / 1000)); }],
+    ];
+    var columns = m.weeks.concat([m.totals]);
+    replace($("metrics-head"), [el("tr", null, [el("th", null, ["Metric"])].concat(columns.map(function (c) {
+      return el("th", "num", [c.weekOf ? "Week of " + c.weekOf : "Total"]);
+    })))]);
+    replace($("metrics-body"), rows.map(function (r) {
+      return el("tr", null, [el("td", null, [r[0]])].concat(columns.map(function (c) { return el("td", "num", [String(r[1](c))]); })));
+    }));
+    var since = typeof m.coveredFrom === "number" && m.coveredFrom > m.window.from ? " Records start " + new Date(m.coveredFrom).toISOString().slice(0, 10) + "." : "";
+    $("metrics-note").textContent = "As of " + time(m.generatedAt) + "." + since;
+  }
+
   function connect(workspace, token) {
+    target = { workspace: workspace, token: token };
+    metricsAsked++;
     if (socket) { socket.onclose = null; socket.close(); socket = null; }
     clearTimeout(retryTimer);
-    var url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host +
-      (workspace.indexOf("/") < 0 ? "/v1/workspaces/" + encodeURIComponent(workspace) : "/v1/tenants/" + encodeURIComponent(workspace.split("/")[0]) + "/workspaces/" + encodeURIComponent(workspace.split("/")[1])) + "/live";
+    var url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + apiBase(workspace) + "/live";
     var protocols = ["alm.v1"];
     if (token) protocols.push("bearer." + b64url(token));
     setStatus("connecting…");
     var ws = new WebSocket(url, protocols);
     socket = ws;
-    ws.onopen = function () { retries = 0; everOpened = true; setStatus("live", "live"); };
+    ws.onopen = function () { retries = 0; everOpened = true; setStatus("live", "live"); loadMetrics(); };
     ws.onmessage = function (msg) {
       var frame;
       try { frame = JSON.parse(msg.data); } catch (e) { return; }
@@ -483,9 +553,12 @@ const PAGE = /* html */ `<!DOCTYPE html>
     try { sessionStorage.setItem("alm.token." + workspace, token); } catch (e) {}
     if (workspaceFromPath() !== workspace) history.replaceState(null, "", "/dashboard/" + pathOf(workspace));
     retries = 0; everOpened = false; view = null; events = []; names = new Map();
+    clearMetrics("Loading.");
     connect(workspace, token);
   });
   setInterval(function () { if (view) { renderEscalation(); renderResources(); renderAgents(); } }, 1000);
+  $("metrics-days").addEventListener("change", loadMetrics);
+  setInterval(function () { if (view && !document.hidden) loadMetrics(); }, 60000);
 
   var initial = workspaceFromPath();
   if (initial) {
