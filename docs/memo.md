@@ -59,15 +59,14 @@ All of the following is built, tested and merged **[Fact]**:
 - **A coordination service** on Cloudflare Workers and Durable Objects, deployed to the owner's Cloudflare account. It enforces coordination on this repository, where the **Agent Lock Manager** merge check is a required status check on `main`.
 - **Leases on any resource**: files and directories, or named resources such as `migrations` or `deploy:staging`. Every lease has a heartbeat and an expiry, so a crashed agent's hold lapses without human help.
 - **Deadlock-free acquisition** by a fixed resource order, so agents holding several resources cannot wait on each other in a cycle.
-- **Takeover and fencing.** A holder's lease can be taken over only when its heartbeat is stale *and* the taker reports that a probe found the resource free. Today the taker asserts that probe result itself; server-side probes are planned. Every grant carries an increasing token, and the service answers whether a write under a token may go ahead. That stops late writes only where the downstream system checks the token when it writes.
+- **Takeover and fencing.** A lease can be taken over only when its heartbeat is stale *and* the taker reports a probe found the resource free; the taker asserts that result itself today. Every grant carries an increasing token, which stops late writes only where the downstream system checks it.
 - **A ledger** of every change, committed together with the change, and safe retries of every write.
-- **Agent access** through MCP (any MCP client, such as Claude Code or Cursor), a CLI that wraps commands (`alm claim migrations -- npm run migrate`), a typed client and an HTTP API.
-- **A live dashboard** showing who holds what, and why.
+- **Agent access** through MCP (any MCP client), a CLI that wraps commands, a typed client and an HTTP API, plus a live dashboard.
 - **GitHub enforcement.** A pull request cannot merge while another agent holds a lease on a file it changes. The check updates itself when leases change.
 - **Self-hosting** through a Deploy to Cloudflare button, designed for the free plan. It has not yet been verified end to end with a fresh account.
-- **Scale of the build.** About 5,300 lines of TypeScript and 692 automated tests, including runtime tests against real Durable Object storage and a fake GitHub API (counting method in [Appendix A](#appendix-a-what-is-built)).
+- **Scale of the build.** About 5,300 lines of TypeScript and 692 automated tests ([Appendix A](#appendix-a-what-is-built)).
 
-It is **not** yet a multi-tenant hosted service with SSO, billing and support. The techniques are decades old and credited in [prior-art.md](prior-art.md). For the design invariants see [Appendix A](#appendix-a-what-is-built), and for why Durable Objects fit see [Appendix B](#appendix-b-why-cloudflare-durable-objects).
+It is **not** yet a multi-tenant hosted service with SSO, billing and support. The techniques are decades old ([prior-art.md](prior-art.md)). Details are in [Appendix A](#appendix-a-what-is-built) and [Appendix B](#appendix-b-why-cloudflare-durable-objects).
 
 ## 3. Who buys, and how
 
@@ -106,15 +105,15 @@ The differentiation is the move from coordination toward enforcement, first at m
 | Alternative | What it does well | Where it falls short for this problem | Standing |
 |---|---|---|---|
 | **Worktrees plus merge-time resolution** (status quo) | Free, built into git, no new service | Isolates files only. Migrations, deploys and environments still collide. Overlaps are found late. | [Evidence] |
-| **A shared claims service**: [coord](https://github.com/amittell/coord) | The closest alternative: one service that several machines reach, with file, module and symbol claims, a wait queue, a pre-push hook, and optional pull request comments. Supports several agent tools. | Code claims only. No fencing tokens and no required merge check described. | [Evidence], as of December 2026 |
+| **A shared claims service**: [coord](https://github.com/amittell/coord) | The closest alternative: one service many machines reach, with file, module and symbol claims, a wait queue, a pre-push hook and optional pull request comments. | Code claims only. No fencing tokens and no required merge check described. | [Evidence], as of December 2026 |
 | **Local or advisory tools**: [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust), [CoordinationHub](https://pypi.org/project/coordinationhub/), [mcp-lock-manager](https://glama.ai/mcp/servers/maxwellplanck/mcp-lock-manager) and others ([prior-art.md](prior-art.md)) | Free and quick to try. Messaging, dashboards, commit-time guards. | By their own descriptions: advisory or cooperative, mostly local by default, mostly about files, no fencing. One framework, [Helix Agents](https://agents-abf5c3.gitlab.io/guide/distributed-coordination.html), does issue fencing tokens, as a library. | [Evidence], as of December 2026 |
-| **Agent vendors' built-in coordination** (for example Claude Code agent teams' task claiming; Copilot, Codex and Cursor's per-task isolation) | Zero setup inside one product | Covers that vendor's agents only. No coordination with other vendors, people or CI. | [Evidence] today; [Hypothesis] that it stays so |
+| **Agent vendors' built-in coordination** (for example Claude Code agent teams' task claiming; per-task isolation in Copilot, Codex and Cursor) | Zero setup inside one product | Covers that vendor's agents only. | [Evidence] today; [Hypothesis] that it stays so |
 | **GitHub building it in** (for example file reservations for Copilot agents) | Owns the merge point and wide agent distribution | Would cover GitHub's surface. It may not cover deploys, migrations, other runners, or downstream fencing. | [Hypothesis]: the most serious threat |
 | **Build in-house** | Fits exactly | See [Build vs. buy](#5-build-vs-buy) | [Hypothesis] |
 
 **The moat is a hypothesis to validate, not a claim.** It rests on three properties, each of which a vendor could copy, but none of which a single vendor is motivated to provide for its competitors:
 
-1. **Cross-vendor, cross-machine authority.** One place where every agent, person and CI job claims, whoever built the agent. A shared service alone is not unique (coord is one). The combination with the next two is the bet, and it holds only if teams really mix vendors. *Validate:* count vendors per design-partner team.
+1. **Cross-vendor, cross-machine authority.** One place where every agent, person and CI job claims. A shared service alone is not unique (coord is one); the bet is the combination with the next two, and it holds only if teams mix vendors. *Validate:* count vendors per design-partner team.
 2. **Non-file resources.** Deploys, migrations, environments and pipelines are outside the repository host's merge point. *Validate:* the share of leases on non-file resources.
 3. **Fencing** that downstream systems check, so safety does not rest on agents behaving. It protects only systems that are wired to check. *Validate:* whether any partner wires a deploy or migration system to check tokens.
 
