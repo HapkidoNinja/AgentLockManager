@@ -160,7 +160,7 @@ export class Coordinator extends DurableObject<Env> {
         case "GET tokens":
           return read(this.engine.listTokens());
         case "POST tokens": {
-          const info = this.engine.issueToken({ role: body.role, agentId: body.agentId, label: body.label, tokenHash: minted!.hash }, principal);
+          const info = this.engine.issueToken({ role: body.role, agentId: body.agentId, label: body.label, tokenHash: minted!.hash, expiresInSeconds: body.expiresInSeconds }, principal);
           result = { ...info, token: minted!.token };
           break;
         }
@@ -174,8 +174,8 @@ export class Coordinator extends DurableObject<Env> {
           result = this.engine.defineResource(body as any, principal);
           break;
         case "POST agents": {
-          const { agent, token } = this.engine.enrollAgent(body.name, body.meta, minted!.hash, body.label, principal);
-          result = { ...agent, token: minted!.token, tokenId: token.id };
+          const { agent, token } = this.engine.enrollAgent(body.name, body.meta, minted!.hash, body.label, principal, body.expiresInSeconds);
+          result = { ...agent, token: minted!.token, tokenId: token.id, expiresAt: token.expiresAt };
           break;
         }
         case "POST claim":

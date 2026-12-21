@@ -43,6 +43,12 @@ export interface TokenRecord {
   agentId?: string;
   label?: string;
   createdAt: number;
+  /**
+   * When the token stops working, in service-clock milliseconds. Absent on tokens issued before
+   * expiry existed and on admin tokens issued without one: those never expire. An expired token
+   * is refused exactly like a revoked one.
+   */
+  expiresAt?: number;
   revokedAt?: number;
 }
 

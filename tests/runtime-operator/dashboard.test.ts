@@ -139,6 +139,34 @@ describe("live dashboard auth (operator mode)", () => {
     expect((await w.post("claim", agent.token, { key: "migrations", nonce: "n1" })).body.status).toBe("granted");
   });
 
+  it("closes a socket with 1008 once its token expires, and answers 401 everywhere afterwards", async () => {
+    const { w, admin } = await setup();
+    const short = (await w.post("agents", admin.token, { name: "short", expiresInSeconds: 1 })).body;
+    expect(typeof short.expiresAt).toBe("number");
+    const live = frames(await w.open(asProtocol(short.token)));
+    await live.next();
+    expect((await w.get("state", short.token)).status).toBe(200);
+
+    await new Promise((r) => setTimeout(r, 1200));
+    live.ws.send("resync"); // the socket re-checks its credential on every message
+    expect(await live.closed()).toBe(1008);
+    for (const path of ["state", "ledger", "reachability", "settings"]) {
+      expect((await w.get(path, short.token)).status).toBe(401);
+    }
+    expect((await w.post("claim", short.token, { key: "migrations", nonce: "x" })).status).toBe(401);
+    expect((await w.open(asProtocol(short.token))).status).toBe(401);
+    // A token without an expiry is unaffected.
+    expect((await w.get("state", admin.token)).status).toBe(200);
+  });
+
+  it("lets an admin token carry an expiry, and refuses a bad one", async () => {
+    const { w, admin } = await setup();
+    const res = await w.post("tokens", admin.token, { role: "admin", expiresInSeconds: 3600 });
+    expect(res.status).toBe(200);
+    expect(res.body.expiresAt).toBeGreaterThan(Date.now());
+    expect((await w.post("tokens", admin.token, { role: "admin", expiresInSeconds: -1 })).status).toBe(400);
+  });
+
   it("serves the page shell without a token; it carries no workspace data and a strict CSP", async () => {
     const { w } = await setup();
     const res = await worker.fetch(new Request(`${ORIGIN}/dashboard/${w.name}`), env);

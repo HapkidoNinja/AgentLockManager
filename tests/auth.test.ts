@@ -276,3 +276,70 @@ describe("enrollAgent", () => {
     expect(engine.ledger().some((e) => e.event === "agent_registered")).toBe(false);
   });
 });
+
+describe("token expiry", () => {
+  const DAY = 24 * 60 * MIN;
+
+  it("gives agent tokens a 90-day default and admin tokens none", async () => {
+    const a = await enroll("a");
+    expect(store.getToken(a.tokenId)!.expiresAt).toBe(clock + 90 * DAY);
+    const admin = await adminCredential();
+    expect(store.getToken(admin.tokenId)!.expiresAt).toBeUndefined();
+    clock += 365 * DAY;
+    expect(engine.authenticate(admin.credential)).toEqual({ role: "admin", tokenId: admin.tokenId });
+  });
+
+  it("refuses an expired token like a revoked one, from the instant it lapses", async () => {
+    const a = await enroll("a");
+    clock += 90 * DAY - 1;
+    expect(engine.authenticate(a.credential).role).toBe("agent");
+    clock += 1;
+    expect(accessCode(() => engine.authenticate(a.credential))).toBe("unauthorized");
+    // The same code and message as a revoked token.
+    const b = await enroll("b");
+    engine.revokeToken(b.tokenId);
+    const message = (c: Credential) => { try { engine.authenticate(c); } catch (e) { return (e as Error).message; } };
+    expect(message(a.credential)).toBe(message(b.credential));
+  });
+
+  it("closes the re-check used by live sockets", async () => {
+    const a = await enroll("a");
+    expect(engine.reauthenticate(a.credential, undefined).role).toBe("agent");
+    clock += 90 * DAY;
+    expect(accessCode(() => engine.reauthenticate(a.credential, undefined))).toBe("unauthorized");
+  });
+
+  it("takes an optional lifetime when minting, for admin and agent tokens", async () => {
+    const m = await mintToken();
+    const info = engine.issueToken({ role: "admin", tokenHash: m.hash, expiresInSeconds: 60 });
+    expect(info.expiresAt).toBe(clock + 60_000);
+    const cred = await readCredential(`Bearer ${m.token}`);
+    clock += 59_999;
+    expect(engine.authenticate(cred).role).toBe("admin");
+    clock += 1;
+    expect(accessCode(() => engine.authenticate(cred))).toBe("unauthorized");
+
+    const m2 = await mintToken();
+    const enrolled = engine.enrollAgent("short", undefined, m2.hash, undefined, undefined, 30);
+    expect(enrolled.token.expiresAt).toBe(clock + 30_000);
+    const m3 = await mintToken();
+    const second = engine.issueToken({ role: "agent", tokenHash: m3.hash, agentId: enrolled.agent.id, expiresInSeconds: 3600 });
+    expect(second.expiresAt).toBe(clock + 3_600_000);
+  });
+
+  it("rejects a lifetime that is not a positive whole number of seconds", async () => {
+    for (const bad of [0, -5, 1.5, "60", Number.NaN, 11 * 365 * 24 * 3600]) {
+      const m = await mintToken();
+      expect(() => engine.issueToken({ role: "admin", tokenHash: m.hash, expiresInSeconds: bad })).toThrow("expiresInSeconds");
+    }
+    expect(engine.listTokens()).toEqual([]);
+  });
+
+  it("keeps tokens stored before expiry existed working", async () => {
+    const m = await mintToken();
+    store.putToken({ id: "legacy", hash: m.hash, role: "admin", createdAt: 1 });
+    clock += 1000 * DAY;
+    expect(engine.authenticate(await readCredential(`Bearer ${m.token}`)).role).toBe("admin");
+    expect(engine.listTokens()[0].expiresAt).toBeUndefined();
+  });
+});
