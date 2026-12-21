@@ -24,13 +24,14 @@ Agent Lock Manager is one authority per workspace (usually one repository), host
 - **Leases, not locks.** Every hold has a heartbeat and a hard TTL. A crashed agent's lease expires on a Durable Object alarm. It does not wait for a human.
 - **Safe takeover.** A lease can be taken over only when its heartbeat is stale **and** a probe confirms the resource is free, and only in ranked order, like a claim.
 - **Server-side probes.** A workspace admin can point a key prefix (`db:`, `path:infra/`) at an https probe endpoint. Before a takeover there, the service calls it with an HMAC-signed request, a short timeout and bounded retries, and only a signed "free" answer lets the takeover through. The client's own assertion is ignored there, and elsewhere it is labelled client-asserted. The outcome and latency go into the result, the ledger and the dashboard ([design](docs/design.md#probes)).
+- **Reachability.** Every authenticated request an agent makes counts as contact, so the service can tell a slow agent from one that has gone dark: `active`, `quiet` (90 s without contact by default) or `dark` (180 s), per workspace. The alarm writes one `agent_dark` row when an agent goes dark and contact writes one `agent_back` when it returns. Other agents read it over REST, MCP, the CLI and the dashboard to decide whether to wait, probe or take over. It is information only: a dark agent's leases still end only by release, expiry or takeover ([design](docs/design.md#reachability)).
 - **Fencing tokens.** Every grant or takeover issues a strictly increasing token. `fence` tells a downstream system whether a write's token still holds a live lease that covers what it writes.
 - **Escalation for destructive operations.** `alm escalate --reason "drop legacy tables" -- npm run migrate:destructive` asks for the whole workspace. New work stops at once, agents already holding leases finish, and once they have drained the escalation is active: every other claim, takeover and merge is refused until it ends. It has a required reason, a short TTL (10 minutes at most, renewed by heartbeats) and its own fencing token, valid for every key. It is never queued, and it stays deadlock-free under the ranked order ([design](docs/design.md#escalation)).
 - **Path resources.** Claim `path:src/api/` or `path:src/**/*.test.ts` without defining it first. Overlapping paths conflict, shared and exclusive modes are supported.
 - **MCP server.** Each workspace has a remote MCP endpoint, so Claude Code, Cursor and other MCP clients get `claim`, `heartbeat`, `release`, `takeover`, `who_holds` and more as tools ([docs/mcp.md](docs/mcp.md)).
 - **CLI and typed client.** `alm claim migrations --ttl 10m -- npm run migrate` holds a lease around a command, heartbeating and releasing for you ([docs/client.md](docs/client.md)).
 - **Merge-time enforcement.** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes ([docs/github-app.md](docs/github-app.md)).
-- **Live dashboard.** Leases, holders, ETAs, fencing tokens and the ledger tail, streamed over a WebSocket. Read-only.
+- **Live dashboard.** Leases, holders, ETAs, fencing tokens, which agents are quiet or dark, and the ledger tail, streamed over a WebSocket. Read-only.
 - **One clock, a ledger that can't drift, safe retries.** The service stamps every time. Each state change and its ledger entry commit in one SQLite transaction. Every `claim`, `takeover` and `escalate` carries a nonce, so a retry returns the original answer.
 - **Tokens and untrusted text.** Operator, admin and agent credentials, stored as hashes. Text written by agents is bounded, validated and handed to other agents as quoted data, never as instructions.
 
@@ -41,7 +42,7 @@ agent (MCP / HTTP) ──▶ Worker (routing) ──────────▶ 
 GitHub webhook ──────▶ Worker (signature check) ─RPC─▶ │
                                                    ├─ CoordinationEngine (rules, authn/authz)
                                                    ├─ SQLite (state and ledger in one transaction)
-                                                   ├─ alarm: expire lapsed leases, re-arm
+                                                   ├─ alarm: expire lapsed leases, record dark agents, re-arm
                                                    ├─ dashboard sockets
                                                    ├─ takeover probes (signed) ──▶ your probe endpoints
                                                    └─ merge check ──▶ GitHub REST API
@@ -151,6 +152,7 @@ This is v0.1. Most of these are tracked on the [roadmap](docs/roadmap.md) and in
 - The merge check does not handle merge queues and can lag lease changes by seconds. Without `meta.github` bindings, the agent a pull request names is asserted, not authenticated.
 - Path keys are normalized to NFC and case-sensitive by default. Teams on case-insensitive file systems (Windows, macOS) can set the workspace to `insensitive`, which folds case one code point for one: no `ß` to `ss`, no locale rules.
 - Retention bounds the ledger (30 days and 100,000 rows by default) and nonce results (a 24-hour retry window), set per workspace with `POST settings {"retention": {...}}` (read with `GET settings`). Pruned ledger rows are deleted, not archived, and `GET ledger` still returns at most 500 events a read. Scans over leases are linear in their number.
+- Reachability does not notify anyone yet when an agent goes dark while holding leases (no webhook): read `GET reachability`, the dashboard or the ledger.
 - Rate limits count only authenticated requests. Anonymous floods are left to Cloudflare's edge protections.
 - The Deploy button deploys the Worker only. It does not set the optional GitHub secrets or create the GitHub App.
 
@@ -165,8 +167,8 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `revoke` | `{ tokenId }` or `{ agentId }` | admin, operator |
 | POST | `resources` | `{ key, rank, modes? }` | admin, operator |
 | POST | `agents` | `{ name, meta?, label? }` | admin, operator |
-| POST | `settings` | `{ pathCase: "sensitive" \| "insensitive" }`: how path keys compare case; returns `updated`, `unchanged` or `refused` | admin, operator |
-| GET | `settings` | returns `{ pathCase }` | any |
+| POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? } }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
+| GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability }` | any |
 | POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce }` | agent |
 | POST | `heartbeat` | `{ etaAt? }` | agent |
 | POST | `release` | `{ leaseId }` | agent |
@@ -179,6 +181,7 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | GET | `state` | returns `{ resources, leases, nextExpiryAt?, escalation? }` | any |
 | GET | `ledger?since=<seq>` | | any |
 | GET | `holders?key=<key>` | live leases on the key, or on any path key overlapping it | any |
+| GET | `reachability[?agentId=<id>]` | `{ serverTime, quietAfterMs, darkAfterMs, agents }`: each agent's `state` (`active`, `quiet`, `dark` or `unseen`), last contact and live leases. Information only | any |
 | POST | `fence` | `{ key, fencingToken }`: may a write to `key` go ahead? Valid when a live lease with that token covers the key, a covering path lease included | any |
 | GET | `live` | WebSocket upgrade: a snapshot, then ledger events and state after each commit | any |
 
@@ -186,7 +189,7 @@ Send `Authorization: Bearer <token>`. Agent routes take the agent from the token
 
 **Client and CLI.** `alm claim migrations --ttl 10m -- npm run migrate` holds a lease around a command, heartbeating and releasing for you. The typed client's `withLease` does the same in code. See [docs/client.md](docs/client.md).
 
-**Live dashboard.** Open `http://localhost:8787/dashboard/my-repo`. It shows live leases (holder, purpose, age, heartbeat, ETA, fencing token), recent contenders, holds laid out in acquisition order, and the ledger tail. It is read-only. Any valid token for the workspace (agent, admin or operator) can view it: enter it on the page. The page sends the token as the WebSocket subprotocol `bearer.<base64url token>`, because browsers cannot set an `Authorization` header on a WebSocket. If the token is revoked while the page is open, the stream closes with code 1008.
+**Live dashboard.** Open `http://localhost:8787/dashboard/my-repo`. It shows live leases (holder, purpose, age, heartbeat, ETA, fencing token), recent contenders, each agent's reachability (active, quiet, dark or unseen, with its last contact), holds laid out in acquisition order, and the ledger tail. It is read-only. Any valid token for the workspace (agent, admin or operator) can view it: enter it on the page. The page sends the token as the WebSocket subprotocol `bearer.<base64url token>`, because browsers cannot set an `Authorization` header on a WebSocket. If the token is revoked while the page is open, the stream closes with code 1008.
 
 A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `upgrade_conflict`, `mode_not_allowed`, `unknown_resource`, `unknown_agent` or `escalated` (a workspace escalation is in progress; it carries the escalation). Re-claiming a key you hold refreshes the lease. Upgrading it from shared to exclusive succeeds only if no one else holds it at that moment. Otherwise the answer is `upgrade_conflict`, and you release and then claim exclusive. A takeover returns `granted` (with a new fencing token) or `denied` with a `reason`: `rank_violation` (with `requested` and `highestHeld`, like a claim), `heartbeat_fresh`, `probe_busy` or `probe_failed` (the service's probe said in use, or gave no usable answer), `probe_not_confirmed`, `no_such_lease`, `unknown_agent`, `escalated` or `escalation_lease`. Granted and probe-refused results carry `probe`: `{ source: "server", verdict, latencyMs, checks }` when the service asked its probes, or `{ source: "client", confirmed }` when it took the client's word.
 

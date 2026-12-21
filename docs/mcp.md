@@ -36,11 +36,13 @@ Keep tokens out of files you commit. The client examples below read the token fr
 | `record_gate` | agent | Record a gate result (`sha`, `status`: `pending`, `passed` or `failed`, optional `detail`) for one exact commit. The merge check can require a `passed` result for a pull request's head commit. |
 | `state` | any | Resources and live leases, and the live escalation, if any. |
 | `who_holds` | any | Live leases on a key, or on any path key that overlaps it. |
+| `reachability` | any | Which agents are `active`, `quiet`, `dark` or `unseen`, with each one's last contact and live leases (optional `agentId` for one agent). Information only. |
 | `validate_fence` | any | Whether a write to a key may go ahead under a fencing token (`key`, `fencingToken`): valid when a live lease with that token covers the key. Names the lease, or says why the token is refused. |
 | `ledger` | any | The transition log, 500 entries at a time (`sinceSeq`). |
 | `define_resource` | admin | Define a resource and its rank. |
 | `register` | admin | Register an agent and return its first token. |
 
+- **Reachability.** Every tool call an agent makes counts as contact, reads included, so an agent that uses the tools at all is visible to others. `reachability` tells a waiting agent whether the holder from a `conflict` result is still around: wait for an `active` holder; for a `dark` one, check whether its resource is free and consider `takeover`. Dark is information only. The holder keeps its leases until it releases them, they expire, or a takeover succeeds, and a takeover still needs a stale heartbeat and a probe. Agent names come back quoted. The thresholds are a workspace setting (`POST settings {"reachability": {...}}` over HTTP, admin only), not an MCP tool.
 - **Ranked rule.** Claim in ascending `(rank, key)` order. To get a lower resource, release first. A takeover follows the same rule and is denied with reason `rank_violation` otherwise. The tool descriptions tell the model this.
 - **Nonces.** `claim`, `takeover` and `escalate` generate a nonce when none is given. To retry a call whose result never arrived, pass the same `nonce` again.
 - **Outcomes are results.** `conflict`, `rank_violation`, `upgrade_conflict`, `escalated`, `pending`, `escalation_conflict` and a denied takeover come back as normal results with a `status`. Errors (`isError`) mean the call itself failed: bad token, not allowed, bad input, or the coordinator was unreachable.

@@ -47,6 +47,14 @@ import {
   type PathPattern,
 } from "./paths";
 import {
+  applyReachability,
+  CONTACT_RESOLUTION_MS,
+  reachabilityChanges,
+  reachabilityState,
+  readReachability,
+  type ReachabilityPolicy,
+} from "./reachability";
+import {
   checkProbePrefix,
   checkProbeRetries,
   checkProbeTimeout,
@@ -70,6 +78,7 @@ import {
   LEDGER_EVENTS,
   MERGE_GATE_MODES,
   type Agent,
+  type AgentReachability,
   type ChangeActorStatus,
   type ChangeCheckRequest,
   type ChangeCheckResult,
@@ -90,6 +99,8 @@ import {
   type LedgerEvent,
   type MergeGateMode,
   type MergeGateResult,
+  type ReachabilityState,
+  type ReachabilityView,
   type ResourceSpec,
   type SettingsResult,
   type TakeoverResult,
@@ -328,6 +339,9 @@ function checkMergeGate(input: unknown): MergeGateMode {
 }
 
 const RETENTION_SETTING = "retention";
+const REACHABILITY_SETTING = "reachability";
+/** Order of states in the reachability view: the ones a waiting agent cares about first. */
+const STATE_ORDER: Record<ReachabilityState, number> = { dark: 0, quiet: 1, active: 2, unseen: 3 };
 /** Meta key: the earliest time the next prune run may start. */
 const PRUNE_NOT_BEFORE = "prune_not_before";
 
@@ -389,6 +403,18 @@ function validateFences(fences: unknown): { key: string; fencingToken: number }[
     if (!Number.isSafeInteger(fencingToken)) throw new InputError("fencingToken", "Each fence needs an integer fencingToken.");
     return { key: checkKey(key), fencingToken: fencingToken as number };
   });
+}
+
+/** The earlier of two optional times. */
+function earliest(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return Math.min(a, b);
+}
+
+/** Whole seconds, for ledger details. */
+function seconds(ms: number): number {
+  return Math.max(0, Math.round(ms / 1000));
 }
 
 /**
@@ -706,6 +732,7 @@ export class CoordinationEngine {
         this.store.putAgent(agent);
         this.log({ event: "agent_revoked", agentId, actor });
       }
+      this.store.deleteContact(agentId); // a revoked agent is no longer watched for reachability
       const released = this.releaseAllFor(agentId, actor);
       return { agent, tokens: tokens.map(tokenInfo), released };
     });
@@ -1211,8 +1238,9 @@ export class CoordinationEngine {
   }
 
   /**
-   * Decides the alarm, from the leases as they are now. Call it synchronously after the
-   * caller's last await, so it sees every commit, including ones made while an alarm ran.
+   * Decides the alarm, from the leases as they are now and the next agent due to go dark
+   * (reachability, docs/issues/019). Call it synchronously after the caller's last await, so it
+   * sees every commit, including ones made while an alarm ran.
    *
    * `current` is the alarm already set: a time, null if none is set, or undefined if
    * unknown or about to be cleared (inside the alarm handler), which forces a write.
@@ -1223,11 +1251,17 @@ export class CoordinationEngine {
    */
   planAlarm(current: number | null | undefined, opts: { afterFailure?: boolean } = {}): AlarmPlan {
     const t = this.now();
-    const wake = opts.afterFailure ? t + EXPIRY_RETRY_MS : this.nextSweepAt(t);
+    const wake = opts.afterFailure ? t + EXPIRY_RETRY_MS : earliest(this.nextSweepAt(t), this.nextDarkWake(t));
     if (wake === undefined) return current === null ? { action: "keep" } : { action: "delete" };
     const at = Math.min(wake, t + MAX_ALARM_DELAY_MS);
     if (typeof current === "number" && current <= at) return { action: "keep" }; // never postpone a wake-up
     return { action: "set", at };
+  }
+
+  /** When the alarm must next record an agent as dark (markDarkAgents): `t` if one is overdue. */
+  private nextDarkWake(t: number): number | undefined {
+    const at = this.nextDarkAt();
+    return at === undefined ? undefined : Math.max(at, t);
   }
 
   /**
@@ -1462,8 +1496,8 @@ export class CoordinationEngine {
   }
 
   /** The workspace's settings (docs/design.md, Path resources, Merge check and Retention). */
-  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy } {
-    return { pathCase: this.pathCase, mergeGate: this.mergeGate, retention: this.retention() };
+  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy; reachability: ReachabilityPolicy } {
+    return { pathCase: this.pathCase, mergeGate: this.mergeGate, retention: this.retention(), reachability: this.reachabilityPolicy() };
   }
 
   /**
@@ -1473,8 +1507,8 @@ export class CoordinationEngine {
    * the settings that were in the request, with their values now in force. Retention takes effect
    * at the next alarm.
    */
-  updateSettings(input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown }, by?: Principal): SettingsResult {
-    if (input.pathCase === undefined && input.mergeGate === undefined && input.retention === undefined) {
+  updateSettings(input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown; reachability?: unknown }, by?: Principal): SettingsResult {
+    if (input.pathCase === undefined && input.mergeGate === undefined && input.retention === undefined && input.reachability === undefined) {
       this.setPathCase(undefined); // as before: names the field that is missing
     }
     // Everything is checked before anything changes.
@@ -1482,9 +1516,11 @@ export class CoordinationEngine {
     if (input.mergeGate !== undefined) checkMergeGate(input.mergeGate);
     const before = this.retention();
     const nextRetention = input.retention === undefined ? undefined : applyRetention(before, input.retention);
+    const reachBefore = this.reachabilityPolicy();
+    const nextReach = input.reachability === undefined ? undefined : applyReachability(reachBefore, input.reachability);
     try {
       return this.store.transaction((): SettingsResult => {
-        const reply: { status: "updated" | "unchanged"; pathCase?: PathCase; mergeGate?: MergeGateMode; retention?: RetentionPolicy } = { status: "unchanged" };
+        const reply: { status: "updated" | "unchanged"; pathCase?: PathCase; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy } = { status: "unchanged" };
         const note = (status: string) => { if (status === "updated") reply.status = "updated"; };
         if (input.pathCase !== undefined) {
           const r = this.setPathCase(input.pathCase, by);
@@ -1506,6 +1542,15 @@ export class CoordinationEngine {
             note("updated");
           }
           reply.retention = nextRetention;
+        }
+        if (nextReach !== undefined) {
+          const changes = reachabilityChanges(reachBefore, nextReach);
+          if (changes.length > 0) {
+            this.store.putSetting(REACHABILITY_SETTING, JSON.stringify(nextReach));
+            this.log({ event: "settings_changed", detail: `reachability: ${changes.join("; ")}`, actor: this.actorFor(by) });
+            note("updated");
+          }
+          reply.reachability = nextReach;
         }
         return reply;
       });
@@ -1644,8 +1689,11 @@ export class CoordinationEngine {
         const ageLine = policy.ledgerMaxAgeMs === null ? -Infinity : t - policy.ledgerMaxAgeMs; // ts < ageLine is too old
         const live = new Set(this.liveLeases(this.store.allLeases()).map((l) => l.id));
         const keepShas = opts.keepGateShas;
+        // The agent_dark row of each agent still dark (docs/issues/019): rows of earlier episodes are older than darkSince.
+        const darkSince = new Map(this.store.listContacts().filter((c) => c.darkSince !== undefined).map((c) => [c.agentId, c.darkSince!]));
         const needed = (e: LedgerEvent) =>
           (e.leaseId !== undefined && live.has(e.leaseId)) ||
+          (e.event === "agent_dark" && e.agentId !== undefined && e.ts >= (darkSince.get(e.agentId) ?? Infinity)) ||
           (keepShas !== undefined && keepShas.size > 0 && e.event === "gate_result" && keepShas.has(gateShaOf(e.detail) ?? ""));
         scan: for (let cursor = 0; ; ) {
           const batch = this.store.readLedger(cursor, PRUNE_BATCH);
@@ -1709,6 +1757,119 @@ export class CoordinationEngine {
     if (oldestNonce !== undefined) soonest(oldestNonce + policy.nonceWindowMs + 1);
     if (due === undefined) return undefined;
     return Math.max(due, this.store.getMeta(PRUNE_NOT_BEFORE) ?? 0);
+  }
+
+  // ----- Reachability (docs/issues/019) -----
+  //
+  // Information only. Nothing here releases, expires or transfers a lease: leases still end only
+  // by release, expiry or takeover. Contact is any authenticated request an agent makes, so this
+  // asks nothing new of clients; the adapter reports it with recordContact.
+
+  /** The thresholds in force: the stored settings over the defaults. */
+  reachabilityPolicy(): ReachabilityPolicy {
+    return readReachability(this.store.getSetting(REACHABILITY_SETTING));
+  }
+
+  /**
+   * Records an authenticated request from an agent: `via` is the operation it asked for. Writes at
+   * most once per CONTACT_RESOLUTION_MS per agent, so most reads write nothing. An agent recorded
+   * dark comes back here, with one `agent_back` row in the same transaction. Unknown or revoked
+   * agents are ignored. Returns `reachable: true` when the agent was unseen or dark until now,
+   * which is when the adapter must re-plan its alarm (any other contact only moves a due time later).
+   */
+  recordContact(agentId: unknown, via: Operation): { recorded: boolean; reachable: boolean; back: boolean } {
+    const none = { recorded: false, reachable: false, back: false };
+    if (typeof agentId !== "string" || agentId === "") return none;
+    const t = this.now();
+    const seen = this.store.getContact(agentId);
+    if (seen && seen.darkSince === undefined && seen.lastContactAt <= t && t - seen.lastContactAt < CONTACT_RESOLUTION_MS) return none;
+    return this.store.transaction(() => {
+      if (!this.isActiveAgent(agentId)) return none;
+      const prior = this.store.getContact(agentId);
+      this.store.putContact({ agentId, lastContactAt: t, via });
+      const back = prior?.darkSince !== undefined;
+      if (back) {
+        this.log({ event: "agent_back", agentId, detail: `contact via ${via} after ${seconds(t - prior!.lastContactAt)}s without contact` });
+      }
+      return { recorded: true, reachable: prior === undefined || back, back };
+    });
+  }
+
+  /**
+   * Records every agent whose silence has reached darkAfterMs as dark, with one `agent_dark` row
+   * each, in one transaction. Call it from the alarm, never on a request. Idempotent: an agent
+   * already recorded dark is skipped, so an alarm that fires twice or early writes nothing.
+   * Leases are not touched.
+   */
+  markDarkAgents(): { dark: string[] } {
+    const t = this.now();
+    const due = this.nextDarkAt();
+    if (due === undefined || due > t) return { dark: [] };
+    return this.store.transaction(() => {
+      const policy = this.reachabilityPolicy();
+      const dark: string[] = [];
+      for (const c of this.store.listContacts()) {
+        if (c.darkSince !== undefined) continue;
+        const darkAt = c.lastContactAt + policy.darkAfterMs;
+        if (darkAt > t) continue;
+        if (!this.isActiveAgent(c.agentId)) {
+          this.store.deleteContact(c.agentId);
+          continue;
+        }
+        const held = this.liveLeases(this.store.leasesForAgent(c.agentId)).length;
+        this.store.putContact({ ...c, darkSince: darkAt });
+        this.log({
+          event: "agent_dark",
+          agentId: c.agentId,
+          detail: `no contact for ${seconds(t - c.lastContactAt)}s (last via ${c.via}); holds ${held} live lease(s)`,
+        });
+        dark.push(c.agentId);
+      }
+      return { dark };
+    });
+  }
+
+  /** When the next agent goes dark if nobody else is heard from, or undefined if none can. Read-only, one indexed read. */
+  nextDarkAt(): number | undefined {
+    const oldest = this.store.earliestReachableContact();
+    return oldest === undefined ? undefined : oldest + this.reachabilityPolicy().darkAfterMs;
+  }
+
+  /**
+   * Who is reachable (GET reachability): every active agent with its state, last contact and live
+   * leases, on the service clock. `agentId` narrows it to one agent. Read-only.
+   */
+  reachability(agentId?: string): ReachabilityView {
+    const only = agentId === undefined || agentId === "" ? undefined : checkId("agentId", agentId);
+    const policy = this.reachabilityPolicy();
+    const t = this.now();
+    const contacts = new Map(this.store.listContacts().map((c) => [c.agentId, c]));
+    const leases = new Map<string, Lease[]>();
+    for (const l of this.liveLeases(this.store.allLeases())) leases.set(l.agentId, [...(leases.get(l.agentId) ?? []), l]);
+    const agents: AgentReachability[] = [];
+    for (const a of only === undefined ? this.store.listAgents() : [this.store.getAgent(only)]) {
+      if (!a || a.revokedAt !== undefined) continue;
+      const c = contacts.get(a.id);
+      const held = (leases.get(a.id) ?? []).sort((x, y) => this.compare(x, y) || x.fencingToken - y.fencingToken);
+      agents.push({
+        agentId: a.id,
+        name: a.name,
+        state: reachabilityState(c, policy, t),
+        ...(c
+          ? {
+              lastContactAt: c.lastContactAt,
+              via: c.via,
+              silentMs: Math.max(0, t - c.lastContactAt),
+              quietAt: c.lastContactAt + policy.quietAfterMs,
+              darkAt: c.darkSince ?? c.lastContactAt + policy.darkAfterMs,
+              ...(c.darkSince !== undefined ? { darkSince: c.darkSince } : {}),
+            }
+          : {}),
+        leases: held.map(({ id, key, mode, heartbeatAt, ttlMs }) => ({ id, key, mode, heartbeatAt, ttlMs })),
+      });
+    }
+    agents.sort((x, y) => STATE_ORDER[x.state] - STATE_ORDER[y.state] || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0) || (x.agentId < y.agentId ? -1 : 1));
+    return { serverTime: t, quietAfterMs: policy.quietAfterMs, darkAfterMs: policy.darkAfterMs, agents };
   }
 
   private liveLeases(leases: Lease[]): Lease[] {

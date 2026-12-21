@@ -1,6 +1,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
+import { DEFAULT_REACHABILITY } from "../../src/core/reachability";
 import { DEFAULT_RETENTION } from "../../src/core/retention";
 import worker from "../../src/index";
 import { SqlStore } from "../../src/do/sql-store";
@@ -166,32 +167,42 @@ describe("GitHub merge check, end to end", () => {
   });
 
   it("brings a far-off expiry alarm forward for a due check, then goes back to the expiry plan (docs/issues/002)", async () => {
-    const { a, b, stub } = await setup();
-    const clock = await useFutureClock(stub); // issue 48: see useFutureClock
-    const alarm = () => runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
-    // With no lease to lapse and nothing due for GitHub, the only wake left is retention (docs/issues/020).
-    const retentionWake = () => runInDurableObject(stub, (i) => (i as unknown as { engine: CoordinationEngine }).engine.nextPruneAt() ?? null);
-    const ttlMs = 60 * 60_000;
-    const held = await rest("claim", b.token, { key: "path:src/api/", ttlMs, nonce: "b-far" });
-    const dueAt = held.lease.heartbeatAt + ttlMs;
-    expect(held.lease.heartbeatAt).toBe(clock.now);
-    expect(await alarm()).toBe(dueAt); // only the lease: wake when it lapses
+    const { admin, a, b, stub } = await setup();
+    // This test follows lease and merge check wakes. Agents going dark (docs/issues/019) wake the
+    // alarm too, so the dark threshold is put past the alarm's one-day cap, where it never decides.
+    await rest("settings", admin, { reachability: { quietAfterMs: 86_400_000, darkAfterMs: 2 * 86_400_000 } });
+    // Earlier tests in this shared workspace left an alarm for their agents' old dark time, which
+    // planAlarm keeps because it is earlier. Clear it, so this test starts from its own plan.
+    await runInDurableObject(stub, (_i, state) => state.storage.deleteAlarm());
+    try {
+      const clock = await useFutureClock(stub); // issue 48: see useFutureClock
+      const alarm = () => runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
+      // With no lease to lapse and nothing due for GitHub, the only wake left is retention (docs/issues/020).
+      const retentionWake = () => runInDurableObject(stub, (i) => (i as unknown as { engine: CoordinationEngine }).engine.nextPruneAt() ?? null);
+      const ttlMs = 60 * 60_000;
+      const held = await rest("claim", b.token, { key: "path:src/api/", ttlMs, nonce: "b-far" });
+      const dueAt = held.lease.heartbeatAt + ttlMs;
+      expect(held.lease.heartbeatAt).toBe(clock.now);
+      expect(await alarm()).toBe(dueAt); // only the lease: wake when it lapses
 
-    await send("pull_request.opened", a.id);
-    expect(await alarm()).toBe(clock.now); // the check is due now, not in an hour
+      await send("pull_request.opened", a.id);
+      expect(await alarm()).toBe(clock.now); // the check is due now, not in an hour
 
-    await settle(stub);
-    expect(fake.latest()!.body.conclusion).toBe("failure");
-    expect(await alarm()).toBe(dueAt); // nothing due for GitHub: the engine's plan again
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("failure");
+      expect(await alarm()).toBe(dueAt); // nothing due for GitHub: the engine's plan again
 
-    clock.now += 1000;
-    await rest("heartbeat", b.token, {}); // the lease's due time moves to dueAt + 1000
-    expect(await alarm()).toBe(dueAt); // an earlier alarm is kept, as planAlarm says
-    await rest("release", b.token, { leaseId: held.lease.id });
-    expect(await alarm()).toBe(clock.now); // the release makes the check due now
-    await settle(stub);
-    expect(fake.latest()!.body.conclusion).toBe("success");
-    expect(await alarm()).toBe(await retentionWake()); // no leases, nothing due
+      clock.now += 1000;
+      await rest("heartbeat", b.token, {}); // the lease's due time moves to dueAt + 1000
+      expect(await alarm()).toBe(dueAt); // an earlier alarm is kept, as planAlarm says
+      await rest("release", b.token, { leaseId: held.lease.id });
+      expect(await alarm()).toBe(clock.now); // the release makes the check due now
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("success");
+      expect(await alarm()).toBe(await retentionWake()); // no leases, nothing due
+    } finally {
+      await rest("settings", admin, { reachability: DEFAULT_REACHABILITY }); // the workspace is shared between tests
+    }
   });
 
   it("keeps checking after retention prunes the ledger, and tells it where the unread rows start (docs/issues/020)", async () => {

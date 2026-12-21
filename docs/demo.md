@@ -233,7 +233,7 @@ alm-demo crash
 
 `crash` kills the hold process outright (TerminateProcess), so it releases nothing, exactly like a crash or a pulled cable. Closing window C's console works too. Ctrl-C does **not** count: it releases the lease cleanly.
 
-- **Dashboard:** heartbeats from cloud-charlie stop. Within 30 seconds the lease disappears and the ledger shows `expire` for `migrations`. No agent did that: the Durable Object's alarm did.
+- **Dashboard:** heartbeats from cloud-charlie stop. Within 30 seconds the lease disappears and the ledger shows `expire` for `migrations`. No agent did that: the Durable Object's alarm did. Charlie turns quiet in the Agents panel after 90 seconds and dark after 3 minutes, unless window C is reopened first (#19).
 - Window A then claims it:
 
 ```powershell
@@ -255,7 +255,7 @@ alm takeover $id --probe-confirmed-free
 
 `"status": "denied", "reason": "heartbeat_fresh"`: less than 3 minutes have passed since part 1, and a quiet agent may just be slow.
 
-Once 3 minutes have passed (compare with the time part 1 printed), ask without the probe flag:
+Once 3 minutes have passed (compare with the time part 1 printed), the dashboard's Agents panel shows laptop-bravo as dark, and the ledger has one `agent_dark` row for it (#19). `alm agents` prints the same from any window. That is information only: bravo still holds both leases, and the takeover rules below are unchanged. Ask without the probe flag:
 
 ```powershell
 alm takeover $id

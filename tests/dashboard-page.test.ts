@@ -72,6 +72,16 @@ describe("dashboard page script", () => {
     expect(script).not.toMatch(/innerHTML|insertAdjacentHTML|outerHTML/);
   });
 
+  it("has the Agents panel (docs/issues/019) and shows a quiet or dark escalator in the escalation banner", async () => {
+    const { html } = await servedPage();
+    expect(html).toContain('<tbody id="agents">');
+    const script = inlineScripts(html).map((s) => s.body).join("\n");
+    expect(script).toContain("function renderAgents()");
+    const banner = script.slice(script.indexOf("function renderEscalation()"), script.indexOf("function reachState("));
+    expect(banner).toContain("agentStates().get(e.agentId)");
+    expect(banner).toContain("escalator dark: never taken over, the workspace frees when it lapses");
+  });
+
   it("catches a broken string literal (the check itself works)", () => {
     expect(() => new Function('var s = ["a", "b"].join("\n");')).toThrow(SyntaxError);
   });

@@ -1,5 +1,5 @@
 import type { Store } from "../core/store";
-import type { Agent, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "../core/types";
+import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "../core/types";
 
 // Store backed by a Durable Object's SQLite storage. transaction() uses
 // transactionSync, so the engine's state change and its ledger line commit together.
@@ -27,6 +27,8 @@ CREATE INDEX IF NOT EXISTS gates_agent ON gates(agent_id, seq);
 CREATE TABLE IF NOT EXISTS ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS probes (prefix TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS contacts (agent_id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, via TEXT NOT NULL, dark_since INTEGER);
+CREATE INDEX IF NOT EXISTS contacts_reachable ON contacts(last_at) WHERE dark_since IS NULL;
 `;
 
 export class SqlStore implements Store {
@@ -75,6 +77,34 @@ export class SqlStore implements Store {
   }
   putAgent(agent: Agent) {
     this.storage.sql.exec("INSERT OR REPLACE INTO agents (id, agent) VALUES (?, ?)", agent.id, JSON.stringify(agent));
+  }
+  listAgents() {
+    return this.rows<{ agent: string }>("SELECT agent FROM agents ORDER BY id").map((r) => JSON.parse(r.agent) as Agent);
+  }
+
+  // Reachability (docs/issues/019): one row per agent, rewritten on contact at most every few seconds.
+  private contacts(query: string, ...bindings: unknown[]): AgentContact[] {
+    return this.rows<{ agent_id: string; last_at: number; via: string; dark_since: number | null }>(query, ...bindings).map((r) => ({
+      agentId: r.agent_id,
+      lastContactAt: Number(r.last_at),
+      via: r.via,
+      ...(r.dark_since === null ? {} : { darkSince: Number(r.dark_since) }),
+    }));
+  }
+  getContact(agentId: string) {
+    return this.contacts("SELECT agent_id, last_at, via, dark_since FROM contacts WHERE agent_id = ?", agentId)[0];
+  }
+  putContact(c: AgentContact) {
+    this.storage.sql.exec(
+      "INSERT OR REPLACE INTO contacts (agent_id, last_at, via, dark_since) VALUES (?, ?, ?, ?)",
+      c.agentId, c.lastContactAt, c.via, c.darkSince ?? null,
+    );
+  }
+  deleteContact(agentId: string) { this.storage.sql.exec("DELETE FROM contacts WHERE agent_id = ?", agentId); }
+  listContacts() { return this.contacts("SELECT agent_id, last_at, via, dark_since FROM contacts ORDER BY agent_id"); }
+  earliestReachableContact() {
+    const v = this.rows<{ t: number | null }>("SELECT MIN(last_at) AS t FROM contacts WHERE dark_since IS NULL")[0]?.t;
+    return v === null || v === undefined ? undefined : Number(v);
   }
 
   private tokens(query: string, ...bindings: unknown[]): TokenRecord[] {

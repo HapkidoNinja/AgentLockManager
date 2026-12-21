@@ -1,5 +1,6 @@
 import { describe, expect, it as vitestIt } from "vitest";
 import { CoordinationEngine } from "../src/core/engine";
+import { DEFAULT_REACHABILITY } from "../src/core/reachability";
 import { DEFAULT_RETENTION, PRUNE_BATCH, PRUNE_CONTINUE_MS, PRUNE_INTERVAL_MS, type RetentionPolicy } from "../src/core/retention";
 import type { Store } from "../src/core/store";
 import type { LedgerEvent } from "../src/core/types";
@@ -49,7 +50,7 @@ export function retentionSuite(
       const next = retain({ ledgerMaxAgeMs: 2 * HOUR, ledgerMaxRows: null });
       expect(next).toEqual({ ...DEFAULT_RETENTION, ledgerMaxAgeMs: 2 * HOUR, ledgerMaxRows: null });
       expect(engine.retention()).toEqual(next);
-      expect(engine.settings()).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: next });
+      expect(engine.settings()).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: next, reachability: DEFAULT_REACHABILITY });
       expect(events("settings_changed")).toEqual([
         expect.objectContaining({ ts: clock, detail: `retention: ledgerMaxAgeMs ${DEFAULT_RETENTION.ledgerMaxAgeMs} -> ${2 * HOUR}; ledgerMaxRows ${DEFAULT_RETENTION.ledgerMaxRows} -> none` }),
       ]);
@@ -79,7 +80,7 @@ export function retentionSuite(
       expect(engine.updateSettings({ pathCase: "insensitive", mergeGate: "required", retention: { ledgerMaxRows: 5000 } })).toEqual({
         status: "updated", pathCase: "insensitive", mergeGate: "required", retention: { ...DEFAULT_RETENTION, ledgerMaxRows: 5000 },
       });
-      expect(engine.settings()).toEqual({ pathCase: "insensitive", mergeGate: "required", retention: { ...DEFAULT_RETENTION, ledgerMaxRows: 5000 } });
+      expect(engine.settings()).toEqual({ pathCase: "insensitive", mergeGate: "required", retention: { ...DEFAULT_RETENTION, ledgerMaxRows: 5000 }, reachability: DEFAULT_REACHABILITY });
       expect(events("settings_changed").map((e) => e.detail)).toEqual([
         "pathCase: sensitive -> insensitive", "mergeGate: off -> required", `retention: ledgerMaxRows ${DEFAULT_RETENTION.ledgerMaxRows} -> 5000`,
       ]);

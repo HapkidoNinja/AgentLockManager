@@ -1,5 +1,5 @@
 import { compareOrder, type CoordinationEngine, type Credential, type Principal } from "../core/engine";
-import type { LedgerEvent } from "../core/types";
+import type { LedgerEvent, ReachabilityView } from "../core/types";
 import { quoteUntrusted } from "../core/untrusted";
 
 // Live dashboard stream (docs/issues/006), run inside the Coordinator Durable Object.
@@ -53,6 +53,8 @@ interface View {
   /** In acquisition order: (rank, key). */
   resources: ReturnType<CoordinationEngine["state"]>["resources"];
   leases: ReturnType<CoordinationEngine["state"]>["leases"];
+  /** Which agents are active, quiet, dark or unseen, with the thresholds (docs/issues/019). Information only. */
+  reachability: ReachabilityView;
 }
 
 /**
@@ -150,6 +152,7 @@ function currentView(engine: CoordinationEngine): View {
     serverTime: Date.now(),
     resources: [...resources].sort((a, b) => compareOrder(a, b, engine.pathOptions())),
     leases: [...leases].sort((a, b) => compareOrder(a, b, engine.pathOptions()) || a.fencingToken - b.fencingToken),
+    reachability: engine.reachability(),
   };
 }
 

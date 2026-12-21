@@ -5,6 +5,7 @@
 //   alm claim path:src/api/ --purpose "refactor"          one claim, no command (prints the lease)
 //   alm heartbeat | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
+//   alm agents [<agentId>]                                who is active, quiet, dark or unseen
 //   alm fence [<key> [<token>]]                           may a write go ahead under this token?
 //   alm escalate --reason "drop legacy tables" --wait 5m -- npm run migrate:destructive
 //
@@ -38,6 +39,7 @@ Usage:
   alm takeover <leaseId> [--probe-confirmed-free]
   alm state
   alm ledger [--since N]
+  alm agents [<agentId>]
   alm fence [<key> [<token>]]
   alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] [-- command args...]
 
@@ -53,6 +55,8 @@ production deploy). Hold no other lease. It waits up to --wait for other agents'
 with "-- command" it runs the command once active, heartbeats, and releases afterwards. The command
 gets ALM_LEASE_ID and ALM_FENCING_TOKEN (valid for writes to every key) and ALM_ESCALATION=1.
 Without a command, it prints one attempt's result (granted or pending); release the lease when done.
+agents shows which agents are active, quiet, dark or unseen, from their last request. Information
+only: a dark agent keeps its leases until they are released, expire or are taken over.
 
 Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
 Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
@@ -178,6 +182,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         return 0;
       case "ledger":
         out(await client.ledger(Number(str(p.flags.get("since")) ?? 0), io.signal));
+        return 0;
+      case "agents":
+        if (p.positional.length > 1) throw new UsageError("agents takes at most one agent id.");
+        out(await client.reachability(p.positional[0], io.signal));
         return 0;
       case "fence": {
         if (p.positional.length > 2) throw new UsageError("fence takes at most a key and a token.");

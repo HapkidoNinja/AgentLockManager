@@ -1,4 +1,4 @@
-import type { Agent, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "./types";
+import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "./types";
 
 /**
  * Persistence used by the engine. Every engine operation runs inside transaction(),
@@ -13,6 +13,16 @@ export interface Store {
 
   getAgent(id: string): Agent | undefined;
   putAgent(agent: Agent): void;
+  /** Every agent, revoked ones included. */
+  listAgents(): Agent[];
+
+  /** Last contact per agent (reachability, docs/issues/019). Kept apart from the ledger, so retention never prunes it. */
+  getContact(agentId: string): AgentContact | undefined;
+  putContact(contact: AgentContact): void;
+  deleteContact(agentId: string): void;
+  listContacts(): AgentContact[];
+  /** The oldest lastContactAt among agents not recorded dark, if any. One indexed read: it plans the alarm. */
+  earliestReachableContact(): number | undefined;
 
   /** Looks a credential up by the hash of its secret. */
   getTokenByHash(hash: string): TokenRecord | undefined;
@@ -87,6 +97,7 @@ export class MemoryStore implements Store {
   private probes = new Map<string, ProbeSpec>();
   private probeSecret: string | undefined;
   private gates = new Map<string, GateRecord>();
+  private contacts = new Map<string, AgentContact>();
 
   transaction<T>(fn: () => T): T {
     const snapshot = this.snapshot();
@@ -113,6 +124,7 @@ export class MemoryStore implements Store {
       probes: new Map(this.probes),
       probeSecret: this.probeSecret,
       gates: new Map(this.gates),
+      contacts: new Map(this.contacts),
     };
   }
 
@@ -130,6 +142,7 @@ export class MemoryStore implements Store {
     this.probes = s.probes;
     this.probeSecret = s.probeSecret;
     this.gates = s.gates;
+    this.contacts = s.contacts;
   }
 
   getResource(key: string) { return this.resources.get(key); }
@@ -138,6 +151,17 @@ export class MemoryStore implements Store {
 
   getAgent(id: string) { return this.agents.get(id); }
   putAgent(agent: Agent) { this.agents.set(agent.id, { ...agent }); }
+  listAgents() { return [...this.agents.values()].map((a) => ({ ...a })); }
+
+  getContact(agentId: string) { const c = this.contacts.get(agentId); return c ? { ...c } : undefined; }
+  putContact(contact: AgentContact) { this.contacts.set(contact.agentId, { ...contact }); }
+  deleteContact(agentId: string) { this.contacts.delete(agentId); }
+  listContacts() { return [...this.contacts.values()].map((c) => ({ ...c })); }
+  earliestReachableContact() {
+    let oldest: number | undefined;
+    for (const c of this.contacts.values()) if (c.darkSince === undefined && (oldest === undefined || c.lastContactAt < oldest)) oldest = c.lastContactAt;
+    return oldest;
+  }
 
   getTokenByHash(hash: string) { return [...this.tokens.values()].find((t) => t.hash === hash); }
   getToken(id: string) { return this.tokens.get(id); }

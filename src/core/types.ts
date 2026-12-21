@@ -123,6 +123,9 @@ export const LEDGER_EVENTS = [
   "escalation_granted",
   "escalation_denied",
   "escalation_ended",
+  // Reachability (docs/issues/019): one row per transition, never per tick. Information only.
+  "agent_dark",
+  "agent_back",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -391,10 +394,72 @@ export interface RetentionPolicy {
   nonceWindowMs: number;
 }
 
+/**
+ * When an agent counts as quiet and as dark (docs/issues/019), measured from its last authenticated
+ * contact on the service clock. Information only: neither state releases or transfers a lease.
+ */
+export interface ReachabilityPolicy {
+  /** No contact for this long: `quiet` (it has probably missed a heartbeat). */
+  quietAfterMs: number;
+  /** No contact for this long: `dark`. Always greater than quietAfterMs. */
+  darkAfterMs: number;
+}
+
+/**
+ * The last authenticated contact from one agent (docs/issues/019). Stored apart from the ledger,
+ * so retention never prunes it.
+ */
+export interface AgentContact {
+  agentId: string;
+  /** Service time of the contact, to within CONTACT_RESOLUTION_MS. */
+  lastContactAt: number;
+  /** What the agent was doing: the operation of the request (`heartbeat`, `claim`, `read`, ...). */
+  via: string;
+  /** Set when the alarm recorded the agent as dark: the time its silence reached darkAfterMs. Cleared by its next contact. */
+  darkSince?: number;
+}
+
+/**
+ * How reachable an agent is, from its last contact:
+ *  - active: contact within quietAfterMs.
+ *  - quiet:  no contact for quietAfterMs.
+ *  - dark:   no contact for darkAfterMs, or recorded dark and not heard from since.
+ *  - unseen: registered, but no contact yet (or none since this feature was deployed).
+ */
+export type ReachabilityState = "active" | "quiet" | "dark" | "unseen";
+
+/** One agent in the reachability view (GET reachability). */
+export interface AgentReachability {
+  agentId: string;
+  /** The registered name (text written by an admin: data). */
+  name: string;
+  state: ReachabilityState;
+  lastContactAt?: number;
+  via?: string;
+  /** Service time minus lastContactAt. */
+  silentMs?: number;
+  /** When the agent turns, or turned, quiet and dark if it stays silent. */
+  quietAt?: number;
+  darkAt?: number;
+  /** When the agent was recorded dark (the `agent_dark` row), if it was. */
+  darkSince?: number;
+  /** Its live leases. Still held: being dark changes nothing about them. */
+  leases: Pick<Lease, "id" | "key" | "mode" | "heartbeatAt" | "ttlMs">[];
+}
+
+export interface ReachabilityView {
+  /** The service clock when the view was made. */
+  serverTime: number;
+  quietAfterMs: number;
+  darkAfterMs: number;
+  /** Active agents only (revoked agents are left out): dark first, then quiet, active, unseen; by name within each. */
+  agents: AgentReachability[];
+}
+
 /** The reply to a settings change (POST settings). */
 export type SettingsResult =
-  /** Each setting is present when the request carried it, with the value now in force (`retention`: docs/issues/020). */
-  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy }
+  /** Each setting is present when the request carried it, with the value now in force (`retention`: docs/issues/020, `reachability`: docs/issues/019). */
+  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy }
   /** Nothing changed. `keys` are the live leases or definitions the change would merge. */
   | { status: "refused"; reason: "lease_conflict" | "definition_conflict"; pathCase: "sensitive" | "insensitive"; keys: string[] };
 
