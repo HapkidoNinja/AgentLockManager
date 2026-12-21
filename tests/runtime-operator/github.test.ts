@@ -21,8 +21,9 @@ beforeEach(() => {
   fake = new FakeGitHub({ appId: env.GITHUB_APP_ID!, publicKeyPem: env.TEST_GITHUB_APP_PUBLIC_KEY!, apiUrl: env.GITHUB_API_URL });
   vi.stubGlobal("fetch", fake.fetch);
 });
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllGlobals();
+  await restoreClock();
 });
 
 function workerFetch(input: string, init?: RequestInit): Promise<Response> {
@@ -76,6 +77,43 @@ async function send(name: FixtureName, agentId: string, edit: (payload: any) => 
   return res;
 }
 
+/** The Coordinator whose clock `useFutureClock` replaced, so `afterEach` can put the real clock back. */
+let clockedStub: DurableObjectStub | undefined;
+
+/**
+ * Puts the Coordinator's engine and merge check watcher on one frozen clock 30 s ahead of real
+ * time, and returns it (`clock.now` is the object's "now"; move it by assigning).
+ *
+ * Why (issue 48): a due merge check arms the alarm at "now". The runtime runs a due alarm by
+ * itself (see tests/runtime/alarm.test.ts), which posts the check and re-arms to the expiry
+ * plan, so a test that reads the alarm or the posted check runs right after a webhook or a
+ * release can see either side of that, depending on timing. With the object's clock ahead,
+ * "due now" is still in the real future: the runtime never fires the alarm during the test, and
+ * the test runs it with `settle` when it chooses. The offset stays inside the fake GitHub's JWT
+ * window (iat is the object's clock minus 60 s, and must not be after real time).
+ */
+async function useFutureClock(stub: DurableObjectStub): Promise<{ now: number }> {
+  const clock = { now: Date.now() + 30_000 };
+  await runInDurableObject(stub, (instance) => {
+    const o = instance as any; // the engine and watcher keep their clocks in private fields
+    o.engine.now = () => clock.now;
+    o.github.now = () => clock.now;
+  });
+  clockedStub = stub;
+  return clock;
+}
+
+async function restoreClock(): Promise<void> {
+  const stub = clockedStub;
+  clockedStub = undefined;
+  if (!stub) return;
+  await runInDurableObject(stub, (instance) => {
+    const o = instance as any; // the engine and watcher keep their clocks in private fields
+    o.engine.now = Date.now;
+    o.github.now = Date.now;
+  });
+}
+
 /** Runs the Coordinator's alarm, where check runs are posted, until nothing is left due. */
 async function settle(stub: DurableObjectStub) {
   for (let i = 0; i < 3; i++) await runDurableObjectAlarm(stub);
@@ -84,6 +122,7 @@ async function settle(stub: DurableObjectStub) {
 describe("GitHub merge check, end to end", () => {
   it("fails while another agent holds an overlapping lease and passes once it is released", async () => {
     const { a, b, stub } = await setup();
+    await useFutureClock(stub); // so the due check cannot be posted by an alarm the runtime fires itself
     const etaAt = Date.now() + 3_600_000;
     const held = await rest("claim", b.token, { key: "path:src/api/", purpose: "Rework the retry policy", etaAt, nonce: "b-1" });
     expect(held.status).toBe("granted");
@@ -125,25 +164,26 @@ describe("GitHub merge check, end to end", () => {
 
   it("brings a far-off expiry alarm forward for a due check, then goes back to the expiry plan (docs/issues/002)", async () => {
     const { a, b, stub } = await setup();
+    const clock = await useFutureClock(stub); // issue 48: see useFutureClock
     const alarm = () => runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
     const ttlMs = 60 * 60_000;
     const held = await rest("claim", b.token, { key: "path:src/api/", ttlMs, nonce: "b-far" });
     const dueAt = held.lease.heartbeatAt + ttlMs;
+    expect(held.lease.heartbeatAt).toBe(clock.now);
     expect(await alarm()).toBe(dueAt); // only the lease: wake when it lapses
 
-    const before = Date.now();
     await send("pull_request.opened", a.id);
-    expect(await alarm()).toBeLessThanOrEqual(Date.now()); // the check is due now, not in an hour
-    expect(await alarm()).toBeGreaterThanOrEqual(before - 1000);
+    expect(await alarm()).toBe(clock.now); // the check is due now, not in an hour
 
     await settle(stub);
     expect(fake.latest()!.body.conclusion).toBe("failure");
     expect(await alarm()).toBe(dueAt); // nothing due for GitHub: the engine's plan again
 
-    await rest("heartbeat", b.token, {});
+    clock.now += 1000;
+    await rest("heartbeat", b.token, {}); // the lease's due time moves to dueAt + 1000
     expect(await alarm()).toBe(dueAt); // an earlier alarm is kept, as planAlarm says
     await rest("release", b.token, { leaseId: held.lease.id });
-    expect(await alarm()).toBeLessThanOrEqual(Date.now()); // the release makes the check due
+    expect(await alarm()).toBe(clock.now); // the release makes the check due now
     await settle(stub);
     expect(fake.latest()!.body.conclusion).toBe("success");
     expect(await alarm()).toBeNull(); // no leases, nothing due
