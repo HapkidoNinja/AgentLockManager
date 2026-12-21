@@ -229,7 +229,7 @@ Core product risks, not all solved before the pilots, which run on the project's
   - The merge check can fail open after a lease change: if posting to GitHub fails eight times, the last result posted stays, even a pass, until a later event retries it.
 - **Recovery from inconsistent state.** Each change commits with its ledger row, and a malformed lease counts as lapsed. But there is no export, restore, or reconciliation against git yet.
 - **Tenant boundaries.** Each workspace keeps its own tokens, but one operator secret spans every workspace. Multi-tenant isolation is not built.
-- **Auditability of overrides.** Token issues and revocations are in the ledger, but the rows do not record which admin or operator acted.
+- **Auditability of overrides.** Admin and operator actions are now attributed in the ledger (the admin token's id, or `operator`), though a row names a credential, not a person.
 - **A compromised operator credential** controls every workspace. It can mint admin tokens, issue tokens for existing agents and act as them, revoke agents (releasing their leases), and read all state. Rotating the secret closes dashboard sockets opened with it, but tokens minted with it stay valid until they are revoked.
 
 ## 10. Roadmap: validation before features
@@ -336,7 +336,6 @@ Other documented limitations ([design.md](design.md#known-limitations-v01), [git
 - Overlap checks and sweeps are linear in live leases.
 - The merge check lags lease changes by seconds, fails pull requests over 3,000 files, and cannot be re-run on fork pull requests.
 - File names containing `[` or `{` can be locked only through a parent directory or a glob.
-- Admin and operator actions in the ledger do not record which credential acted. This was found during this review and has no issue yet.
 
 ## Appendix D: Platform cost notes
 

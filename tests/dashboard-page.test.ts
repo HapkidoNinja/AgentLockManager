@@ -48,6 +48,22 @@ describe("dashboard page script", () => {
     expect(html).not.toContain("__NONCE__");
   });
 
+  it("shows who acted in the ledger, as text only (issue 056)", async () => {
+    const { html } = await servedPage();
+    expect(html).toContain("<th>Acted by</th>");
+    expect(html).not.toMatch(/innerHTML|insertAdjacentHTML|document\.write/);
+    // Run the page's own helpers on sample actors.
+    const body = inlineScripts(html).map((s) => s.body).join("\n");
+    const fn = (name: string) => body.match(new RegExp(`function ${name}\\(a\\) \\{[\\s\\S]*?\\n  \\}`))?.[0];
+    const text = new Function(`${fn("actorText")}; return actorText;`)() as (a: unknown) => string;
+    const title = new Function(`${fn("actorTitle")}; return actorTitle;`)() as (a: unknown) => string;
+    expect(text({ role: "operator" })).toBe("operator");
+    expect(text({ role: "admin", tokenId: "0123456789abcdef", label: "ci" })).toBe("admin token 01234567");
+    expect(text(undefined)).toBe("");
+    expect(title({ role: "agent", tokenId: "t1", agentId: "a1", label: "runner" })).toBe("agent, token t1, agent a1, label runner");
+    expect(title(null)).toBe("");
+  });
+
   it("catches a broken string literal (the check itself works)", () => {
     expect(() => new Function('var s = ["a", "b"].join("\n");')).toThrow(SyntaxError);
   });

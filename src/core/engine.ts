@@ -75,6 +75,7 @@ import {
   type FenceCheck,
   type FenceValidation,
   type EngineConfig,
+  type Actor,
   type GateCheck,
   type GateRecord,
   type GateStatus,
@@ -379,14 +380,40 @@ export class CoordinationEngine {
     if (!(LEDGER_EVENTS as readonly string[]).includes(event.event)) {
       throw new Error(`Unknown ledger event '${event.event}'`);
     }
-    this.store.appendLedger({ ...event, detail: clampDetail(event.detail), ts: this.now() });
+    const row: LedgerEvent = { ...event, detail: clampDetail(event.detail), ts: this.now() };
+    if (row.actor === undefined) delete row.actor;
+    this.store.appendLedger(row);
+  }
+
+  /**
+   * Who acted, for a ledger row (docs/issues/056): derived from the principal the adapter
+   * authenticated, never from a request body. Holds ids only. Call it inside the transaction
+   * that writes the row, so the token's label is read in the same step as the change. A caller
+   * with no principal (the engine used directly, as in tests) leaves the row without an actor.
+   */
+  private actorFor(by: Principal | undefined): Actor | undefined {
+    if (!by) return undefined;
+    switch (by.role) {
+      case "operator":
+        return { role: "operator" };
+      case "open":
+        return { role: "open" };
+      case "admin": {
+        const label = this.store.getToken(by.tokenId)?.label;
+        return { role: "admin", tokenId: by.tokenId, ...(label !== undefined ? { label } : {}) };
+      }
+      case "agent": {
+        const label = this.store.getToken(by.tokenId)?.label;
+        return { role: "agent", tokenId: by.tokenId, agentId: by.agentId, ...(label !== undefined ? { label } : {}) };
+      }
+    }
   }
 
   /**
    * Defines a resource. `path:` keys need no definition; defining one only sets its modes
    * or description, and its rank must be omitted or equal `config.pathRank`.
    */
-  defineResource(input: ResourceSpec): ResourceSpec {
+  defineResource(input: ResourceSpec, by?: Principal): ResourceSpec {
     // Only known fields are kept, each validated (docs/issues/011).
     let spec: ResourceSpec = {
       key: checkKey(input.key),
@@ -411,32 +438,33 @@ export class CoordinationEngine {
     return this.store.transaction(() => {
       const stored: ResourceSpec = { modes: ["exclusive", "shared"], ...spec };
       this.store.putResource(stored);
-      this.log({ event: "resource_defined", key: spec.key, detail: `rank=${spec.rank}` });
+      this.log({ event: "resource_defined", key: spec.key, detail: `rank=${spec.rank}`, actor: this.actorFor(by) });
       return stored;
     });
   }
 
-  registerAgent(name: string, meta?: Record<string, string>): Agent {
+  registerAgent(name: string, meta?: Record<string, string>, by?: Principal): Agent {
     name = checkName(name);
     meta = checkMeta(meta);
     return this.store.transaction(() => {
       const agent: Agent = { id: this.newId(), name, meta, registeredAt: this.now() };
       this.store.putAgent(agent);
-      this.log({ event: "agent_registered", agentId: agent.id, detail: name });
+      this.log({ event: "agent_registered", agentId: agent.id, detail: name, actor: this.actorFor(by) });
       return agent;
     });
   }
 
   /** Registers an agent and issues its first agent token, in one transaction. */
-  enrollAgent(name: string, meta: Record<string, string> | undefined, tokenHash: string, label?: string): { agent: Agent; token: TokenInfo } {
+  enrollAgent(name: string, meta: Record<string, string> | undefined, tokenHash: string, label?: string, by?: Principal): { agent: Agent; token: TokenInfo } {
     name = checkName(name);
     meta = checkMeta(meta);
     label = checkLabel(label);
     return this.store.transaction(() => {
       const agent: Agent = { id: this.newId(), name, meta, registeredAt: this.now() };
       this.store.putAgent(agent);
-      this.log({ event: "agent_registered", agentId: agent.id, detail: name });
-      const token = this.putToken("agent", tokenHash, agent.id, label);
+      const actor = this.actorFor(by);
+      this.log({ event: "agent_registered", agentId: agent.id, detail: name, actor });
+      const token = this.putToken("agent", tokenHash, agent.id, label, actor);
       return { agent, token };
     });
   }
@@ -450,7 +478,7 @@ export class CoordinationEngine {
    * Another spelling of a path prefix (NFD, or a case variant in an insensitive workspace)
    * replaces that probe, keeping its key as first written, like a path resource definition.
    */
-  defineProbe(input: { prefix?: unknown; url?: unknown; timeoutMs?: unknown; retries?: unknown }): { probe: ProbeInfo; secret?: string } {
+  defineProbe(input: { prefix?: unknown; url?: unknown; timeoutMs?: unknown; retries?: unknown }, by?: Principal): { probe: ProbeInfo; secret?: string } {
     let prefix = checkProbePrefix(input.prefix, this.pathOptions());
     const url = checkProbeUrl(input.url, this.config.allowLocalProbes);
     const timeoutMs = checkProbeTimeout(input.timeoutMs);
@@ -464,8 +492,9 @@ export class CoordinationEngine {
       }
       const spec: ProbeSpec = { prefix, url, timeoutMs, retries, definedAt: this.now() };
       this.store.putProbe(spec);
-      this.log({ event: "probe_defined", key: prefix, detail: `host=${probeHost(url)} timeout=${timeoutMs}ms retries=${retries}` });
-      const secret = this.store.getProbeSecret() === undefined ? this.issueProbeSecret() : undefined;
+      const actor = this.actorFor(by);
+      this.log({ event: "probe_defined", key: prefix, detail: `host=${probeHost(url)} timeout=${timeoutMs}ms retries=${retries}`, actor });
+      const secret = this.store.getProbeSecret() === undefined ? this.issueProbeSecret(actor) : undefined;
       return { probe: { ...spec, host: probeHost(url) }, ...(secret ? { secret } : {}) };
     });
   }
@@ -474,20 +503,20 @@ export class CoordinationEngine {
    * Removes the probe for this prefix (any spelling of a path prefix). Takeovers it covered fall
    * back to client-asserted probes.
    */
-  removeProbe(prefix: unknown): boolean {
+  removeProbe(prefix: unknown, by?: Principal): boolean {
     const key = checkProbePrefix(prefix, this.pathOptions());
     return this.store.transaction(() => {
       const probe = this.findProbe(key);
       if (!probe) return false;
       this.store.deleteProbe(probe.prefix);
-      this.log({ event: "probe_removed", key: probe.prefix });
+      this.log({ event: "probe_removed", key: probe.prefix, actor: this.actorFor(by) });
       return true;
     });
   }
 
   /** Issues a new probe secret for the workspace and returns it once. Every probe must switch to it. */
-  rotateProbeSecret(): { secret: string } {
-    return this.store.transaction(() => ({ secret: this.issueProbeSecret() }));
+  rotateProbeSecret(by?: Principal): { secret: string } {
+    return this.store.transaction(() => ({ secret: this.issueProbeSecret(this.actorFor(by)) }));
   }
 
   /** The configured probes, with their hosts. Never the secret. */
@@ -506,11 +535,11 @@ export class CoordinationEngine {
     return this.store.listProbes().find((p) => sameProbePrefix(p.prefix, prefix, opts));
   }
 
-  private issueProbeSecret(): string {
+  private issueProbeSecret(actor: Actor | undefined): string {
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     const secret = "almprobe_" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     this.store.putProbeSecret(secret);
-    this.log({ event: "probe_secret_issued" });
+    this.log({ event: "probe_secret_issued", actor });
     return secret;
   }
 
@@ -586,7 +615,7 @@ export class CoordinationEngine {
   }
 
   /** Issues a token. Admin tokens manage the workspace; agent tokens are bound to an existing, active agent. */
-  issueToken(req: { role: TokenRole; tokenHash: string; agentId?: string; label?: string }): TokenInfo {
+  issueToken(req: { role: TokenRole; tokenHash: string; agentId?: string; label?: string }, by?: Principal): TokenInfo {
     if (req.role !== "admin" && req.role !== "agent") throw new Error("role must be 'admin' or 'agent'.");
     if (req.role === "admin" && req.agentId !== undefined) throw new Error("An admin token is not bound to an agent.");
     const label = checkLabel(req.label);
@@ -595,7 +624,7 @@ export class CoordinationEngine {
       if (req.role === "agent" && (!agentId || !this.isActiveAgent(agentId))) {
         throw new Error("An agent token needs the id of an active agent.");
       }
-      return this.putToken(req.role, req.tokenHash, agentId, label);
+      return this.putToken(req.role, req.tokenHash, agentId, label, this.actorFor(by));
     });
   }
 
@@ -607,61 +636,63 @@ export class CoordinationEngine {
    * Revokes one token. If it was the last active token of its agent, that agent's leases are
    * released too: nobody is left who could heartbeat them. Revoking a revoked token is a no-op.
    */
-  revokeToken(tokenId: string): { token: TokenInfo; released: Lease[] } | undefined {
+  revokeToken(tokenId: string, by?: Principal): { token: TokenInfo; released: Lease[] } | undefined {
     tokenId = checkId("tokenId", tokenId);
     return this.store.transaction(() => {
       const token = this.store.getToken(tokenId);
       if (!token) return undefined;
       if (token.revokedAt !== undefined) return { token: tokenInfo(token), released: [] };
-      this.markRevoked(token);
+      const actor = this.actorFor(by);
+      this.markRevoked(token, actor);
       const orphaned =
         token.role === "agent" &&
         token.agentId !== undefined &&
         !this.store.tokensForAgent(token.agentId).some((t) => t.revokedAt === undefined);
-      const released = orphaned ? this.releaseAllFor(token.agentId!) : [];
+      const released = orphaned ? this.releaseAllFor(token.agentId!, actor) : [];
       return { token: tokenInfo(token), released };
     });
   }
 
   /** Revokes an agent: all its tokens, all its leases, and any future claim or takeover. */
-  revokeAgent(agentId: string): { agent: Agent; tokens: TokenInfo[]; released: Lease[] } | undefined {
+  revokeAgent(agentId: string, by?: Principal): { agent: Agent; tokens: TokenInfo[]; released: Lease[] } | undefined {
     agentId = checkId("agentId", agentId);
     return this.store.transaction(() => {
       const agent = this.store.getAgent(agentId);
       if (!agent) return undefined;
       const tokens = this.store.tokensForAgent(agentId).filter((t) => t.revokedAt === undefined);
-      for (const t of tokens) this.markRevoked(t);
+      const actor = this.actorFor(by);
+      for (const t of tokens) this.markRevoked(t, actor);
       if (agent.revokedAt === undefined) {
         agent.revokedAt = this.now();
         this.store.putAgent(agent);
-        this.log({ event: "agent_revoked", agentId });
+        this.log({ event: "agent_revoked", agentId, actor });
       }
-      const released = this.releaseAllFor(agentId);
+      const released = this.releaseAllFor(agentId, actor);
       return { agent, tokens: tokens.map(tokenInfo), released };
     });
   }
 
-  private putToken(role: TokenRole, hash: string, agentId: string | undefined, label: string | undefined): TokenInfo {
+  private putToken(role: TokenRole, hash: string, agentId: string | undefined, label: string | undefined, actor: Actor | undefined): TokenInfo {
     if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("tokenHash must be a hex SHA-256.");
     if (this.store.getTokenByHash(hash)) throw new Error("Token already exists.");
     const record: TokenRecord = { id: this.newId(), hash, role, agentId, label, createdAt: this.now() };
     this.store.putToken(record);
-    this.log({ event: "token_issued", agentId, detail: `${record.id} role=${role}${label ? ` label=${label}` : ""}` });
+    this.log({ event: "token_issued", agentId, detail: `${record.id} role=${role}${label ? ` label=${label}` : ""}`, actor });
     return tokenInfo(record);
   }
 
-  private markRevoked(token: TokenRecord): void {
+  private markRevoked(token: TokenRecord, actor: Actor | undefined): void {
     token.revokedAt = this.now();
     this.store.putToken(token);
-    this.log({ event: "token_revoked", agentId: token.agentId, detail: `${token.id} role=${token.role}` });
+    this.log({ event: "token_revoked", agentId: token.agentId, detail: `${token.id} role=${token.role}`, actor });
   }
 
   /** Releases every lease an agent holds, live or lapsed. */
-  private releaseAllFor(agentId: string): Lease[] {
+  private releaseAllFor(agentId: string, actor?: Actor): Lease[] {
     const leases = this.store.leasesForAgent(agentId);
     for (const l of leases) {
       this.store.deleteLease(l.id);
-      this.log({ event: "release", agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked" });
+      this.log({ event: "release", agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked", actor });
     }
     return leases;
   }
@@ -1149,7 +1180,7 @@ export class CoordinationEngine {
    * the token belongs to. Replaces that agent's earlier result for the same commit. The state
    * change and its `gate_result` ledger row commit together. Times are the service's.
    */
-  recordGate(agentId: string, input: { sha?: unknown; status?: unknown; detail?: unknown }): GateRecord {
+  recordGate(agentId: string, input: { sha?: unknown; status?: unknown; detail?: unknown }, by?: Principal): GateRecord {
     agentId = checkId("agentId", agentId);
     const sha = checkSha(input.sha);
     if (typeof input.status !== "string" || !(GATE_STATUSES as readonly string[]).includes(input.status)) {
@@ -1163,7 +1194,7 @@ export class CoordinationEngine {
       this.store.putGate(gate);
       this.store.pruneGates(MAX_GATES);
       // The SHA leads the detail, so readers (the merge check watcher) can find it without parsing the note.
-      this.log({ event: "gate_result", agentId, detail: `${sha} ${status}${detail !== undefined ? ` ${detail}` : ""}` });
+      this.log({ event: "gate_result", agentId, detail: `${sha} ${status}${detail !== undefined ? ` ${detail}` : ""}`, actor: this.actorFor(by) });
       return gate;
     });
   }
@@ -1204,7 +1235,7 @@ export class CoordinationEngine {
    * the settings that were in the request, with their values now in force. Retention takes effect
    * at the next alarm.
    */
-  updateSettings(input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown }): SettingsResult {
+  updateSettings(input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown }, by?: Principal): SettingsResult {
     if (input.pathCase === undefined && input.mergeGate === undefined && input.retention === undefined) {
       this.setPathCase(undefined); // as before: names the field that is missing
     }
@@ -1218,13 +1249,13 @@ export class CoordinationEngine {
         const reply: { status: "updated" | "unchanged"; pathCase?: PathCase; mergeGate?: MergeGateMode; retention?: RetentionPolicy } = { status: "unchanged" };
         const note = (status: string) => { if (status === "updated") reply.status = "updated"; };
         if (input.pathCase !== undefined) {
-          const r = this.setPathCase(input.pathCase);
+          const r = this.setPathCase(input.pathCase, by);
           if (r.status === "refused") return r; // nothing else is applied
           reply.pathCase = r.pathCase;
           note(r.status);
         }
         if (input.mergeGate !== undefined) {
-          const r = this.setMergeGate(input.mergeGate);
+          const r = this.setMergeGate(input.mergeGate, by);
           reply.mergeGate = r.mergeGate;
           note(r.status);
         }
@@ -1232,7 +1263,7 @@ export class CoordinationEngine {
           const changes = retentionChanges(before, nextRetention);
           if (changes.length > 0) {
             this.store.putSetting(RETENTION_SETTING, JSON.stringify(nextRetention));
-            this.log({ event: "settings_changed", detail: `retention: ${changes.join("; ")}` });
+            this.log({ event: "settings_changed", detail: `retention: ${changes.join("; ")}`, actor: this.actorFor(by) });
             this.store.putMeta(PRUNE_NOT_BEFORE, 0); // a tighter policy takes effect at once
             note("updated");
           }
@@ -1252,13 +1283,13 @@ export class CoordinationEngine {
   }
 
   /** Turns the merge check's gate requirement on (`required`) or off. An admin operation. */
-  setMergeGate(input: unknown): MergeGateResult {
+  setMergeGate(input: unknown, by?: Principal): MergeGateResult {
     const next = checkMergeGate(input);
     return this.store.transaction((): MergeGateResult => {
       const current = this.mergeGate;
       if (next === current) return { status: "unchanged", mergeGate: current };
       this.store.putSetting("mergeGate", next);
-      this.log({ event: "settings_changed", detail: `mergeGate: ${current} -> ${next}` });
+      this.log({ event: "settings_changed", detail: `mergeGate: ${current} -> ${next}`, actor: this.actorFor(by) });
       return { status: "updated", mergeGate: next };
     });
   }
@@ -1284,7 +1315,7 @@ export class CoordinationEngine {
    * conflicts. Ranking needs no check: every claim is ranked against what its agent holds,
    * in the order of the moment, so leases granted under the old setting cannot form a cycle.
    */
-  setPathCase(input: unknown): SettingsResult {
+  setPathCase(input: unknown, by?: Principal): SettingsResult {
     const next = checkPathCase(input);
     const result = this.store.transaction((): SettingsResult => {
       const current = this.pathCase;
@@ -1312,7 +1343,7 @@ export class CoordinationEngine {
       const merged = [...byCanonical.values()].filter((keys) => keys.length > 1).flat();
       if (merged.length > 0) return { status: "refused", reason: "definition_conflict", pathCase: current, keys: merged.sort() };
       this.store.putSetting("pathCase", next);
-      this.log({ event: "settings_changed", detail: `pathCase: ${current} -> ${next}` });
+      this.log({ event: "settings_changed", detail: `pathCase: ${current} -> ${next}`, actor: this.actorFor(by) });
       return { status: "updated", pathCase: next };
     });
     // The transaction has committed (a throw rolls back and skips this).

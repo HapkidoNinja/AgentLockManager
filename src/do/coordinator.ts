@@ -118,26 +118,26 @@ export class Coordinator extends DurableObject<Env> {
         case "GET settings":
           return reply(this.engine.settings());
         case "POST settings":
-          result = this.engine.updateSettings({ pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention });
+          result = this.engine.updateSettings({ pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention }, principal);
           break;
         case "GET tokens":
           return reply(this.engine.listTokens());
         case "POST tokens": {
-          const info = this.engine.issueToken({ role: body.role, agentId: body.agentId, label: body.label, tokenHash: minted!.hash });
+          const info = this.engine.issueToken({ role: body.role, agentId: body.agentId, label: body.label, tokenHash: minted!.hash }, principal);
           result = { ...info, token: minted!.token };
           break;
         }
         case "POST revoke":
-          if (body.tokenId) result = this.engine.revokeToken(String(body.tokenId));
-          else if (body.agentId) result = this.engine.revokeAgent(String(body.agentId));
+          if (body.tokenId) result = this.engine.revokeToken(String(body.tokenId), principal);
+          else if (body.agentId) result = this.engine.revokeAgent(String(body.agentId), principal);
           else throw new Error("Give tokenId or agentId.");
           if (result === undefined) return json({ error: "not_found" }, 404);
           break;
         case "POST resources":
-          result = this.engine.defineResource(body as any);
+          result = this.engine.defineResource(body as any, principal);
           break;
         case "POST agents": {
-          const { agent, token } = this.engine.enrollAgent(body.name, body.meta, minted!.hash, body.label);
+          const { agent, token } = this.engine.enrollAgent(body.name, body.meta, minted!.hash, body.label, principal);
           result = { ...agent, token: minted!.token, tokenId: token.id };
           break;
         }
@@ -172,17 +172,17 @@ export class Coordinator extends DurableObject<Env> {
         case "GET probes":
           return reply(this.engine.listProbes());
         case "POST probes":
-          result = this.engine.defineProbe(body);
+          result = this.engine.defineProbe(body, principal);
           break;
         case "POST probes/remove":
-          result = { removed: this.engine.removeProbe(body.prefix) };
+          result = { removed: this.engine.removeProbe(body.prefix, principal) };
           break;
         case "POST probes/secret":
-          result = this.engine.rotateProbeSecret();
+          result = this.engine.rotateProbeSecret(principal);
           break;
         case "POST gates":
           requireFields({ ...body, agentId }, ["agentId", "sha", "status"]);
-          result = this.engine.recordGate(agentId!, body);
+          result = this.engine.recordGate(agentId!, body, principal);
           break;
       }
       await this.afterCommit(operatorHash);
