@@ -2,6 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 import { mintToken, TENANT_TOKEN_PREFIX } from "../core/engine";
 import {
   doNameFor,
+  ENROLLMENT_CODE_PREFIX,
+  RECOVERY_CODE_PREFIX,
   TenantDirectory,
   TenantError,
   type Resolution,
@@ -46,12 +48,58 @@ export class TenantRegistry extends DurableObject<Env> {
     }
   }
 
-  /** Creates a tenant and returns its administrator credential, once. Operator. */
+  /**
+   * Creates a tenant and returns its one-time enrollment code, once (issue 070). Operator. The reply holds no
+   * credential: the tenant gets that by redeeming the code itself.
+   */
   createTenant(input: { id: unknown; label?: unknown }, by: TenantCaller) {
     return this.run(async () => {
-      const minted = await mintToken(TENANT_TOKEN_PREFIX);
-      const tenant = this.directory.createTenant({ id: input.id, label: input.label, credentialHash: minted.hash }, by);
-      return { tenant, credential: minted.token };
+      const code = await mintToken(ENROLLMENT_CODE_PREFIX);
+      const id = crypto.randomUUID();
+      const tenant = this.directory.createTenant({ id: input.id, label: input.label, enrollment: { id, hash: code.hash } }, by);
+      return { tenant, enrollment: { id, code: code.token, expiresAt: tenant.enrollment!.expiresAt } };
+    });
+  }
+
+  /** A fresh enrollment code for a tenant that has not enrolled, once. Operator. */
+  reissueEnrollment(tenantId: string, by: TenantCaller) {
+    return this.run(async () => {
+      const code = await mintToken(ENROLLMENT_CODE_PREFIX);
+      const id = crypto.randomUUID();
+      const tenant = this.directory.reissueEnrollment(tenantId, { id, hash: code.hash }, by);
+      return { tenant, enrollment: { id, code: code.token, expiresAt: tenant.enrollment!.expiresAt } };
+    });
+  }
+
+  /**
+   * Redeems an enrollment code (by hash: the Worker hashed it) for the tenant's administrator credential and
+   * recovery code, each returned this once. Whoever holds the code.
+   */
+  redeemEnrollment(tenantId: string, codeHash: string) {
+    return this.run(async () => {
+      const credential = await mintToken(TENANT_TOKEN_PREFIX);
+      const recovery = await mintToken(RECOVERY_CODE_PREFIX);
+      const tenant = this.directory.redeemEnrollment(tenantId, codeHash, credential.hash, recovery.hash);
+      return { tenant, credential: credential.token, recoveryCode: recovery.token };
+    });
+  }
+
+  /** Replaces the credential and the recovery code, given the recovery code (by hash). Each new secret is returned this once. */
+  recoverCredential(tenantId: string, recoveryCodeHash: string) {
+    return this.run(async () => {
+      const credential = await mintToken(TENANT_TOKEN_PREFIX);
+      const recovery = await mintToken(RECOVERY_CODE_PREFIX);
+      const tenant = this.directory.recoverCredential(tenantId, recoveryCodeHash, credential.hash, recovery.hash);
+      return { tenant, credential: credential.token, recoveryCode: recovery.token };
+    });
+  }
+
+  /** The first recovery code of a tenant that has none (created before issue 070), once. The tenant's administrator. */
+  issueRecoveryCode(tenantId: string, by: TenantCaller) {
+    return this.run(async () => {
+      const recovery = await mintToken(RECOVERY_CODE_PREFIX);
+      const tenant = this.directory.issueRecoveryCode(tenantId, recovery.hash, by);
+      return { tenant, recoveryCode: recovery.token };
     });
   }
 
@@ -83,7 +131,10 @@ export class TenantRegistry extends DurableObject<Env> {
     });
   }
 
-  /** Replaces the administrator credential and returns the new one, once. Operator or the tenant's administrator. */
+  /**
+   * Replaces the administrator credential and returns the new one, once. The tenant's administrator only: the
+   * operator is refused (issue 070). The replaced credential works for a grace period (TenantInfo says until when).
+   */
   rotateCredential(tenantId: string, by: TenantCaller) {
     return this.run(async () => {
       const minted = await mintToken(TENANT_TOKEN_PREFIX);

@@ -15,9 +15,11 @@ export { Coordinator, TenantRegistry };
 // and authorization of workspace tokens happen in the Coordinator, through the engine
 // (docs/design.md, "Identity and access" and "Tenants"). Send `Authorization: Bearer <token>`.
 // Tenant lifecycle, served by handleTenantRoute (docs/design.md, "Tenants"):
-//   POST /v1/tenants {id,label?}   GET /v1/tenants                       operator
-//   GET  /v1/tenants/<t>           POST .../rotate  GET .../events       operator or the tenant's administrator
-//   POST /v1/tenants/<t>/suspend | resume | installations | installations/remove   operator
+//   POST /v1/tenants {id,label?} -> enrollment code   GET /v1/tenants    operator
+//   GET  /v1/tenants/<t>           GET .../events                        operator or the tenant's administrator
+//   POST /v1/tenants/<t>/suspend | resume | installations | installations/remove | enrollment   operator
+//   POST /v1/tenants/<t>/enroll {code}  .../recover {recoveryCode}       whoever holds the code (docs/issues/070)
+//   POST /v1/tenants/<t>/rotate | recovery-code                          the tenant's administrator (never the operator)
 //   POST|GET /v1/tenants/<t>/workspaces {name}                           the tenant's administrator
 // The routes below take the tenant's path prefix too: /v1/tenants/<t>/workspaces/<ws>/<operation>.
 //   POST tokens     { role: "admin" | "agent", agentId?, label? }   admin, operator

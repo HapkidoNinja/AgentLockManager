@@ -48,7 +48,10 @@ describe("hosted mode", () => {
     const id = `hosted${Math.random().toString(36).slice(2, 8)}`;
     const created = await call("POST", "/v1/tenants", { token: OPERATOR, body: { id }, env: hosted });
     expect(created.status).toBe(201);
-    const cred = ((await created.json()) as any).credential as string;
+    const code = ((await created.json()) as any).enrollment.code as string;
+    const enrolled = await call("POST", `/v1/tenants/${id}/enroll`, { body: { code }, env: hosted });
+    expect(enrolled.status).toBe(200);
+    const cred = ((await enrolled.json()) as any).credential as string;
     expect((await call("POST", `/v1/tenants/${id}/workspaces`, { token: cred, body: { name: "main" }, env: hosted })).status).toBe(201);
     const admin = await call("POST", `/v1/tenants/${id}/workspaces/main/tokens`, { token: cred, body: { role: "admin" }, env: hosted });
     expect(admin.status).toBe(200);

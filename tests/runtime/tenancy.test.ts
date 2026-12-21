@@ -27,7 +27,9 @@ async function tenant() {
   const id = `open${++counter}x${Math.random().toString(36).slice(2, 6)}`;
   const created = await call("POST", "/v1/tenants", { id });
   expect(created.status).toBe(201);
-  const cred = created.body.credential as string;
+  // Even in open mode creation hands out an enrollment code, never a credential (docs/issues/070).
+  expect(created.body.credential).toBeUndefined();
+  const cred = (await call("POST", `/v1/tenants/${id}/enroll`, { code: created.body.enrollment.code })).body.credential as string;
   expect((await call("POST", `/v1/tenants/${id}/workspaces`, { name: "main" }, cred)).status).toBe(201);
   const base = `/v1/tenants/${id}/workspaces/main`;
   await call("POST", `${base}/resources`, { key: "res:a", rank: 10 }, cred);
