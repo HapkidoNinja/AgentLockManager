@@ -347,7 +347,10 @@ export class GitHubWatcher {
       }
 
       this.storage.transactionSync(() => {
-        // With the watch's new state, so a verdict is recorded once, even if the pull request closed meanwhile.
+        const current = this.read(ref.repoId, ref.number);
+        // Gone: closed meanwhile, or the workspace was deleted (issue 071), and nothing may be written into that.
+        if (!current) return;
+        // With the watch's new state, so a verdict is recorded once.
         if (changed) {
           const result = "result" in outcome ? outcome.result : undefined;
           this.engine.recordMergeCheck({
@@ -358,8 +361,6 @@ export class GitHubWatcher {
             blocking: result?.blocking.length ?? 0,
           });
         }
-        const current = this.read(ref.repoId, ref.number);
-        if (!current) return; // closed meanwhile
         if (current.mark === row.mark) {
           this.write(ref.repoId, ref.number, { ...w, facts, files, posted, force: false, failures: 0 }, null);
           if (listed) this.replacePaths(ref.repoId, ref.number, listed);

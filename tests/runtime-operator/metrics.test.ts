@@ -45,6 +45,17 @@ async function setClock(stub: DurableObjectStub, now: () => number) {
   });
 }
 
+/** Runs `fn` on the Coordinator instance behind `stub`, private fields and all. */
+async function inCoordinator(stub: DurableObjectStub, fn: (instance: any) => unknown) {
+  await runInDurableObject(stub, async (instance) => void (await fn(instance)));
+}
+
+/** What purge() does (issue 071); purge() itself refuses the default tenant's workspaces. */
+async function emptyStorage(coordinator: any) {
+  await coordinator.ctx.storage.deleteAll();
+  coordinator.open();
+}
+
 async function deliver(agentId: string) {
   const body = JSON.stringify(fixture("pull_request.opened", agentId));
   const res = await worker.fetch(
@@ -118,6 +129,37 @@ describe("merge checks in the metrics", () => {
     } finally {
       await setClock(stub, Date.now);
     }
+  });
+});
+
+describe("a merge check in flight when its workspace is deleted", () => {
+  // Deletion (issue 071) empties the storage and rebuilds the Coordinator. A check run being posted
+  // at that moment comes back afterwards: recording its verdict would write into the deleted workspace.
+  it("writes no merge_check row into the emptied storage", async () => {
+    const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(WORKSPACE));
+    await inCoordinator(stub, emptyStorage); // start empty: an earlier verdict for this commit would hide a write
+    const admin = (await rest("tokens", OPERATOR, { role: "admin" })).body.token as string;
+    const a = (await rest("agents", admin, { name: "agent-a", meta: { github: "agent-a-bot[bot]" } })).body;
+    fake.setPull(REPO.fullName, 7, fixture("pulls.get", a.id), fixture("pulls.files"));
+    const at = Date.now() + 30_000;
+    await setClock(stub, () => at);
+    let coordinator: any;
+    await inCoordinator(stub, (instance) => void (coordinator = instance));
+    let purged = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const response = await fake.fetch(input as any, init);
+      if (!purged && request.method === "POST" && request.url.endsWith("/check-runs")) {
+        purged = true;
+        await emptyStorage(coordinator);
+      }
+      return response;
+    });
+
+    await deliver(a.id);
+    await runDurableObjectAlarm(stub);
+    expect(purged).toBe(true);
+    await inCoordinator(stub, (instance) => expect(instance.engine.ledger(0)).toEqual([]));
   });
 });
 
