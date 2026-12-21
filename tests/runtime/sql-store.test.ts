@@ -2,6 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
 import { SqlStore } from "../../src/do/sql-store";
+import { actorSuite } from "../actor.suite";
 import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
 import { fenceSuite } from "../fence.suite";
@@ -50,6 +51,12 @@ describe("probes over SqlStore", () =>
 
 describe("retention over SqlStore", () =>
   retentionSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("ledger actor over SqlStore", () =>
+  actorSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

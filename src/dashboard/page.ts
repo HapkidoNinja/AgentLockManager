@@ -116,8 +116,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
     <h2>Ledger</h2>
     <p class="hint"><label><input type="checkbox" id="show-heartbeats"> show heartbeats</label> · newest first · times are the service clock, shown in your time zone</p>
     <div class="scroll"><table>
-      <thead><tr><th class="num">Seq</th><th>Time</th><th>Event</th><th>Agent</th><th>Resource</th><th class="num">Fence</th><th>Detail</th></tr></thead>
-      <tbody id="ledger"><tr><td colspan="7" class="empty">No data yet.</td></tr></tbody>
+      <thead><tr><th class="num">Seq</th><th>Time</th><th>Event</th><th>Agent</th><th>Acted by</th><th>Resource</th><th class="num">Fence</th><th>Detail</th></tr></thead>
+      <tbody id="ledger"><tr><td colspan="8" class="empty">No data yet.</td></tr></tbody>
     </table></div>
   </section>
 </main>
@@ -338,10 +338,26 @@ const PAGE = /* html */ `<!DOCTYPE html>
     return el("span", "probe server-" + verdict, ["server probe: " + verdict + " · " + String(p.latencyMs) + " ms"], title);
   }
 
+  // Who acted (docs/issues/056): the service derives it from the credential. It holds ids and, for a
+  // token, the label it was issued with. Shown only as text, like everything else here.
+  function actorText(a) {
+    if (!a || typeof a !== "object") return "";
+    if (a.role === "operator" || a.role === "open") return String(a.role);
+    var id = typeof a.tokenId === "string" ? a.tokenId : "?";
+    return String(a.role) + " token " + id.slice(0, 8);
+  }
+  function actorTitle(a) {
+    if (!a || typeof a !== "object") return "";
+    var parts = [String(a.role)];
+    if (a.tokenId) parts.push("token " + String(a.tokenId));
+    if (a.agentId) parts.push("agent " + String(a.agentId));
+    if (a.label) parts.push("label " + String(a.label));
+    return parts.join(", ");
+  }
   function renderLedger() {
     var body = $("ledger"), showHb = $("show-heartbeats").checked;
     var rows = events.filter(function (e) { return showHb || e.event !== "heartbeat"; }).slice().reverse();
-    if (!rows.length) { var td = el("td", "empty", ["No events yet."]); td.colSpan = 7; replace(body, [el("tr", null, [td])]); return; }
+    if (!rows.length) { var td = el("td", "empty", ["No events yet."]); td.colSpan = 8; replace(body, [el("tr", null, [td])]); return; }
     replace(body, rows.map(function (e) {
       var violation = (e.event === "claim_denied" || e.event === "takeover_denied") && String(e.detail || "").indexOf("rank_violation") === 0;
       var tr = el("tr", "ev-" + String(e.event).replace(/[^a-z_]/g, "") + (violation ? " violation" : ""), [
@@ -349,6 +365,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
         el("td", "num", [time(e.ts)], typeof e.ts === "number" ? new Date(e.ts).toISOString() : ""),
         el("td", "ev mono", [String(e.event)]),
         el("td", "data", [agentLabel(e.agentId)], e.agentId || ""),
+        el("td", "data mono", [actorText(e.actor)], actorTitle(e.actor)),
         el("td", "data mono", [e.key || ""]),
         el("td", "num", [e.fencingToken === undefined ? "" : String(e.fencingToken)]),
         el("td", "data", [e.detail || "", probeBadge(e.probe)]),

@@ -94,6 +94,18 @@ export const LEDGER_EVENTS = [
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
+/**
+ * Who acted, on a ledger row (docs/issues/056). Derived by the service from the authenticated
+ * credential, never from a request body. It holds stable ids only: never a secret or its hash.
+ * `label` is the free text the token was issued with (data, like every label), copied when the
+ * row is written, so the row still names a token after it is revoked.
+ */
+export type Actor =
+  | { role: "operator" }
+  | { role: "open" }
+  | { role: "admin"; tokenId: string; label?: string }
+  | { role: "agent"; tokenId: string; agentId: string; label?: string };
+
 export interface LedgerEvent {
   seq?: number;
   ts: number;
@@ -103,6 +115,13 @@ export interface LedgerEvent {
   leaseId?: string;
   fencingToken?: number;
   detail?: string;
+  /**
+   * The credential that caused the row, on administrative actions (token, agent, resource,
+   * probe and settings changes) and gate results. Absent on rows the service writes itself
+   * (expiry, retention) and on rows for agents' own claims, heartbeats and releases, whose
+   * `agentId` already names the agent.
+   */
+  actor?: Actor;
   /** On `takeover` and probe-related `takeover_denied` rows: how "the resource is free" was established. */
   probe?: ProbeEvidence;
 }
