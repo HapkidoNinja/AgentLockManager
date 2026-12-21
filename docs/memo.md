@@ -1,254 +1,324 @@
 # Productization memo
 
-*Agent Lock Manager: should it become a product? Prepared December 2026 for a technical reader. Issue #10.*
+*Agent Lock Manager: should it become a product? Prepared December 2026 for a technically literate decision-maker. The main memo takes 10–15 minutes to read. Implementation detail, Cloudflare architecture and issue references are in the [appendices](#appendix-a-what-is-built).*
+
+**Evidence labels.** Each claim that carries weight is labelled with its standing:
+
+- **[Fact]** is demonstrated in this repository or its deployment.
+- **[Evidence]** is external and cited.
+- **[Hypothesis]** is unproven and has to be validated.
+- **[Plan]** is future work.
+
+There are no customers, usage figures or quotes yet, and this memo invents none.
 
 ## Summary
 
-Teams now run several coding agents at once: in terminals on two laptops, in CI, and in vendors' cloud sandboxes. Those agents collide on the same files, migrations, deploy slots and test environments. The usual fixes, such as git worktrees, lock files and local MCP servers, work only on one machine or only at merge time.
+Coding agents are moving from suggesting changes to acting on shared systems: they edit the same repository, run migrations, deploy, and recreate test environments. When several agents act at once, from different vendors and machines, nothing coordinates them. Agent Lock Manager is **vendor-neutral coordination and concurrency control for autonomous agents acting on shared, potentially destructive resources**. Its first wedge is the most visible collision: files, with enforcement at merge time.
 
-Agent Lock Manager is a coordination service with one authority per workspace. It is built on Cloudflare Workers and Durable Objects. Agents take **leases** on resources: files and directories (`path:` keys), or anything else a team names. The rules are textbook distributed-systems techniques: ranked acquisition for deadlock freedom, leases with heartbeats and TTLs, safe takeover, fencing tokens, and a transactional ledger. A **GitHub merge check** blocks a pull request while another agent holds a lease on a file the pull request changes.
+Three levels of maturity, kept distinct throughout:
 
-The v0.1 prototype is built and tested. It is deployed to Cloudflare and enforces coordination on its own repository, where the merge check is a required status check on `main`. It is not yet a product. It has no multi-tenancy (#49), no OAuth or SSO (#50), no billing, no fair queue and no server-side probes. Several limitations are documented and still open, among them merge queues (#51) and case-insensitive paths (#37).
+| Level | What it is | Standing |
+|---|---|---|
+| **Exists today** | A deployed coordination service with leases, crash recovery, fencing tokens, MCP access for agents, a CLI, a live dashboard, and a GitHub merge check. The merge check is required on this repository's `main`. | [Fact] |
+| **Proposed product** | A hosted, vendor-neutral coordination service for teams running several agents, sold per workspace. | [Plan] |
+| **Could emerge** | A broader control plane for how agents interact with shared engineering infrastructure (see [Vision](#11-vision-not-built)). | Vision only |
 
-The recommendation is to pursue it as a hosted product, at a small scope: a hosted workspace per repository, with MCP and a merge check. It would be free for small teams, paid per workspace with included agents, and enterprise on request. The license (FSL-1.1-ALv2) is source-available today and lets teams self-host for free. Each version converts to Apache 2.0 after two years, and the project is open to partnership terms for a hosted offering. The sections below give the evidence and the gaps.
+**The commercial thesis**
 
-> **Placeholder: demo video.** `[[DEMO VIDEO LINK: three agents on two machines, issue #8]]`
->
-> **Placeholder: usage.** `[[USAGE NUMBERS: workspaces, agents, leases granted, conflicts prevented, merge checks posted, p50/p95 claim latency, over a stated period]]`
+| Question | Answer | Standing |
+|---|---|---|
+| Who has the problem? | Teams with three or more agents working on one repository across machines or vendors. Their platform or developer-experience team owns the fallout. | [Evidence] that the setup is common; [Hypothesis] that it is painful enough to buy for |
+| How often, how expensive? | Unknown in numbers. Practitioners report overwrites, merge conflicts and shared-resource collisions as routine with parallel agents. The cost of one bad concurrent migration or deploy is an incident, not a merge conflict. | [Evidence] for frequency, qualitatively; [Hypothesis] for cost |
+| Why do current alternatives fall short? | Worktrees isolate files but not databases, deploys or environments, and they move collisions to merge time. Local lock servers stop at one machine. Vendor features coordinate only that vendor's agents. | [Evidence] |
+| Why buy rather than build? | A lock is easy. Maintained coordination infrastructure is not: cross-machine authority, crash recovery, fencing, GitHub enforcement, identity, and someone on call. | [Hypothesis], argued in [Build vs. buy](#5-build-vs-buy) |
+| Why does the advantage hold as vendors evolve? | Teams are likely to mix vendors and humans, and coordination must be neutral to cover all of them. Non-file resources and fencing sit outside any one vendor's product. | [Hypothesis], the main thing to validate |
+
+**Recommendation.** Validate before building more. Recruit three design-partner teams and run an eight- to twelve-week pilot with explicit proof and kill criteria ([Validation plan](#8-validation-plan)). Build the hosted product only if the pilots show meaningful prevented conflicts and at least one team willing to pay.
+
+> **Placeholder: demo video.** `[[DEMO VIDEO LINK: three agents on two machines]]`
 
 ## 1. The problem
 
-Parallel coding agents are now normal. GitHub's Copilot coding agent turns an assigned issue into a pull request. OpenAI's Codex runs tasks in cloud sandboxes. Cursor runs agents in detached cloud VMs. Claude Code can run teams of sessions in parallel ([overview of background agents](https://alexcloudstar.com/blog/best-background-coding-agents-2026/), [Claude Code agent teams](https://code.claude.com/docs/en/agent-teams)). Each vendor isolates *its own* agents, in a container, a VM or a branch ([DZone](https://dzone.com/articles/two-ai-coding-agents)). None of them coordinates with agents from another vendor, another machine, or a human's terminal.
+**Agents now act, in parallel, on shared things.** GitHub's Copilot coding agent turns issues into pull requests. OpenAI's Codex and Cursor run agents in cloud sandboxes, and Claude Code runs teams of local sessions [Evidence: [overview](https://alexcloudstar.com/blog/best-background-coding-agents-2026/), [Claude Code agent teams](https://code.claude.com/docs/en/agent-teams)]. Each vendor isolates its own agents in a container, VM or branch [Evidence: [DZone](https://dzone.com/articles/two-ai-coding-agents)]. None coordinates with another vendor's agents, another machine, or a person at a terminal.
 
-What goes wrong in practice:
+**What goes wrong** [Evidence: [flaviocopes.com](https://flaviocopes.com/parallel-agent-conflicts/), [Augment Code](https://augmentcode.com/guides/git-worktrees-parallel-ai-agent-execution)]:
 
-- **Same file, two agents.** Without isolation, agents overwrite each other's edits and fight over git's index lock. With worktrees, the collision moves to merge time, where it is found late and resolved by hand ([flaviocopes.com](https://flaviocopes.com/parallel-agent-conflicts/), [Augment Code](https://augmentcode.com/guides/git-worktrees-parallel-ai-agent-execution)).
-- **Shared resources that aren't files.** Two agents run the same database migration, deploy over each other, or take the same port or test environment. Worktrees don't isolate these ([flaviocopes.com](https://flaviocopes.com/parallel-agent-conflicts/)).
-- **Crashed agents.** An agent that dies while holding a lock file leaves it there, and a human has to notice and clean up.
-- **Late writes.** An agent paused past its lease (by a slow network, a suspended laptop or a long tool call) wakes up and writes anyway. The textbook fix is fencing tokens checked by the resource ([Kleppmann, "How to do distributed locking"](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)).
+- **Files.** Agents overwrite each other's edits. With worktrees, the collision surfaces later, as a merge conflict resolved by hand.
+- **Resources that are not files.** Two agents run the same migration, deploy over each other, or recreate the same test environment. Worktrees do nothing here.
+- **Crashes.** An agent dies holding a lock file, and a person has to notice and clean up.
+- **Late writes.** An agent paused past its lease wakes up and writes anyway. The textbook defence is fencing tokens checked by the resource [Evidence: [Kleppmann](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)].
 
-The common advice is to split work so agents never overlap. That is a plan, not a guarantee, and it fails just when work becomes interdependent.
+**Why it matters more over time** [Hypothesis]. The destructive cases grow with agent autonomy: deploys, migrations, pipelines, secret rotations, releases. A merge conflict costs minutes. A concurrent migration or a deploy over a deploy costs an incident. The common advice, to split work so agents never overlap, is a plan rather than a guarantee, and it breaks when work becomes interdependent.
 
-## 2. What exists today (merged on `main`)
+**What is not known.** How often meaningful collisions happen per team per week, and what they cost. The validation plan exists to measure this.
 
-Everything in this section is in the repository and covered by tests. Three Vitest projects run them: Node with an in-memory store, workerd with real Durable Object SQLite in open mode, and workerd with the operator secret and a fake GitHub API. CI runs typecheck, tests and a Worker bundle on every pull request. The detail is in [design.md](design.md).
+## 2. What exists today
 
-### The coordination engine
+All of the following is built, tested and merged **[Fact]**:
 
-All rules live in one runtime-agnostic module (`src/core/engine.ts`). Every adapter is thin: the Durable Object, the MCP server, the dashboard, the CLI and the GitHub App. The design invariants ([design.md, Invariants](design.md#invariants)) are:
+- **A coordination service** on Cloudflare Workers and Durable Objects, deployed to the owner's Cloudflare account. It enforces coordination on this repository, where the **Agent Lock Manager** merge check is a required status check on `main`.
+- **Leases on any resource**: files and directories, or named resources such as `migrations` or `deploy:staging`. Every lease has a heartbeat and an expiry, so a crashed agent's hold lapses without human help.
+- **Deadlock-free acquisition** by a fixed resource order, so agents holding several resources cannot wait on each other in a cycle.
+- **Safe takeover and fencing.** A dead holder's lease can be taken over only when two independent signals agree. Every grant carries an increasing token that downstream systems can check, which stops late writes.
+- **A ledger** of every change, committed together with the change, and safe retries of every write.
+- **Agent access** through MCP (any MCP client, such as Claude Code or Cursor), a CLI that wraps commands (`alm claim migrations -- npm run migrate`), a typed client and an HTTP API.
+- **A live dashboard** showing who holds what, and why.
+- **GitHub enforcement.** A pull request cannot merge while another agent holds a lease on a file it changes. The check updates itself when leases change.
+- **Self-hosting in one click** through a Deploy to Cloudflare button, on the free plan.
+- **Scale of the build.** About 5,300 lines of TypeScript and 667 automated tests, including runtime tests against the real Durable Object storage and a fake GitHub API.
 
-1. **The lock is the safety property.** Messages, dashboards and the merge check are hints. Correctness never depends on one being delivered.
-2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim must lie strictly after everything the agent already holds, so no cycle of waiters can form. Path resources take up a *span* of the order (the subtree of their literal prefix), and the design doc gives the argument for why spans keep this sound. Shared-to-exclusive upgrades are refused unless they can be granted at once (`upgrade_conflict`, issue #35). Takeovers pass the same ranking check (issue #34).
-3. **Leases expire.** A lease is live while `heartbeatAt + ttlMs > now`. A lapsed lease blocks no one, even before the Durable Object alarm sweeps it.
-4. **Takeover needs two signals:** a heartbeat older than `staleFactor × interval` (3 × 60 s by default) *and* a probe confirming the resource is free.
-5. **Fencing.** Every grant or takeover issues a strictly increasing fencing token. `POST fence` (and the MCP tool `validate_fence`) tells a downstream system whether a write under a token may go ahead, including under a covering path lease (issue #36).
-6. **One clock.** The service stamps every time. Clients never supply one.
-7. **Transactional ledger.** Each state change and its ledger row commit in one SQLite transaction. The engine accepts only events from a closed list of 13.
-8. **Idempotent mutations.** `claim` and `takeover` take a nonce, and a retry returns the first answer.
-9. **Agent text is data.** Purposes, names and notes are bounded and validated on input, and wrapped as `untrusted_text` on output. This blocks a prompt-injection channel between agents (issue #11).
-10. **Identity comes from the credential.** The acting agent is derived from its token, never from the request body.
+What this is **not** yet: a multi-tenant hosted service, with SSO, billing and support. The techniques are decades old and credited in [prior-art.md](prior-art.md). The engineering is in applying them to agents, across machines, with enforcement. [Appendix A](#appendix-a-what-is-built) has the design invariants, and [Appendix B](#appendix-b-why-cloudflare-durable-objects) explains why Durable Objects fit.
 
-### Interfaces
+## 3. Who buys, and how
 
-- **HTTP API** under `/v1/workspaces/<workspace>/`: claim, heartbeat, release, takeover, holders, fence, state, ledger, and token and agent administration.
-- **Remote MCP server** at `/mcp/<workspace>`. It is stateless Streamable HTTP built on the Agents SDK's `createMcpHandler`, and agents authenticate with the same bearer tokens ([mcp.md](mcp.md)).
-- **CLI and typed client.** `alm claim migrations --ttl 10m -- npm run migrate` holds a lease around a command, heartbeating and releasing for you ([client.md](client.md)).
-- **Live dashboard.** A read-only WebSocket stream using the hibernation API, with token re-checks on every frame.
-- **Identity and access.** Operator, admin and agent tokens. Only hashes are stored. Revoking an agent's last token releases its leases in the same transaction. Per-token and per-workspace rate limits.
-
-### The merge check
-
-A GitHub App posts a check run named **Agent Lock Manager** on every pull request ([github-app.md](github-app.md), [design.md, Merge check](design.md#merge-check)):
-
-- Each changed file, and the old name of a renamed file, is checked as `path:<file>`. Another agent's live lease covering it fails the check, in either mode, because merging is a write.
-- The pull request's own agent, named by an `alm/<agent id>/...` branch or an `ALM-Agent:` line, is never blocked by its own leases. If the agent is registered with `meta.github`, the claim counts only when GitHub's authenticated author matches that login.
-- An `ALM-Fence: <key> <token>` line makes the check fail if the lease was taken over, released, expired or re-granted since.
-- The check re-runs on pull request events *and* when an overlapping lease changes. GitHub I/O runs in the Durable Object's alarm, never on an agent's request path.
-- The webhook is authenticated by HMAC signature and reaches the Durable Object over RPC, not HTTP. The App asks only for Checks (write), Pull requests (read) and Metadata.
-
-**Status.** The Worker is deployed to the owner's Cloudflare account (issue #33). The App is installed on this repository, and the check is required on `main`. This repository's recent pull requests carry a passing **Agent Lock Manager** check next to CI.
-
-## 3. Why Cloudflare Durable Objects fit
-
-A lock service needs one serialized authority per scope, reachable from anywhere, that keeps its state and wakes itself up. That is close to the definition of a Durable Object:
-
-| Need | Platform piece | How it is used here |
-|---|---|---|
-| One authority per workspace, from any machine | Durable Objects are globally unique, addressable by name, and process requests one at a time ([docs](https://developers.cloudflare.com/durable-objects/concepts/what-are-durable-objects/)) | `idFromName(workspace)` routes every request for a workspace to one `Coordinator`. No consensus cluster to run. |
-| State and history that can't disagree | SQLite-backed storage with synchronous transactions ([SQL storage API](https://developers.cloudflare.com/durable-objects/api/sql-storage)) | Lease change and ledger row in one `transactionSync` (invariant 7). |
-| Expiry without a human | Alarms: one per object, at-least-once, with platform retries ([Alarms API](https://developers.cloudflare.com/durable-objects/api/alarms)) | The alarm sweeps lapsed leases, posts due merge checks and re-arms. The engine treats the alarm as a wake-up, not as evidence of time, so duplicate or early firings are harmless. |
-| Live views without paying for idle connections | WebSocket hibernation | Dashboard sockets survive hibernation, with their cursor kept in the socket attachment. |
-| Agents speak MCP | Agents SDK `createMcpHandler` ([Cloudflare remote MCP guide](https://developers.cloudflare.com/agents/model-context-protocol/guides/remote-mcp-server/)) | `/mcp/<workspace>` with no per-session state, so no tokens are persisted. |
-| Edge entry and auth | Workers, with Access or the Workers OAuth Provider for MCP later ([Secure MCP servers with Access](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/), [MCP authorization](https://developers.cloudflare.com/agents/model-context-protocol/authorization)) | Today: the Worker routes and rejects missing tokens before waking an object. Access and OAuth are **not yet used** (see section 5). |
-
-Other reasons it fits:
-
-- **Cost scales with use.** The Workers Free plan includes SQLite-backed Durable Objects (100,000 requests a day, 5 GB of storage). Paid SQLite storage is billed per row read and written and per GB-month ([pricing](https://developers.cloudflare.com/durable-objects/platform/pricing), [storage billing changelog](https://developers.cloudflare.com/changelog/2025-12-12-durable-objects-sqlite-storage-billing)). One agent heartbeating once a minute makes about 1,440 requests a day. A ten-agent team fits the free daily request allowance with room to spare. `[[MEASURED: requests and rows written per agent-day from the deployment]]`
-- **One object per logical unit is the platform's own guidance.** Cloudflare recommends one object per unit that needs coordination, such as a room or a document. A single object handles on the order of hundreds to a thousand simple requests per second ([Rules of Durable Objects](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects)). A workspace is that unit, and one repository's agents are far below that rate.
-- **Alternatives cost more to operate.** etcd leases and locks, or Kubernetes Lease objects, give similar primitives ([etcd concurrency API](https://etcd.io/docs/v3.4/dev-guide/api_concurrency_reference_v3/)), but someone has to run a cluster. A Redis lock has no fencing tokens ([Kleppmann](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)). Agents on developer laptops and vendors' sandboxes need a public, authenticated endpoint more than they need a data-center cluster.
-
-## 4. Who would use it, and how they'd adopt it
-
-**Primary users.** Engineering teams that run several coding agents on one repository, across more than one machine or vendor. For example: two developers each running agents locally, plus a cloud agent assigned issues, plus CI jobs that run migrations or deploys. The pain grows with the number of agents and with shared non-file resources.
-
-**Secondary users.**
-- Platform teams that want a merge-time guard against agents and humans racing on the same paths.
-- Builders of agent frameworks and orchestrators who need a lease and fencing primitive and would rather not run one. One framework already ships a Durable Object lock manager for its own runs ([Helix Agents](https://agents-abf5c3.gitlab.io/guide/distributed-coordination.html)), which suggests the primitive is wanted.
-
-**Adoption path**, from lowest commitment to highest:
-
-1. **Watch only.** Install the GitHub App and point agents at the MCP endpoint. Agents claim `path:` keys before editing, and the dashboard shows who holds what. Nothing is enforced yet.
-2. **Guard non-file resources.** An admin defines each resource and its rank once (`POST resources`). Then risky commands are wrapped: `alm claim migrations -- npm run migrate`, `alm claim deploy:staging -- ./deploy.sh`. The lease's TTL and heartbeat handle crashes.
-3. **Enforce at merge.** Make **Agent Lock Manager** a required check, and bind each agent to its GitHub login (`meta.github`) so the agent a pull request names is authenticated.
-4. **Fence writes.** Systems that accept writes, such as a migration runner or a deploy API, call `fence` and reject stale tokens. Pull requests declare `ALM-Fence:`.
-
-Each step is useful by itself, and none requires changing the agents' vendor. An MCP config line is enough for Claude Code, Cursor and any Streamable HTTP client ([mcp.md](mcp.md)).
-
-## 5. What's missing to be a product
-
-### Tenancy, identity and billing
-
-- **Flat workspace namespace.** A workspace is whatever name appears in the URL, and one operator secret can act in every workspace. A hosted service needs accounts and organizations, workspace creation with ownership, names scoped per tenant (for example `idFromName(tenant + "/" + workspace)`), and an operator role that is not a single shared secret. Tracked in #49.
-- **One GitHub App per deployment.** Today the App is created "only on this account". By default each installed repository maps to the workspace `<owner>.<repo>`. A public, multi-tenant App must map each installation to the tenant that owns it, so one tenant's installation can never read or block another tenant's workspace (#49).
-- **OAuth and SSO.** MCP clients send workspace bearer tokens, and tokens never expire on their own ([design.md, Known limitations](design.md#known-limitations-v01)). Teams will expect OAuth for MCP and SSO for the dashboard and admin actions, through Cloudflare Access or the Workers OAuth Provider ([Cloudflare MCP authorization](https://developers.cloudflare.com/agents/model-context-protocol/authorization)). Tracked in #50.
-- **Read scoping.** Any agent token can read the whole workspace state and ledger, including other agents' purposes. On a public repository, the merge check's output is visible to anyone who can see the repository.
-- **Metering and billing.** There is nothing to count usage with or charge against yet. Analytics is issue #24.
-- **Edge abuse controls.** Rate limits count authenticated requests per workspace. Anonymous floods are left to Cloudflare's WAF or a rate-limiting binding.
-- **Operations.** Backups and export of a workspace's ledger, data deletion on request, status reporting, and an SLA.
-
-### M2: v1.1 (open issues)
-
-| Issue | Why a product needs it |
-|---|---|
-| #13 Fair wait queue | Conflicts are reported, not queued, so callers poll and retry. Busy workspaces need fairness and anti-starvation. Upgrades must stay unqueued. |
-| #14 ETAs to waiters | Lets a blocked agent decide whether to wait or work on something else. |
-| #15 Sequence allocator | Collision-free numbering, for example migration numbers, is a common agent conflict. |
-| #16 Probe webhooks | `probeConfirmedFree` is asserted by the client today. Server-side probes make takeover's second signal independent in fact. |
-| #17 Escalation for destructive operations | An exclusive, approved path for drops, force-pushes and production deploys. |
-| #18 Gate-verified merge check | Ties the merge check to a green gate result for the exact SHA. |
-| #19 Reachability | Detects agents that have gone dark before their TTL runs out. |
-| #20 Retention | The nonce table and ledger grow without bound. Each heartbeat adds a ledger row, so the ledger grows by about 1,440 rows per agent-day, and storage cost and scan time grow with it. |
-| #37 Path case and Unicode | Keys are case-sensitive and not normalized, so on Windows and macOS `src/A.ts` and `src/a.ts` don't conflict. Issue #37 adds NFC normalization and a per-workspace case setting. |
-| #49 Multi-tenancy and per-tenant isolation | Tenant-scoped workspaces, per-tenant administrators, GitHub installations mapped to their tenant, per-tenant limits, data export and deletion. |
-| #50 OAuth and SSO | SSO for operators and admins, OAuth for agents over MCP, and token expiry, without persisting bearer tokens. |
-| #51 Merge queues | The merge check handles `merge_group` events, so it can be required in repositories that use a merge queue. |
-
-### M3: later (open issues)
-
-Blackout windows for actors outside the system (#21), declared and tainting properties (#22), a reconciler against git (#23), and contention analytics (#24). Analytics is also the basis for usage-based pricing and for the "conflicts prevented" figure a buyer will ask for.
-
-### Other documented limitations
-
-- **Merge queues are not supported yet (#51).** The check doesn't handle `merge_group` events. A merge queue waits for required checks on its own commit, so making this check required there would stall the queue ([GitHub: managing a merge queue](https://docs.github.com/en/enterprise-server@3.19/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue), [github-app.md, Limitations](github-app.md#limitations)). Large teams that use merge queues are exactly the target buyers, so this is the first gap to close after tenancy.
-- **The check lags lease changes by seconds.** It is a guard at merge, not the safety property.
-- **Pull request size.** GitHub lists at most 3,000 changed files, and a larger pull request fails the check.
-- **Fork pull requests.** **Re-run** does nothing on a fork pull request, so the author has to push again.
-- **Linear scans.** Overlap checks, sweeps and alarm planning scan every live lease. That is fine for one repository's agents, but it needs an index before very large workspaces.
-- **Homoglyphs.** Text validation is not Unicode normalization, so look-alike characters are accepted.
-- **Bracketed file names.** Key syntax refuses `[` and `{`, so a file like `app/[slug]/page.tsx` can be locked only through a parent directory or a glob.
-
-## 6. Pricing hooks
-
-The issue names three units. Each maps to something the service already tracks:
-
-| Unit | Maps to | Pros | Cons |
+| Buyer | Their problem | How they buy | Standing |
 |---|---|---|---|
-| **Per workspace** (repository) | One Durable Object | Simple, predictable, matches how GitHub Apps are installed | Doesn't grow with agent count, which is where the value grows |
-| **Per agent** (registered and active in the period) | Agent registry and tokens | Tracks value: more agents, more collisions avoided | Agents are cheap to create, so it needs a fair "active" definition |
-| **Per lease-hour** | Ledger (grant to release or expire) | Pure usage pricing, close to the platform's own cost | Hard for buyers to predict, and it penalizes careful long holds |
+| **Platform or developer-experience team** in an engineering org with 50 or more engineers | Owns CI, deploys and shared environments. Gets paged when agents collide on them. Wants one control that works for every agent vendor the org allows. | Evaluates the self-hosted copy, then wants a hosted service with SSO and an SLA. Pays from the platform or tooling budget, often through procurement and a security review. | [Hypothesis] |
+| **Engineering manager or tech lead** running several agents on one team | Sees agents redo or undo each other's work. Wants it to stop without changing vendors. | Bottom-up: installs the GitHub App, adds an MCP line, and pays with a team card if the free tier is outgrown. | [Hypothesis] |
+| **Builders of agent orchestrators and frameworks** (secondary) | Need a lease and fencing primitive and would rather not run one. One framework already ships a Durable Object lock manager [Evidence: [Helix Agents](https://agents-abf5c3.gitlab.io/guide/distributed-coordination.html)]. | API usage, possibly embedded. Partnership rather than seats. | [Hypothesis] |
 
-The direction, to be tested with design partners:
+The likely motion is **bottom-up adoption by a team, then expansion by the platform team** [Hypothesis]. The adoption path is built so that each step works by itself [Fact for the capabilities]:
 
-- **Free for small teams.**
-- **Paid per workspace, with agents included.** The workspace is the unit a team installs and reasons about, and the included agents cover the value that grows with agent count.
-- **Enterprise on request:** SSO and Access, audit export, retention and an SLA.
+1. **Watch.** Install the GitHub App, point agents at the MCP endpoint, and see who holds what on the dashboard.
+2. **Guard the dangerous resources.** Wrap migrations and deploys in a lease with the CLI.
+3. **Enforce at merge.** Make the check required, and bind each agent to its GitHub login.
+4. **Fence writes.** Deploy and migration systems reject stale tokens.
 
-Lease-hours are tracked for capacity planning, not billed.
+None of these steps requires changing agent vendors.
 
-**The cost argument.** The service's own costs are small and track usage (section 3). A workspace is one Durable Object, which uses no compute while idle (only its stored data is billed), and dashboard sockets hibernate. Its steady load is about one heartbeat a minute per active agent, plus claims, releases and merge checks. That leaves a free tier that is cheap to offer, and a paid tier whose price reflects the value of avoided collisions, not the cost of running it.
+## 4. Competition and the moat
 
-## 7. Competitive landscape
+| Alternative | What it does well | Where it falls short for this problem | Standing |
+|---|---|---|---|
+| **Worktrees plus merge-time resolution** (status quo) | Free, built into git, no new service | Isolates files only. Migrations, deploys and environments still collide. Overlaps are found late. | [Evidence] |
+| **Local coordination tools**: [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail), [coord](https://github.com/amittell/coord), [CoordinationHub](https://pypi.org/project/coordinationhub/), [mcp-lock-manager](https://glama.ai/mcp/servers/maxwellplanck/mcp-lock-manager) and others ([prior-art.md](prior-art.md)) | Free and quick to try. Some add messaging, a dashboard or a pre-commit guard. | By their own descriptions, mostly one host or one team's server, advisory reservations, and files only. Few have fencing or merge enforcement. | [Evidence] |
+| **Agent vendors' built-in coordination** (for example Claude Code agent teams' task claiming; Copilot, Codex and Cursor's per-task isolation) | Zero setup inside one product | Covers that vendor's agents only. No coordination with other vendors, people or CI. | [Evidence] today; [Hypothesis] that it stays so |
+| **GitHub building it in** (for example file reservations for Copilot agents, or a native merge rule) | Owns the merge point and the biggest agent distribution | Would cover GitHub's surface. Unclear whether it would cover deploys, migrations, non-GitHub runners, or fencing in downstream systems. | [Hypothesis]: the most serious threat |
+| **General lock services** (etcd, ZooKeeper, Kubernetes Leases, Redis) | Mature primitives | Self-operated. No agents, file paths, MCP or pull requests. Redis locks lack fencing [Evidence: [Kleppmann](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)]. | [Evidence] |
+| **Build in-house** | Fits exactly | See [Build vs. buy](#5-build-vs-buy) | [Hypothesis] |
 
-Agent coordination is an active area, and several projects came first ([prior-art.md](prior-art.md)). By their own descriptions:
+**The moat is a hypothesis to validate, not a claim.** It rests on three properties, each of which a vendor could copy, but none of which a single vendor is motivated to provide for its competitors:
 
-- **[MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail)** ([Rust rewrite](https://github.com/Dicklesworthstone/mcp_agent_mail_rust)): agent-to-agent messaging plus advisory file reservations over MCP. The Rust version adds an optional pre-commit hook that blocks commits to files other agents have reserved. It is the closest in spirit, and it runs on one host.
-- **[coord](https://github.com/amittell/coord)** ([`coord-mcp-server` on PyPI](https://pypi.org/project/coord-mcp-server/)): a coordination service for teams of agent sessions on one codebase, with an HTTP API, MCP and a dashboard. It has file claims, and newer versions add symbol-scope claims.
-- **[CoordinationHub](https://pypi.org/project/coordinationhub/)**: an MCP server with lock tools, declarative coordination graphs and file ownership.
-- **[Helix Agents](https://agents-abf5c3.gitlab.io/guide/distributed-coordination.html)**: a framework whose lock managers include a Durable Object one. It is a library inside one framework, not a shared service.
-- **Many small MCP lock servers** (for example [mcp-lock-manager](https://glama.ai/mcp/servers/maxwellplanck/mcp-lock-manager) and [mcp-mcp-locks](https://glama.ai/mcp/servers/mattbaylor/mcp-mcp-locks)), plus Tirith, task-graph-mcp, Befall and Marcus (see [prior-art.md](prior-art.md)).
-- **Adjacent features in agent products.** Claude Code agent teams use file locking for claiming tasks within one local team ([docs](https://code.claude.com/docs/en/agent-teams)). Copilot, Codex and Cursor isolate each task in its own branch or sandbox. None of these coordinate across vendors or machines.
-- **General lock services.** etcd, Kubernetes Leases, ZooKeeper and Redis locks are mature primitives, but they are self-operated and don't know about agents, file paths or pull requests.
+1. **Cross-vendor, cross-machine authority.** One place where every agent, person and CI job claims, whoever built the agent. This holds only if teams really mix vendors. *Validate:* count vendors per design-partner team.
+2. **Non-file resources.** Deploys, migrations, environments and pipelines are outside the repository host's merge point. *Validate:* the share of leases on non-file resources.
+3. **Fencing** that downstream systems check, so safety does not rest on agents behaving. *Validate:* whether any partner wires a deploy or migration system to check tokens.
 
-**Where this project differs.** These are differences of scope, not new techniques:
-- A hosted authority reachable from every machine and vendor.
-- Deadlock freedom by construction (ranked acquisition), rather than timeouts.
-- Resources beyond files.
-- A ledger that commits with every state change.
-- Fencing that downstream systems can check.
-- Enforcement at merge.
+If vendors or GitHub ship good-enough coordination and teams standardise on one vendor, the thesis weakens sharply. That is a kill signal in [section 8](#validation-criteria-and-kill-signals).
 
-The core techniques (resource ordering, leases, fencing, multi-granularity locking) are decades old and credited in [prior-art.md](prior-art.md#foundations).
+## 5. Build vs. buy
 
-**The main competitive risk** is that agent vendors build coordination into their own products. Section 8 covers it.
+The pitch is **maintained coordination infrastructure**, not a locking algorithm. A team can write a Redis lock and a pre-commit hook in a day. The question is what it costs to own everything around it over years.
 
-## 8. Risks
-
-| Risk | Likelihood and impact | Mitigation |
+| Capability | Build it yourself | Buy (proposed hosted service) |
 |---|---|---|
-| **Vendors build it in.** Each agent vendor adds its own locking. | High likelihood. Medium impact: each vendor's locks cover only its own agents. | Stay vendor-neutral, MCP-first, and enforce at merge, which covers every vendor and humans too. |
-| **Agents don't claim.** The model forgets to call `claim`, or ignores a conflict. | High likelihood, high impact. | The merge check catches unclaimed overlaps at merge. The CLI wraps commands so a claim isn't the model's choice. MCP tool descriptions state the rules. Measure the claim rate. `[[USAGE NUMBERS: share of merged PRs whose files were claimed]]` |
-| **Too much friction.** Ranked acquisition refuses out-of-order claims, and conflicts aren't queued. | Medium. | Clear `rank_violation` answers that name the conflicting hold, a documented order (claiming non-overlapping keys in `(rank, key)` order always passes the ranking check), the fair queue (#13), and ETAs (#14). |
-| **Security of a shared authority.** Tokens leak, or agent text carries prompt injection. | Medium likelihood, high impact. | Hashed tokens, revocation, rate limits, and untrusted-text wrapping are in place. OAuth or SSO and token expiry (#50), tenant isolation (#49) and read scoping are still needed (section 5). |
-| **Platform dependence.** Durable Objects are Cloudflare-only. | Certain, medium impact. | The engine is runtime-agnostic, with a store interface and an in-memory store that runs in tests. Another adapter is possible but not planned. |
-| **Merge queue gap** blocks large teams. | Medium. | `merge_group` support (#51) is a prerequisite for enterprise. |
-| **License confusion.** Buyers read "source-available" as open source, or fear lock-in. | Low to medium. | Plain-language summary in the README, and Apache-2.0 conversion after two years (section 9). |
-| **Unbounded storage** from the ledger and nonces. | Certain over time, low impact in the short term. | Retention (#20) before general availability. |
+| Cross-machine authority | Run and secure a reachable service for laptops, CI and vendor sandboxes | Hosted. One endpoint per workspace. |
+| Agent integrations | Write and maintain an MCP server, CLI and client for each agent tool, and follow MCP's changes | MCP, CLI, client and HTTP included and kept current |
+| Lease management | Heartbeats, expiry, clock handling, idempotent retries | Built and tested **[Fact]** |
+| Crash recovery | Detect dead holders without stealing from slow ones | Two-signal takeover **[Fact]** |
+| Fencing | Tokens, plus a validation API for downstream systems | Built **[Fact]** |
+| GitHub integration | An App, webhook security, check runs, re-checks when leases change | Built **[Fact]** |
+| Security and identity | Tokens, revocation, rate limits, prompt-injection hygiene, and later SSO | Tokens and hygiene built **[Fact]**, SSO planned **[Plan]** |
+| Reliability and ownership | On-call, upgrades, incident response, audits | The vendor's job **[Plan]** |
 
-## 9. Licensing and partnerships
+**The evidence on scope** [Fact]: a first version of only the core is about 5,300 lines and 667 tests. [Hypothesis]: an internal team's real cost is less the first build than the years of upkeep, on-call and security review for a tool that is not its product. That is the usual argument for buying infrastructure, and the pilots must test whether buyers accept it here.
 
-The project is licensed under **[FSL-1.1-ALv2](../LICENSE.md)**, the Functional Source License with an Apache 2.0 future license. FSL is a "fair source" license that Sentry introduced in 2023. It is not OSI-approved ([SPDX entry](https://spdx.org/licenses/FSL-1.1-ALv2.html), [fsl.software](https://fsl.software/)), so it should be called source-available, not open source.
+## 6. Pricing and business model
 
-- **Self-hosting is free.** Any purpose other than a *Competing Use* is permitted. That includes internal use, non-commercial education and research, and professional services to a licensee. A team can deploy its own copy to its own Cloudflare account with `npm run deploy`.
-- **Hosted commercial offerings are reserved to the licensor.** A Competing Use is making the software available to others in a commercial product or service that substitutes for it, or that offers the same or substantially similar functionality.
-- **Each release converts.** Two years after a release is made available, that release is also available under Apache 2.0. Buyers get a guaranteed exit, and the hosted product has to keep earning its place with newer features and operations.
+**All pricing below is an unvalidated hypothesis.** No price has been tested with a buyer.
 
-**How this fits a hosted product.** The hosted service sells operation, tenancy, SSO, retention and the multi-tenant GitHub App. The code stays inspectable, which matters for something that sits in front of merges and holds agents' tokens. Self-hosters are not lost revenue. They are the adoption funnel and a source of feedback.
+- **Free for small teams** [Hypothesis]: one workspace and a small agent band. This feeds bottom-up adoption, and the self-hosted copy stays free under the license.
+- **Paid per workspace, with agent bands** [Hypothesis]: for example tiers that include up to 5, up to 25, and more active agents. A workspace is the unit a team installs (one repository) and can predict. The bands capture value that grows with agent count.
+- **Per agent for larger organisations** [Hypothesis]: where dozens of agents span many repositories, a per-active-agent price may match how they budget for agents and avoid penalising many small workspaces. "Active" needs a fair definition, such as an agent that claimed in the billing period.
+- **Enterprise on request** [Hypothesis]: SSO, audit export, retention and an SLA.
+- **Not billed:** lease-hours. They are tracked for capacity planning, because billing them is hard to predict and penalises careful long holds.
 
-**What it means for a partner such as Cloudflare.**
-- **Source-available today.** Every line can be read, audited and run. Cloudflare customers can self-host on their own accounts now, and a Deploy to Cloudflare button is planned (issue #9). Every self-hosted workspace runs on Workers and Durable Objects in the customer's account.
-- **Apache 2.0 over time.** Each version converts to Apache 2.0 two years after its release, so a partner's long-term position is assured.
-- **Open to partnership terms for a hosted offering.** The project welcomes working with a platform partner on a hosted offering, for example as a managed template or as part of an agents platform. The platform is already the one it runs on, and a partner-hosted offering would be the strongest distribution channel.
+**Operating costs: platform costs are not the business's costs.** The Cloudflare bill is likely small. Durable Objects use no compute while idle, and one agent heartbeating once a minute makes about 1,440 requests a day ([Appendix D](#appendix-d-platform-cost-notes)) [Evidence and Fact]. The real costs of a SaaS are elsewhere [Hypothesis, to be estimated before launch]:
 
-This section describes the license as written. It is not legal advice.
+- **Support and customer success**, including onboarding each team's agents.
+- **Security:** vulnerability management, penetration tests, security questionnaires and reviews from buyers' teams.
+- **Incident response:** on-call for a service that sits in front of merges and deploys.
+- **Billing:** payment processing, tax and invoicing.
+- **Compliance:** SOC 2 or a similar attestation, a data processing agreement, data residency questions. Enterprise buyers are likely to expect these.
+- **Legal and insurance.**
 
-## 10. Roadmap
+These costs mean the hosted product needs paying teams, not just free installs, to be worth running.
 
-Short and sequenced. Each step depends on the one before.
+## 7. Licensing and partnership
 
-1. **Now to the application (by 2027-02-22).** Finish M1:
-   - the three-agent, two-machine demo (#8) `[[DEMO VIDEO LINK]]`;
-   - README and the Deploy button (#9);
-   - this memo.
+The project is **source-available** under FSL-1.1-ALv2, the Functional Source License, a fair-source license that is not OSI-approved [Evidence: [SPDX](https://spdx.org/licenses/FSL-1.1-ALv2.html), [fsl.software](https://fsl.software/)]:
 
-   Run the service on this repository and on two or three design partners' repositories, and collect real numbers. `[[USAGE NUMBERS]]`
-2. **Product foundations (next).**
-   - Fix the flaky merge check alarm test (#48), so CI is a reliable gate.
-   - Multi-tenancy: accounts, tenant-scoped workspaces, a multi-tenant GitHub App (#49).
-   - OAuth for MCP, SSO for operators, and token expiry (#50).
-   - Retention (#20) and path normalization (#37).
-3. **v1.1 (M2).**
-   - Merge queue support (#51).
-   - Fair queue with ETAs (#13, #14).
-   - Probe webhooks (#16), reachability (#19), and the sequence allocator (#15).
-   - Escalation (#17) and the gate-verified merge check (#18).
-4. **Hosted beta.** Free for small teams and paid per workspace, with metering from contention analytics (#24) and a status page.
-5. **Later (M3).** Blackout windows (#21), declared properties (#22), and the reconciler (#23).
+- Anyone may use, modify and self-host it for any purpose other than a competing commercial offering. Hosted commercial offerings are reserved to the licensor.
+- **Each version converts to Apache 2.0 two years after its release.**
+- The project is **open to partnership terms for a hosted offering**, for example with a platform partner such as Cloudflare, whose Workers and Durable Objects it already runs on.
+
+This describes the license as written. It is not legal advice.
+
+## 8. Validation plan
+
+**Design partners.** Recruit **three teams**, each running at least three agents on one repository across at least two machines, ideally with more than one vendor. Run each pilot for **eight to twelve weeks**:
+
+- a **two-week baseline** with the service in watch-only mode, recording leases and holders without enforcing anything;
+- then enforcement: leases on migrations and deploys, and the merge check required.
+
+Collect metrics from the service's ledger and merge check results, plus a short weekly survey and interviews.
+
+**Installation and usage are not product-market fit.** A team that installs it, or whose agents claim often, has shown interest, not need or willingness to pay.
+
+| Dimension | What is measured | What would count as proof |
+|---|---|---|
+| **Technical** | Correctness: no two conflicting holders ever, checked from the ledger. Reliability: uptime, and claim latency at the median and 95th percentile from each partner's machines. Cross-machine and cross-vendor operation: machines and vendors per team. | Zero safety violations. Claim latency low enough that agents don't route around it. At least two partners using more than one machine, and at least one using more than one vendor. |
+| **Operational** | Meaningful conflicts prevented: denied claims and blocked merges that the team confirms would have caused rework or an incident. Crash recoveries: leases from dead agents that expired or were taken over. Time saved, against the baseline's merge conflicts and rework. Friction introduced: waits, refused orders, false blocks, opt-outs. | Every partner confirms recurring meaningful conflicts prevented (for example at least one a week), and judges friction lower than the benefit. At least two of three keep enforcement on after the pilot. |
+| **Commercial** | Willingness to pay, from structured interviews with each partner's budget owner. The budget owner and the budget line. Purchasing intent. | A named budget owner at each partner, and **at least one paid pilot or signed purchase intent**. |
+
+### Validation criteria and kill signals
+
+Each of these observable results would weaken or kill the thesis:
+
+- **Too little contention.** Partners see few meaningful conflicts, even with several agents.
+- **The status quo is good enough.** Teams prefer isolated worktrees plus merge-time resolution, and judge the coordination not worth the step.
+- **Agents don't claim reliably.** Even with MCP tool guidance and the CLI, agents skip claims or ignore conflicts often enough that the merge check is the only thing that works. Then a cheaper merge-only tool would do.
+- **Friction outweighs benefit.** Setup, ordering rules or waiting cost more than the conflicts they prevent.
+- **Internal alternatives are good enough.** A partner's own script or lock covers its real cases.
+- **Liked but not bought.** Teams use it happily but no budget owner will pay.
+- **Vendor coordination wins.** Teams standardise on one vendor whose built-in coordination is sufficient, or GitHub ships it, making cross-vendor coordination irrelevant.
+
+Two or more of these across the partners means stop, or narrow the product, before building the hosted service.
+
+## 9. What's missing, in priority order
+
+Ruthlessly ordered by what blocks the next step. The issue mapping is in [Appendix C](#appendix-c-gaps-and-documented-limitations).
+
+1. **Before design-partner pilots:**
+   - the demo;
+   - measurement of the validation metrics;
+   - a reliable CI gate (one flaky test);
+   - a workspace per partner on the existing deployment.
+2. **Before charging anyone:**
+   - **Multi-tenancy and per-tenant isolation.** Today one deployment has one operator and a flat namespace of workspaces.
+   - **SSO for operators and OAuth for agents**, plus expiring tokens.
+   - **Merge queue support.** Large teams use merge queues, and the check cannot be required in one yet.
+   - **Data retention.** The ledger grows without bound.
+   - **Billing.**
+3. **Driven by pilot evidence, not before:**
+   - a fair wait queue and estimated waits;
+   - server-side probes for takeover;
+   - escalation for destructive operations;
+   - case-insensitive paths for Windows and macOS teams;
+   - analytics.
+
+## 10. Roadmap: validation before features
+
+| Phase | Gate to pass | Work |
+|---|---|---|
+| **0. Prepare** (now to 2027-02-22) [Plan] | Demo recorded; three partners committed | Demo video; validation metrics; fix the flaky test; recruit partners |
+| **1. Validate** (8–12 weeks) [Plan] | The proof criteria in section 8 are met and no more than one kill signal appears | Baseline, then enforcement; weekly metrics; willingness-to-pay interviews; aim for one paid pilot |
+| **2. Foundations** (only if phase 1 passes) [Plan] | Partners can be charged safely | Multi-tenancy, SSO and OAuth, merge queues, retention, billing |
+| **3. Hosted beta** [Plan] | Paying teams beyond the partners | Free and paid tiers, status page, support process |
+| **4. Expand** [Plan] | Evidence of demand for each feature | Features from section 9's third group, in the order pilots ask for them |
+
+If phase 1 fails, the fallback is to keep the self-hosted project as a tool, not a business.
+
+## 11. Vision (not built)
+
+*Everything in this section is a possible future direction. None of it exists, and none is planned until validation succeeds.*
+
+If coordination proves valuable, the same authority could grow into a **control plane for how agents interact with shared engineering infrastructure**:
+
+- policies on which agents may touch which resources, and when;
+- human approval for destructive operations;
+- a single audit trail across vendors;
+- blackout windows;
+- integrations that make deploy, migration and release systems check leases and tokens themselves.
+
+The ledger, leases and fencing that exist today would be its foundation. Whether anyone wants this is unknown.
+
+---
+
+# Appendices
+
+## Appendix A: What is built
+
+Design invariants, condensed from [design.md](design.md#invariants):
+
+1. **The lock is the safety property.** Messages, dashboards and the merge check are hints.
+2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim must lie strictly after everything the agent holds. Path keys take up spans of the order. Shared-to-exclusive upgrades are refused unless they can be granted at once (#35). Takeovers pass the same ranking check (#34).
+3. **Leases expire.** A lease is live while `heartbeatAt + ttlMs > now`. A lapsed lease blocks no one, even before the alarm sweeps it.
+4. **Takeover needs two signals:** a heartbeat older than `staleFactor × interval` (3 × 60 s by default) and a probe confirming the resource is free. The probe is asserted by the client today (#16).
+5. **Fencing.** Every grant or takeover issues a strictly increasing token. `POST fence` validates a write, including under a covering path lease (#36).
+6. **One clock.** The service stamps every time.
+7. **Transactional ledger.** Each change and its ledger row commit in one SQLite transaction. The engine accepts only events from a closed list of 13.
+8. **Idempotent mutations.** `claim` and `takeover` take a nonce.
+9. **Agent text is data.** It is bounded and validated on input, and wrapped as `untrusted_text` on output (#11).
+10. **Identity comes from the credential**, never from the request body.
+
+**Interfaces.**
+- HTTP API under `/v1/workspaces/<workspace>/`.
+- Stateless MCP endpoint at `/mcp/<workspace>`, built on the Agents SDK's `createMcpHandler` ([mcp.md](mcp.md)).
+- `alm` CLI and typed client ([client.md](client.md)).
+- Live dashboard over a hibernating WebSocket.
+- Operator, admin and agent tokens, stored as hashes. Revoking an agent's last token releases its leases. Per-token and per-workspace rate limits.
+
+**Merge check** ([github-app.md](github-app.md)):
+- Each changed file, and the old name of a renamed one, is checked as `path:<file>`.
+- Another agent's live lease covering the file fails the check.
+- The pull request's own agent, named by branch or an `ALM-Agent:` line, and bound to a GitHub login with `meta.github`, is exempt from its own leases.
+- An `ALM-Fence:` line fails the check if the lease was superseded.
+- It re-checks when overlapping leases change. GitHub I/O runs in the Durable Object's alarm.
+- The webhook is verified by HMAC and reaches the Durable Object over RPC.
+
+**Tests.** Three Vitest projects: Node with an in-memory store; workerd with real SQLite in open mode; workerd with the operator secret and a fake GitHub API. CI runs typecheck, tests and a Worker bundle.
+
+## Appendix B: Why Cloudflare Durable Objects
+
+| Need | Platform piece | Use here |
+|---|---|---|
+| One serialized authority per workspace, reachable from anywhere | Durable Objects: globally unique, addressable by name, one request at a time ([docs](https://developers.cloudflare.com/durable-objects/concepts/what-are-durable-objects/)) | `idFromName(workspace)`; no consensus cluster to run |
+| State and history that agree | SQLite storage with synchronous transactions ([SQL API](https://developers.cloudflare.com/durable-objects/api/sql-storage)) | Change and ledger row in one transaction |
+| Expiry without people | Alarms, at least once, with retries ([Alarms API](https://developers.cloudflare.com/durable-objects/api/alarms)) | Sweep lapsed leases, post merge checks, re-arm. Treated as a wake-up, not as a clock. |
+| Live views with no idle cost | WebSocket hibernation | Dashboard |
+| MCP for agents | Agents SDK `createMcpHandler` ([guide](https://developers.cloudflare.com/agents/model-context-protocol/guides/remote-mcp-server/)) | Stateless, so no tokens are persisted |
+| SSO and OAuth (planned) | Cloudflare Access, Workers OAuth Provider ([Access for MCP](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/), [MCP authorization](https://developers.cloudflare.com/agents/model-context-protocol/authorization)) | Not used yet (#50) |
+
+One object per unit of coordination matches Cloudflare's own guidance, and a single object handles roughly hundreds to a thousand simple requests per second ([Rules of Durable Objects](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects)). One repository's agents are far below that. The engine itself is runtime-agnostic, behind a store interface.
+
+## Appendix C: Gaps and documented limitations
+
+| Gap | Issue | Priority (section 9) |
+|---|---|---|
+| Demo: three agents on two machines | #8 | Before pilots |
+| Flaky merge check alarm test | #48 | Before pilots |
+| Multi-tenancy and per-tenant isolation | #49 | Before charging |
+| OAuth and SSO; token expiry | #50 | Before charging |
+| Merge queues (`merge_group`) | #51 | Before charging |
+| Ledger and nonce retention: each heartbeat adds a row, about 1,440 per agent-day | #20 | Before charging |
+| Contention analytics (also the pilot metrics) | #24 | Pilot metrics first, product analytics later |
+| Fair wait queue; ETAs to waiters | #13, #14 | Evidence-driven |
+| Probe webhooks for takeover | #16 | Evidence-driven |
+| Escalation for destructive operations; gate-verified merge check | #17, #18 | Evidence-driven |
+| Sequence allocator; reachability | #15, #19 | Evidence-driven |
+| Path case and Unicode normalization | #37 | Evidence-driven (sooner if partners use Windows or macOS) |
+| Blackout windows, declared properties, reconciler | #21, #22, #23 | Vision |
+
+Other documented limitations ([design.md](design.md#known-limitations-v01), [github-app.md](github-app.md#limitations)):
+- Any agent token can read the whole workspace, and merge check output is public on public repositories.
+- Anonymous floods are left to Cloudflare's edge protections.
+- Homoglyphs are accepted.
+- Overlap checks and sweeps are linear in live leases.
+- The merge check lags lease changes by seconds, fails pull requests over 3,000 files, and cannot be re-run on fork pull requests.
+- File names containing `[` or `{` can be locked only through a parent directory or a glob.
+
+## Appendix D: Platform cost notes
+
+- The Workers Free plan includes SQLite-backed Durable Objects: 100,000 requests a day and 5 GB of storage. Paid SQLite storage is billed per row read and written and per GB-month ([pricing](https://developers.cloudflare.com/durable-objects/platform/pricing), [billing changelog](https://developers.cloudflare.com/changelog/2025-12-12-durable-objects-sqlite-storage-billing)).
+- One heartbeat a minute is about 1,440 requests per agent-day. A heartbeat refreshes all of an agent's leases in one call and writes one ledger row. A ten-agent team's heartbeats fit the free daily request allowance.
+- Idle workspaces use no compute. Hibernated dashboard sockets cost no duration.
+- The pilots should measure requests and rows written per agent-day, to replace these estimates.
 
 ## Sources
 
 **Project documents:** [design.md](design.md), [github-app.md](github-app.md), [mcp.md](mcp.md), [client.md](client.md), [prior-art.md](prior-art.md), [roadmap.md](roadmap.md), [LICENSE.md](../LICENSE.md).
 
-**External sources:** these were consulted in December 2026. Descriptions of third-party projects reflect their own READMEs and listings.
+**External sources**, consulted in December 2026. Descriptions of third-party projects follow their own READMEs and listings.
 
 - Cloudflare: [What are Durable Objects?](https://developers.cloudflare.com/durable-objects/concepts/what-are-durable-objects/), [Rules of Durable Objects](https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects), [SQL storage API](https://developers.cloudflare.com/durable-objects/api/sql-storage), [Alarms API](https://developers.cloudflare.com/durable-objects/api/alarms), [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing), [SQLite storage billing changelog](https://developers.cloudflare.com/changelog/2025-12-12-durable-objects-sqlite-storage-billing), [Build a remote MCP server](https://developers.cloudflare.com/agents/model-context-protocol/guides/remote-mcp-server/), [MCP authorization](https://developers.cloudflare.com/agents/model-context-protocol/authorization), [Secure MCP servers with Access](https://developers.cloudflare.com/cloudflare-one/access-controls/ai-controls/secure-mcp-servers/).
 - GitHub: [Managing a merge queue](https://docs.github.com/en/enterprise-server@3.19/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).

@@ -9,4 +9,4 @@ Cover the target users (teams running several coding agents), pricing hooks (per
 
 Include the licensing model: FSL-1.1-ALv2 lets teams self-host freely, reserves hosted commercial offerings to the licensor, and converts each release to Apache 2.0 after two years. Explain how this fits a hosted product and what it means for a partner such as Cloudflare.
 
-Deliverable: `docs/memo.md`, written for a technical reader deciding whether this should become a product. It also covers the problem, what is merged today, why Durable Objects fit, adoption, risks and a short roadmap, and leaves placeholders for the demo video (#8) and real usage numbers.
+Deliverable: `docs/memo.md`, written for a technically literate decision-maker (a main memo of 10–15 minutes plus technical appendices). It states the commercial thesis with evidence labels (fact, external evidence, hypothesis, plan), separates what exists from what is proposed and what is only a vision, and covers buyers, competition, build vs. buy, pricing hypotheses, a validation plan with kill signals, prioritised gaps and a roadmap gated on validation. It leaves a placeholder for the demo video (#8).
