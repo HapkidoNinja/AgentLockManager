@@ -3,6 +3,13 @@
   "version": "0.1.0",
   "description": "Deadlock-free coordination for AI agents over any shared resource, on Cloudflare Workers and Durable Objects.",
   "license": "FSL-1.1-ALv2",
+  "cloudflare": {
+    "bindings": {
+      "API_TOKEN": {
+        "description": "Operator secret that mints each workspace admin token. Required: with no value the API is open to anyone. Generate one with `openssl rand -hex 32`."
+      }
+    }
+  },
   "private": true,
   "type": "module",
   "scripts": {

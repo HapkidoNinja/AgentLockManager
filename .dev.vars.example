@@ -1,0 +1,9 @@
+# Secrets for Agent Lock Manager, in dotenv format.
+# Local development: copy this file to .dev.vars (never committed) and fill it in.
+# Deploy to Cloudflare button: the setup page lists the secrets below.
+#
+# Operator secret. It mints each workspace's first admin token. Generate one with:
+#   node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+# Leave it empty or unset and the API is OPEN to anyone: local development only.
+# On a deployment, set it with: npx wrangler secret put API_TOKEN
+API_TOKEN=
