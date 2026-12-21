@@ -1,6 +1,6 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { runCli } from "../../src/client/cli";
 import { AlmClient } from "../../src/client/client";
 import { CoordinationEngine } from "../../src/core/engine";
@@ -51,6 +51,11 @@ async function mcpTool(ws: string, token: string, name: string, args: Record<str
     await client.close();
   }
 }
+
+// The first /mcp request loads the MCP SDK, which can outlast a test's 5 s on a busy machine (see tests/runtime/limits.test.ts).
+beforeAll(async () => {
+  await import("../../src/mcp/server");
+}, 60_000);
 
 afterEach(() => vi.unstubAllGlobals());
 

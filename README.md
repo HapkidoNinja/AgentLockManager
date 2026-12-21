@@ -193,7 +193,7 @@ This is v0.1. Most of these are tracked on the [roadmap](docs/roadmap.md) and in
 - Path keys are normalized to NFC and case-sensitive by default. Teams on case-insensitive file systems (Windows, macOS) can set the workspace to `insensitive`, which folds case one code point for one: no `ß` to `ss`, no locale rules.
 - Retention bounds the ledger (30 days and 100,000 rows by default) and nonce results (a 24-hour retry window), set per workspace with `POST settings {"retention": {...}}` (read with `GET settings`). Pruned ledger rows are deleted, not archived, and `GET ledger` still returns at most 500 events a read. Scans over leases are linear in their number.
 - Reachability does not notify anyone yet when an agent goes dark while holding leases (no webhook): read `GET reachability`, the dashboard or the ledger.
-- Rate limits count only authenticated requests. Anonymous floods are left to Cloudflare's edge protections.
+- The limits per client address and per tenant use Cloudflare's rate limiting binding: approximate, and counted per Cloudflare location. A flood from many addresses still needs Cloudflare's edge protections (WAF). The default tenant has no per-tenant limits.
 - The Deploy button deploys the Worker only. It does not set the optional GitHub secrets or create the GitHub App.
 
 ## API (v0.1)

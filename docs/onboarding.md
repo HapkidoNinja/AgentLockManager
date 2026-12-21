@@ -84,6 +84,25 @@ curl -X POST $ALM_URL/v1/tenants -H "authorization: Bearer $API_TOKEN" -d '{"id"
 
 The reply holds a one-time enrollment code, shown only here, valid for 24 hours. It is not a credential.
 
+### Limits
+
+A new tenant starts with these limits (issue 072; details in [design.md](design.md#limits)). Agree on them before the session, and change any of them now or later:
+
+| Limit | Default | Most | What happens at the limit |
+|---|---|---|---|
+| `workspaces` | 50 | 200 | Creating another answers `429 tenant_limit`. |
+| `agentsPerWorkspace` | 100 | 1000 | Registering another answers `429 tenant_limit`. Revoked agents do not count. |
+| `requestsPerMinute` | 6000 | 60000 | Requests to the tenant's workspaces, all agents together, answer `429 tenant_limit` for a while. Approximate. |
+| `watchesPerWorkspace` | 500 | 500 | The merge check does not take on another open pull request: its GitHub delivery answers `429 tenant_limit`, a resync counts it as `skipped`, and it gets no check. |
+
+```bash
+curl -X POST $T/limits -H "authorization: Bearer $API_TOKEN" -d '{"workspaces":20,"requestsPerMinute":3000}'
+```
+
+Only the operator can change them; `null` puts one back to its default. A lower limit removes nothing that exists. The tenant administrator sees the limits in `GET $T` (`limits`) and each change in `GET $T/events` (`tenant_limits_changed`).
+
+Two limits are not per tenant. Each token may send 120 requests at once and 10 a second after that. Each client address may send 600 requests in 10 seconds, **shared by everyone behind the same address** (an office network, a CI provider). Both answer `429 rate_limited`.
+
 ## 2. Hand the code to the tenant administrator
 
 - Send the **code** over a channel only that person can read, such as a password manager's one-time share or your supervised call's private channel. Do not put it in a repository, an issue, a shared chat or email.
@@ -170,7 +189,7 @@ curl -X POST $W/revoke -H "authorization: Bearer $ACME_CRED" -d '{"tokenId":"<to
 curl -X POST $W/revoke -H "authorization: Bearer $ACME_CRED" -d '{"agentId":"<agent id>"}'
 ```
 
-Revocation is immediate: the token's next CLI command fails with `unauthorized`, its MCP calls get HTTP `401`, and a running `alm claim ... -- <command>` is stopped at its next heartbeat. Revoking an agent's last token releases its leases.
+Revocation is immediate, everywhere: the token's next CLI command fails with `unauthorized`, its MCP calls get HTTP `401`, and a running `alm claim ... -- <command>` is stopped at its next heartbeat. Revoking an agent's last token releases its leases.
 
 ## 6. GitHub: install the App, bind it, require the check
 
@@ -351,7 +370,9 @@ Start with `alm doctor` (step 8).
 | `403 forbidden`, "needs an agent token" or "An agent token cannot" | Claim, heartbeat and release need an agent token; settings, agents and tokens need the tenant credential or an admin token. |
 | `403 tenant_suspended` | Ask the operator. |
 | `404 not_found` on a workspace | Hosted mode with no tenant (set `ALM_TENANT`); or, with the tenant credential, the workspace was not created (step 4). |
-| `429 rate_limited` | Wait for `retryAfterMs`, then retry. |
+| `429 rate_limited` | Wait for `retryAfterMs`, then retry. `scope` says whose limit it is: `token`, `workspace`, or `client` (your network address, shared with everyone behind it). |
+| `429 tenant_limit` | The tenant is at one of its [limits](#limits); `limit` names it. For `requestsPerMinute`, wait and retry. For the others, revoke or delete something, or ask the operator to raise it. |
+| GitHub delivery: `429 tenant_limit` | The workspace watches as many open pull requests as it may. Close some or have the limit raised, then redeliver from the App's Recent Deliveries. |
 | Claim returns `conflict` | Someone holds it. `who_holds` and `reachability` show who and whether they are still active. Wait; a lease nobody heartbeats expires. |
 | `rank_violation` | Release what you hold, then claim in order, or use `claim_batch`. The message names the key that should have come first. |
 | `upgrade_conflict` | Others share it. Release your shared lease, then claim exclusive. |
@@ -374,7 +395,7 @@ See GitHub delivery responses in the App's **Advanced → Recent Deliveries** (o
 | Situation | Do |
 |---|---|
 | Routine rotation | `POST $T/rotate` with the current credential. The old one keeps working for 24 hours. |
-| Credential lost or stolen | `POST $T/recover {"recoveryCode":"almrecover_..."}`. It returns a new credential and a new recovery code, and every older credential stops working at once. Store both. |
+| Credential lost or stolen | `POST $T/recover {"recoveryCode":"almrecover_..."}`. It returns a new credential and a new recovery code, and every older credential stops working within 5 seconds. Store both. |
 | Tenant created before enrollment existed | Get its one recovery code: `POST $T/recovery-code` with its credential. |
 | Credential **and** recovery code lost | The operator cannot reset them. The tenant is deleted and onboarded again: the operator sends `DELETE $T` with the operator secret, which removes every workspace, the installation bindings and the credentials ([deletion](design.md#deletion)). This cannot be undone through the API. Then onboard the tenant again from step 1, including its installation; the same tenant id is free. |
 | Agent token leaked | Revoke it (step 5), then issue another. |

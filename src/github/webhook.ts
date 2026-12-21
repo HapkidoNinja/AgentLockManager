@@ -41,6 +41,8 @@ export interface TenantTarget {
   tenantId: string;
   /** Undefined: the tenant has no workspace for this repository. */
   workspace?: string;
+  /** Most pull requests one of its workspaces may watch (docs/issues/072). */
+  maxWatches?: number;
 }
 
 type Task =
@@ -226,7 +228,7 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
     const bound = await registry(env).githubTarget(installationId, derived ?? "");
     if (bound) {
       if (bound.status === "suspended") return reply({ ok: true, event, tasks: 0, note: "tenant suspended" }, 202);
-      tenant = { tenantId: bound.tenantId, workspace: derived !== undefined && bound.workspace ? derived : undefined };
+      tenant = { tenantId: bound.tenantId, workspace: derived !== undefined && bound.workspace ? derived : undefined, maxWatches: bound.limits?.watchesPerWorkspace };
     } else if (requiresTenant(env)) {
       return reply({ error: "unknown_installation", message: "No tenant owns this GitHub App installation." }, 403);
     }
@@ -238,16 +240,27 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
     return reply({ error: "bad_config", message: error }, 500);
   }
   let refused = 0;
+  let overLimit = 0;
   for (const task of tasks) {
     const workspace = task.kind === "track" ? task.request.ref.workspace : task.workspace;
     // The Durable Object's name comes from the tenant and the workspace, and the Coordinator checks the tenant again.
     const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(doNameFor(task.tenantId, workspace)));
-    const accepted = task.kind === "track" ? await stub.githubTrack(task.request, task.tenantId) : await stub.githubForget(task.repoId, task.number, task.tenantId);
+    const accepted =
+      task.kind === "forget"
+        ? await stub.githubForget(task.repoId, task.number, task.tenantId)
+        : tenant?.maxWatches === undefined
+          ? await stub.githubTrack(task.request, task.tenantId)
+          : await stub.githubTrack(task.request, task.tenantId, tenant.maxWatches);
     // A workspace that does not belong to the tenant refuses the call. That is a routing mistake: say so, never retry it elsewhere.
+    if (accepted === "tenant_limit") overLimit++;
     if (accepted === false) {
       refused++;
       console.error("github: a workspace refused a delivery for a tenant it does not belong to", { tenant: task.tenantId });
     }
+  }
+  // Shown in the App's Recent Deliveries. The pull request gets no check, so a required check stays pending: it fails closed.
+  if (overLimit > 0) {
+    return reply({ error: "tenant_limit", limit: "watchesPerWorkspace", message: "The workspace already watches the most open pull requests the tenant's limits allow. Close some, or ask the operator to raise the limit." }, 429);
   }
   return reply({ ok: true, event, action: payload?.action ?? null, tasks: tasks.length - refused, ...(note ? { note } : refused ? { note: "workspace refused the tenant" } : {}) }, 202);
 }

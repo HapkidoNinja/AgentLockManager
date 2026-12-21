@@ -10,11 +10,12 @@
 // This file also serves the tenant lifecycle routes (/v1/tenants/...).
 
 import { isHosted } from "../core/config";
-import { hashToken } from "../core/engine";
+import { hashToken, TENANT_TOKEN_PREFIX } from "../core/engine";
 import { InputError, readBoundedText } from "../core/limits";
-import { DEFAULT_TENANT, doNameFor, equalHashes, TENANT_ADMIN_HEADER, TENANT_HEADER, TENANT_ID, type TenantCaller } from "../core/tenancy";
+import { DEFAULT_TENANT, doNameFor, equalHashes, limitsFor, TENANT_ADMIN_HEADER, TENANT_AGENT_LIMIT_HEADER, TENANT_HEADER, TENANT_ID, type Resolution, type TenantCaller, type TenantLimits } from "../core/tenancy";
 import type { Coordinator, Env } from "../do/coordinator";
 import type { RegistryReply } from "../do/registry";
+import { limitTenant, ResolveCache, type LimitEnv } from "./limits";
 
 /** A workspace the caller may reach, and how to talk to it. */
 export interface Routed {
@@ -24,6 +25,8 @@ export interface Routed {
   adminOf?: string;
   /** The caller's credential to pass on. Absent for a tenant administrator: its credential stays in the Worker. */
   authorization: string | null;
+  /** The tenant's limits (docs/issues/072). Absent for the default tenant, which has none. */
+  limits?: TenantLimits;
 }
 
 export type RouteResult = { ok: true; routed: Routed } | { ok: false; response: Response };
@@ -44,13 +47,44 @@ function unauthorized(message = "Invalid or revoked token."): Response {
   return json({ error: "unauthorized", message }, 401);
 }
 
+function bearerToken(authorization: string | null): string | undefined {
+  return authorization?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+}
+
 function bearerHash(authorization: string | null): Promise<string> {
-  const token = authorization?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+  const token = bearerToken(authorization);
   return token ? hashToken(token) : Promise.resolve("");
 }
 
 async function isOperator(env: Env, hash: string): Promise<boolean> {
   return Boolean(env.API_TOKEN) && hash !== "" && equalHashes(hash, await hashToken(env.API_TOKEN!));
+}
+
+/**
+ * Positive registry answers, reused for at most 5 seconds (docs/issues/072). A change made through this isolate
+ * drops the tenant's answers at once; one made through another isolate is seen here within that time. Revoked
+ * workspace tokens are not affected: the Coordinator checks those itself, on every request.
+ */
+const resolveCache = new ResolveCache();
+
+/** Drops cached registry answers, of one tenant or all. */
+export function forgetResolved(tenant?: string): void {
+  resolveCache.forget(tenant);
+}
+
+/**
+ * The registry's answer for one request, from the cache if it is fresh. Only a tenant credential (`almt_`) can be the
+ * administrator's, so any other bearer is asked about as "no credential": a flood of made-up tokens is one question
+ * every 5 seconds, not one each.
+ */
+async function resolve(env: Env, tenant: string, workspace: string, authorization: string | null, hash: string): Promise<Resolution> {
+  const credentialHash = bearerToken(authorization)?.startsWith(TENANT_TOKEN_PREFIX) ? hash : "";
+  const cached = resolveCache.get(tenant, workspace, credentialHash);
+  if (cached) return cached;
+  const askedAt = Date.now();
+  const resolved = await registry(env).resolve(tenant, workspace, credentialHash);
+  resolveCache.put(tenant, workspace, credentialHash, resolved, askedAt);
+  return resolved;
 }
 
 /**
@@ -60,11 +94,13 @@ async function isOperator(env: Env, hash: string): Promise<boolean> {
  *   - the operator secret is refused (403): it manages tenants, not their workspaces;
  *   - an unknown tenant, or a workspace the caller cannot see, is a 401 identical to a bad token;
  *   - a suspended tenant is a 403;
- *   - the tenant's administrator gets a 404 for a workspace that does not exist.
+ *   - the tenant's administrator gets a 404 for a workspace that does not exist;
+ *   - a tenant over its requests per minute is a 429 `tenant_limit` (docs/issues/072). An unknown tenant is counted
+ *     the same way, against the default limit, so the 429 does not tell which tenants exist.
  * A workspace token (agent or admin) is passed on for the Coordinator to check; it only matches a token
  * table in its own workspace, so another tenant's token never works here.
  */
-export async function routeToWorkspace(env: Env, tenant: string, workspace: string, authorization: string | null): Promise<RouteResult> {
+export async function routeToWorkspace(env: Env & LimitEnv, tenant: string, workspace: string, authorization: string | null): Promise<RouteResult> {
   if (tenant === DEFAULT_TENANT) {
     // A hosted deployment has no default tenant, by any path (docs/issues/069).
     if (isHosted(env)) return { ok: false, response: json({ error: "not_found" }, 404) };
@@ -78,16 +114,19 @@ export async function routeToWorkspace(env: Env, tenant: string, workspace: stri
   if (await isOperator(env, hash)) {
     return { ok: false, response: json({ error: "forbidden", message: "The operator secret has no access to a tenant's workspaces." }, 403) };
   }
-  const resolved = await registry(env).resolve(tenant, workspace, hash);
-  if (resolved.tenant === "unknown") return { ok: false, response: unauthorized() };
+  const resolved = await resolve(env, tenant, workspace, authorization, hash);
   if (resolved.tenant === "suspended") return { ok: false, response: json({ error: "tenant_suspended", message: "This tenant is suspended." }, 403) };
+  const limits = resolved.limits ?? limitsFor();
+  const limited = await limitTenant(env, tenant, limits.requestsPerMinute);
+  if (limited) return { ok: false, response: limited };
+  if (resolved.tenant === "unknown") return { ok: false, response: unauthorized() };
   if (!resolved.workspace) {
     return { ok: false, response: resolved.admin ? json({ error: "not_found" }, 404) : unauthorized() };
   }
   const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(doNameFor(tenant, workspace)));
   return resolved.admin
-    ? { ok: true, routed: { stub, tenant, adminOf: tenant, authorization: null } }
-    : { ok: true, routed: { stub, tenant, authorization } };
+    ? { ok: true, routed: { stub, tenant, adminOf: tenant, authorization: null, limits } }
+    : { ok: true, routed: { stub, tenant, authorization, limits } };
 }
 
 /**
@@ -103,6 +142,7 @@ export function stampHeaders(routed: Routed, from: Headers | Record<string, stri
   if (routed.authorization) headers.set("authorization", routed.authorization);
   headers.set(TENANT_HEADER, routed.tenant);
   if (routed.adminOf !== undefined) headers.set(TENANT_ADMIN_HEADER, routed.adminOf);
+  if (routed.limits) headers.set(TENANT_AGENT_LIMIT_HEADER, String(routed.limits.agentsPerWorkspace));
   return headers;
 }
 
@@ -144,7 +184,7 @@ async function readJson(request: Request): Promise<Record<string, unknown>> {
 }
 
 export function reply<T>(r: RegistryReply<T>, status = 200): Response {
-  return r.ok ? json(r.value, status, { "cache-control": "no-store" }) : json({ error: r.error, message: r.message }, r.status);
+  return r.ok ? json(r.value, status, { "cache-control": "no-store" }) : json({ error: r.error, message: r.message, ...(r.limit ? { limit: r.limit } : {}) }, r.status);
 }
 
 /** Who is calling a tenant route: the operator, a candidate tenant administrator (the registry checks the credential), or open mode. */
@@ -159,6 +199,16 @@ export async function callerOf(env: Env, request: Request, tenantId?: string): P
 
 /** Serves /v1/tenants and /v1/tenants/<tenant>/... other than a tenant's workspace routes. Undefined: not a tenant route. */
 export async function handleTenantRoute(request: Request, env: Env): Promise<Response | undefined> {
+  const response = await tenantRoute(request, env);
+  // Whatever it changed (suspension, credential, limits, deletion) applies to this isolate's next request. A refusal
+  // (4xx) changed nothing, so made-up calls cannot empty the cache; a deletion that failed part way (503) did.
+  const refused = response !== undefined && response.status >= 400 && response.status < 500;
+  const tenant = request.method === "GET" || refused ? undefined : new URL(request.url).pathname.match(/^\/v1\/tenants\/([^/]+)/)?.[1];
+  if (tenant !== undefined) forgetResolved(tenant);
+  return response;
+}
+
+async function tenantRoute(request: Request, env: Env): Promise<Response | undefined> {
   const url = new URL(request.url);
   const ws = url.pathname.match(WORKSPACE_ROUTE);
   if (ws && request.method === "DELETE") return deleteWorkspace(request, env, ws[1], ws[2]);
@@ -198,6 +248,8 @@ export async function handleTenantRoute(request: Request, env: Env): Promise<Res
         return reply(await registryStub.setStatus(tenantId, "suspended", by));
       case "POST :tenant/resume":
         return reply(await registryStub.setStatus(tenantId, "active", by));
+      case "POST :tenant/limits":
+        return reply(await registryStub.setLimits(tenantId, body, by));
       case "POST :tenant/rotate":
         return reply(await registryStub.rotateCredential(tenantId, by));
       case "POST :tenant/installations":

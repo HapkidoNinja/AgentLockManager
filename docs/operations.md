@@ -51,6 +51,15 @@ Done by the owner, with a log of the times:
 2. Seed a violation in the canary workspace of staging (two exclusive leases for one key, written through the Durable Object's storage in a test deployment). The next run's `verify` step fails and alerts.
 3. Send a request to a workspace stamped with another tenant. One `security_event` appears in Workers Logs.
 
+## The flood drill (Gate A)
+
+Done by the owner against staging, never production; staging has its own rate-limit namespaces. The tests (`tests/runtime-operator/tenant-limits.test.ts`) show that a flood stops before the registry. Only a real run can show the latency.
+
+1. On staging, create two tenants, A and B, each with a workspace and an agent.
+2. Baseline: for 5 minutes, have B's agent claim and release one key about 5 times a second from one machine. Note the claim p95.
+3. From another machine with a different public address, send 2,000 requests a second to A's `claim` route, each with a new made-up bearer (`alm_<random>`), and repeat step 2 meanwhile.
+4. Pass: B's p95 is within 20% of the baseline, B gets no `429`, and the attacker gets `429` for nearly everything. Up to about 600 requests per 10 seconds and Cloudflare location get `401` instead, a little more while counts settle.
+
 ## Verify by hand
 
 `GET /v1/workspaces/<ws>/verify` (or the tenant path) with any workspace token returns `{ ok: true, ... }` or the violations.

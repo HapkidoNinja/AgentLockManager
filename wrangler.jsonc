@@ -16,6 +16,14 @@
     { "tag": "v1", "new_sqlite_classes": ["Coordinator"] },
     { "tag": "v2", "new_sqlite_classes": ["TenantRegistry"] }
   ],
+  // Limits before and after the tenant registry (docs/issues/072, docs/design.md "Limits"). CLIENT_RATE_LIMIT counts
+  // requests per client address. TENANT_RATE_LIMIT counts units, not requests: a request costs 600000 divided by its
+  // tenant's requestsPerMinute, so keep it at TENANT_RATE_UNITS (src/tenancy/limits.ts) per 60 seconds. A period can
+  // only be 10 or 60. Each namespace_id must be unique in your Cloudflare account: Workers that share one share counts.
+  "ratelimits": [
+    { "name": "CLIENT_RATE_LIMIT", "namespace_id": "7201", "simple": { "limit": 600, "period": 10 } },
+    { "name": "TENANT_RATE_LIMIT", "namespace_id": "7202", "simple": { "limit": 600000, "period": 60 } }
+  ],
   "observability": { "enabled": true },
   // The hourly GitHub resync (docs/issues/076). It does nothing without the GitHub App's secrets. The same string is
   // RESYNC_CRON in src/github/resync.ts, which is how the Worker tells it from the canary's cron.
@@ -40,6 +48,11 @@
       "migrations": [
         { "tag": "v1", "new_sqlite_classes": ["Coordinator"] },
         { "tag": "v2", "new_sqlite_classes": ["TenantRegistry"] }
+      ],
+      // Not inherited from the top level. Its own namespaces, so a load test on staging never counts against production.
+      "ratelimits": [
+        { "name": "CLIENT_RATE_LIMIT", "namespace_id": "7203", "simple": { "limit": 600, "period": 10 } },
+        { "name": "TENANT_RATE_LIMIT", "namespace_id": "7204", "simple": { "limit": 600000, "period": 60 } }
       ],
       "triggers": { "crons": ["*/5 * * * *", "7 * * * *"] },
       "analytics_engine_datasets": [{ "binding": "CANARY_METRICS", "dataset": "alm_canary" }],

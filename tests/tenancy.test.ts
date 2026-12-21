@@ -278,9 +278,9 @@ describe("workspaces belong to a tenant", () => {
     dir.createWorkspace("acme", "main", admin("acme", "ha"));
     dir.createWorkspace("acme", "only-acme", admin("acme", "ha"));
     dir.createWorkspace("beta", "main", admin("beta", "hb"));
-    expect(dir.resolve("acme", "main", "ha")).toEqual({ tenant: "active", workspace: true, admin: true });
-    expect(dir.resolve("beta", "only-acme", "hb")).toEqual({ tenant: "active", workspace: false, admin: true });
-    expect(dir.resolve("beta", "main", "ha")).toEqual({ tenant: "active", workspace: true, admin: false });
+    expect(dir.resolve("acme", "main", "ha")).toMatchObject({ tenant: "active", workspace: true, admin: true });
+    expect(dir.resolve("beta", "only-acme", "hb")).toMatchObject({ tenant: "active", workspace: false, admin: true });
+    expect(dir.resolve("beta", "main", "ha")).toMatchObject({ tenant: "active", workspace: true, admin: false });
     expect(dir.listWorkspaces("beta", admin("beta", "hb")).map((w) => w.name)).toEqual(["main"]);
     expect(code(() => dir.listWorkspaces("beta", admin("acme", "ha")))).toBe("unauthorized");
     expect(code(() => dir.listWorkspaces("beta", OPERATOR))).toBe("forbidden");
@@ -291,8 +291,9 @@ describe("workspaces belong to a tenant", () => {
     enroll(dir, "acme", "ha");
     const by = admin("acme", "ha");
     for (const bad of ["", "a b", "a:b", "a/b", "x".repeat(129), 5, undefined]) expect(code(() => dir.createWorkspace("acme", bad, by)), String(bad)).toBe("invalid_input");
+    dir.setLimits("acme", { workspaces: MAX_WORKSPACES_PER_TENANT }, OPERATOR);
     for (let i = 0; i < MAX_WORKSPACES_PER_TENANT; i++) dir.createWorkspace("acme", `w${i}`, by);
-    expect(code(() => dir.createWorkspace("acme", "one-too-many", by))).toBe("limit");
+    expect(code(() => dir.createWorkspace("acme", "one-too-many", by))).toBe("tenant_limit");
     dir.setStatus("acme", "suspended", OPERATOR);
     expect(code(() => dir.createWorkspace("acme", "w0", by))).toBe("forbidden");
   });

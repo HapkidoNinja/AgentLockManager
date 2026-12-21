@@ -58,7 +58,7 @@ describe("deleting a workspace", () => {
     const { dir } = setup();
     tenant(dir, "acme", "h", ["main", "keep"]);
     const first = dir.beginWorkspaceDeletion("acme", "main", admin("acme", "h"));
-    expect(dir.resolve("acme", "main", "h")).toEqual({ tenant: "active", workspace: false, admin: true });
+    expect(dir.resolve("acme", "main", "h")).toMatchObject({ tenant: "active", workspace: false, admin: true });
     expect(dir.hasWorkspace("acme", "main")).toBe(false);
     expect(code(() => dir.createWorkspace("acme", "main", admin("acme", "h")))).toBe("conflict");
     // A repeat (a retry after a failed purge) keeps the first mark.
@@ -168,7 +168,7 @@ describe("deleting a tenant", () => {
     expect(code(() => dir.getTenant("acme", admin("acme", "h-secret-hash")))).toBe("unauthorized");
     expect(dir.listTenants(OPERATOR).map((t) => t.id)).toEqual(["other"]);
     // The other tenant is untouched.
-    expect(dir.resolve("other", "main", "h-other")).toEqual({ tenant: "active", workspace: true, admin: true });
+    expect(dir.resolve("other", "main", "h-other")).toMatchObject({ tenant: "active", workspace: true, admin: true });
     expect(dir.tenantForInstallation(44)).toEqual({ tenantId: "other", status: "active" });
     expect(dir.events("other", 0, OPERATOR).map((e) => e.event)).toEqual(["tenant_created", "tenant_enrolled", "workspace_created", "installation_bound"]);
   });

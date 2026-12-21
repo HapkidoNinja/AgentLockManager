@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { hashToken } from "../../src/core/engine";
 import { ENROLLMENT_TTL_MS, ROTATION_GRACE_MS } from "../../src/core/tenancy";
 import worker from "../../src/index";
+import { forgetResolved } from "../../src/tenancy/gateway";
 
 // Tenant enrollment and recovery codes (docs/issues/070), through the real Worker and the tenant registry's
 // SQLite, with the operator secret bound as in a deployment. The operator creates a tenant and receives a
@@ -38,6 +39,7 @@ const registry = () => env.TENANTS.get(env.TENANTS.idFromName("registry"));
 
 /** Edits a tenant's stored record directly, to stand in for the passing of time or for a record an older version wrote. */
 function editRecord(id: string, edit: (record: any) => any) {
+  forgetResolved(id); // the Worker reuses a positive answer for up to 5 s (docs/issues/072)
   return runInDurableObject(registry(), (_instance, state) => {
     const row = state.storage.sql.exec("SELECT record FROM tenants WHERE id = ?", id).toArray()[0];
     const next = edit(row ? JSON.parse(String(row.record)) : undefined);
@@ -275,6 +277,7 @@ describe("the tenant-route matrix", () => {
     "POST :t/suspend",
     "POST :t/resume",
     "POST :t/enrollment",
+    "POST :t/limits",
     "POST :t/installations",
     "POST :t/installations/remove",
     "GET :t/workspaces",
@@ -299,6 +302,7 @@ describe("the tenant-route matrix", () => {
     "POST :t/suspend": 403,
     "POST :t/resume": 403,
     "POST :t/enrollment": 403,
+    "POST :t/limits": 403,
     "POST :t/installations": 403,
     "POST :t/installations/remove": 403,
     "GET :t/workspaces": 401,
@@ -311,7 +315,7 @@ describe("the tenant-route matrix", () => {
     "DELETE :t/workspaces/doomed": 401,
     "DELETE :t": 401,
   };
-  const NONE: Record<RouteKey, number> = { ...OTHER, "POST :t/suspend": 401, "POST :t/resume": 401, "POST :t/enrollment": 401, "POST :t/installations": 401, "POST :t/installations/remove": 401 };
+  const NONE: Record<RouteKey, number> = { ...OTHER, "POST :t/suspend": 401, "POST :t/resume": 401, "POST :t/enrollment": 401, "POST :t/limits": 401, "POST :t/installations": 401, "POST :t/installations/remove": 401 };
   const OPERATOR_EXPECT: Record<RouteKey, number> = {
     "POST /v1/tenants": 201,
     "GET /v1/tenants": 200,
@@ -319,6 +323,7 @@ describe("the tenant-route matrix", () => {
     "POST :t/suspend": 200,
     "POST :t/resume": 200,
     "POST :t/enrollment": 409, // enrolled: the operator can never issue another code
+    "POST :t/limits": 200,
     "POST :t/installations": 200,
     "POST :t/installations/remove": 200,
     "GET :t/workspaces": 403,
@@ -366,6 +371,7 @@ describe("the tenant-route matrix", () => {
       "POST :t/suspend": () => ({}),
       "POST :t/resume": () => ({}),
       "POST :t/enrollment": () => ({}),
+      "POST :t/limits": () => ({ workspaces: 25 }),
       "POST :t/installations": () => ({ installationId: installation }),
       "POST :t/installations/remove": () => ({ installationId: installation }),
       "GET :t/workspaces": () => undefined,

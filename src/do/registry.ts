@@ -8,10 +8,12 @@ import {
   TenantError,
   type PendingInstallation,
   type Resolution,
+  type ResyncPlan,
   type TenantActorRecord,
   type TenantCaller,
   type TenantEvent,
   type TenantInfo,
+  type TenantLimits,
   type WorkspaceRecord,
 } from "../core/tenancy";
 import { sendAlert, type CanaryEnv } from "../ops/canary";
@@ -21,9 +23,9 @@ import type { Env } from "./coordinator";
 import { TenantSqlStore } from "./tenant-sql-store";
 
 /** The reply of every registry call: a value, or the refusal as an HTTP status and code. RPC does not keep error classes, so errors travel as values. */
-export type RegistryReply<T> = { ok: true; value: T } | { ok: false; status: number; error: string; message: string };
+export type RegistryReply<T> = { ok: true; value: T } | { ok: false; status: number; error: string; message: string; limit?: string };
 
-const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, conflict: 409, invalid_input: 400, limit: 429, unavailable: 503 };
+const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, conflict: 409, invalid_input: 400, tenant_limit: 429, unavailable: 503 };
 
 /** Where the registry keeps recent webhook signature failures (docs/issues/076). */
 const SIGNATURE_FAILURES_KEY = "github:signature_failures";
@@ -56,8 +58,8 @@ export interface TenantDeletionReply {
  *
  * It is reached only over RPC from the Worker, never over HTTP, so no API client can address it.
  * Rules live in TenantDirectory (src/core/tenancy.ts); this class is the adapter. Every request
- * to a tenant's workspace asks it one question (resolve), so it is the one place a suspension or
- * a rotated credential takes effect at once. Sharding it per tenant is deferred (docs/issues/049).
+ * to a tenant's workspace asks it one question (resolve), whose positive answer the Worker reuses for at
+ * most 5 seconds (src/tenancy/limits.ts, docs/issues/072). Sharding it per tenant is deferred (docs/issues/049).
  */
 export class TenantRegistry extends DurableObject<Env> {
   private readonly directory: TenantDirectory;
@@ -76,7 +78,7 @@ export class TenantRegistry extends DurableObject<Env> {
     try {
       return { ok: true, value: await fn() };
     } catch (err) {
-      if (err instanceof TenantError) return { ok: false, status: STATUS[err.code] ?? 400, error: err.code, message: err.message };
+      if (err instanceof TenantError) return { ok: false, status: STATUS[err.code] ?? 400, error: err.code, message: err.message, ...(err.limit ? { limit: err.limit } : {}) };
       console.error("registry: unexpected failure", { error: String(err) });
       return { ok: false, status: 500, error: "internal", message: "The tenant registry failed." };
     }
@@ -143,6 +145,11 @@ export class TenantRegistry extends DurableObject<Env> {
 
   getTenant(tenantId: string, by: TenantCaller) {
     return this.run(() => this.directory.getTenant(tenantId, by));
+  }
+
+  /** Changes the tenant's limits (docs/issues/072). Operator. */
+  setLimits(tenantId: string, changes: unknown, by: TenantCaller) {
+    return this.run(() => this.directory.setLimits(tenantId, changes, by));
   }
 
   /**
@@ -301,7 +308,7 @@ export class TenantRegistry extends DurableObject<Env> {
   }
 
   /** What a resync covers, for the tenant's administrator. At most one a minute per tenant. */
-  async githubResyncPlan(tenantId: string, by: TenantCaller): Promise<RegistryReply<{ tenantId: string; installations: number[]; workspaces: string[] }>> {
+  async githubResyncPlan(tenantId: string, by: TenantCaller): Promise<RegistryReply<ResyncPlan>> {
     const plan = await this.run(() => this.directory.resyncPlan(tenantId, by));
     if (!plan.ok) return plan;
     const now = Date.now();
@@ -335,9 +342,9 @@ export class TenantRegistry extends DurableObject<Env> {
   }
 
   /** The tenant a GitHub installation belongs to, and whether it owns the workspace, for the webhook. */
-  githubTarget(installationId: number, workspace: string): { tenantId: string; status: "active" | "suspended"; workspace: boolean } | undefined {
+  githubTarget(installationId: number, workspace: string): { tenantId: string; status: "active" | "suspended"; workspace: boolean; limits: TenantLimits } | undefined {
     const bound = this.directory.tenantForInstallation(installationId);
-    return bound ? { ...bound, workspace: this.directory.hasWorkspace(bound.tenantId, workspace) } : undefined;
+    return bound ? { ...bound, limits: this.directory.limitsOf(bound.tenantId), workspace: this.directory.hasWorkspace(bound.tenantId, workspace) } : undefined;
   }
 }
 
