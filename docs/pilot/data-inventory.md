@@ -72,7 +72,7 @@ The rows below are as reviewed in [issue 079](https://github.com/HapkidoNinja/Ag
 | L3 | `ops_event` `canary_result` (staging only), `canary_alert_failed` | Time, result, failed step, duration, target host; for an alert, error details | `canary.ts` |
 | L4 | Workspace errors (alarm, expiry, retention, contact, merge check notes) | Error details, retry count | `coordinator.ts` |
 | L5 | Probe gave no usable answer | Lease id, probe id, error code, HTTP status, attempts | `prober.ts` |
-| L6 | Registry errors, `security_event` `github_signature_failures` | Error details; for a failed purge, whether it was refused and the rows left; a count of failures | `registry.ts` |
+| L6 | Registry errors, a failed rate limit check, `security_event` `github_signature_failures` | Error details; for a failed purge, whether it was refused and the rows left; a count of failures | `registry.ts`, `limits.ts` |
 | L7 | Merge check errors and `ops_event` `merge_check_stuck` | GitHub's **repository id**, pull request number, installation id, failure count, error details | `watcher.ts` |
 | L8 | GitHub webhook, resync and installation lines, with `ops_event`s `github_resync` and `github_installation` | Tenant id, GitHub installation id and **repository id**, event and action, counts, error details | `webhook.ts`, `resync.ts` |
 | L9 | Cloudflare's own record of each request ("invocation log"), on by default | Request URL path (so **tenant id and workspace name**, which can be owner.repo), method, status, request headers and connection data, which can include the caller's **IP address** and approximate location. An uncaught error's message and stack are logged with it. No request or response bodies. See below for what is masked | Platform, `wrangler.jsonc` |

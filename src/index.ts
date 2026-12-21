@@ -52,9 +52,10 @@ export { Coordinator, TenantRegistry };
 //   GET  verify     read-only invariant check (docs/issues/075)     any
 //   POST fence      { key, fencingToken }  may a write go ahead?    any
 //   GET  live       WebSocket stream for the dashboard (read-only)  any
+//   POST live/ticket  -> a single-use ticket that opens it, for 30 s  any
 // Agent routes take the agent from the token; an agentId in the body must match it.
-// The dashboard page is /dashboard/<workspace>, or /dashboard/<tenant>/<workspace>. It sends its token as the WebSocket
-// subprotocol bearer.<base64url>, which routeDashboard turns into the Authorization header.
+// The dashboard page is /dashboard/<workspace>, or /dashboard/<tenant>/<workspace>. It swaps its token for a ticket and puts
+// that in the socket's URL (docs/issues/079); routeDashboard moves it into the Authorization header.
 // The MCP interface for agents is /mcp/<workspace>, or /mcp/<tenant>/<workspace> (docs/mcp.md).
 // The GitHub App webhook is POST /github/webhook (docs/github-app.md). It exists only when
 // the App's secrets are set, and is authenticated by GitHub's signature, not a bearer token.
@@ -68,7 +69,7 @@ function isDefaultTenantPath(pathname: string): boolean {
 const worker = {
   async fetch(request: Request, env: Env & LimitEnv): Promise<Response> {
     // Live dashboard (docs/issues/006): serves /dashboard. A /live socket continues below and is
-    // authorized in the Coordinator like GET state; this only moves its token into the header.
+    // authorized in the Coordinator like GET state; this only moves its ticket from the URL into the header.
     const url = new URL(request.url);
     // /health always answers, and says whether the deployment is secured (docs/issues/069).
     if (url.pathname === "/" || url.pathname === "/health") {
@@ -123,7 +124,7 @@ const worker = {
     const [, workspace, operation, tenant = DEFAULT_TENANT] = match;
     const routed = await routeToWorkspace(env, tenant, workspace, request.headers.get("authorization"));
     if (!routed.ok) return routed.response;
-    return forward(routed.routed, request, operation, url.search);
+    return forward(routed.routed, request, operation, new URL(request.url).search); // a ticket is gone from it by now
   },
   async scheduled(controller: ScheduledController, env: Env & LimitEnv & CanaryEnv, ctx: ExecutionContext): Promise<void> {
     if (controller.cron === RESYNC_CRON) {

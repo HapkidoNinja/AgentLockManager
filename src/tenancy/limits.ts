@@ -11,6 +11,7 @@
 // No Cloudflare imports: unit tests run this in Node.
 
 import type { Resolution } from "../core/tenancy";
+import { errorFields } from "../ops/events";
 
 /** The part of a Workers Rate Limiting binding used here. */
 export interface RateLimitBinding {
@@ -65,7 +66,7 @@ async function take(binding: RateLimitBinding | undefined, options: { key: strin
   try {
     return (await binding.limit(options)).success;
   } catch (err) {
-    console.error("rate limit binding failed; the request was let through", { error: String(err) });
+    console.error("rate limit binding failed; the request was let through", errorFields(err));
     return true;
   }
 }

@@ -258,7 +258,7 @@ describe("alarm: faults", () => {
 
     clock.now = start + 6 * 60_000;
     expect(await w.runAlarm()).toBe(true); // does not throw
-    expect(logged).toHaveBeenCalledWith("alarm: retention pruning failed", expect.objectContaining({ error: expect.stringContaining("disk on fire") }));
+    expect(logged).toHaveBeenCalledWith("alarm: retention pruning failed", expect.objectContaining({ error: "Error", at: expect.any(String) }));
     expect((await w.ledger()).filter((e) => e.event === "expire").map((e) => e.leaseId)).toEqual([lease.id]);
     expect((await w.get("state")).body.leases).toEqual([]);
     const next = await w.alarmAt();
