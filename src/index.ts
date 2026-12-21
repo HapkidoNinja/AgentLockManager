@@ -20,6 +20,9 @@ export { Coordinator };
 //   GET  probes                                                    admin, operator
 //   POST probes/remove { prefix }                                  admin, operator
 //   POST probes/secret  -> a new probe secret, once                 admin, operator
+//   POST gates      { sha, status, detail? }  gate result (018)     agent
+//   GET  settings                                                   any
+//   POST settings   { pathCase } | { mergeGate }                    admin, operator
 //   GET  state                                                      any
 //   GET  ledger?since=<seq>                                         any
 //   GET  holders?key=<key>   live leases overlapping a key          any

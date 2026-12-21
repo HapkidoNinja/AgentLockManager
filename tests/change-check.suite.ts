@@ -1,5 +1,5 @@
 import { describe, expect, it as vitestIt } from "vitest";
-import { CoordinationEngine, MAX_CHANGE_PATHS } from "../src/core/engine";
+import { AccessError, CoordinationEngine, MAX_CHANGE_PATHS, MAX_GATES } from "../src/core/engine";
 import { InputError, LIMITS } from "../src/core/limits";
 import type { Store } from "../src/core/store";
 
@@ -268,6 +268,153 @@ export function changeCheckSuite(
         expect(engine.checkChange({ agentId: a, paths: [], fences: [fence] }).fences[0]).toEqual({ ...fence, valid: false, problem: "not_yours" });
         expect(engine.checkChange({ paths: [], fences: [fence] }).fences[0]).toEqual({ ...fence, valid: false, problem: "no_agent" });
       });
+    });
+  });
+
+  describe("green gate for the exact head SHA (docs/issues/018)", () => {
+    const HEAD = "a".repeat(40);
+    const OLD = "b".repeat(40);
+    const check = (agentId: string | undefined, headSha: string | undefined = HEAD) => engine.checkChange({ agentId, paths: ["src/a.ts"], headSha });
+    const require = () => expect(engine.setMergeGate("required")).toEqual({ status: "updated", mergeGate: "required" });
+
+    it("records a result per commit and agent, as the service saw it, with one ledger row", () => {
+      const a = agent("a");
+      clock += 5;
+      const g = engine.recordGate(a, { sha: HEAD.toUpperCase(), status: "pending", detail: "ci run 12" });
+      expect(g).toEqual({ sha: HEAD, agentId: a, status: "pending", recordedAt: clock, detail: "ci run 12" });
+      clock += 5;
+      engine.recordGate(a, { sha: HEAD, status: "passed" }); // replaces the pending one
+      const rows = engine.ledger().filter((e) => e.event === "gate_result");
+      expect(rows.map((e) => [e.agentId, e.detail])).toEqual([
+        [a, `${HEAD} pending ci run 12`],
+        [a, `${HEAD} passed`],
+      ]);
+      require();
+      expect(check(a).gate).toEqual({ sha: HEAD, required: true, status: "passed", results: [{ agentId: a, agentName: "a", status: "passed", recordedAt: clock, ci: false }] });
+    });
+
+    it("refuses malformed results, and results from unknown or revoked agents, writing nothing", () => {
+      const a = agent("a");
+      const before = engine.ledger().length;
+      expect(() => engine.recordGate(a, { sha: "abc123", status: "passed" })).toThrow(InputError); // a short SHA is ambiguous
+      expect(() => engine.recordGate(a, { sha: "g".repeat(40), status: "passed" })).toThrow(InputError);
+      expect(() => engine.recordGate(a, { sha: HEAD, status: "green" })).toThrow(InputError);
+      expect(() => engine.recordGate(a, { sha: HEAD })).toThrow(InputError);
+      expect(() => engine.recordGate(a, { sha: HEAD, status: "passed", detail: "two\nlines" })).toThrow(InputError);
+      expect(() => engine.recordGate("nobody", { sha: HEAD, status: "passed" })).toThrow(/Unknown or revoked/);
+      engine.revokeAgent(a);
+      const afterRevoke = engine.ledger().length;
+      expect(() => engine.recordGate(a, { sha: HEAD, status: "passed" })).toThrow(/Unknown or revoked/);
+      expect(engine.ledger()).toHaveLength(afterRevoke);
+      expect(engine.ledger().slice(before).some((e) => e.event === "gate_result")).toBe(false);
+      // A 64-digit SHA (SHA-256 repositories) is a full SHA too.
+      expect(engine.recordGate(agent("b"), { sha: "c".repeat(64), status: "failed" }).sha).toBe("c".repeat(64));
+    });
+
+    it("is an agent operation: admins and the operator cannot record one", () => {
+      expect(() => engine.authorize({ role: "admin", tokenId: "t" }, "record_gate")).toThrow(AccessError);
+      expect(() => engine.authorize({ role: "operator" }, "record_gate")).toThrow(AccessError);
+      expect(engine.authorize({ role: "agent", tokenId: "t", agentId: "a1" }, "record_gate")).toEqual({ agentId: "a1" });
+      expect(() => engine.authorize({ role: "agent", tokenId: "t", agentId: "a1" }, "record_gate", "a2")).toThrow(AccessError);
+    });
+
+    it("is off by default: the gate is reported but does not decide", () => {
+      const a = agent("a");
+      expect(engine.settings().mergeGate).toBe("off");
+      const r = check(a);
+      expect(r.ok).toBe(true);
+      expect(r.gate).toEqual({ sha: HEAD, required: false, status: "missing", results: [] });
+      engine.recordGate(a, { sha: HEAD, status: "failed" });
+      expect(check(a)).toMatchObject({ ok: true, gate: { status: "failed", required: false } });
+      // No head SHA, no gate.
+      expect(engine.checkChange({ agentId: a, paths: ["src/a.ts"] }).gate).toBeUndefined();
+    });
+
+    it("when required, passes only on a passed result for the exact head SHA", () => {
+      const a = agent("a");
+      require();
+      expect(check(a)).toMatchObject({ ok: false, gate: { status: "missing", required: true } });
+      engine.recordGate(a, { sha: HEAD, status: "pending" });
+      expect(check(a)).toMatchObject({ ok: false, gate: { status: "pending" } });
+      engine.recordGate(a, { sha: HEAD, status: "failed" });
+      expect(check(a)).toMatchObject({ ok: false, gate: { status: "failed" } });
+      engine.recordGate(a, { sha: HEAD, status: "passed" });
+      expect(check(a)).toMatchObject({ ok: true, gate: { status: "passed" } });
+      // Without a head SHA a required gate cannot pass.
+      expect(engine.checkChange({ agentId: a, paths: ["src/a.ts"] }).ok).toBe(false);
+      // Leases still decide too.
+      claim(agent("b"), "path:src/");
+      expect(check(a).ok).toBe(false);
+    });
+
+    it("fails a result for an older commit as stale", () => {
+      const a = agent("a");
+      require();
+      engine.recordGate(a, { sha: OLD, status: "passed" });
+      expect(check(a)).toMatchObject({ ok: false, gate: { status: "stale", latestSha: OLD, results: [] } });
+      // The old commit itself would still pass: the result is tied to its SHA, not to the pull request.
+      expect(check(a, OLD)).toMatchObject({ ok: true, gate: { status: "passed" } });
+      // A pass for the head after a newer push does not count for the commit before it, and the other way round.
+      engine.recordGate(a, { sha: HEAD, status: "passed" });
+      expect(check(a).ok).toBe(true);
+    });
+
+    it("counts only the change's own agent and agents registered as CI", () => {
+      const [a, other] = [agent("a"), agent("other")];
+      const ci = agent("ci", { gate: "ci" });
+      require();
+      engine.recordGate(other, { sha: HEAD, status: "passed" });
+      expect(check(a)).toMatchObject({ ok: false, gate: { status: "missing", results: [] } }); // another agent cannot vouch for a's change
+      expect(check(undefined)).toMatchObject({ ok: false, gate: { status: "missing" } });
+
+      engine.recordGate(ci, { sha: HEAD, status: "passed", detail: "build 7" });
+      expect(check(undefined)).toMatchObject({ ok: true, gate: { status: "passed", results: [{ agentId: ci, ci: true, detail: "build 7" }] } });
+      expect(check(a).ok).toBe(true);
+
+      // Every counted result must pass: the agent's own failure fails it, whatever CI said.
+      engine.recordGate(a, { sha: HEAD, status: "failed" });
+      expect(check(a)).toMatchObject({ ok: false, gate: { status: "failed" } });
+      expect(check(a).gate!.results.map((r) => [r.agentId, r.status])).toEqual([[ci, "passed"], [a, "failed"]]);
+      engine.recordGate(a, { sha: HEAD, status: "pending" });
+      expect(check(a).gate!.status).toBe("pending");
+
+      // A revoked recorder's results stop counting.
+      engine.recordGate(a, { sha: HEAD, status: "passed" });
+      engine.revokeAgent(ci);
+      expect(check(undefined).gate!.status).toBe("missing");
+      expect(check(a).gate!.results.map((r) => r.agentId)).toEqual([a]);
+    });
+
+    it("does not count a result from an agent the change names but does not prove (identity mismatch)", () => {
+      const a = agent("a", { github: "agent-a-bot" });
+      require();
+      engine.recordGate(a, { sha: HEAD, status: "passed" });
+      const as = (login: string) => engine.checkChange({ agentId: a, identity: { provider: "github", login }, paths: ["x"], headSha: HEAD });
+      expect(as("agent-a-bot").ok).toBe(true);
+      expect(as("someone-else")).toMatchObject({ ok: false, gate: { status: "missing" } });
+    });
+
+    it("keeps at most MAX_GATES results, dropping the oldest", () => {
+      const a = agent("a");
+      require();
+      const sha = (i: number) => i.toString(16).padStart(40, "0");
+      for (let i = 0; i <= MAX_GATES; i++) engine.recordGate(a, { sha: sha(i), status: "passed" });
+      expect(check(a, sha(0)).gate!.status).toBe("stale"); // the first one is gone
+      expect(check(a, sha(1)).gate!.status).toBe("passed");
+      expect(check(a, sha(MAX_GATES)).gate!.status).toBe("passed");
+    });
+
+    it("refuses a malformed head SHA from the pull request", () => {
+      expect(() => engine.checkChange({ paths: [], headSha: "nope" })).toThrow(InputError);
+    });
+
+    it("changes the setting only as asked, with a ledger row", () => {
+      expect(() => engine.setMergeGate("on")).toThrow(InputError);
+      expect(engine.setMergeGate("off")).toEqual({ status: "unchanged", mergeGate: "off" });
+      require();
+      expect(engine.settings()).toEqual({ pathCase: "sensitive", mergeGate: "required" });
+      expect(engine.setMergeGate("off")).toEqual({ status: "updated", mergeGate: "off" });
+      expect(engine.ledger().filter((e) => e.event === "settings_changed").map((e) => e.detail)).toEqual(["mergeGate: off -> required", "mergeGate: required -> off"]);
     });
   });
 }

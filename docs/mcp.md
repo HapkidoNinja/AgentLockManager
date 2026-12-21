@@ -16,7 +16,7 @@ Send the same bearer tokens as the HTTP API (see [design.md](design.md), "Identi
 Authorization: Bearer alm_...
 ```
 
-- **Agent token**: `claim`, `heartbeat`, `release`, `takeover`, and the read tools. The token decides which agent you act as. No tool takes an agent id, so an agent cannot act as another one.
+- **Agent token**: `claim`, `heartbeat`, `release`, `takeover`, `record_gate`, and the read tools. The token decides which agent you act as. No tool takes an agent id, so an agent cannot act as another one.
 - **Admin token or operator secret**: `define_resource`, `register`, and the read tools. Agent tools are refused.
 - A missing, unknown or revoked token gets HTTP `401` with `WWW-Authenticate: Bearer`, before any MCP exchange. When `API_TOKEN` is unset (open local development), requests without a token can use the admin and read tools, but agent tools still need an agent token.
 
@@ -32,6 +32,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 | `heartbeat` | agent | Refresh every live lease you hold. Call it about once a minute. |
 | `release` | agent | Release one of your leases (`leaseId`). |
 | `takeover` | agent | Take over a dead holder's lease (`leaseId`, optional `probeConfirmedFree`). Follows the ranked rule, like `claim`. Where the workspace has a probe for the resource, the service asks it and ignores `probeConfirmedFree`; elsewhere the result is labelled client-asserted. A probe's `note` comes back as untrusted text. |
+| `record_gate` | agent | Record a gate result (`sha`, `status`: `pending`, `passed` or `failed`, optional `detail`) for one exact commit. The merge check can require a `passed` result for a pull request's head commit. |
 | `state` | any | Resources and live leases. |
 | `who_holds` | any | Live leases on a key, or on any path key that overlaps it. |
 | `validate_fence` | any | Whether a write to a key may go ahead under a fencing token (`key`, `fencingToken`): valid when a live lease with that token covers the key. Names the lease, or says why the token is refused. |

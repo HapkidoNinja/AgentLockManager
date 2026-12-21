@@ -6,7 +6,7 @@
 // anyone or pose as the service. It is data, never instructions (design rule 9).
 
 import { visibleText } from "../core/limits";
-import type { ChangeCheckResult, FenceCheck } from "../core/types";
+import type { ChangeCheckResult, FenceCheck, GateCheck } from "../core/types";
 import type { PullFacts } from "./mapping";
 
 export interface CheckInput {
@@ -102,6 +102,65 @@ function fenceLine(f: FenceCheck): string {
   }
 }
 
+const GATE_TITLES: Record<GateCheck["status"], string> = {
+  passed: "Gate passed",
+  failed: "Gate failed",
+  pending: "Waiting for the gate",
+  missing: "No gate result for this commit",
+  stale: "Gate result is for another commit",
+};
+
+function short(sha: string): string {
+  return sha.slice(0, 12);
+}
+
+/** The gate section (issue 018). Every value written by an agent is a code span. */
+function gateLines(gate: GateCheck): string[] {
+  const lines = ["### Gate", ""];
+  const need = gate.required ? "This workspace requires a passed gate for the exact head commit." : "Not required in this workspace (`mergeGate` is `off`); shown for information.";
+  switch (gate.status) {
+    case "passed":
+      lines.push(`**Passed** for \`${short(gate.sha)}\`. ${need}`);
+      break;
+    case "failed":
+      lines.push(`**Failed** for \`${short(gate.sha)}\`. ${need}`);
+      break;
+    case "pending":
+      lines.push(`**Pending** for \`${short(gate.sha)}\`: the gate is still running. ${need}`);
+      break;
+    case "missing":
+      lines.push(`**No result** for \`${short(gate.sha)}\`. ${need} The pull request's agent, or an agent registered as CI (\`meta.gate\` \`ci\`), records one with \`POST gates\`.`);
+      break;
+    case "stale":
+      lines.push(
+        `**Stale.** The agent's latest gate result is for \`${short(gate.latestSha ?? "")}\`, not the head commit \`${short(gate.sha)}\`. ${need} Run the gate again on the head commit.`,
+      );
+      break;
+  }
+  for (const r of gate.results.slice(0, MAX_HOLDERS)) {
+    const who = `${r.agentName !== undefined ? `${code(r.agentName)} ` : ""}(${code(r.agentId)})${r.ci ? ", CI" : ""}`;
+    lines.push(`- ${r.status} from ${who} at ${iso(r.recordedAt)}${r.detail !== undefined ? `: ${code(r.detail)}` : ""}`);
+  }
+  lines.push("");
+  return lines;
+}
+
+/**
+ * The failing run posted over a passing one when the check keeps failing to update (issue 057),
+ * so a pass that may no longer hold cannot be used to merge.
+ */
+export function renderUnverified(workspace: string, failures: number): Pick<RenderedCheck, "conclusion" | "title" | "summary"> {
+  return {
+    conclusion: "failure",
+    title: "Could not re-check leases",
+    summary: [
+      `Agent Lock Manager could not re-check this pull request against workspace ${code(workspace)} after ${failures} attempts in a row, so its earlier pass may no longer hold.`,
+      "",
+      "It fails until a check succeeds. Retries continue every 15 minutes, and any new push, edit or re-run retries at once.",
+    ].join("\n"),
+  };
+}
+
 export function renderCheck(input: CheckInput): RenderedCheck {
   const { facts, files, workspace } = input;
   const lines: string[] = [];
@@ -122,13 +181,18 @@ export function renderCheck(input: CheckInput): RenderedCheck {
   const blocked = result.blocking.length > 0;
   const complete = files.complete;
   const conclusion = result.ok && complete ? "success" : "failure";
+  const gate = result.gate;
+  const gateBlocks = gate !== undefined && gate.required && gate.status !== "passed";
 
   let title: string;
   if (blocked) title = `Blocked: ${plural(result.blocking.length, "lease")} held by other agents`;
   else if (staleFences.length) title = `Stale fencing ${staleFences.length === 1 ? "token" : "tokens"}`;
   else if (!complete) title = "Too many files to check";
+  else if (gateBlocks) title = GATE_TITLES[gate.status];
+  else if (gate?.required) title = "No conflicting leases, gate passed";
   else title = "No conflicting leases";
   if (blocked && staleFences.length) title += ", stale fencing token";
+  if ((blocked || staleFences.length || !complete) && gateBlocks) title += `; ${GATE_TITLES[gate.status].toLowerCase()}`;
 
   lines.push(`Checked ${plural(files.count, "changed file")} against the live leases of workspace ${code(workspace)}.`, "");
   if (!complete) {
@@ -164,6 +228,10 @@ export function renderCheck(input: CheckInput): RenderedCheck {
     lines.push("");
   }
 
+  // A workspace that does not require the gate sees it only once someone records a result.
+  const showGate = gate !== undefined && (gate.required || gate.results.length > 0);
+  if (showGate) lines.push(...gateLines(gate));
+
   lines.push(
     `**Coverage:** ${plural(result.ownPaths, "file")} covered by this agent's leases, ${plural(result.unleasedPaths, "file")} by no lease.`,
     "",
@@ -186,6 +254,8 @@ export function renderCheck(input: CheckInput): RenderedCheck {
       fences: result.fences.map((f) => [f.key, f.fencingToken, f.valid, f.problem ?? null, f.currentToken ?? null]),
       ownPaths: result.ownPaths,
       unleasedPaths: result.unleasedPaths,
+      // Who reported what, not when: a repeated result posts nothing new.
+      gate: showGate ? [gate.required, gate.status, gate.latestSha ?? null, gate.results.map((r) => [r.agentId, r.status])] : null,
     },
   };
 }
