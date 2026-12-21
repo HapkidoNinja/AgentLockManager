@@ -381,6 +381,22 @@ export function verifyMergeCheckLease(events: LedgerEvent[], key: string): BeatR
   };
 }
 
+/**
+ * Beat 5's last step (#34): after the takeover of `takenKey`, the same agent asks to take over a
+ * lease on `lowerKey`, ranked before it, and is refused with rank_violation. Added to the takeover
+ * report when present; its absence is noted, not failed, since the takeover is the beat.
+ */
+export function withTakeoverRanking(report: BeatReport, events: LedgerEvent[], takenKey: string, lowerKey: string): BeatReport {
+  if (!report.ok) return report;
+  const taken = latest(events, (e) => e.event === "takeover" && e.key === takenKey);
+  if (!taken) return report;
+  const refused = after(events, taken).find(
+    (e) => e.event === "takeover_denied" && e.key === lowerKey && e.agentId === taken.agentId && (e.detail ?? "").startsWith("rank_violation"),
+  );
+  if (!refused) return { ...report, summary: `${report.summary} (no rank_violation refusal of a takeover of ${lowerKey} yet.)` };
+  return { ok: true, summary: `${report.summary} Holding it, ${taken.agentId} was refused ${lowerKey}: ${refused.detail}.`, excerpt: [...report.excerpt, refused] };
+}
+
 export const BEATS = ["1", "2", "3", "4", "5", "6"] as const;
 export type Beat = (typeof BEATS)[number];
 
@@ -395,7 +411,7 @@ export function verifyBeat(beat: Beat, events: LedgerEvent[]): BeatReport {
     case "4":
       return verifyExpiryRegrant(events, "migrations");
     case "5":
-      return verifyTakeover(events, "deploy:staging");
+      return withTakeoverRanking(verifyTakeover(events, "deploy:staging"), events, "deploy:staging", "db:schema");
     case "6":
       return verifyMergeCheckLease(events, `path:${SANDBOX_FILE}`);
   }

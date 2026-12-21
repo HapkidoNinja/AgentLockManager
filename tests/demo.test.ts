@@ -226,6 +226,29 @@ describe("beat verifiers", () => {
     expect(r.excerpt.map((e) => e.event)).toEqual(["claim_granted", "takeover_denied", "takeover"]);
   });
 
+  it("beat 5: adds the #34 rank refusal that follows the takeover, without requiring it", () => {
+    const events = [
+      ev({ event: "claim_granted", agentId: "b-2", key: "db:schema", leaseId: "l0", fencingToken: 19 }),
+      ev({ event: "claim_granted", agentId: "b-2", key: "deploy:staging", leaseId: "l1", fencingToken: 20 }),
+      ev({ event: "takeover", agentId: "c-3", key: "deploy:staging", leaseId: "l2", fencingToken: 21, detail: "from b-2" }),
+    ];
+    expect(verifyBeat("5", events)).toMatchObject({ ok: true, summary: expect.stringMatching(/no rank_violation refusal of a takeover of db:schema yet/) });
+    // A refusal by another agent, or for another reason, is not the one this step shows.
+    events.push(ev({ event: "takeover_denied", agentId: "a-1", key: "db:schema", leaseId: "l0", detail: "rank_violation: holds migrations@10" }));
+    events.push(ev({ event: "takeover_denied", agentId: "c-3", key: "db:schema", leaseId: "l0", detail: "probe_not_confirmed" }));
+    expect(verifyBeat("5", events).excerpt).toHaveLength(2);
+    events.push(ev({ event: "takeover_denied", agentId: "c-3", key: "db:schema", leaseId: "l0", detail: "rank_violation: holds deploy:staging@30" }));
+    const r = verifyBeat("5", events);
+    expect(r).toMatchObject({ ok: true, summary: expect.stringMatching(/Holding it, c-3 was refused db:schema: rank_violation: holds deploy:staging@30\.$/) });
+    expect(r.excerpt.map((e) => [e.event, e.key])).toEqual([
+      ["claim_granted", "deploy:staging"],
+      ["takeover", "deploy:staging"],
+      ["takeover_denied", "db:schema"],
+    ]);
+    // No takeover yet: the report is the takeover verifier's, unchanged.
+    expect(verifyBeat("5", events.slice(0, 2)).ok).toBe(false);
+  });
+
   it("beat 6: the lease that blocks the pull request, and its end", () => {
     const key = `path:${SANDBOX_FILE}`;
     const events = [ev({ event: "claim_granted", agentId: "b-2", key, leaseId: "l1", fencingToken: 30 })];
@@ -291,5 +314,8 @@ describe("PowerShell scripts and runbook", () => {
   it("the runbook covers all six beats and names no secret", () => {
     for (const beat of ["Beat 1", "Beat 2", "Beat 3", "Beat 4", "Beat 5", "Beat 6"]) expect(demoDoc).toContain(`## ${beat}`);
     expect(demoDoc).not.toMatch(/alm_[A-Za-z0-9_-]{16,}/);
+    // Fencing goes through the product CLI (#44); the driver has no fence command of its own.
+    expect(demoDoc).toContain("alm fence path:examples/demo/sandbox/notes.md $t1");
+    expect(demoDoc).not.toContain("alm-demo fence");
   });
 });

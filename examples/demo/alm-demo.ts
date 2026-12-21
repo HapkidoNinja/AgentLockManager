@@ -47,7 +47,6 @@ const USAGE = `alm-demo: driver for the Agent Lock Manager demo (docs/demo.md)
   crash [--agent <name>]                  kill this machine's hold process for the agent, without releasing
   release-mine [<key>]                    release the current agent's leases (all, or the one on <key>)
   lease-id <key>                          print the id of the live lease on exactly <key>
-  fence <key> <token>                     MCP validate_fence: may a write to <key> go ahead under <token>?
   who <key>                               MCP who_holds
   verify <1-6>                            check the ledger for a beat and print the excerpt
   merge-pr [--agent laptop-alpha]         print the commands that open the beat 6 pull request
@@ -58,7 +57,7 @@ const USAGE = `alm-demo: driver for the Agent Lock Manager demo (docs/demo.md)
 Settings: ALM_URL (the Worker's origin; setup and join record it, so later commands default to it),
 ALM_WORKSPACE (default ${DEFAULT_WORKSPACE}), ALM_TOKEN (the current agent's token),
 ALM_DEMO_AGENT (its name). use-agent.ps1 sets them.
-Exit codes: 0 ok; 1 error; 2 usage; 3 not granted, not valid, or beat not seen yet.
+Exit codes: 0 ok; 1 error; 2 usage; 3 no such lease, or beat not seen yet.
 `;
 
 class UsageError extends Error {}
@@ -249,23 +248,6 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
 
-    case "fence": {
-      const key = need(positional[0], "a key");
-      const token = Number(need(positional[1], "a fencing token"));
-      if (!Number.isInteger(token)) throw new UsageError("The fencing token must be a whole number.");
-      const result = (await mcpCall(url, workspace, "validate_fence", { key, fencingToken: token })) as {
-        valid?: boolean;
-        problem?: string;
-        currentToken?: number;
-        lease?: { key: string; agentId: string; fencingToken: number };
-      };
-      const n = names();
-      if (result.valid) out(`VALID: token ${token} may write ${key}, under ${n[result.lease!.agentId] ?? result.lease!.agentId}'s lease on ${result.lease!.key}.`);
-      else out(`REJECTED: token ${token} may not write ${key} (${result.problem}${result.currentToken !== undefined ? `; the current token is ${result.currentToken}` : ""}).`);
-      out(JSON.stringify(result, null, 2));
-      return result.valid ? 0 : 3;
-    }
-
     case "who": {
       const key = need(positional[0], "a key");
       out(JSON.stringify(await mcpCall(url, workspace, "who_holds", { key }), null, 2));
@@ -339,7 +321,7 @@ async function mcpCall(url: string, workspace: string, name: string, args: Recor
     const result = await client.callTool({ name, arguments: args });
     if (result.isError) {
       const text = Array.isArray(result.content) ? result.content.map((c) => ("text" in c ? c.text : "")).join(" ") : "";
-      throw new Error(`MCP ${name} failed: ${text || "unknown error"}${/not found|unknown tool/i.test(text) ? " (is the deployment older than #36?)" : ""}`);
+      throw new Error(`MCP ${name} failed: ${text || "unknown error"}`);
     }
     return result.structuredContent;
   } finally {

@@ -1,6 +1,7 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { runCli } from "../../src/client/cli";
 import { AlmClient } from "../../src/client/client";
 import { CoordinationEngine } from "../../src/core/engine";
 import { SqlStore } from "../../src/do/sql-store";
@@ -21,6 +22,20 @@ const stubFor = (ws: string) => env.COORDINATOR.get(env.COORDINATOR.idFromName(w
 const inObject = <R>(ws: string, fn: (instance: any, state: DurableObjectState) => R | Promise<R>): Promise<R> =>
   runInDurableObject(stubFor(ws) as DurableObjectStub, fn as (instance: unknown, state: DurableObjectState) => Promise<unknown>) as Promise<R>;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Runs the `alm` CLI in process against the Worker, as a demo window would. */
+async function alm(argv: string[], cliEnv: Record<string, string>) {
+  let stdout = "";
+  let stderr = "";
+  const code = await runCli(argv, {
+    env: cliEnv,
+    stdout: (t) => void (stdout += t),
+    stderr: (t) => void (stderr += t),
+    runCommand: async () => 0,
+    fetch: (input, init) => workerFetch(input, init),
+  });
+  return { code, stdout, stderr };
+}
 
 async function mcpTool(ws: string, token: string, name: string, args: Record<string, unknown>) {
   const transport = new StreamableHTTPClientTransport(new URL(`${ORIGIN}/mcp/${ws}`), {
@@ -75,17 +90,24 @@ describe("demo harness against the Worker", () => {
     await bravo.release(dir.lease.id);
 
     // Beat 3: a covering path lease fences writes to a file; after it lapses and is re-granted, its token is stale.
+    // `alm fence <key> <token>` as the runbook runs it (the real CLI, exit 0 or 6).
     const t1 = await bravo.claim(`path:${SANDBOX_DIR}`, { ttlMs: 1000 });
     if (t1.status !== "granted") throw new Error(`beat 3 claim: ${t1.status}`);
     const fileKey = `path:${SANDBOX_FILE}`;
-    const token = setup.agentTokens["laptop-bravo"];
-    expect(await mcpTool(ws, token, "validate_fence", { key: fileKey, fencingToken: t1.lease.fencingToken })).toMatchObject({ valid: true, lease: { key: `path:${SANDBOX_DIR}`, agentId: id["laptop-bravo"] } });
+    const almFence = (agent: string, key: string, token: number) =>
+      alm(["fence", key, String(token)], { ALM_URL: ORIGIN, ALM_WORKSPACE: ws, ALM_TOKEN: setup.agentTokens[agent] });
+    const valid1 = await almFence("laptop-bravo", fileKey, t1.lease.fencingToken);
+    expect(valid1.code).toBe(0);
+    expect(JSON.parse(valid1.stdout)).toMatchObject({ valid: true, lease: { key: `path:${SANDBOX_DIR}`, agentId: id["laptop-bravo"] } });
     await sleep(1100);
     const t2 = await alpha.claim(fileKey);
     if (t2.status !== "granted") throw new Error(`beat 3 re-grant: ${t2.status}`);
     expect(t2.lease.fencingToken).toBeGreaterThan(t1.lease.fencingToken);
-    expect(await mcpTool(ws, token, "validate_fence", { key: fileKey, fencingToken: t1.lease.fencingToken })).toMatchObject({ valid: false, problem: "superseded", currentToken: t2.lease.fencingToken });
-    expect(await mcpTool(ws, token, "validate_fence", { key: fileKey, fencingToken: t2.lease.fencingToken })).toMatchObject({ valid: true, lease: { agentId: id["laptop-alpha"] } });
+    const stale = await almFence("laptop-bravo", fileKey, t1.lease.fencingToken);
+    expect(stale.code).toBe(6);
+    expect(JSON.parse(stale.stdout)).toMatchObject({ valid: false, problem: "superseded", currentToken: t2.lease.fencingToken });
+    expect(stale.stderr).toMatch(/fence refused: .* superseded \(current token \d+\)/);
+    expect(JSON.parse((await almFence("laptop-bravo", fileKey, t2.lease.fencingToken)).stdout)).toMatchObject({ valid: true, lease: { agentId: id["laptop-alpha"] } });
     expect(await verify("3")).toMatchObject({ ok: true });
     await alpha.release(t2.lease.id);
 
@@ -104,11 +126,13 @@ describe("demo harness against the Worker", () => {
     expect(await verify("4")).toMatchObject({ ok: true });
     await alpha.release(next.lease.id);
 
-    // Beat 5: a hung holder (alive, no heartbeats). Takeover is refused while the heartbeat is fresh,
-    // then granted once it is stale (over 3 x 60 s) and the probe confirms. The taker holds nothing,
-    // so the ranked rule on takeover (#34) cannot refuse it.
+    // Beat 5: a hung holder (alive, no heartbeats) on db:schema and deploy:staging. Takeover is refused
+    // while the heartbeat is fresh, then granted once it is stale (over 3 x 60 s) and the probe
+    // confirms. The taker holds nothing then, so ranking cannot refuse it. Holding deploy:staging, it
+    // is refused db:schema with rank_violation (#34), stale heartbeat and probe notwithstanding.
+    const hungLow = await bravo.claim("db:schema", { ttlMs: 15 * 60_000 });
     const hung = await bravo.claim("deploy:staging", { ttlMs: 15 * 60_000 });
-    if (hung.status !== "granted") throw new Error(`beat 5 claim: ${hung.status}`);
+    if (hungLow.status !== "granted" || hung.status !== "granted") throw new Error(`beat 5 claims: ${hungLow.status}, ${hung.status}`);
     expect(await charlie.heartbeat()).toEqual([]);
     expect(await charlie.takeover({ leaseId: hung.lease.id, probeConfirmedFree: true })).toEqual({ status: "denied", reason: "heartbeat_fresh" });
     expect((await verify("5")).ok).toBe(false);
@@ -120,8 +144,19 @@ describe("demo harness against the Worker", () => {
     expect(taken).toMatchObject({ status: "granted", previousHolder: id["laptop-bravo"] });
     if (taken.status !== "granted") throw new Error("unreachable");
     expect(taken.lease.fencingToken).toBeGreaterThan(hung.lease.fencingToken);
-    expect(await verify("5")).toMatchObject({ ok: true });
+    expect(await verify("5")).toMatchObject({ ok: true, summary: expect.stringMatching(/no rank_violation refusal/) });
+    expect(await charlie.takeover({ leaseId: hungLow.lease.id, probeConfirmedFree: true })).toMatchObject({
+      status: "denied",
+      reason: "rank_violation",
+      highestHeld: { key: "deploy:staging", rank: 30 },
+    });
+    const v5 = await verify("5");
+    expect(v5).toMatchObject({ ok: true, summary: expect.stringMatching(/refused db:schema: rank_violation: holds deploy:staging@30/) });
+    expect(v5.excerpt.map((e) => e.event)).toEqual(["claim_granted", "takeover_denied", "takeover_denied", "takeover", "takeover_denied"]);
     await charlie.release(taken.lease.id);
+    // Bravo wakes up: it holds only db:schema now, and releases it.
+    expect((await bravo.heartbeat()).map((l) => l.key)).toEqual(["db:schema"]);
+    await bravo.release(hungLow.lease.id);
 
     // Beat 6: bravo's lease on the sandbox file blocks a change that alpha's pull request makes,
     // because setup bound alpha to the login that authors it; after the release the change passes.

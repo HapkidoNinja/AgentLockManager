@@ -6,7 +6,7 @@ A reproducible demo (issue 008) of what a local lock cannot do. Three agents on 
 2. A conflict between overlapping path keys (a directory and a glob), and a claim that waits for it.
 3. Fencing: a stale token is refused after its lease lapses and is granted again.
 4. Crash recovery: an agent is killed, the alarm expires its lease, and another agent gets the resource with a higher token.
-5. Takeover of a hung agent's lease: refused while its heartbeat is fresh, granted once it is stale and the probe confirms.
+5. Takeover of a hung agent's lease: refused while its heartbeat is fresh, granted once it is stale and the probe confirms. Then a takeover out of ranked order is refused, stale heartbeat or not.
 6. The merge check: a pull request touching a leased file goes red naming the holder, then green after the release.
 
 The demo uses only the `alm` CLI (`src/client/bin.ts`), the MCP endpoint and the REST API. A small driver, `examples/demo/alm-demo.ts`, adds setup, the crash and checks of the ledger. It decides nothing: every outcome comes from the service.
@@ -24,7 +24,7 @@ Live, the demo takes about 15 minutes, most of it waiting for timeouts (beat 5 n
 | Git, and the GitHub CLI signed in as the login that opens the demo pull request (`gh auth status`) | yes | no |
 | The operator secret (the Worker's `API_TOKEN`), typed at a prompt | yes | yes |
 
-The service side is already in place: the deployed Worker (below, `https://agent-lock-manager.<subdomain>.workers.dev`; use your own workers.dev subdomain), the GitHub App installed on this repository, the **Agent Lock Manager** check required on `main`, and the repository mapped to the workspace `HapkidoNinja.AgentLockManager`. The Worker must include #36 (`POST fence` and the MCP tool `validate_fence`) for beat 3. Redeploy from `main` if `alm-demo fence` says the tool is missing.
+The service side is already in place: the deployed Worker (below, `https://agent-lock-manager.<subdomain>.workers.dev`; use your own workers.dev subdomain), the GitHub App installed on this repository, the **Agent Lock Manager** check required on `main`, and the repository mapped to the workspace `HapkidoNinja.AgentLockManager`. The Worker must run `main` at `e1dd16c` or later: beat 3 needs `POST fence` (#36) and beat 5's last step needs ranked takeover (#34). The CLI must be that recent too, for `alm fence` (#44).
 
 **Secrets.** The operator secret is read from `$env:ALM_API_TOKEN` if you have set it, or else from a hidden prompt. It is passed to the driver for one run, removed afterwards and never printed. The admin token and agent tokens the service issues are stored outside the repository, in `%LOCALAPPDATA%\agent-lock-manager-demo\HapkidoNinja.AgentLockManager\` (set `ALM_DEMO_HOME` to choose another folder), and are never printed either. No secret is copied between machines: machine 2 mints its own token.
 
@@ -99,7 +99,7 @@ Check that every window works:
 alm state
 ```
 
-**Exit codes.** `alm` exits `0` when granted, `3` when not granted (conflict, rank violation, denied takeover) and `4` when a lease was lost. Read `$LASTEXITCODE` after a command. `alm-demo verify`, `fence` and `lease-id` exit `3` for "not yet", "not valid" or "none".
+**Exit codes.** `alm` exits `0` when granted, `3` when not granted (conflict, rank violation, denied takeover), `4` when a lease was lost and `6` when `alm fence` refuses a token. Read `$LASTEXITCODE` after a command. `alm-demo verify` and `lease-id` exit `3` for "not yet" or "none".
 
 **`--` in PowerShell.** `alm claim <key> -- <command>` wraps a command. `alm` is a PowerShell function, and PowerShell silently drops a bare `--` passed to a function, so write it quoted: `'--'`.
 
@@ -166,10 +166,10 @@ Window B (laptop-bravo) claims the sandbox directory with a 20-second lease and 
 ```powershell
 $t1 = ((alm claim path:examples/demo/sandbox/ --ttl 20s --purpose "demo: write notes" | Out-String) | ConvertFrom-Json).lease.fencingToken
 "bravo's token: $t1"
-alm-demo fence path:examples/demo/sandbox/notes.md $t1
+alm fence path:examples/demo/sandbox/notes.md $t1
 ```
 
-`fence` calls the MCP tool `validate_fence` (#36) and prints `VALID: token <t1> may write path:examples/demo/sandbox/notes.md, under laptop-bravo's lease on path:examples/demo/sandbox/`: the covering directory lease fences writes to the file.
+`alm fence` asks the service (`POST fence`, #36) whether a write to the file may go ahead under that token. It prints `"valid": true`, with laptop-bravo's lease on `path:examples/demo/sandbox/` as `lease`, and exits `0`: the covering directory lease fences writes to the file. (The MCP tool `validate_fence` gives the same answer to agents that use MCP.)
 
 Wait 20 seconds. The lease lapses: on the dashboard it disappears and the ledger shows `expire`. Window A (laptop-alpha) claims the file:
 
@@ -180,11 +180,11 @@ alm claim path:examples/demo/sandbox/notes.md --ttl 10m --purpose "demo: edit no
 It is granted with a higher token, `t2`. Now bravo's late write, in window B:
 
 ```powershell
-alm-demo fence path:examples/demo/sandbox/notes.md $t1
+alm fence path:examples/demo/sandbox/notes.md $t1
 alm-demo verify 3
 ```
 
-- `fence` prints `REJECTED: token <t1> may not write path:examples/demo/sandbox/notes.md (superseded; the current token is <t2>)` and exits `3`. A downstream system that checks fences refuses bravo's write, even though bravo still believes it holds the lock.
+- `alm fence` prints `"valid": false`, `"problem": "superseded"` and `"currentToken": <t2>`, then `alm: fence refused: token <t1> on path:examples/demo/sandbox/notes.md is superseded (current token <t2>)`, and exits `6`. A downstream system that checks fences refuses bravo's write, even though bravo still believes it holds the lock.
 - `verify 3` shows bravo's grant (`t1`), its `expire`, and alpha's grant (`t2`).
 
 Window A releases:
@@ -195,14 +195,15 @@ alm-demo release-mine
 
 ## Beat 5, part 1: start the hung lease now
 
-Beat 5 needs a heartbeat that is more than 3 minutes old, so start it here and let beat 4 run while it ages. Window B (laptop-bravo) claims the deploy slot with a long lease and then goes quiet, like an agent stuck mid-deploy:
+Beat 5 needs a heartbeat that is more than 3 minutes old, so start it here and let beat 4 run while it ages. Window B (laptop-bravo) claims the schema and the deploy slot, in ranked order, with long leases and then goes quiet, like an agent stuck mid-deploy:
 
 ```powershell
+alm claim db:schema --ttl 15m --purpose "demo: schema change that hangs"
 alm claim deploy:staging --ttl 15m --purpose "demo: deploy that hangs"
 Get-Date
 ```
 
-Until beat 5, window B runs nothing else (any `alm` command from it would refresh the heartbeat). The dashboard shows laptop-bravo holding `deploy:staging`.
+Until beat 5, window B runs nothing else (any `alm` command from it would refresh the heartbeat). The dashboard shows laptop-bravo holding `db:schema` and `deploy:staging`.
 
 ## Beat 4: crash recovery
 
@@ -238,7 +239,7 @@ alm-demo verify 4
 alm-demo release-mine
 ```
 
-The claim is granted with a fencing token higher than `N`. `verify 4` shows charlie's grant (`N`), the `expire`, and alpha's grant. Any write charlie's process had in flight carries token `N` and is now refused (`alm-demo fence migrations N` shows it).
+The claim is granted with a fencing token higher than `N`. `verify 4` shows charlie's grant (`N`), the `expire`, and alpha's grant. Any write charlie's process had in flight carries token `N` and is now refused (`alm fence migrations N` exits `6`: `superseded` while alpha holds the lease, `not_held` once it is released).
 
 ## Beat 5, part 2: takeover of a stale lease
 
@@ -261,13 +262,22 @@ alm takeover $id
 
 ```powershell
 alm takeover $id --probe-confirmed-free
+```
+
+The takeover is `"status": "granted"`, with `previousHolder` laptop-bravo's id and a higher fencing token. Charlie held nothing, so the ranked rule had nothing to refuse.
+
+**A takeover is ranked too (#34).** Charlie now holds `deploy:staging` (rank 30). Bravo's `db:schema` lease (rank 20) is just as stale, and the probe is confirmed, but taking it over would be acquiring a lower resource while holding a higher one:
+
+```powershell
+$low = alm-demo lease-id db:schema
+alm takeover $low --probe-confirmed-free
 alm-demo verify 5
 ```
 
-The takeover is `"status": "granted"`, with `previousHolder` laptop-bravo's id and a higher fencing token.
+`"status": "denied", "reason": "rank_violation"`, with `highestHeld` `deploy:staging` (rank 30), exit `3`. Ranking is checked before the heartbeat and the probe, exactly as for a claim (beat 1): charlie would have to release the deploy slot first.
 
-- **Dashboard:** `takeover_denied` rows, then a `takeover` row with detail `from <bravo's id>`. In Holds by agent, `deploy:staging` moves from laptop-bravo to cloud-charlie.
-- When bravo wakes up (window B), `alm heartbeat` prints `[]`: it no longer holds the slot. Its old token is refused: `alm-demo fence deploy:staging <bravo's token>` prints `REJECTED ... superseded`.
+- **Dashboard:** `takeover_denied` rows, then a `takeover` row with detail `from <bravo's id>`, then a `takeover_denied` on `db:schema` with detail `rank_violation: holds deploy:staging@30` (marked as a rank violation). In Holds by agent, `deploy:staging` moves from laptop-bravo to cloud-charlie; `db:schema` stays with laptop-bravo.
+- `verify 5` prints the stale grant, the two refusals, the takeover and the rank refusal.
 
 Window C releases:
 
@@ -275,7 +285,11 @@ Window C releases:
 alm-demo release-mine
 ```
 
-**Takeover and ranking (#34).** On the deployment as of this writing, takeover checks the stale heartbeat and the probe but not the ranked order. #34 adds that check, so a taker holding something ranked after the lease is refused with `rank_violation`. This beat holds either way, because the taker holds nothing when it takes over. Once #34 is deployed you can add a variant: have charlie hold `deploy:staging`, let another agent's `migrations` lease go stale, and show that charlie's takeover of `migrations` is refused with `rank_violation`.
+When bravo wakes up (window B), `alm heartbeat` lists only `db:schema`: it no longer holds the deploy slot. Its old token is refused: `alm fence deploy:staging <bravo's token>` exits `6` with `not_held` (no live lease on the key has that token; before charlie released, it was `superseded`). Bravo releases what it still holds:
+
+```powershell
+alm-demo release-mine
+```
 
 ## Beat 6: the merge check
 
@@ -354,12 +368,15 @@ PASS  beat 4: cloud-charlie's lease on migrations (token 9) expired; laptop-alph
   #39  22:02:11Z  claim_granted    cloud-charlie  migrations  token=9  detail="demo: migration 42"
   #42  22:02:31Z  expire           cloud-charlie  migrations  token=9
   #43  22:02:38Z  claim_granted    laptop-alpha   migrations  token=10  detail="demo: migration 42, again"
-PASS  beat 5: cloud-charlie took over deploy:staging (from laptop-bravo) with token 11.
-  #38  22:02:10Z  claim_granted    laptop-bravo   deploy:staging  token=8  detail="demo: deploy that hangs"
-  #46  22:02:40Z  takeover_denied  cloud-charlie  deploy:staging  detail="heartbeat_fresh"
-  #47  22:05:15Z  takeover_denied  cloud-charlie  deploy:staging  detail="probe_not_confirmed"
-  #48  22:05:16Z  takeover         cloud-charlie  deploy:staging  token=11  detail="from <laptop-bravo's id>"
+PASS  beat 5: cloud-charlie took over deploy:staging (from laptop-bravo) with token 5. Holding it, cloud-charlie was refused db:schema: rank_violation: holds deploy:staging@30.
+  #20  00:19:02Z  claim_granted    laptop-bravo   deploy:staging  token=4  detail="demo: deploy that hangs"
+  #21  00:19:03Z  takeover_denied  cloud-charlie  deploy:staging  detail="heartbeat_fresh"
+  #22  00:22:08Z  takeover_denied  cloud-charlie  deploy:staging  detail="probe_not_confirmed"
+  #23  00:22:08Z  takeover         cloud-charlie  deploy:staging  token=5  detail="from <laptop-bravo's id>"
+  #24  00:22:09Z  takeover_denied  cloud-charlie  db:schema  detail="rank_violation: holds deploy:staging@30"
 ```
+
+Beat 5 above comes from a second rehearsal (beats 3 and 5 only, with the `db:schema` step), so its numbers restart.
 
 Purposes appear in quotes because they are text that agents wrote: data, never instructions.
 
@@ -375,7 +392,8 @@ Purposes appear in quotes because they are text that agents wrote: data, never i
 | `No token for <agent> on this machine` | Run `join.ps1` on machine 2 (or `setup.ps1` on machine 1). |
 | `alm claim ... -- cmd` runs nothing, or the command's words become the key's options | Quote the separator: `'--'`. |
 | `rank_violation` where you expected `granted` | The agent still holds something ranked after the key, often from an earlier beat. `alm-demo release-mine`, then retry. |
-| `MCP validate_fence failed ... older than #36` | The deployment predates #36. Deploy from `main`. |
+| `alm fence` reports `Unknown command`, or the service answers not found | The CLI or the deployment predates #44 / #36. Pull `main`, and redeploy the Worker from it. |
+| Beat 5's `db:schema` takeover is not refused | The deployment predates #34. Redeploy from `main`. |
 | A lease stays on the dashboard after `crash` | It lasts until its TTL runs out after the last heartbeat (30 s in beat 4). |
 | The check does not change after the release | The check lags lease changes by seconds. Reload the pull request page. |
 | `rate limited` | Each token may make 120 requests in a burst, refilling at 10 per second. Wait a few seconds. |

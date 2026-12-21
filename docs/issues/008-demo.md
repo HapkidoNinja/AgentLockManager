@@ -9,9 +9,9 @@ A recorded demo (about 3 minutes) that shows what local tools can't do.
 1. Two agents on a laptop and one on a second machine share one workspace, through the deployed Worker.
 2. Ordered claims, and an agent that tries to take a lower-ranked resource is refused (deadlock avoided).
 3. Overlapping path keys conflict (a directory lease blocks a glob under it); a waiting claim gets the file when the holder releases.
-4. Fencing: after a lease lapses and the resource is granted again, the old token is refused (`POST fence` / MCP `validate_fence`, #36).
+4. Fencing: after a lease lapses and the resource is granted again, the old token is refused (`alm fence`, #44, over `POST fence`, #36; MCP `validate_fence` gives the same answer).
 5. Kill one agent: its lease expires on the alarm and another agent gets it with a higher token.
-6. Takeover of a hung agent's lease: refused while the heartbeat is fresh or without the probe, granted after. The taker holds nothing, so it holds with or without #34's ranked takeover.
+6. Takeover of a hung agent's lease: refused while the heartbeat is fresh or without the probe, granted after; the taker holds nothing, so ranking cannot refuse it. Then, holding the taken lease, the taker is refused a takeover of a lower-ranked stale lease with `rank_violation` (#34).
 7. A PR touching a leased path is blocked by the merge check, naming the holder, and passes after the release.
 
 **Deliverables**
