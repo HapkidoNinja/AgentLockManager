@@ -56,15 +56,19 @@ async function runPage(path: string, status: number, body: unknown) {
   const document = { getElementById: byId, createElement: () => new FakeNode(), createTextNode: (t: string) => t, hidden: false };
   const requests: { url: string; headers: Record<string, string> }[] = [];
   const fetch = (url: string, init: { headers: Record<string, string> }) => {
+    // The page swaps its token for a ticket before it opens the socket (docs/issues/079).
+    if (url.endsWith("/live/ticket")) return Promise.resolve(new Response(JSON.stringify({ ticket: "almlive_t" })));
     requests.push({ url, headers: init.headers });
     return Promise.resolve(new Response(JSON.stringify(body), { status }));
   };
   const sockets: Socket[] = [];
-  class Socket { onopen?: () => void; constructor() { sockets.push(this); } close() {} }
+  class Socket { onopen?: () => void; constructor(readonly url: string) { sockets.push(this); } close() {} }
   new Function("document", "location", "WebSocket", "fetch", "sessionStorage", "history", "setInterval", "setTimeout", "clearTimeout", "Node", script)(
     document, { pathname: path, protocol: "https:", host: "alm.example.com" }, Socket, fetch,
     { getItem: () => "admin-token", setItem() {} }, { replaceState() {} }, () => 0, () => 0, () => {}, FakeNode,
   );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(sockets.map((s) => s.url)).toEqual([expect.stringMatching(/^wss:\/\/alm\.example\.com\/v1\/.*\/live\?ticket_token=almlive_t$/)]);
   sockets[0].onopen!();
   await new Promise((resolve) => setTimeout(resolve, 20));
   return { byId, requests };

@@ -83,6 +83,7 @@ const OPS: [string, string, unknown?][] = [
   ["GET", "ledger?since=0"],
   ["GET", "metrics?days=30"],
   ["GET", "live"],
+  ["POST", "live/ticket", {}],
   ["GET", "holders?key=res:a"],
   ["GET", "verify"],
   ["POST", "fence", { key: "res:a", fencingToken: 1 }],
