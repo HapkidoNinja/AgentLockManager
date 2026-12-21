@@ -12,6 +12,7 @@
 
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { MAX_BATCH_KEYS } from "../core/engine";
 import { LIMITS } from "../core/limits";
 import { containsQuoted, DATA_RULE, quoteUntrusted } from "../core/untrusted";
 
@@ -74,6 +75,15 @@ const RANK_RULE =
   "Ranked rule: claim resources in ascending (rank, key) order. You may claim a resource only if it sorts strictly after everything you already hold. " +
   "To get a lower one, release what you hold first, then claim in order. This is what makes deadlock impossible.";
 
+/** How the order compares keys (issue 096). The comparator itself is `compareOrder` in src/core/engine.ts. */
+const ORDER_RULE =
+  "The order: lower rank first; path keys compare segment by segment (`/`-separated), with case as the workspace's pathCase setting says, " +
+  "so `path:docs/design.md` comes before `path:README.md` in a case-insensitive workspace and `path:tests/runtime/` before `path:tests/runtime-operator/`, " +
+  "unlike a plain string sort.";
+
+/** Most keys in one batch claim or sort. The engine enforces it; the schema only tells the model. */
+const MAX_BATCH = MAX_BATCH_KEYS;
+
 function tool<S extends z.ZodObject>(def: ToolDef<S>): ToolDef<S> {
   return def;
 }
@@ -129,6 +139,7 @@ export const TOOLS = [
       "Re-claiming a resource you hold refreshes your lease, and may change its mode. Exclusive to shared always works. " +
       "Shared to exclusive is granted only if nobody else holds it right now; otherwise the result is `upgrade_conflict`: you keep your shared lease, " +
       "and must not retry the upgrade while holding it. Release your shared lease, then claim exclusive (in rank order, waiting on `conflict` as usual). " +
+      "To claim several resources, use `claim_batch`, which orders them for you; `rank_violation` carries a `message` naming the key that should have come first. " +
       `${DATA_RULE}`,
     inputSchema: z.object({
       key: resourceKey,
@@ -153,6 +164,54 @@ export const TOOLS = [
       path: "claim",
       body: { key, mode, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, purpose, nonce: given ?? ctx.newNonce() },
     }),
+  }),
+
+  tool({
+    name: "claim_batch",
+    title: "Claim several resources at once",
+    description:
+      "Claims leases on several resources in one call, all or none. Give the keys in any order: the service sorts them into its acquisition order " +
+      "(the same order the ranked rule checks), so a batch never fails because of your own ordering. " +
+      `${ORDER_RULE} ` +
+      "Results: `granted` with `leases`, one per key in acquisition order, each with its own fencing token; or the refusal a single claim would give " +
+      "for the first key that failed (`conflict` with `holders`, `rank_violation`, `upgrade_conflict`, `unknown_resource`, `invalid_key`, `mode_not_allowed`, `escalated`), " +
+      "plus `failedKey` and `order` (the keys in acquisition order). On a refusal nothing new is held and leases you already held are unchanged: wait and retry the whole batch. " +
+      "Keys you already hold are refreshed, as a single claim would. Everything you already hold must sort before every key in the batch (`rank_violation` otherwise). " +
+      `${DATA_RULE}`,
+    inputSchema: z.object({
+      keys: z.array(resourceKey).min(1).max(MAX_BATCH).describe(`1 to ${MAX_BATCH} resource keys, in any order.`),
+      mode: z.enum(["exclusive", "shared"]).optional().describe("For every key. Defaults to exclusive."),
+      ttlSeconds: z
+        .number()
+        .int()
+        .positive()
+        .max(7 * 24 * 3600)
+        .optional()
+        .describe("Lease lifetime without a heartbeat, in seconds, for every key. Defaults to the workspace setting (15 minutes)."),
+      purpose: z
+        .string()
+        .max(LIMITS.purpose)
+        .optional()
+        .describe("What you are doing, shown to other agents as data. One line of plain text; no control or invisible characters."),
+      nonce,
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    toCall: ({ keys, mode, ttlSeconds, purpose, nonce: given }, ctx) => ({
+      method: "POST",
+      path: "claim/batch",
+      body: { keys, mode, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, purpose, nonce: given ?? ctx.newNonce() },
+    }),
+  }),
+
+  tool({
+    name: "sort_keys",
+    title: "Sort keys into acquisition order",
+    description:
+      "Returns keys in the order the ranked rule checks, without claiming anything: `order` lists each key (as given, once) with its rank; " +
+      `\`invalid\` lists keys that cannot be claimed (\`unknown_resource\`, \`invalid_key\`). ${ORDER_RULE}`,
+    inputSchema: z.object({ keys: z.array(resourceKey).min(1).max(MAX_BATCH).describe(`1 to ${MAX_BATCH} resource keys, in any order.`) }),
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    toCall: ({ keys }) => ({ method: "POST", path: "sort", body: { keys } }),
   }),
 
   tool({
@@ -323,7 +382,8 @@ export function findTool(name: string): ToolDef<any> | undefined {
 /** Server-level instructions sent at initialize. */
 export const SERVER_INSTRUCTIONS =
   "Agent Lock Manager coordinates agents over shared resources with leases. " +
-  "Workflow: `state` or `who_holds` to look, `claim` before touching a resource, `heartbeat` about once a minute while you hold leases, " +
+  "Workflow: `state` or `who_holds` to look, `claim` before touching a resource (`claim_batch` for several at once: the service orders them and grants all or none), " +
+  "`heartbeat` about once a minute while you hold leases, " +
   "`reachability` to see whether a holder has gone dark (information only: it never frees a lease), " +
   `\`release\` when done. ${RANK_RULE} The lock is the only safety guarantee; check the claim result before you act. ` +
   "For an operation that needs everyone else to stop (a force-push to main, a destructive migration, a production deploy), use `escalate` while holding nothing. " +

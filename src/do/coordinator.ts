@@ -61,6 +61,8 @@ export const ROUTES: Record<string, Operation> = {
   "POST resources": "define_resource",
   "POST agents": "register_agent",
   "POST claim": "claim",
+  "POST claim/batch": "claim", // several keys, sorted by the service, granted all or none (docs/issues/096)
+  "POST sort": "read", // keys in acquisition order (docs/issues/096): read-only
   "POST heartbeat": "heartbeat",
   "POST release": "release",
   "POST takeover": "takeover",
@@ -196,6 +198,12 @@ export class Coordinator extends DurableObject<Env> {
           requireFields({ ...body, agentId }, ["agentId", "key", "nonce"]);
           result = this.engine.claim({ ...(body as any), agentId });
           break;
+        case "POST claim/batch":
+          requireFields({ ...body, agentId }, ["agentId", "keys", "nonce"]);
+          result = this.engine.claimBatch({ agentId: agentId!, keys: body.keys, mode: body.mode, ttlMs: body.ttlMs, etaAt: body.etaAt, purpose: body.purpose, nonce: body.nonce });
+          break;
+        case "POST sort":
+          return read(this.engine.sortKeys(body.keys));
         case "POST heartbeat":
           requireFields({ agentId }, ["agentId"]);
           result = this.engine.heartbeat(agentId!, body.etaAt);

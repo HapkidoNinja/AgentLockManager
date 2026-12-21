@@ -387,3 +387,56 @@ describe("alm escalate (docs/issues/017)", () => {
     expect(h.err.join("")).toContain("the workspace is escalated (active) by a1");
   });
 });
+
+describe("several keys and the key order (docs/issues/096)", () => {
+  const DOGFOOD = ["path:README.md", "path:docs/design.md", "path:tests/runtime/x", "path:tests/runtime-operator/y", "path:src/index.ts"];
+  const ORDER = ["path:docs/design.md", "path:README.md", "path:src/index.ts", "path:tests/runtime/x", "path:tests/runtime-operator/y"];
+
+  it("alm claim with several keys makes one batch claim and prints the leases", async () => {
+    const leases = ORDER.map((key, i) => ({ ...lease, id: `L${i}`, key, fencingToken: 50 + i }));
+    const h = harness(() => reply({ status: "granted", leases }));
+    expect(await runCli(["claim", ...DOGFOOD, "--ttl", "2h", "--purpose", "east #96"], h.io)).toBe(0);
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0]).toMatchObject({ path: "claim/batch", body: { keys: DOGFOOD, ttlMs: 7_200_000, purpose: "east #96" } });
+    expect(JSON.parse(h.out.join(""))).toEqual({ status: "granted", leases });
+  });
+
+  it("alm claim with several keys exits 3 and names the holder when one key is held", async () => {
+    const h = harness(() => reply({ status: "conflict", holders: [{ agentId: "west", key: "path:docs/design.md", mode: "exclusive", heartbeatAt: 1 }], failedKey: "path:docs/design.md", order: ORDER }));
+    expect(await runCli(["claim", ...DOGFOOD], h.io)).toBe(3);
+    expect(h.err.join("")).toBe("alm: nothing claimed: path:docs/design.md: held by west on path:docs/design.md\n");
+  });
+
+  it("alm claim with several keys and a command is a usage error", async () => {
+    const h = harness(() => reply({}));
+    expect(await runCli(["claim", "a", "b", "--", "npm", "test"], h.io)).toBe(2);
+    expect(h.requests).toEqual([]);
+    expect(h.err.join("")).toMatch(/one key/);
+  });
+
+  it("prints the service's rank_violation message when it has one", async () => {
+    const message = "path:docs/design.md should have come first: it sorts before path:README.md, which you hold.";
+    const h = harness(() => reply({ status: "rank_violation", requested: { key: "path:docs/design.md", rank: 0 }, highestHeld: { key: "path:README.md", rank: 0 }, message }));
+    expect(await runCli(["claim", "path:docs/design.md", "--", "x"], h.io)).toBe(3);
+    expect(h.err.join("")).toBe(`alm: lease not granted: rank violation: ${message}\n`);
+  });
+
+  it("alm sort prints the keys in the service's order, one per line", async () => {
+    const h = harness(() => reply({ order: ORDER.map((key) => ({ key, rank: 0 })), invalid: [] }));
+    expect(await runCli(["sort", ...DOGFOOD], h.io)).toBe(0);
+    expect(h.requests[0]).toMatchObject({ path: "sort", body: { keys: DOGFOOD } });
+    expect(h.out.join("")).toBe(ORDER.map((k) => `${k}\n`).join(""));
+  });
+
+  it("alm sort reports keys that cannot be claimed and exits 1", async () => {
+    const h = harness(() => reply({ order: [{ key: "migrations", rank: 10 }], invalid: [{ key: "nope", status: "unknown_resource" }, { key: "path:../x", status: "invalid_key", reason: "no .. segments" }] }));
+    expect(await runCli(["sort", "nope", "migrations", "path:../x"], h.io)).toBe(1);
+    expect(h.out.join("")).toBe("migrations\n");
+    expect(h.err.join("")).toBe("alm: cannot claim nope: unknown_resource\nalm: cannot claim path:../x: invalid_key (no .. segments)\n");
+  });
+
+  it("alm sort needs at least one key", async () => {
+    const h = harness(() => reply({}));
+    expect(await runCli(["sort"], h.io)).toBe(2);
+  });
+});

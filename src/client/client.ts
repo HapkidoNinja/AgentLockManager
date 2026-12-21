@@ -12,9 +12,9 @@
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
 // Types come from src/core/types.ts as type-only imports (erased at runtime).
 
-import type { AgentReachability, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, KeyOrder, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult } from "../core/types";
 
-export type { AgentReachability, ClaimResult, EscalationResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, KeyOrder, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -260,6 +260,25 @@ export class AlmClient {
   claim(key: string, options: ClaimOptions = {}, signal?: AbortSignal): Promise<ClaimResult> {
     const { nonce, ...rest } = options;
     return this.request<ClaimResult>("POST", "claim", { key, ...rest, nonce: nonce ?? this.nonce() }, signal);
+  }
+
+  /**
+   * Claims several keys at once (`POST claim/batch`, docs/issues/096). Give them in any order: the
+   * service sorts them into its acquisition order and grants all or none. A refusal is a result: the
+   * first refused key's claim result plus `failedKey` and `order`, with nothing new held.
+   */
+  claimBatch(keys: string[], options: ClaimOptions = {}, signal?: AbortSignal): Promise<BatchClaimResult> {
+    const { nonce, ...rest } = options;
+    return this.request<BatchClaimResult>("POST", "claim/batch", { keys, ...rest, nonce: nonce ?? this.nonce() }, signal);
+  }
+
+  /**
+   * The keys in the service's acquisition order (`POST sort`, docs/issues/096), each once with its
+   * rank, and the keys that cannot be claimed. Claims nothing. The order is the service's: the client
+   * never compares keys itself.
+   */
+  sortKeys(keys: string[], signal?: AbortSignal): Promise<KeyOrder> {
+    return this.request<KeyOrder>("POST", "sort", { keys }, signal);
   }
 
   /** Refreshes every live lease this agent holds and returns them. */

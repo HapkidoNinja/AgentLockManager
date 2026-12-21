@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
 import { SqlStore } from "../../src/do/sql-store";
 import { actorSuite } from "../actor.suite";
+import { batchClaimSuite } from "../batch-claim.suite";
 import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
 import { escalationSuite } from "../escalation.suite";
@@ -71,6 +72,12 @@ describe("escalation over SqlStore", () =>
 
 describe("reachability over SqlStore", () =>
   reachabilitySuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("batch claims over SqlStore", () =>
+  batchClaimSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

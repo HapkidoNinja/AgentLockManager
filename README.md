@@ -204,6 +204,8 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? } }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
 | GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability }` | any |
 | POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce }` | agent |
+| POST | `claim/batch` | `{ keys, mode?, ttlMs?, etaAt?, purpose?, nonce }`: up to 100 keys in any order. The service sorts them and grants all or none: `granted` with `leases`, or the first refused key's claim result plus `failedKey` and `order`, with nothing new held | agent |
+| POST | `sort` | `{ keys }`: returns `{ order, invalid }`, the keys in acquisition order and those that cannot be claimed. Claims nothing | any |
 | POST | `heartbeat` | `{ etaAt? }` | agent |
 | POST | `release` | `{ leaseId }` | agent |
 | POST | `takeover` | `{ leaseId, nonce, probeConfirmedFree? }`. Where a probe covers the key, the service asks it and ignores `probeConfirmedFree` | agent |

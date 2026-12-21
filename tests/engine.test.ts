@@ -1,5 +1,6 @@
 import { describe } from "vitest";
 import { MemoryStore } from "../src/core/store";
+import { batchClaimSuite } from "./batch-claim.suite";
 import { changeCheckSuite } from "./change-check.suite";
 import { engineSuite } from "./engine.suite";
 import { escalationSuite } from "./escalation.suite";
@@ -11,3 +12,4 @@ describe("overlap queries over MemoryStore", () => changeCheckSuite(() => new Me
 describe("fence validation over MemoryStore", () => fenceSuite(() => new MemoryStore()));
 describe("probes over MemoryStore", () => probeSuite(() => new MemoryStore()));
 describe("escalation over MemoryStore", () => escalationSuite(() => new MemoryStore()));
+describe("batch claims over MemoryStore", () => batchClaimSuite(() => new MemoryStore()));

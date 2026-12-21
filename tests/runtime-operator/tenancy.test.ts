@@ -92,6 +92,8 @@ const OPS: [string, string, unknown?][] = [
   ["POST", "resources", { key: "res:planted", rank: 99 }],
   ["POST", "agents", { name: "planted" }],
   ["POST", "claim", { key: "res:a", nonce: "cross-1" }],
+  ["POST", "claim/batch", { keys: ["res:a"], nonce: "cross-4" }],
+  ["POST", "sort", { keys: ["res:a"] }],
   ["POST", "heartbeat", {}],
   ["POST", "release", { leaseId: "x" }],
   ["POST", "takeover", { leaseId: "x", nonce: "cross-2" }],
