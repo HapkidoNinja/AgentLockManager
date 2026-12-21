@@ -94,6 +94,7 @@ const OPS: [string, string, unknown?][] = [
   ["POST", "probes/remove", { prefix: "res:" }],
   ["POST", "probes/secret", {}],
   ["POST", "gates", { sha: "a".repeat(40), status: "passed" }],
+  ["POST", "escalate", { reason: "cross-tenant attempt", nonce: "cross-3" }],
 ];
 
 describe("the cross-tenant matrix covers every Coordinator route", () => {
