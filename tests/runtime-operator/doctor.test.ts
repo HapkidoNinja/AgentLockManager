@@ -58,6 +58,15 @@ describe("alm doctor against the real service", { timeout: 60_000 }, () => {
     expect((await rest(ws, "state", admin)).leases).toEqual([]);
   });
 
+  it("reads requireGithubBinding from the workspace and warns that the binding cannot be checked by the agent", async () => {
+    const { ws, admin, agent } = await setup();
+    await rest(ws, "settings", admin, { requireGithubBinding: true });
+    const checks = await doctor(ws, agent.token);
+    expect(failed(checks)).toEqual([]);
+    expect(checks.find((c) => c.name === "github")).toMatchObject({ status: "warn" });
+    expect(checks.find((c) => c.name === "github")!.detail).toContain("requireGithubBinding");
+  });
+
   it("seeded: an admin token in place of an agent token", async () => {
     const { ws, admin } = await setup();
     const checks = await doctor(ws, admin);

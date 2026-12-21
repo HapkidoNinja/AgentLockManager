@@ -14,6 +14,7 @@ interface Service {
   tokens?: Record<string, "agent" | "admin">;
   github?: boolean;
   mergeGate?: string;
+  requireGithubBinding?: boolean;
   noMcp?: boolean;
   secured?: boolean;
   /** Replaces every reply. */
@@ -42,7 +43,7 @@ function fakeService(s: Service = {}) {
     if (!m) return Response.json({ error: "not_found" }, { status: 404 });
     if (!role) return Response.json({ error: "unauthorized" }, { status: 401 });
     const op = `${init?.method ?? "GET"} ${m[2]}`;
-    if (op === "GET settings") return Response.json({ pathCase: "sensitive", mergeGate: s.mergeGate ?? "off" });
+    if (op === "GET settings") return Response.json({ pathCase: "sensitive", mergeGate: s.mergeGate ?? "off", requireGithubBinding: s.requireGithubBinding ?? false });
     if (role !== "agent") return Response.json({ error: "forbidden" }, { status: 403 });
     const body = init?.body ? JSON.parse(String(init.body)) : {};
     if (op === "POST heartbeat") return Response.json([]);
@@ -173,6 +174,16 @@ describe("alm doctor", () => {
     const required = await doctor(GOOD, { github: false, mergeGate: "required" });
     expect(failed(required.checks)).toEqual(["github"]);
     expect(required.by("github").detail).toContain("mergeGate required");
+  });
+
+  it("with requireGithubBinding on: fails without the GitHub App, and warns about the binding with it", async () => {
+    const noApp = await doctor(GOOD, { github: false, requireGithubBinding: true });
+    expect(failed(noApp.checks)).toEqual(["github"]);
+    expect(noApp.by("github").detail).toContain("requireGithubBinding");
+    const withApp = await doctor(GOOD, { requireGithubBinding: true });
+    expect(failed(withApp.checks)).toEqual([]);
+    expect(withApp.by("github")).toMatchObject({ status: "warn" });
+    expect(withApp.by("github").fix).toContain("meta.github");
   });
 
   it("flags open mode: a warning on localhost, a failure elsewhere", async () => {

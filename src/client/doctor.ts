@@ -210,7 +210,15 @@ export async function runDoctor(settings: DoctorSettings, options: DoctorOptions
   const requiresGitHub = wsSettings.mergeGate === "required" || wsSettings.requireGithubBinding === true;
   try {
     const r = await send(`${origin}/github/webhook`);
-    if (r.status === 405) {
+    if (r.status === 405 && wsSettings.requireGithubBinding === true) {
+      // Issue 077: with the setting on, an unbound agent's pull requests are treated as naming no agent.
+      add(
+        "github",
+        "warn",
+        `the GitHub App is configured and ${where} requires a GitHub binding (requireGithubBinding): this agent's pull requests count as its own only if its registration has meta.github set to the login that opens them. An agent token cannot read its own binding.`,
+        "Ask an admin to confirm this agent was registered with meta.github (docs/github-app.md).",
+      );
+    } else if (r.status === 405) {
       add("github", "ok", "the GitHub App is configured on this deployment. The merge check recognises this agent only if its registration has meta.github set to the login that opens its pull requests (an agent token cannot read that).");
     } else if (r.status === 404) {
       add(
