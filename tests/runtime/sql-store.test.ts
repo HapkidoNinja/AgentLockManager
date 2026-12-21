@@ -7,6 +7,7 @@ import { engineSuite } from "../engine.suite";
 import { fenceSuite } from "../fence.suite";
 import { pathNormalizationSuite } from "../path-normalization.suite";
 import { probeSuite } from "../probe.suite";
+import { retentionSuite } from "../retention.suite";
 
 let counter = 0;
 
@@ -43,6 +44,12 @@ describe("fence validation over SqlStore", () =>
 
 describe("probes over SqlStore", () =>
   probeSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("retention over SqlStore", () =>
+  retentionSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

@@ -34,6 +34,20 @@ export class SqlStore implements Store {
     for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) {
       this.storage.sql.exec(stmt);
     }
+    this.migrateNonceStamps();
+  }
+
+  /**
+   * Nonce results gained a time stamp (docs/issues/020). Results stored before that are
+   * stamped now, so each gets a full window from the upgrade instead of being dropped at once.
+   */
+  private migrateNonceStamps() {
+    const has = this.rows("SELECT 1 FROM pragma_table_info('nonces') WHERE name = 'ts'").length > 0;
+    if (!has) {
+      this.storage.sql.exec("ALTER TABLE nonces ADD COLUMN ts INTEGER");
+      this.storage.sql.exec("UPDATE nonces SET ts = ?", Date.now());
+    }
+    this.storage.sql.exec("CREATE INDEX IF NOT EXISTS nonces_ts ON nonces(ts)");
   }
 
   private rows<T = Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]): T[] {
@@ -125,8 +139,17 @@ export class SqlStore implements Store {
   getNonceResult(agentId: string, nonce: string) {
     return this.rows<{ result: string }>("SELECT result FROM nonces WHERE agent_id = ? AND nonce = ?", agentId, nonce)[0]?.result;
   }
-  putNonceResult(agentId: string, nonce: string, result: string) {
-    this.storage.sql.exec("INSERT OR REPLACE INTO nonces (agent_id, nonce, result) VALUES (?, ?, ?)", agentId, nonce, result);
+  putNonceResult(agentId: string, nonce: string, result: string, ts: number) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO nonces (agent_id, nonce, result, ts) VALUES (?, ?, ?, ?)", agentId, nonce, result, ts);
+  }
+  deleteNoncesBefore(ts: number, limit: number) {
+    return this.rows(
+      "DELETE FROM nonces WHERE rowid IN (SELECT rowid FROM nonces WHERE ts < ? ORDER BY ts LIMIT ?) RETURNING 1", ts, limit,
+    ).length;
+  }
+  oldestNonceAt() {
+    const v = this.rows<{ ts: number | null }>("SELECT MIN(ts) AS ts FROM nonces")[0]?.ts;
+    return v === null || v === undefined ? undefined : Number(v);
   }
 
   appendLedger(event: LedgerEvent) {
@@ -151,5 +174,24 @@ export class SqlStore implements Store {
   }
   putProbeSecret(secret: string) {
     this.storage.sql.exec("INSERT OR REPLACE INTO secrets (name, value) VALUES ('probe', ?)", secret);
+  }
+  ledgerBounds() {
+    const r = this.rows<{ lo: number | null; hi: number | null }>("SELECT MIN(seq) AS lo, MAX(seq) AS hi FROM ledger")[0];
+    return r && r.lo !== null && r.hi !== null ? { minSeq: Number(r.lo), maxSeq: Number(r.hi) } : undefined;
+  }
+  deleteLedgerRows(seqs: number[]) {
+    // Bound parameters are capped per statement, so delete in chunks.
+    for (let i = 0; i < seqs.length; i += 50) {
+      const chunk = seqs.slice(i, i + 50);
+      this.storage.sql.exec(`DELETE FROM ledger WHERE seq IN (${chunk.map(() => "?").join(",")})`, ...chunk);
+    }
+  }
+
+  getMeta(name: string) {
+    const r = this.rows<{ value: number }>("SELECT value FROM counters WHERE name = ?", name)[0];
+    return r ? Number(r.value) : undefined;
+  }
+  putMeta(name: string, value: number) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO counters (name, value) VALUES (?, ?)", name, value);
   }
 }

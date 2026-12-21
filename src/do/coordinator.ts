@@ -43,7 +43,7 @@ const ROUTES: Record<string, Operation> = {
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
   "GET settings": "read",
-  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018): admin only
+  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018), retention (docs/issues/020): admin or operator
   "POST resources": "define_resource",
   "POST agents": "register_agent",
   "POST claim": "claim",
@@ -118,8 +118,7 @@ export class Coordinator extends DurableObject<Env> {
         case "GET settings":
           return reply(this.engine.settings());
         case "POST settings":
-          if (body.mergeGate !== undefined && body.pathCase !== undefined) throw new Error("Change one setting per request: pathCase or mergeGate.");
-          result = body.mergeGate !== undefined ? this.engine.setMergeGate(body.mergeGate) : this.engine.setPathCase(body.pathCase);
+          result = this.engine.updateSettings({ pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention });
           break;
         case "GET tokens":
           return reply(this.engine.listTokens());
@@ -216,6 +215,7 @@ export class Coordinator extends DurableObject<Env> {
       console.error("alarm: expiry failed, will retry", { retryCount: info?.retryCount ?? 0, error: String(err) });
     }
     this.noteLeaseChanges(); // an expiry can unblock a pull request
+    this.pruneRetention(); // after the cursor is current, so unread rows stay
     // Inside the handler the alarm that fired is cleared on success, so always write the plan.
     await this.armAlarm(undefined, failure !== undefined);
     // Sockets are re-checked against the operator secret as it is now (docs/issues/011).
@@ -295,12 +295,40 @@ export class Coordinator extends DurableObject<Env> {
     broadcastLedger(this.ctx, this.engine, operatorHash); // live dashboard: push what just committed
   }
 
+  /**
+   * One small batch of retention work (docs/issues/020), from the alarm only, so no request waits
+   * on it. A failure is logged and never stops the sweep or the re-arm: the plan brings the next
+   * run forward again, after a pause.
+   */
+  private pruneRetention(): void {
+    try {
+      this.engine.pruneRetention({ unreadFrom: this.github.unreadFrom(), keepGateShas: this.github.watchedHeadShas() });
+    } catch (err) {
+      console.error("alarm: retention pruning failed", { error: String(err) });
+      try {
+        this.engine.deferPruning(EXPIRY_RETRY_MS);
+      } catch {
+        // The alarm still re-arms; a persistent fault shows in the log.
+      }
+    }
+  }
+
   /** Marks watched pull requests due after lease changes (docs/issues/007). Logged, never thrown: the alarm must still be armed. */
   private noteLeaseChanges(): void {
     try {
       this.github.noteCommits();
     } catch (err) {
       console.error("noting lease changes for merge checks failed", { error: String(err) });
+    }
+  }
+
+  /** When retention work is next due, or undefined. A fault here must not stop the alarm from being armed. */
+  private nextPruneAt(): number | undefined {
+    try {
+      return this.engine.nextPruneAt();
+    } catch (err) {
+      console.error("planning retention pruning failed", { error: String(err) });
+      return undefined;
     }
   }
 
@@ -314,6 +342,8 @@ export class Coordinator extends DurableObject<Env> {
     const plan = this.engine.planAlarm(current, { afterFailure });
     let due = this.github.nextDueAt();
     if (due !== undefined && githubNotBefore !== undefined) due = Math.max(due, githubNotBefore);
+    const prune = this.nextPruneAt();
+    if (prune !== undefined && (due === undefined || prune < due)) due = prune;
     if (due !== undefined) {
       // When the object wakes for leases if nothing more is written.
       const wake = plan.action === "set" ? plan.at : plan.action === "keep" && typeof current === "number" ? current : undefined;

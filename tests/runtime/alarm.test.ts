@@ -72,6 +72,11 @@ function workspace() {
   }
 
   const alarmAt = () => inObject((_i, state) => state.storage.getAlarm());
+  /**
+   * What the alarm is set to when no lease can lapse: only retention work (docs/issues/020), which
+   * is hours or days away, or nothing at all. Used where these tests once expected no alarm.
+   */
+  const idleAlarm = () => inObject((i) => i.engine.nextPruneAt() ?? null);
   const ledger = async () => (await get("ledger?since=0")) as any[];
   const expires = async () => (await ledger()).filter((e) => e.event === "expire");
   const storedLeases = () => inObject((_i, state) => new SqlStore(state.storage).allLeases());
@@ -92,7 +97,7 @@ function workspace() {
     return r.lease;
   }
 
-  return { stub, post, get, inObject, useClock, duringNextAlarm, crashBeforeNextRearm, alarmAt, ledger, expires, storedLeases, open, setup, claim };
+  return { stub, post, get, inObject, useClock, duringNextAlarm, crashBeforeNextRearm, alarmAt, idleAlarm, ledger, expires, storedLeases, open, setup, claim };
 }
 
 describe("alarm: expiry", () => {
@@ -109,7 +114,7 @@ describe("alarm: expiry", () => {
     expect(expired).toEqual([
       expect.objectContaining({ leaseId: lease.id, agentId: a, key: "migrations", fencingToken: lease.fencingToken }),
     ]);
-    expect(await w.alarmAt()).toBeNull();
+    expect(await w.alarmAt()).toBe(await w.idleAlarm());
     expect((await w.get("state")).nextExpiryAt).toBeUndefined();
   });
 
@@ -136,8 +141,11 @@ describe("alarm: expiry", () => {
     clock.now = start + 21 * MIN;
     expect(await runDurableObjectAlarm(w.stub)).toBe(true);
     expect((await w.expires()).map((e) => e.leaseId)).toEqual([short.id, long.id]);
-    expect(await w.alarmAt()).toBeNull();
-    expect(await runDurableObjectAlarm(w.stub)).toBe(false);
+    expect(await w.alarmAt()).toBe(await w.idleAlarm());
+    // Only the retention wake is left. Fired early, it finds nothing due and changes nothing.
+    expect(await runDurableObjectAlarm(w.stub)).toBe(true);
+    expect((await w.expires()).map((e) => e.leaseId)).toEqual([short.id, long.id]);
+    expect(await w.alarmAt()).toBe(await w.idleAlarm());
   });
 
   it("an alarm that fires early, by the service clock, expires nothing and re-arms for the real due time", async () => {
@@ -208,7 +216,7 @@ describe("alarm: failures and retries", () => {
     const once = await w.expires();
     expect(once).toHaveLength(2);
     expect(new Set(once.map((e) => e.leaseId)).size).toBe(2);
-    expect(await w.alarmAt()).toBeNull();
+    expect(await w.alarmAt()).toBe(await w.idleAlarm());
 
     // A duplicate delivery of the same alarm changes nothing.
     await w.inObject((instance) => instance.alarm({ retryCount: 1, isRetry: true }));
@@ -291,7 +299,7 @@ describe("alarm: requests that commit while an alarm runs", () => {
     clock.now += 6 * MIN;
     await w.duringNextAlarm((engine) => engine.release(b, left.id));
     expect(await runDurableObjectAlarm(w.stub)).toBe(true);
-    expect(await w.alarmAt()).toBeNull();
+    expect(await w.alarmAt()).toBe(await w.idleAlarm());
     expect((await w.ledger()).filter((e) => e.event === "expire" || e.event === "release")).toHaveLength(2);
   });
 });
@@ -311,7 +319,7 @@ describe("alarm: eviction and fencing", () => {
     await evictDurableObject(w.stub);
     expect(await runDurableObjectAlarm(w.stub)).toBe(true);
     expect((await w.expires()).map((e) => e.leaseId)).toEqual([first.id]);
-    expect(await w.alarmAt()).toBeNull();
+    expect(await w.alarmAt()).toBe(await w.idleAlarm());
 
     const second = await w.claim(b, "migrations");
     // The holder went quiet 4 minutes ago: stale (over 3 x 60 s), still live, so takeover applies.

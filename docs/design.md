@@ -21,7 +21,7 @@
 5. **Fencing.** Every grant or takeover issues a strictly increasing fencing token. Downstream systems should check each write's token and reject the write unless a live lease with that token covers what it writes (`fence`, `validateFence`; see [Fencing writes](#fencing-writes)).
 6. **One clock.** All times come from the service.
 7. **Transactional ledger.** A state change and its ledger entry are written in the same transaction (`transactionSync` in the Durable Object). The engine rejects ledger events outside `LEDGER_EVENTS`.
-8. **Idempotent mutations.** `claim` and `takeover` require a nonce. The first result is stored, and a retry with the same `(agentId, nonce)` returns it unchanged.
+8. **Idempotent mutations.** `claim` and `takeover` require a nonce. The first result is stored, and a retry with the same `(agentId, nonce)` returns it unchanged. The stored result is kept for the retry window (24 hours by default; see [Retention](#retention)). A retry after the window is a new request.
 9. **Coordination text is data.** Purposes, names and notes from one agent are shown to others, never executed or followed as instructions. It is bounded and validated on the way in, and marked as untrusted on the way out (see [Untrusted text and limits](#untrusted-text-and-limits)).
 10. **Identity comes from the credential.** For claim, heartbeat, release and takeover, the server derives the acting agent from the agent token. An `agentId` in the request body must match it or the request is refused (`agent_mismatch`). Admin and operator credentials cannot act as an agent.
 
@@ -30,7 +30,7 @@
 | Principal | Credential | May |
 |---|---|---|
 | operator | the deployment secret `API_TOKEN` | everything an admin may, in every workspace |
-| admin | a workspace admin token | define resources, register agents, issue, list and revoke tokens, change workspace settings, configure probes, read state and ledger |
+| admin | a workspace admin token | define resources, register agents, issue, list and revoke tokens, change workspace settings (path case, merge gate, retention), configure probes, read state and ledger |
 | agent | an agent token | claim, heartbeat, release, take over, record gate results (as its own agent only), read state and ledger |
 | open | none, and `API_TOKEN` is unset | everything; agent routes trust the body's `agentId`. Local development only. |
 
@@ -39,7 +39,7 @@
 - Tokens are scoped to the workspace that issued them: each workspace's Durable Object holds its own token table.
 - **Revocation.** `POST revoke {"tokenId"}` revokes one token. If it was the agent's last active token, the agent's leases are released in the same transaction, since nobody is left to heartbeat them. Rotating one of several tokens keeps the leases. `POST revoke {"agentId"}` revokes the agent itself: all its tokens, all its leases, and any future claim or takeover, even in open mode. Released leases are logged as `release` with detail `revoked`, and their fencing tokens stop validating.
 - Authentication and the operation run in one synchronous step inside the Durable Object, after all hashing is done, so a revocation cannot land between the check and the change.
-- The ledger records `token_issued`, `token_revoked` and `agent_revoked`.
+- The ledger records `token_issued`, `token_revoked` and `agent_revoked`. Retention changes are recorded as `settings_changed` (see [Retention](#retention)).
 
 ## Path resources
 
@@ -133,6 +133,18 @@ The rules live in the engine (`leaseDueAt`, `expireStale`, `planAlarm`). The Dur
 - **Fencing.** Tokens come from a stored counter that expiry never touches, so they keep increasing across expiry, takeover and eviction, whatever the clocks do.
 - `GET state` returns `nextExpiryAt`: when the earliest live lease lapses, or nothing if no lease can lapse.
 
+## Retention
+
+Without limits the ledger gets a row for every transition, heartbeats included (about 1,440 a day for each agent that heartbeats once a minute), and the nonce table a row for every claim and takeover. Retention bounds both. The rules and the policy live in the engine (`src/core/retention.ts`, `pruneRetention`, `nextPruneAt`). The Durable Object stores the policy, passes in what only it knows, and schedules the work from its alarm.
+
+- **The policy.** Per workspace, with defaults: `ledgerMaxAgeMs` (30 days), `ledgerMaxRows` (100,000) and `nonceWindowMs` (24 hours). It is part of the workspace settings (the mechanism of issue 037): `GET settings` returns `{ pathCase, mergeGate, retention }` to any credential for the workspace, and `POST settings {"retention": {...}}` changes any of the three limits (admin or operator; an agent token gets 403). The update is partial. A request may carry any combination of `pathCase`, `mergeGate` and `retention`: every value is checked first, and it applies entirely or not at all. The reply names the settings that were in the request with their values now in force. `null` removes the age limit or the row cap; the nonce window cannot be removed. Values are whole numbers within bounds (age 1 hour to 10 years, rows 1,000 to 100 million, window 1 minute to 30 days) or the request is `invalid_input` and nothing changes. Each change is one transaction with a `settings_changed` ledger row naming what changed (`retention: ledgerMaxRows 100000 -> 5000`), and takes effect at the next alarm. A request that changes nothing writes nothing. The policy is stored in the `settings` table, separate from leases and tokens.
+- **Age and cap.** A ledger row is over the age limit when it is older than `ledgerMaxAgeMs` on the service clock. It is over the cap when its sequence number is not among the newest `ledgerMaxRows`, counting the summary row a run writes. Counting sequence numbers needs no row count, so the check is two indexed reads. A row is pruned if it is over either limit. Sequence numbers are never reused (`AUTOINCREMENT`), so a deleted row leaves a gap and a cursor that points into it still works.
+- **Nonce window.** A nonce result is stamped with the service time of its request. Within `nonceWindowMs` a retry gets the original answer (invariant 8). After the window and a prune, the same nonce is a new request, so a client must not retry later than that. The default is 24 hours; the clients retry within seconds. Results stored before the stamp existed are stamped when the object first opens after the upgrade, so each gets a full window.
+- **Never pruned.** (1) Rows the merge check watcher has not read yet: the adapter passes the first unread sequence number, and nothing from there on is deleted (`GitHubWatcher.unreadFrom`). (2) Any row that names a lease that is still live (its grant, upgrade or takeover): it is kept until the lease ends, even past both limits. (3) The `gate_result` rows of every commit that is the head of a pull request still watched (`GitHubWatcher.watchedHeadShas`; the merge check reads its verdicts from the gate table, so these rows are the audit and the trigger that re-checks the pull request). (4) Nonce results inside their window. A protected row simply waits; it is deleted by a later run once nothing needs it. Dashboard sockets are not protected: a socket far behind misses the pruned events, and the dashboard is a hint (invariant 1).
+- **Small batches, from the alarm.** A run deletes at most `PRUNE_BATCH` (500) ledger rows and 500 nonce results in one transaction, oldest first. It runs only from the alarm, never on a request, so nothing waits on it. If eligible rows remain, the next run follows `PRUNE_CONTINUE_MS` (1 second) later; otherwise runs are at least `PRUNE_INTERVAL_MS` (10 minutes) apart. A run that finds nothing due (the alarm fired for a lease, or early) does nothing. A run blocked only by protected rows is paused the same way, so it cannot spin the alarm.
+- **Planning.** `nextPruneAt` is the earliest of: now, if the ledger is over its cap; when the oldest row passes the age limit; and when the oldest nonce result leaves its window. It is never earlier than the pause the last run set. The adapter folds it into the alarm like the next due merge check. Nothing due means no alarm, so an idle workspace settles. A failed prune is logged, held off for `EXPIRY_RETRY_MS`, and never stops the expiry sweep or the re-arm.
+- **The audit trail.** A run that deleted ledger rows writes one `ledger_pruned` row in the same transaction, with the count and the sequence range deleted and the number of nonce results deleted. A run that deleted only older `ledger_pruned` rows writes none, so a quiet workspace does not cycle. Every deletion of ledger history therefore leaves a row saying so, until that row itself ages out.
+
 ## Architecture
 
 ```
@@ -140,7 +152,7 @@ agent (MCP / HTTP) ──▶ Worker (routing) ──────────▶ 
 GitHub webhook ──────▶ Worker (signature check) ─RPC─▶ │
                                                    ├─ CoordinationEngine (rules, authn/authz)
                                                    ├─ SqlStore (SQLite, transactionSync)
-                                                   ├─ alarm → expireStale() → planAlarm() → re-arm
+                                                   ├─ alarm → expireStale() → pruneRetention() → planAlarm() → re-arm
                                                    │        → post due merge checks → re-arm
                                                    ├─ dashboard sockets (hibernation API)
                                                    ├─ takeover probes (signed) ──▶ probe endpoints
@@ -160,7 +172,7 @@ The engine is runtime-agnostic and tested with an in-memory store. The Durable O
 - Rate limits live in each workspace's Durable Object and count only authenticated requests. Floods of anonymous or invalid-token requests are left to Cloudflare's edge protections (WAF, or a Workers rate-limiting binding in front of the Worker).
 - Text validation is not Unicode normalization: visually similar characters from different scripts (homoglyphs) are accepted.
 - Conflicts are reported, not queued: callers retry. A fair queue is issue 013.
-- The nonce table and ledger grow without bound (issue 020).
+- Retention (issue 020) bounds the ledger and the nonce table, but the ledger is not archived: pruned rows are gone. Archiving old pages to R2 and paginated ledger reads (a `next` cursor) are not built; `GET ledger` still returns at most 500 events a read.
 - Path keys are case-sensitive by default, so on case-insensitive file systems `src/A.ts` and `src/a.ts` do not conflict until an admin sets `pathCase` to `insensitive`. The insensitive fold is one code point for one, so expansions such as `ß` to `ss` and locale rules such as the Turkish dotted `İ` are not applied, and visually similar characters from different scripts stay distinct. The merge check scans every stored changed-file name for each lease change in an insensitive workspace (a case-sensitive one narrows by prefix).
 - A path claim, `holders`, `fence` and the merge check each scan every live lease for overlap, and each sweep and alarm plan reads every lease. All are linear in the number of leases.
 - The merge check does not handle merge queues (`merge_group` events), and it lags lease changes by seconds. See [github-app.md](github-app.md#limitations).

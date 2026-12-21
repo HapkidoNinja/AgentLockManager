@@ -1,5 +1,6 @@
 import { env } from "cloudflare:test";
 import { beforeAll, describe, expect, it } from "vitest";
+import { DEFAULT_RETENTION } from "../../src/core/retention";
 import worker from "../../src/index";
 
 // Runs in the "runtime-operator" Vitest project: API_TOKEN is bound for both the Worker and
@@ -177,6 +178,7 @@ describe("agent tokens", () => {
     expect((await w.post("tokens", a.token, { role: "admin" })).status).toBe(403);
     expect((await w.post("revoke", a.token, { agentId: a.id })).status).toBe(403);
   });
+
 });
 
 describe("revocation", () => {
@@ -226,13 +228,33 @@ describe("revocation", () => {
 describe("workspace settings (docs/issues/037)", () => {
   it("any credential may read them; only an admin or the operator may change them", async () => {
     const { w, adminToken, a } = await setup();
-    expect((await w.get("settings", a.token)).body).toEqual({ pathCase: "sensitive", mergeGate: "off" });
+    expect((await w.get("settings", a.token)).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION });
     const denied = await w.post("settings", a.token, { pathCase: "insensitive" });
     expect(denied.status).toBe(403);
     expect(denied.body.error).toBe("forbidden");
     expect((await w.post("settings", undefined, { pathCase: "insensitive" })).status).toBe(401);
     expect((await w.post("settings", adminToken, { pathCase: "insensitive" })).body).toEqual({ status: "updated", pathCase: "insensitive" });
     expect((await w.post("settings", OPERATOR, { pathCase: "sensitive" })).body).toEqual({ status: "updated", pathCase: "sensitive" });
-    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "sensitive", mergeGate: "off" });
+    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION });
+  });
+
+  it("keep the retention policy (docs/issues/020) under the same rule", async () => {
+    const { w, adminToken, a } = await setup();
+    expect((await w.post("settings", a.token, { retention: { ledgerMaxRows: 5000 } })).status).toBe(403);
+    expect((await w.post("settings", undefined, { retention: { ledgerMaxRows: 5000 } })).status).toBe(401);
+    expect((await w.get("settings", adminToken)).body.retention.ledgerMaxRows).toBe(DEFAULT_RETENTION.ledgerMaxRows); // unchanged
+    expect((await w.post("settings", adminToken, { retention: { ledgerMaxRows: 5000 } })).body).toMatchObject({ status: "updated", retention: { ledgerMaxRows: 5000 } });
+    expect((await w.post("settings", OPERATOR, { retention: { ledgerMaxRows: 6000 } })).body.retention.ledgerMaxRows).toBe(6000);
+    expect((await w.post("settings", adminToken, { retention: { ledgerMaxRows: 10 } })).status).toBe(400);
+  });
+
+  it("take every setting in one request, or none (docs/issues/018, 020, 037)", async () => {
+    const { w, adminToken } = await setup();
+    const all = await w.post("settings", adminToken, { pathCase: "insensitive", mergeGate: "required", retention: { nonceWindowMs: 60_000 } });
+    expect(all.body).toEqual({ status: "updated", pathCase: "insensitive", mergeGate: "required", retention: { ...DEFAULT_RETENTION, nonceWindowMs: 60_000 } });
+    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "insensitive", mergeGate: "required", retention: all.body.retention });
+    const bad = await w.post("settings", adminToken, { pathCase: "sensitive", mergeGate: "off", retention: { nonceWindowMs: 1 } });
+    expect(bad.status).toBe(400);
+    expect((await w.get("settings", adminToken)).body).toMatchObject({ pathCase: "insensitive", mergeGate: "required" }); // nothing applied
   });
 });

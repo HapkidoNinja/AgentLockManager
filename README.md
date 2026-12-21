@@ -149,7 +149,7 @@ This is v0.1. Most of these are tracked on the [roadmap](docs/roadmap.md) and in
 - Agent tokens can read the whole workspace's state and ledger, including other agents' purposes. On a public repository, the merge check's output is as visible as the repository, so keep secrets out of lease purposes.
 - The merge check does not handle merge queues and can lag lease changes by seconds. Without `meta.github` bindings, the agent a pull request names is asserted, not authenticated.
 - Path keys are normalized to NFC and case-sensitive by default. Teams on case-insensitive file systems (Windows, macOS) can set the workspace to `insensitive`, which folds case one code point for one: no `ß` to `ss`, no locale rules.
-- The nonce table and ledger grow without bound. Scans over leases are linear in their number.
+- Retention bounds the ledger (30 days and 100,000 rows by default) and nonce results (a 24-hour retry window), set per workspace with `POST settings {"retention": {...}}` (read with `GET settings`). Pruned ledger rows are deleted, not archived, and `GET ledger` still returns at most 500 events a read. Scans over leases are linear in their number.
 - Rate limits count only authenticated requests. Anonymous floods are left to Cloudflare's edge protections.
 - The Deploy button deploys the Worker only. It does not set the optional GitHub secrets or create the GitHub App.
 

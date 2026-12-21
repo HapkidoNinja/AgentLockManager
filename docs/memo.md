@@ -209,7 +209,7 @@ Ordered by what blocks the next step (issues in [Appendix C](#appendix-c-gaps-an
    - **Multi-tenancy and per-tenant isolation.** Today one deployment has one operator and a flat namespace of workspaces.
    - **SSO for operators and OAuth for agents**, plus expiring tokens.
    - **Merge queue support.** Large teams use merge queues, and the check cannot be required in one yet.
-   - **Data retention.** The ledger grows without bound.
+   - **Data retention.** Built: the ledger and nonce table are bounded per workspace (issue 20). Archiving old ledger rows is not.
    - **Billing.**
 3. **Driven by pilot evidence, not before:**
    - a fair wait queue and estimated waits;
@@ -320,7 +320,7 @@ One object per unit of coordination matches Cloudflare's own guidance, and a sin
 | Multi-tenancy and per-tenant isolation | #49 | Before charging |
 | OAuth and SSO; token expiry | #50 | Before charging |
 | Merge queues (`merge_group`) | #51 | Before charging |
-| Ledger and nonce retention: each heartbeat adds a row, about 1,440 per agent-day | #20 | Before charging |
+| Ledger archiving to R2 and paginated ledger reads (retention itself is built: age and row limits, a nonce window; each heartbeat still adds a row, about 1,440 per agent-day, until pruned) | #20 | Before charging |
 | Contention analytics (also the pilot metrics) | #24 | Pilot metrics first, product analytics later |
 | Fair wait queue; ETAs to waiters | #13, #14 | Evidence-driven |
 | Probe webhooks for takeover | #16 | Evidence-driven |

@@ -84,6 +84,8 @@ export const LEDGER_EVENTS = [
   "token_revoked",
   "agent_revoked",
   "settings_changed",
+  // Retention (docs/issues/020): one summary row for each prune run that deleted ledger rows.
+  "ledger_pruned",
   // Server-side probes (docs/issues/016). The secret itself is never written to the ledger.
   "probe_defined",
   "probe_removed",
@@ -280,9 +282,27 @@ export interface GateCheck {
   latestSha?: string;
 }
 
+/** How long to keep ledger rows and nonce results. `null` means no limit of that kind. */
+export interface RetentionPolicy {
+  /** Ledger rows older than this are pruned. */
+  ledgerMaxAgeMs: number | null;
+  /**
+   * Ledger rows beyond the newest N sequence numbers are pruned, the run's own summary row
+   * included. Counted as a span of sequence numbers, so it needs no row count. A protected row
+   * older than the span stays until it is unprotected.
+   */
+  ledgerMaxRows: number | null;
+  /**
+   * How long a nonce result is kept: the window in which a retry of a claim or takeover
+   * returns the original result. A retry after the window is a new request.
+   */
+  nonceWindowMs: number;
+}
+
 /** The reply to a settings change (POST settings). */
 export type SettingsResult =
-  | { status: "updated" | "unchanged"; pathCase: "sensitive" | "insensitive" }
+  /** Each setting is present when the request carried it, with the value now in force (`retention`: docs/issues/020). */
+  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy }
   /** Nothing changed. `keys` are the live leases or definitions the change would merge. */
   | { status: "refused"; reason: "lease_conflict" | "definition_conflict"; pathCase: "sensitive" | "insensitive"; keys: string[] };
 
