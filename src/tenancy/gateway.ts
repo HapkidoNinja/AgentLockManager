@@ -30,7 +30,7 @@ export type RouteResult = { ok: true; routed: Routed } | { ok: false; response: 
 
 const REGISTRY_NAME = "registry";
 
-function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
+export function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...headers } });
 }
 
@@ -143,12 +143,12 @@ async function readJson(request: Request): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
-function reply<T>(r: RegistryReply<T>, status = 200): Response {
+export function reply<T>(r: RegistryReply<T>, status = 200): Response {
   return r.ok ? json(r.value, status, { "cache-control": "no-store" }) : json({ error: r.error, message: r.message }, r.status);
 }
 
 /** Who is calling a tenant route: the operator, a candidate tenant administrator (the registry checks the credential), or open mode. */
-async function callerOf(env: Env, request: Request, tenantId?: string): Promise<TenantCaller | Response> {
+export async function callerOf(env: Env, request: Request, tenantId?: string): Promise<TenantCaller | Response> {
   const authorization = request.headers.get("authorization");
   if (!authorization) return env.API_TOKEN ? unauthorized("A bearer token is required.") : { role: "open" };
   const hash = await bearerHash(authorization);

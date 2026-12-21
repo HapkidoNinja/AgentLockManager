@@ -176,14 +176,25 @@ Revocation is immediate: the token's next CLI command fails with `unauthorized`,
 
 1. **Organization owner:** open the App's installation page (the operator sends the link), choose your organization, **Only select repositories**, and pick the repository.
 2. **Organization owner:** send the operator the installation id. It is the number at the end of the installation's settings URL (`.../settings/installations/<id>`).
-3. **Operator:** confirm the id belongs to this partner before binding, for example from the account login in the App's **Advanced → Recent Deliveries** `installation` event. Ids are guessable, and binding the wrong one would send another organization's pull requests to this tenant. Then:
+3. **Operator:** confirm the id belongs to this partner before binding. Ids are guessable, and binding the wrong one would send another organization's pull requests to this tenant. The installation is listed as pending, with the account it was installed on:
+   ```bash
+   curl $ALM_URL/v1/github/installations/pending -H "authorization: Bearer $API_TOKEN"
+   # -> [{"installationId":12345678,"account":"octo","createdAt":...}]
+   ```
+   If it is missing, look for the `installation` event in the App's **Advanced → Recent Deliveries**. Then bind it:
    ```bash
    curl -X POST $T/installations -H "authorization: Bearer $API_TOKEN" -d '{"installationId":12345678}'
    # -> the tenant, with "installations":[12345678]
    ```
    On a hosted deployment, pull request deliveries from an unbound installation get `403 unknown_installation`.
-4. **Developer:** open a test pull request, so the check runs once. GitHub offers a check as required only after it has seen it. If a pull request was already open, push to it or edit it.
+4. **Developer:** open a test pull request, so the check runs once. GitHub offers a check as required only after it has seen it. For pull requests that were already open, the **tenant administrator** asks for a resync (it also runs hourly by itself):
+   ```bash
+   curl -X POST $T/github/resync -H "authorization: Bearer $ACME_CRED"
+   # -> {"ok":true,...,"openPulls":3,"tracked":3,...,"failures":0}
+   ```
 5. **Organization owner:** require the check, named **Agent Lock Manager**, with a ruleset or branch protection rule ([github-app.md](github-app.md#3-install-the-app-and-require-the-check), step 5). Do not require it on a branch with a merge queue.
+
+**Reinstalling the App gives it a new installation id.** Uninstalling unbinds the old one, so the operator has to bind the new one (step 3), and then a resync brings the open pull requests back ([github-app.md](github-app.md#lifecycle-and-resync)).
 
 To let a pull request past its own author's leases, name the agent: branch `alm/<agent id>/<anything>`, or a line `ALM-Agent: <agent id>` in the description. Without either, every lease on a changed file blocks it, the author's own agent's included.
 
@@ -353,6 +364,7 @@ Start with `alm doctor` (step 8).
 | `alm: not_found: HTTP 404` | `ALM_TENANT` is unset. |
 | GitHub delivery: `403 unknown_installation` | The installation is not bound (step 6). |
 | GitHub delivery: `202`, "repository not mapped to a workspace of the tenant" | The workspace is not named exactly `<owner>.<repo>`. |
+| An open pull request has no check, though others do | Its delivery was lost. Ask for a resync (step 6). |
 | GitHub delivery: `202`, but no check | See [github-app.md](github-app.md#4-verify), which also covers what each check output means. |
 
 See GitHub delivery responses in the App's **Advanced → Recent Deliveries** (operator).

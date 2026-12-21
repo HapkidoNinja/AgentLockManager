@@ -3,6 +3,7 @@ import { LIMITS } from "../src/core/limits";
 import type { Env } from "../src/do/coordinator";
 import { signWebhookBody } from "../src/github/signature";
 import { handleGitHubWebhook, tasksFor } from "../src/github/webhook";
+import { addSignatureFailure, HOUR_MS, MAX_SIGNATURE_FAILURES_PER_HOUR, type SignatureFailures } from "../src/ops/signature-failures";
 import { eventOf, fixture, HEAD_SHA, REPO, type FixtureName } from "./github-fixtures";
 
 // The webhook route in the Worker (docs/issues/007), run in Node against a fake Coordinator
@@ -18,13 +19,22 @@ function fakeEnv(over: Partial<Env> = {}) {
     get: (id: { name: string }) => ({
       githubTrack: async (...args: unknown[]) => void calls.push({ workspace: id.name, method: "githubTrack", args }),
       githubForget: async (...args: unknown[]) => void calls.push({ workspace: id.name, method: "githubForget", args }),
+      githubForgetInstallation: async (...args: unknown[]) => (calls.push({ workspace: id.name, method: "githubForgetInstallation", args }), 1),
     }),
   };
   // The tenant registry: `installations` maps an installation id to the tenant that owns it and the workspaces that tenant has.
   const installations = new Map<number, { tenantId: string; status: "active" | "suspended"; workspaces: string[] }>();
+  const registryCalls: string[] = [];
   const registry = {
     idFromName: (name: string) => ({ name }),
     get: () => ({
+      githubSignatureFailed: async () => void registryCalls.push("signatureFailed"),
+      githubInstallationCreated: async (installationId: number) => (registryCalls.push(`created ${installationId}`), { ok: true, value: { status: "pending" } }),
+      githubInstallationDeleted: async (installationId: number) => (registryCalls.push(`deleted ${installationId}`), { ok: true, value: {} }),
+      githubBinding: async (installationId: number) => {
+        const t = installations.get(installationId);
+        return t ? { installationId, ...t } : undefined;
+      },
       githubTarget: async (installationId: number, workspace: string) => {
         const t = installations.get(installationId);
         return t ? { tenantId: t.tenantId, status: t.status, workspace: t.workspaces.includes(workspace) } : undefined;
@@ -39,7 +49,7 @@ function fakeEnv(over: Partial<Env> = {}) {
     GITHUB_APP_PRIVATE_KEY: "unused here: the Worker never calls GitHub",
     ...over,
   } as Env;
-  return { env, calls, installations };
+  return { env, calls, installations, registryCalls };
 }
 
 async function deliver(env: Env, event: string, payload: unknown, opts: { secret?: string; signature?: string | null; origin?: string } = {}) {
@@ -283,5 +293,81 @@ describe("webhook routing by tenant", () => {
   it("maps the repository by name only for a valid derived workspace", () => {
     const tenant = { tenantId: "acme", workspace: undefined };
     expect(tasksFor("pull_request", fixture("pull_request.opened"), {}, ORIGIN, tenant)).toEqual({ tasks: [], note: "repository not mapped to a workspace of the tenant" });
+  });
+});
+
+describe("installation events (docs/issues/076)", () => {
+  const WS = "example-org.example-repo";
+
+  it("an uninstall forgets the watches in every workspace of the tenant, then unbinds", async () => {
+    const { env, calls, installations, registryCalls } = fakeEnv();
+    installations.set(REPO.installationId, { tenantId: "acme", status: "suspended", workspaces: [WS, "renamed"] });
+    expect(await send(env, "installation.deleted")).toEqual({ status: 202, body: { ok: true, event: "installation", action: "deleted", forgotten: 2 } });
+    expect(calls).toEqual([`acme:${WS}`, "acme:renamed"].map((workspace) => ({ workspace, method: "githubForgetInstallation", args: [REPO.installationId, undefined, "acme"] })));
+    expect(registryCalls).toEqual([`deleted ${REPO.installationId}`]);
+  });
+
+  it("a repository removal names the repositories, and unbinds nothing", async () => {
+    const { env, calls, installations, registryCalls } = fakeEnv();
+    installations.set(REPO.installationId, { tenantId: "acme", status: "active", workspaces: [WS] });
+    expect((await send(env, "installation_repositories.removed")).status).toBe(202);
+    expect(calls).toEqual([{ workspace: `acme:${WS}`, method: "githubForgetInstallation", args: [REPO.installationId, [REPO.id], "acme"] }]);
+    expect(registryCalls).toEqual([]);
+  });
+
+  it("an installation no tenant owns reaches the default tenant only where a tenant is not required", async () => {
+    const open = fakeEnv();
+    await send(open.env, "installation.deleted");
+    expect(open.calls).toEqual([{ workspace: WS, method: "githubForgetInstallation", args: [REPO.installationId, undefined, "default"] }]);
+    const strict = fakeEnv({ GITHUB_REQUIRE_TENANT: "true" });
+    expect((await send(strict.env, "installation.deleted")).status).toBe(202);
+    expect(strict.calls).toEqual([]);
+  });
+
+  it("an install is recorded with the registry; other actions and malformed payloads do nothing", async () => {
+    const { env, calls, registryCalls } = fakeEnv();
+    expect((await send(env, "installation.created")).body).toMatchObject({ installation: "pending" });
+    expect(registryCalls).toEqual(["created 4343"]);
+    for (const action of ["suspend", "unsuspend", "new_permissions_accepted"]) {
+      expect((await deliver(env, "installation", { ...fixture("installation.deleted"), action })).body.note).toContain("needs no action");
+    }
+    expect((await deliver(env, "installation_repositories", { ...fixture("installation_repositories.removed"), action: "added" })).body.note).toContain("needs no action");
+    expect((await deliver(env, "installation", { action: "deleted" })).body.note).toBe("no installation in payload");
+    expect(calls).toEqual([]);
+    expect(registryCalls).toHaveLength(1);
+  });
+});
+
+describe("signature failures (docs/issues/076)", () => {
+  /** Feeds failures at the given times and returns the times that alerted. */
+  function alertsAt(times: number[]): number[] {
+    let state: SignatureFailures | undefined;
+    return times.filter((t) => {
+      const r = addSignatureFailure(state, t);
+      state = r.alert ? { ...r.state, alertedAt: t } : r.state;
+      return r.alert;
+    });
+  }
+  const every = (ms: number, n: number) => Array.from({ length: n }, (_, i) => i * ms);
+
+  it("alerts on the 11th failure within an hour, not the 10th, and once an hour while it goes on", () => {
+    expect(alertsAt(every(1000, MAX_SIGNATURE_FAILURES_PER_HOUR))).toEqual([]);
+    expect(alertsAt(every(1000, 200))).toEqual([10_000]);
+    expect(alertsAt(every(60_000, 121))).toEqual([10 * 60_000, 70 * 60_000]);
+  });
+
+  it("counts a sliding hour, so failures either side of a clock hour add up and slow ones never do", () => {
+    const burst = [...every(1000, 6).map((t) => t + HOUR_MS - 6000), ...every(1000, 6).map((t) => t + HOUR_MS)];
+    expect(alertsAt(burst)).toHaveLength(1);
+    expect(alertsAt(every(HOUR_MS / 10 + 1, 100))).toEqual([]);
+  });
+
+  it("still answers 401 when the count cannot be kept, and stops asking the registry in a flood", async () => {
+    const broken = { idFromName: () => ({}), get: () => ({ githubSignatureFailed: () => Promise.reject(new Error("injected")) }) };
+    expect((await deliver(fakeEnv({ TENANTS: broken as unknown as Env["TENANTS"] }).env, "pull_request", "{}", { signature: null })).status).toBe(401);
+    const { env, registryCalls } = fakeEnv();
+    for (let i = 0; i < 60; i++) expect((await deliver(env, "pull_request", "{}", { signature: null })).status).toBe(401);
+    expect(registryCalls.length).toBeGreaterThan(MAX_SIGNATURE_FAILURES_PER_HOUR);
+    expect(registryCalls.length).toBeLessThanOrEqual(3 * MAX_SIGNATURE_FAILURES_PER_HOUR);
   });
 });
