@@ -2,7 +2,7 @@
 
 A typed TypeScript client and an `alm` command line for scripts, CI jobs and agents that prefer HTTP to MCP (issue 012). Both only call the REST API in [README](../README.md#api-v01). They hold no coordination rules: ranking, conflicts, takeover, expiry and every timestamp come from the service.
 
-Code: `src/client/client.ts` (the library, portable `fetch` code), `src/client/cli.ts` (command logic with injected I/O) and `src/client/bin.ts` (the Node entry point).
+Code: `src/client/client.ts` (the library, portable `fetch` code), `src/client/cli.ts` (command logic with injected I/O), `src/client/doctor.ts` (`alm doctor`), `src/client/hook.ts` (the Claude Code hook) and `src/client/bin.ts` (the Node entry point).
 
 ## Identity
 
@@ -120,6 +120,8 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm fence [<key> [<token>]]` | Asks whether a write to `<key>` may go ahead under `<token>`. Prints the result as JSON. Exits `0` when valid, `6` when refused, with the reason on stderr. |
 | `alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] -- <command...>` | Escalates the whole workspace for a destructive operation (hold no other lease), waits up to `--wait` for other agents' leases to drain, runs the command once the escalation is active, then releases it. The command also sees `ALM_ESCALATION=1`, and its `ALM_FENCING_TOKEN` is valid for writes to every key. Giving up releases the pending escalation and exits `3`. |
 | `alm escalate --reason text [--ttl 5m]` | One attempt, no command. Prints the result (`granted` or `pending`, exit `0`; a refusal, exit `3`). Release the escalation's lease when done. |
+| `alm doctor [--json]` | Checks the whole setup and claims and releases a canary key. One line per check; exits `1` if any check fails. See [alm doctor](#alm-doctor). |
+| `alm hook pretooluse` | The Claude Code `PreToolUse` hook. Reads the tool call on stdin; exits `0` only under a held lease, `2` otherwise. See [Claude Code hook](#claude-code-hook-fail-closed). |
 
 The wrapped command runs without a shell and sees `ALM_RESOURCE_KEY`, `ALM_LEASE_ID` and `ALM_FENCING_TOKEN`. If the lease is lost, the command gets SIGTERM. Ctrl-C and SIGTERM stop the command and release the lease.
 
@@ -131,8 +133,81 @@ Inside `alm claim <key> -- <command>`, `alm fence` defaults the key to `ALM_RESO
 alm claim path:src/api/ -- sh -c 'alm fence path:src/api/user.ts && ./write-user.sh'
 ```
 
-Exit codes: the wrapped command's own code; `1` error; `2` usage; `3` lease not granted (held, rank violation, unknown resource, denied takeover, escalation not granted); `4` lease lost while the command ran; `5` rate limited (the service kept answering 429 after the client's waits; try again later); `6` fence refused (`alm fence`: superseded, not held or not covering); `130` interrupted.
+Exit codes: the wrapped command's own code; `1` error (and `alm doctor` with a failed check); `2` from `alm hook pretooluse` means "block"; `2` usage; `3` lease not granted (held, rank violation, unknown resource, denied takeover, escalation not granted); `4` lease lost while the command ran; `5` rate limited (the service kept answering 429 after the client's waits; try again later); `6` fence refused (`alm fence`: superseded, not held or not covering); `130` interrupted.
 
 In PowerShell, a bare `--` passed to a function or script is dropped before the program sees it. If `alm` is a PowerShell function (as in the demo, [demo.md](demo.md)), quote it: `alm claim migrations '--' npm run migrate`. Calling `node src/client/bin.ts` directly keeps a bare `--`.
 
 Refused input (`invalid input in <field>: ...`) and an oversized request (`request too large: ...`) exit `1` with that message on stderr.
+
+## alm doctor
+
+Run it after setting `ALM_URL`, `ALM_WORKSPACE`, `ALM_TOKEN` (and `ALM_TENANT` for a tenant's workspace), and whenever something does not work. Code: `src/client/doctor.ts`.
+
+```
+$ alm doctor
+ok    url       https://alm.example.workers.dev answers as Agent Lock Manager 0.1.0.
+ok    tls       https, certificate accepted.
+ok    workspace workspace my-repo: pathCase sensitive, mergeGate off.
+FAIL  token     ALM_TOKEN is an admin token, not an agent token: it cannot claim or hold leases. Fix: Register an agent (POST agents) and use that agent's token; keep admin tokens out of agent sessions.
+ok    mcp       https://alm.example.workers.dev/mcp/my-repo lists the coordination tools.
+ok    github    the GitHub App is configured on this deployment. ...
+skip  canary    needs an agent token
+alm doctor: 1 check(s) failed.
+```
+
+| Check | What it does | Fails when |
+|---|---|---|
+| `url` | `GET /health` | `ALM_URL` is unset, not a URL, has a path (`/mcp/...`, `/v1/...`), cannot be reached, or is not the service. |
+| `tls` | The scheme and the handshake | The certificate is refused, or `ALM_URL` is plain `http` to a host other than localhost (the token is then never sent). Open mode (no `API_TOKEN` on the deployment) fails too, and only warns on localhost. |
+| `workspace` | `GET settings` | `ALM_WORKSPACE` or `ALM_TENANT` is malformed, the deployment is hosted and `ALM_TENANT` is unset (404), or the tenant is suspended. |
+| `token` | Its prefix, then `GET settings` and `POST heartbeat` | `ALM_TOKEN` is unset, is the operator secret or a tenant administrator's credential, is refused (unknown, revoked, expired, or another workspace's: the service gives the same `401` for each, so the line names all four), or is an admin token rather than an agent token. |
+| `mcp` | `tools/list` on `/mcp/[<tenant>/]<workspace>` with the token | The endpoint is missing, refuses the token, or lists no tools. |
+| `github` | `GET /github/webhook` (`405` when the GitHub App is configured, `404` when not) | The App is missing and the workspace requires the merge check (`mergeGate` set to `required`). Otherwise a missing App is a warning. An agent token cannot read its own `meta.github` binding, so the line reminds you to have it set ([github-app.md](github-app.md)). |
+| `canary` | Claims `path:~alm-doctor/<uuid>` (exclusive, 60 s) and releases it | The claim or the release fails. While the agent holds a key that sorts after the canary (ranked rule) or the workspace is escalated, it warns instead. |
+
+Each failure is one line that names the problem and ends with `Fix:`. A check that depends on a failed one is skipped. Warnings do not change the exit code. `--json` prints `{ checks, failed }`. The heartbeat refreshes any leases the agent holds; nothing else changes.
+
+## Claude Code hook (fail closed)
+
+The MCP tools and `alm claim` are **advisory**: an agent that never claims, or ignores a `conflict`, can still edit the file. For Claude Code, `alm hook pretooluse` turns the lease into a guard on the editor itself. Claude Code runs it before each `Edit`, `Write`, `MultiEdit` and `NotebookEdit` call (`src/client/hook.ts`):
+
+- It **lets the edit through** (exit `0`, no output, so Claude Code's own permission checks still apply) only if this agent holds a live **exclusive** lease whose `path:` key covers the file: the exact file (`path:src/api/user.ts`), a directory above it (`path:src/api/`) or a glob (`path:src/**/*.ts`). Coverage uses the service's own path rules (`src/core/paths.ts`): NFC, file names taken literally, and the workspace's `pathCase` setting. A live workspace escalation the agent holds covers every file.
+- It **blocks** (exit `2`) in every other case, and the reason, on stderr, is shown to the agent: no covering lease (it names the key to claim), only a shared lease, a file outside the project, a missing setting, a refused or revoked token, any service error, no answer within `ALM_HOOK_TIMEOUT` (default 3000 ms), unreadable input, or a crash.
+- It makes **one request**, `POST heartbeat`: the only call that returns the token's own agent's leases. It also refreshes them, which is right for an agent that is editing; an expired or taken-over lease is not revived. A second request (`GET settings`) is made only when a lease matches the file once case is ignored.
+
+Paths: the file is made relative to `ALM_PROJECT_ROOT`, else `CLAUDE_PROJECT_DIR` (Claude Code sets it for hooks), else the call's `cwd`. Lease keys are relative to the same root, normally the repository root. Windows paths are handled. A file outside the root is blocked unless `ALM_HOOK_OUTSIDE=allow`.
+
+### Setup
+
+1. Install the CLI from the release tarball (see [Install from a release tarball](#install-from-a-release-tarball)), so `alm` is on the `PATH` Claude Code runs hooks with. From a clone, use `node <clone>/src/client/bin.ts hook pretooluse` as the command instead.
+2. Set `ALM_URL`, `ALM_WORKSPACE`, `ALM_TOKEN` (this agent's token) and, for a tenant's workspace, `ALM_TENANT` in the environment you start Claude Code from. Hooks inherit Claude Code's environment. Keep the token out of settings files you commit.
+3. Run `alm doctor` in that environment. Fix everything it fails.
+4. Add the hook to the project's `.claude/settings.json` (or `.claude/settings.local.json` to keep it to yourself):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "alm hook pretooluse", "timeout": 10, "onFailure": "block" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+`"onFailure": "block"` matters. By default Claude Code lets a tool call through when a hook fails to start (for example `alm` is not on the `PATH`), exits with a code other than `0` or `2`, or times out. With `"block"`, each of those blocks the call as exit `2` does. It needs Claude Code v2.1.295 or newer; on an older version, a hook that cannot start fails open. The hook itself answers within `ALM_HOOK_TIMEOUT`, well inside the `timeout` above, and turns its own crashes into exit `2`. See the [hooks reference](https://code.claude.com/docs/en/hooks) ("Exit code 2", "Block the action when a hook fails").
+
+Then, in Claude Code, claim before editing (MCP `claim` with `path:src/api/`, or `claim_batch` for several files at once, mode `exclusive`), and release when done. An edit without a lease is blocked with a message that says what to claim.
+
+### What the hook does not cover
+
+- Only the matched tools. `Bash` and other tools that change files (`sed -i`, `git checkout`, a script) are not checked: the hook cannot tell which files a command touches. Restrict them with Claude Code's permission rules, and rely on the merge check ([github-app.md](github-app.md)) for what reaches the repository.
+- It guards one editor for one agent. The service decides who holds what; the hook only asks.
+
+### Cursor: advisory only
+
+Claude Code is the only editor the hook enforces in. Cursor can use the MCP tools ([mcp.md](mcp.md#cursor)), but nothing stops a Cursor agent from editing a file it has not claimed. Treat leases taken from Cursor as coordination hints, and rely on the merge check for enforcement at the repository.

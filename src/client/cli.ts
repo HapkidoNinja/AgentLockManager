@@ -10,6 +10,8 @@
 //   alm agents [<agentId>]                                who is active, quiet, dark or unseen
 //   alm fence [<key> [<token>]]                           may a write go ahead under this token?
 //   alm escalate --reason "drop legacy tables" --wait 5m -- npm run migrate:destructive
+//   alm doctor [--json]                                   check settings, service, token, MCP, GitHub; claim a canary
+//   alm hook pretooluse                                   Claude Code PreToolUse hook: blocks edits outside a lease
 //
 // Settings: ALM_URL, ALM_WORKSPACE, ALM_TENANT (optional; the default tenant when unset), ALM_TOKEN (or --url, --workspace, --tenant). The token is read only from
 // the environment, so it never shows up in a process list.
@@ -18,6 +20,8 @@
 // 4 lease lost while the command ran; 5 rate limited (after the client's own waits); 6 fence refused;
 // 130 interrupted.
 
+import { DOCTOR_CHECKS, formatDoctor, runDoctor } from "./doctor.ts";
+import { runPreToolUseHook } from "./hook.ts";
 import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseMode, type TakeoverResult } from "./client.ts";
 
 export interface CliIo {
@@ -32,6 +36,8 @@ export interface CliIo {
   signal?: AbortSignal;
   /** The release version, printed by `alm --version`. The entry point reads it from package.json. */
   version?: string;
+  /** Reads stdin whole. `alm hook pretooluse` reads Claude Code's tool call from it. */
+  stdin?: () => Promise<string>;
 }
 
 export const USAGE = `alm: client for Agent Lock Manager
@@ -49,6 +55,8 @@ Usage:
   alm agents [<agentId>]
   alm fence [<key> [<token>]]
   alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] [-- command args...]
+  alm doctor [--json]
+  alm hook pretooluse
 
 With "-- command", claim holds the lease while the command runs, heartbeats in the background,
 and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
@@ -66,6 +74,11 @@ gets ALM_LEASE_ID and ALM_FENCING_TOKEN (valid for writes to every key) and ALM_
 Without a command, it prints one attempt's result (granted or pending); release the lease when done.
 agents shows which agents are active, quiet, dark or unseen, from their last request. Information
 only: a dark agent keeps its leases until they are released, expire or are taken over.
+doctor checks the URL, TLS, token kind and role, workspace, MCP endpoint and GitHub App, then
+claims and releases a canary key. Each failure is one line with its fix; any failure exits 1.
+hook pretooluse is a Claude Code PreToolUse hook (docs/client.md): it reads the tool call on stdin
+and exits 0 only if this agent holds a live exclusive lease covering the file; otherwise, and on any
+error or timeout, it exits 2 with the reason on stderr (fail closed).
 
 Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
 ALM_TENANT or --tenant names the tenant that owns the workspace; leave it unset for a workspace that predates tenants.
@@ -94,7 +107,7 @@ interface Parsed {
 }
 
 const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason"]);
-const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help", "version"]);
+const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help", "version", "json"]);
 
 function parseArgs(argv: string[]): Parsed {
   const flags = new Map<string, string | true>();
@@ -121,6 +134,15 @@ function parseArgs(argv: string[]): Parsed {
 
 export async function runCli(argv: string[], io: CliIo): Promise<number> {
   const out = (value: unknown) => io.stdout(`${JSON.stringify(value, null, 2)}\n`);
+  // The hook answers Claude Code, never the terminal: it decides from the environment, and every
+  // failure, a usage mistake included, exits 2 (block) with the reason on stderr.
+  if (argv[0] === "hook") {
+    if (argv[1] !== "pretooluse" || argv.length !== 2) {
+      io.stderr(`alm: hook takes one argument, pretooluse. Blocking (exit 2).\n`);
+      return 2;
+    }
+    return runPreToolUseHook({ env: io.env, stdin: io.stdin ?? (async () => ""), stderr: io.stderr, fetch: io.fetch });
+  }
   try {
     const p = parseArgs(argv);
     if (p.flags.has("version") || p.command === "version") {
@@ -134,6 +156,13 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
 
     const baseUrl = str(p.flags.get("url")) ?? io.env.ALM_URL;
     const workspace = str(p.flags.get("workspace")) ?? io.env.ALM_WORKSPACE;
+    if (p.command === "doctor") {
+      if (p.positional.length > 0) throw new UsageError("doctor takes no arguments.");
+      const checks = await runDoctor({ baseUrl, workspace, tenant: str(p.flags.get("tenant")) ?? io.env.ALM_TENANT, token: io.env.ALM_TOKEN }, { fetch: io.fetch });
+      if (p.flags.get("json") === true) out({ checks, failed: checks.filter((c) => c.status === "fail").map((c) => c.name), order: DOCTOR_CHECKS });
+      else io.stdout(formatDoctor(checks));
+      return checks.some((c) => c.status === "fail") ? 1 : 0;
+    }
     if (!baseUrl) throw new UsageError("Set ALM_URL or pass --url.");
     if (!workspace) throw new UsageError("Set ALM_WORKSPACE or pass --workspace.");
     const tenant = str(p.flags.get("tenant")) ?? (io.env.ALM_TENANT || undefined);
