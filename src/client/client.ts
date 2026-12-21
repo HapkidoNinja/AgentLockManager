@@ -22,6 +22,11 @@ export interface ClientOptions {
   /** Origin of the deployed Worker, such as `https://alm.example.workers.dev`. */
   baseUrl: string;
   workspace: string;
+  /**
+   * The tenant that owns the workspace (docs/issues/049). Omit it for a workspace in the default tenant,
+   * which is every workspace that existed before tenants.
+   */
+  tenant?: string;
   /** Bearer token. Agent routes need an agent token, which also decides which agent you are. */
   token?: string;
   /** Defaults to the global `fetch`. Tests pass a mock. */
@@ -236,7 +241,10 @@ export class AlmClient {
     this.options = options;
     if (!options.baseUrl) throw new Error("baseUrl is required.");
     if (!options.workspace) throw new Error("workspace is required.");
-    this.base = `${options.baseUrl.replace(/\/+$/, "")}/v1/workspaces/${encodeURIComponent(options.workspace)}`;
+    const root = options.baseUrl.replace(/\/+$/, "");
+    this.base = options.tenant
+      ? `${root}/v1/tenants/${encodeURIComponent(options.tenant)}/workspaces/${encodeURIComponent(options.workspace)}`
+      : `${root}/v1/workspaces/${encodeURIComponent(options.workspace)}`;
     this.fetchFn = options.fetch ?? ((input, init) => fetch(input, init));
     this.retries = options.retries ?? 3;
     this.retryDelayMs = options.retryDelayMs ?? 200;

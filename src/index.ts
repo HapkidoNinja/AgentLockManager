@@ -1,12 +1,23 @@
 import { Coordinator, json, type Env } from "./do/coordinator";
+import { TenantRegistry } from "./do/registry";
 import { routeDashboard } from "./dashboard/route";
 import { handleGitHubWebhook } from "./github/webhook";
+import { DEFAULT_TENANT } from "./core/tenancy";
+import { forward, handleTenantRoute, routeToWorkspace, TENANT_WORKSPACE_ROUTE } from "./tenancy/gateway";
 
-export { Coordinator };
+export { Coordinator, TenantRegistry };
 
-// Routes /v1/workspaces/<workspace>/<operation> to that workspace's Coordinator.
-// Authentication and authorization happen in the Coordinator, through the engine
-// (docs/design.md, "Identity and access"). Send `Authorization: Bearer <token>`.
+// Routes /v1/workspaces/<workspace>/<operation> (the default tenant) and
+// /v1/tenants/<tenant>/workspaces/<workspace>/<operation> to that workspace's Coordinator.
+// Tenancy is checked here first (src/tenancy/gateway.ts) and again in the Coordinator. Authentication
+// and authorization of workspace tokens happen in the Coordinator, through the engine
+// (docs/design.md, "Identity and access" and "Tenants"). Send `Authorization: Bearer <token>`.
+// Tenant lifecycle, served by handleTenantRoute (docs/design.md, "Tenants"):
+//   POST /v1/tenants {id,label?}   GET /v1/tenants                       operator
+//   GET  /v1/tenants/<t>           POST .../rotate  GET .../events       operator or the tenant's administrator
+//   POST /v1/tenants/<t>/suspend | resume | installations | installations/remove   operator
+//   POST|GET /v1/tenants/<t>/workspaces {name}                           the tenant's administrator
+// The routes below take the tenant's path prefix too: /v1/tenants/<t>/workspaces/<ws>/<operation>.
 //   POST tokens     { role: "admin" | "agent", agentId?, label? }   admin, operator
 //   GET  tokens                                                    admin, operator
 //   POST revoke     { tokenId } | { agentId }                      admin, operator
@@ -29,9 +40,9 @@ export { Coordinator };
 //   POST fence      { key, fencingToken }  may a write go ahead?    any
 //   GET  live       WebSocket stream for the dashboard (read-only)  any
 // Agent routes take the agent from the token; an agentId in the body must match it.
-// The dashboard page is /dashboard/<workspace>. It sends its token as the WebSocket
+// The dashboard page is /dashboard/<workspace>, or /dashboard/<tenant>/<workspace>. It sends its token as the WebSocket
 // subprotocol bearer.<base64url>, which routeDashboard turns into the Authorization header.
-// The MCP interface for agents is /mcp/<workspace> (docs/mcp.md).
+// The MCP interface for agents is /mcp/<workspace>, or /mcp/<tenant>/<workspace> (docs/mcp.md).
 // The GitHub App webhook is POST /github/webhook (docs/github-app.md). It exists only when
 // the App's secrets are set, and is authenticated by GitHub's signature, not a bearer token.
 export default {
@@ -46,15 +57,24 @@ export default {
       return json({ service: "agent-lock-manager", version: "0.1.0" });
     }
 
-    // Remote MCP server for agents: /mcp/<workspace>, Streamable HTTP, same bearer tokens
-    // (docs/issues/003, docs/mcp.md). Its tools translate to the routes above.
-    const mcp = url.pathname.match(/^\/mcp\/([A-Za-z0-9._-]{1,128})$/);
-    if (mcp) return (await import("./mcp/server")).serveMcp(request, env, mcp[1]);
+    // Remote MCP server for agents: /mcp/<workspace> or /mcp/<tenant>/<workspace>, Streamable HTTP, same
+    // bearer tokens (docs/issues/003, docs/mcp.md). Its tools translate to the routes above.
+    const mcp = url.pathname.match(/^\/mcp\/(?:([a-z0-9-]{1,40})\/)?([A-Za-z0-9._-]{1,128})$/);
+    if (mcp) return (await import("./mcp/server")).serveMcp(request, env, mcp[2], mcp[1] ?? DEFAULT_TENANT);
 
     // GitHub merge check (docs/issues/007): checks pull requests against path leases.
     if (url.pathname === "/github/webhook") return handleGitHubWebhook(request, env);
 
-    const match = url.pathname.match(/^\/v1\/workspaces\/([A-Za-z0-9._-]{1,128})\/(.+)$/);
+    // Tenant lifecycle (docs/issues/049).
+    const tenantWorkspace = url.pathname.match(TENANT_WORKSPACE_ROUTE);
+    if (!tenantWorkspace) {
+      const lifecycle = await handleTenantRoute(request, env);
+      if (lifecycle) return lifecycle;
+    }
+
+    const match = tenantWorkspace
+      ? [tenantWorkspace[0], tenantWorkspace[2], tenantWorkspace[3], tenantWorkspace[1]]
+      : url.pathname.match(/^\/v1\/workspaces\/([A-Za-z0-9._-]{1,128})\/(.+)$/);
     if (!match) return json({ error: "not_found" }, 404);
 
     // Cheap early reject so anonymous calls never wake a Durable Object. Tokens themselves
@@ -63,9 +83,9 @@ export default {
       return json({ error: "unauthorized", message: "A bearer token is required." }, 401);
     }
 
-    const [, workspace, operation] = match;
-    const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(workspace));
-    const forwarded = new URL(`https://coordinator/${operation}${url.search}`);
-    return stub.fetch(new Request(forwarded, request));
+    const [, workspace, operation, tenant = DEFAULT_TENANT] = match;
+    const routed = await routeToWorkspace(env, tenant, workspace, request.headers.get("authorization"));
+    if (!routed.ok) return routed.response;
+    return forward(routed.routed, request, operation, url.search);
   },
 } satisfies ExportedHandler<Env>;

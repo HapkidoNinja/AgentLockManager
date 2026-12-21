@@ -102,6 +102,12 @@ export function changedPaths(files: PullFile[]): string[] {
   return [...out];
 }
 
+/** The workspace name a repository gets when nothing maps it: "<owner>.<repo>", or undefined if that is not a valid name. */
+export function derivedWorkspace(fullName: string): string | undefined {
+  const derived = fullName.replace("/", ".");
+  return WORKSPACE.test(derived) ? derived : undefined;
+}
+
 export type WorkspaceMapping = { ok: true; workspace?: string } | { ok: false; error: string };
 
 /**
@@ -111,8 +117,8 @@ export type WorkspaceMapping = { ok: true; workspace?: string } | { ok: false; e
  */
 export function workspaceFor(fullName: string, config: string | undefined): WorkspaceMapping {
   if (config === undefined || config.trim() === "") {
-    const derived = fullName.replace("/", ".");
-    return WORKSPACE.test(derived) ? { ok: true, workspace: derived } : { ok: true };
+    const derived = derivedWorkspace(fullName);
+    return derived !== undefined ? { ok: true, workspace: derived } : { ok: true };
   }
   let map: unknown;
   try {

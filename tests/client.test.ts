@@ -78,6 +78,19 @@ describe("requests", () => {
     expect(seen).toBe("https://alm.test/v1/workspaces/my%20repo/ledger?since=12");
   });
 
+  it("puts a tenant in the path (docs/issues/049), and leaves a workspace with no tenant where it always was", async () => {
+    const seen: string[] = [];
+    const fetch = async (u: string) => (seen.push(u), reply([]));
+    await new AlmClient({ baseUrl: "https://alm.test/", workspace: "main", tenant: "acme", fetch }).ledger(3);
+    await new AlmClient({ baseUrl: "https://alm.test", workspace: "main", tenant: "a b", fetch }).ledger();
+    await new AlmClient({ baseUrl: "https://alm.test", workspace: "main", fetch }).ledger();
+    expect(seen).toEqual([
+      "https://alm.test/v1/tenants/acme/workspaces/main/ledger?since=3",
+      "https://alm.test/v1/tenants/a%20b/workspaces/main/ledger?since=0",
+      "https://alm.test/v1/workspaces/main/ledger?since=0",
+    ]);
+  });
+
   it("passes path: keys through unchanged, and pathKey only adds the prefix", async () => {
     const m = mock(() => reply({ status: "granted", lease: lease({ key: "path:src/api/" }) }));
     await client(m).claim(pathKey("src/api/"));

@@ -16,6 +16,7 @@ import { AlmClient, pathKey } from "./src/client/client";
 const alm = new AlmClient({
   baseUrl: "https://<your-worker>",
   workspace: "my-repo",
+  // tenant: "acme",   // only for a workspace a tenant owns; omit it for a workspace that predates tenants
   token: process.env.ALM_TOKEN,
 });
 
@@ -60,6 +61,7 @@ Needs Node 22.18 or newer, which runs the TypeScript sources directly.
 
 ```
 export ALM_URL=https://<your-worker> ALM_WORKSPACE=my-repo ALM_TOKEN=alm_...
+# export ALM_TENANT=acme   # only for a workspace a tenant owns (docs/design.md, "Tenants")
 npm run alm -- claim migrations --ttl 10m -- npm run migrate
 ```
 

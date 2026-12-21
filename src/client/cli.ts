@@ -9,7 +9,7 @@
 //   alm fence [<key> [<token>]]                           may a write go ahead under this token?
 //   alm escalate --reason "drop legacy tables" --wait 5m -- npm run migrate:destructive
 //
-// Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (or --url, --workspace). The token is read only from
+// Settings: ALM_URL, ALM_WORKSPACE, ALM_TENANT (optional; the default tenant when unset), ALM_TOKEN (or --url, --workspace, --tenant). The token is read only from
 // the environment, so it never shows up in a process list.
 //
 // Exit codes: the wrapped command's own code; 0 ok; 1 error; 2 usage; 3 lease not granted;
@@ -59,6 +59,7 @@ agents shows which agents are active, quiet, dark or unseen, from their last req
 only: a dark agent keeps its leases until they are released, expire or are taken over.
 
 Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
+ALM_TENANT or --tenant names the tenant that owns the workspace; leave it unset for a workspace that predates tenants.
 Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
 Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 5 rate limited;
 6 fence refused; 130 interrupted.
@@ -83,7 +84,7 @@ interface Parsed {
   rest: string[] | undefined;
 }
 
-const VALUE_FLAGS = new Set(["url", "workspace", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason"]);
+const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason"]);
 const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help"]);
 
 function parseArgs(argv: string[]): Parsed {
@@ -122,7 +123,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     const workspace = str(p.flags.get("workspace")) ?? io.env.ALM_WORKSPACE;
     if (!baseUrl) throw new UsageError("Set ALM_URL or pass --url.");
     if (!workspace) throw new UsageError("Set ALM_WORKSPACE or pass --workspace.");
-    const client = new AlmClient({ baseUrl, workspace, token: io.env.ALM_TOKEN, fetch: io.fetch, sleep: io.sleep });
+    const tenant = str(p.flags.get("tenant")) ?? (io.env.ALM_TENANT || undefined);
+    const client = new AlmClient({ baseUrl, workspace, tenant, token: io.env.ALM_TOKEN, fetch: io.fetch, sleep: io.sleep });
 
     switch (p.command) {
       case "claim": {

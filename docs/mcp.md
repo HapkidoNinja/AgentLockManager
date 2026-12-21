@@ -3,7 +3,8 @@
 Agents can use coordination as MCP tools instead of HTTP calls. Each workspace has a remote MCP endpoint:
 
 ```
-https://<your-worker>/mcp/<workspace>
+https://<your-worker>/mcp/<workspace>             a workspace in the default tenant (every workspace that predates tenants)
+https://<your-worker>/mcp/<tenant>/<workspace>    a workspace owned by a tenant
 ```
 
 It speaks Streamable HTTP. It is stateless, so every request stands on its own and needs no session.
@@ -17,10 +18,11 @@ Authorization: Bearer alm_...
 ```
 
 - **Agent token**: `claim`, `heartbeat`, `release`, `takeover`, `record_gate`, and the read tools. The token decides which agent you act as. No tool takes an agent id, so an agent cannot act as another one.
-- **Admin token or operator secret**: `define_resource`, `register`, and the read tools. Agent tools are refused.
+- **Admin token** (or, in the default tenant only, the operator secret): `define_resource`, `register`, and the read tools. Agent tools are refused. A tenant administrator's credential is also accepted on its own tenant's endpoints, with the same limits.
+- **Tenants** (issue 049): a tenant's endpoint accepts only credentials of that tenant's workspace. Another tenant's tokens, and the operator secret, are refused (`401`, and `403` for the operator secret), exactly as on the HTTP API. An unknown tenant or workspace answers `401`, the same as a bad token. A suspended tenant answers `403` with `tenant_suspended`. See [design.md](design.md#tenants).
 - A missing, unknown or revoked token gets HTTP `401` with `WWW-Authenticate: Bearer`, before any MCP exchange. When `API_TOKEN` is unset (open local development), requests without a token can use the admin and read tools, but agent tools still need an agent token.
 
-Get an agent token by registering the agent: call `register` with an admin token, or `POST /v1/workspaces/<workspace>/agents`. The token is shown once.
+Get an agent token by registering the agent: call `register` with an admin token, or `POST /v1/workspaces/<workspace>/agents` (`/v1/tenants/<tenant>/workspaces/<workspace>/agents` in a tenant). The token is shown once.
 
 Keep tokens out of files you commit. The client examples below read the token from an environment variable.
 
@@ -104,7 +106,7 @@ await client.connect(transport);
 const result = await client.callTool({ name: "claim", arguments: { key: "db:schema", purpose: "run migration 42" } });
 ```
 
-Local development: `npm run dev`, then use `http://localhost:8787/mcp/<workspace>`.
+For a tenant's workspace, use `https://<your-worker>/mcp/<tenant>/<workspace>` in each example above. Local development: `npm run dev`, then use `http://localhost:8787/mcp/<workspace>`.
 
 ## How it works
 

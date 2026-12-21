@@ -92,7 +92,8 @@ Then delete the downloaded `.pem`, or move it into a password manager. You can g
 | `GITHUB_WEBHOOK_SECRET` | yes | The App's webhook secret. Surrounding whitespace is ignored. |
 | `GITHUB_APP_ID` | yes | The App ID (a number) or the Client ID. |
 | `GITHUB_APP_PRIVATE_KEY` | yes | The private key PEM, as downloaded (PKCS#1, `BEGIN RSA PRIVATE KEY`) or converted to PKCS#8 (`BEGIN PRIVATE KEY`). A value with literal `\n` escapes is accepted. |
-| `GITHUB_WORKSPACES` | no | A JSON object from repository to workspace, for example `{"owner/repo": "my-workspace"}`. When set, only the repositories listed are checked. When unset, every repository the App is installed on uses the workspace `<owner>.<repo>`. Not a secret, so it can also go in `vars` in `wrangler.jsonc`. |
+| `GITHUB_WORKSPACES` | no | A JSON object from repository to workspace, for example `{"owner/repo": "my-workspace"}`. When set, only the repositories listed are checked. When unset, every repository the App is installed on uses the workspace `<owner>.<repo>`. It maps workspaces of the default tenant only; an installation a tenant owns ignores it (see [Tenants](#tenants)). Not a secret, so it can also go in `vars` in `wrangler.jsonc`. |
+| `GITHUB_REQUIRE_TENANT` | no | `true` rejects (403 `unknown_installation`) a delivery from an installation no tenant owns. Unset, such an installation belongs to the default tenant, as before tenants. Set it once every installation you serve is bound to a tenant. Not a secret. |
 | `GITHUB_API_URL` | no | The REST API base for GitHub Enterprise Server, for example `https://github.example.com/api/v3`. Defaults to `https://api.github.com`. |
 
 Until all three required secrets are set, `/github/webhook` returns 404 and nothing else changes.
@@ -138,7 +139,7 @@ GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordina
 ```
 
 - **Signature first.** The Worker computes the HMAC-SHA256 of the raw body with the webhook secret and compares it with `X-Hub-Signature-256` in constant time before it parses anything. Bodies over 1 MiB are refused with 413, using the same bounded reader as the API (whose own cap is 64 KiB; a pull request event can carry a 65,536-character description).
-- **RPC, not HTTP.** The Worker hands each pull request to its workspace's Coordinator through Durable Object RPC (`githubTrack`, `githubForget`). Those methods are not HTTP routes, so no API client can reach them; GitHub is authenticated by the signature alone.
+- **RPC, not HTTP.** The Worker hands each pull request to its workspace's Coordinator through Durable Object RPC (`githubTrack`, `githubForget`). Those methods are not HTTP routes, so no API client can reach them; GitHub is authenticated by the signature alone. The calls name the tenant, and a workspace that belongs to another tenant refuses them.
 - **Posting from the alarm.** The Coordinator stores the pull request (its head SHA, agent claim, fences and changed files) in its own tables beside the engine's, and makes it due. Its alarm then does the GitHub I/O: an installation token limited to the one repository and the two permissions, the pull request and its files when needed, the engine's `checkChange`, and a new check run if the outcome changed. A failure is retried with backoff (30 seconds, doubling, up to 15 minutes) for as long as the pull request is watched, and the next delivery for the pull request retries it at once. After 8 failures in a row, if the last run posted passed, the Coordinator posts a failing "Could not re-check leases" run over it when GitHub accepts that, so a pass that may be stale cannot be used to merge (issue 057). Nothing on the agents' request path waits for GitHub.
 - **Lease changes.** After every commit the Coordinator reads the new ledger events. A grant, release, expiry or takeover on a path key makes due every watched pull request with a changed file under that key. Ledger retention never deletes a row the watcher has not read: the watcher's cursor is the line it may not cross ([design.md](design.md#retention)).
 - **Gate results.** The merge check passes the head SHA to `checkChange`, which looks up the gate results recorded for exactly that commit. A `gate_result` ledger row makes due every watched pull request whose head is that commit. Retention keeps the `gate_result` rows of every commit a pull request is still watched at.
@@ -150,6 +151,16 @@ GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordina
 - **Check output is visible to anyone who can see the repository.** On a public repository that means agent names and ids, lease keys, purposes and ETAs are public. Keep secrets out of lease purposes.
 - Pull request text is data (design rule 9). Only the branch name and the exact `ALM-Agent:` and `ALM-Fence:` lines are read, as an id, a key and a number. Agent names, purposes, keys and file names appear in the output only inside code spans, where Markdown, HTML, links and @mentions do nothing.
 - Without `meta.github` bindings the pull request's agent is asserted, not authenticated. The check then protects cooperating agents from collisions, but it is not an access control.
+
+## Tenants
+
+Issue 049. A signature shows that a delivery came from GitHub, not whose repository it is: anyone can install a public App. So with tenants, the **installation** decides which tenant's workspaces a delivery may reach.
+
+- The operator binds an installation to a tenant: `POST /v1/tenants/<tenant>/installations {"installationId": 12345}` (find the id in the installation's URL on GitHub, or in a delivery's `installation.id`). Only the operator can, and one installation belongs to one tenant.
+- A delivery from a bound installation is checked against the tenant's workspace named `<owner>.<repo>`, and only if the tenant created it (`POST /v1/tenants/<tenant>/workspaces {"name":"<owner>.<repo>"}`). A repository the tenant has no such workspace for is ignored, and nothing is created for it. `GITHUB_WORKSPACES` does not apply, so there is no per-repository mapping for a tenant yet (deferred).
+- The check run's link goes to `/dashboard/<tenant>/<workspace>`.
+- A delivery from an installation no tenant owns is handled as before tenants, in the default tenant's workspaces, unless `GITHUB_REQUIRE_TENANT` is `true`, which rejects it. An installation bound to a tenant can never reach the default tenant's workspaces or another tenant's.
+- A suspended tenant's deliveries are ignored.
 
 ## Limitations
 

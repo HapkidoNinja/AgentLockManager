@@ -40,5 +40,5 @@ it("serves MCP in open mode: setup without a token, claims with an agent token",
 
 it("does not route other paths under /mcp", async () => {
   expect((await workerFetch(`${ORIGIN}/mcp`)).status).toBe(404);
-  expect((await workerFetch(`${ORIGIN}/mcp/a/b`)).status).toBe(404);
+  expect((await workerFetch(`${ORIGIN}/mcp/a/b/c`)).status).toBe(404);
 });

@@ -8,7 +8,9 @@
 
 import { createMcpHandler } from "agents/mcp/server";
 import { McpServer } from "@modelcontextprotocol/server";
+import { DEFAULT_TENANT } from "../core/tenancy";
 import type { Env } from "../do/coordinator";
+import { routeToWorkspace, stampHeaders, type Routed } from "../tenancy/gateway";
 import { InputError, LIMITS, readBoundedText } from "../core/limits";
 import { SERVER_INSTRUCTIONS, TOOLS, toToolResult, type CoordinatorCall, type CoordinatorReply, type ToolDef } from "./tools";
 
@@ -38,13 +40,15 @@ export function buildMcpServer(send: Send, newNonce: () => string = () => crypto
   return server;
 }
 
-/** Forwards Coordinator calls for one workspace, carrying the caller's credential unchanged. */
-function coordinatorSender(env: Env, workspace: string, authorization: string | null): Send {
-  const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(workspace));
+/**
+ * Forwards Coordinator calls for one workspace, carrying the caller's credential unchanged. The
+ * workspace was routed once, through the same tenant check as the REST API (docs/issues/049), and
+ * every call is stamped with the tenant it found.
+ */
+function coordinatorSender(routed: Routed): Send {
+  const stub = routed.stub;
   return async ({ method, path, body }) => {
-    const headers: Record<string, string> = {};
-    if (authorization) headers.authorization = authorization;
-    if (body !== undefined) headers["content-type"] = "application/json";
+    const headers = stampHeaders(routed, body !== undefined ? { "content-type": "application/json" } : {});
     const res = await stub.fetch(`https://coordinator/${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     let parsed: unknown = null;
     try {
@@ -77,11 +81,15 @@ function unauthorized(message: string): Response {
  * Serves one MCP request for `workspace`. The bearer token is checked before the MCP exchange,
  * so a bad token gets HTTP 401 (what MCP clients expect) instead of a session whose every tool fails.
  */
-export async function serveMcp(request: Request, env: Env, workspace: string): Promise<Response> {
+export async function serveMcp(request: Request, env: Env, workspace: string, tenant: string = DEFAULT_TENANT): Promise<Response> {
   const authorization = request.headers.get("authorization");
   if (env.API_TOKEN && !authorization) return unauthorized("A bearer token is required.");
 
-  const send = coordinatorSender(env, workspace, authorization);
+  // The tenant check comes before anything else touches the workspace (docs/issues/049).
+  const route = await routeToWorkspace(env, tenant, workspace, authorization);
+  // MCP clients expect the challenge header on a 401, which the REST routes do not send.
+  if (!route.ok) return route.response.status === 401 ? unauthorized("Invalid or revoked token.") : route.response;
+  const send = coordinatorSender(route.routed);
   if (authorization && request.method !== "OPTIONS") {
     // Any valid principal may read the ledger. Reading past its end changes nothing and
     // returns nothing, so it checks the token in the Coordinator at the cost of one lookup.

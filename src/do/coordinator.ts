@@ -1,17 +1,22 @@
 import { DurableObject } from "cloudflare:workers";
-import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Operation, type Principal } from "../core/engine";
+import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Credential, type Operation, type Principal } from "../core/engine";
 import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { GitHubWatcher, type TrackRequest } from "../github/watcher";
+import { DEFAULT_TENANT, TENANT_ADMIN_HEADER, TENANT_HEADER, tenantOfDoName } from "../core/tenancy";
 import { runProbes } from "./prober";
+import type { TenantRegistry } from "./registry";
 import { SqlStore } from "./sql-store";
 
 export interface Env {
   COORDINATOR: DurableObjectNamespace<Coordinator>;
+  /** The tenant registry (docs/issues/049): one Durable Object, reached over RPC from the Worker only. */
+  TENANTS: DurableObjectNamespace<TenantRegistry>;
   /**
-   * Operator secret for the deployment. It manages every workspace and mints the first
-   * workspace admin token. Unset means open local development: no token is required.
+   * Operator secret for the deployment. It creates, suspends and rotates tenants, and it administers the
+   * default tenant's workspaces (those that existed before tenants). It has no access to a tenant's
+   * workspaces. Unset means open local development: no token is required.
    */
   API_TOKEN?: string;
   // GitHub App merge check (docs/github-app.md). Secrets, set with `wrangler secret put`.
@@ -21,8 +26,13 @@ export interface Env {
   GITHUB_APP_ID?: string;
   /** The App's private key, PEM (PKCS#1 as GitHub issues it, or PKCS#8). */
   GITHUB_APP_PRIVATE_KEY?: string;
-  /** Optional JSON object {"owner/repo": "workspace"}. Unset: workspace "<owner>.<repo>". */
+  /** Optional JSON object {"owner/repo": "workspace"}, for the default tenant only. Unset: workspace "<owner>.<repo>". */
   GITHUB_WORKSPACES?: string;
+  /**
+   * "true" rejects a GitHub delivery from an installation that no tenant owns (docs/issues/049). Unset, such an
+   * installation belongs to the default tenant, as before tenants, so an upgraded deployment keeps working.
+   */
+  GITHUB_REQUIRE_TENANT?: string;
   /** Optional API base URL, for GitHub Enterprise Server. Defaults to https://api.github.com. */
   GITHUB_API_URL?: string;
   /**
@@ -33,10 +43,10 @@ export interface Env {
 }
 
 /** Route -> operation. Who may perform each operation is decided by the engine. */
-const ROUTES: Record<string, Operation> = {
+export const ROUTES: Record<string, Operation> = {
   "GET state": "read",
   "GET ledger": "read",
-  "GET live": "read", // dashboard WebSocket (docs/issues/006): read-only
+  "GET live": "watch", // dashboard WebSocket (docs/issues/006): read-only, and not for a tenant administrator
   "GET holders": "read",
   "POST fence": "read", // validate a fencing token for a write (docs/issues/036): read-only
   "GET tokens": "manage_tokens",
@@ -72,10 +82,14 @@ export class Coordinator extends DurableObject<Env> {
   private operatorHashCache?: { token: string; hash: string };
   /** GitHub merge check state (docs/issues/007): watched pull requests, posted from the alarm. */
   private readonly github: GitHubWatcher;
+  /** The tenant that owns this workspace (docs/issues/049), kept in storage so it survives eviction. Unset until the first request or bindTenant. */
+  private tenant?: TenantBinding;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.engine = new CoordinationEngine(new SqlStore(ctx.storage), Date.now, undefined, { allowLocalProbes: allowLocalProbes(env) });
+    this.tenant = ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
+    if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
     this.github = new GitHubWatcher(ctx.storage, this.engine, env);
   }
 
@@ -85,6 +99,10 @@ export class Coordinator extends DurableObject<Env> {
     const key = `${request.method} ${route}`;
     const op = ROUTES[key];
     if (!op) return json({ error: "not_found" }, 404);
+    // Tenant isolation, second layer (docs/issues/049): this workspace belongs to one tenant, and a request
+    // stamped with another is refused before anything is read. The Worker stamps it; a client cannot (it is stripped).
+    const refusal = this.checkTenant(request.headers.get(TENANT_HEADER));
+    if (refusal) return refusal;
     // Agent text is marked in every reply's headers, and wrapped in the body on request (docs/issues/011).
     const wrap = url.searchParams.get("untrusted") === "wrap";
     const reply = (data: unknown) => json(wrap ? quoteUntrusted(data) : data, 200, UNTRUSTED_HEADER);
@@ -95,7 +113,10 @@ export class Coordinator extends DurableObject<Env> {
       // Every await happens first. From authenticate() to the end of the operation the
       // code is synchronous, so a revocation cannot land between the check and the change.
       // The one exception, a takeover that calls probes, authenticates again after them.
-      const credential = await readCredential(request.headers.get("authorization"), this.env.API_TOKEN);
+      // The Worker verified a tenant administrator against the registry and removed its credential from the request.
+      const adminOf = request.headers.get(TENANT_ADMIN_HEADER);
+      const credential: Credential =
+        adminOf !== null ? { kind: "tenant_admin", tenantId: adminOf } : await readCredential(request.headers.get("authorization"), this.env.API_TOKEN);
       const text = request.method === "POST" ? await readBoundedText(request) : "";
       const minted = key === "POST agents" || key === "POST tokens" ? await mintToken() : undefined;
       const operatorHash = await this.operatorHash();
@@ -267,16 +288,82 @@ export class Coordinator extends DurableObject<Env> {
   // GitHub merge check (docs/issues/007). RPC only: the Worker calls these after verifying a
   // webhook's signature. They are not HTTP routes, so no API client can reach them.
 
-  /** Records a pull request to check. The check run is posted from the alarm. */
-  async githubTrack(request: TrackRequest): Promise<void> {
+  /**
+   * Records a pull request to check. The check run is posted from the alarm. `tenantId` is the tenant
+   * the Worker resolved for the installation; a workspace of another tenant refuses it (docs/issues/049).
+   */
+  async githubTrack(request: TrackRequest, tenantId: string = DEFAULT_TENANT): Promise<boolean> {
+    if (!this.acceptsTenant(tenantId)) return false;
     this.github.track(request);
     await this.afterCommit(await this.operatorHash());
+    return true;
   }
 
   /** Stops watching a closed pull request. */
-  async githubForget(repoId: number, number: number): Promise<void> {
+  async githubForget(repoId: number, number: number, tenantId: string = DEFAULT_TENANT): Promise<boolean> {
+    if (!this.acceptsTenant(tenantId)) return false;
     this.github.forget(repoId, number);
     await this.afterCommit(await this.operatorHash());
+    return true;
+  }
+
+  // Tenancy (docs/issues/049). RPC only, like the GitHub calls: the registry binds a workspace when it is created.
+
+  /**
+   * Binds this workspace to a tenant, once. Refuses (false) a different tenant, or one that does not match
+   * the Durable Object's own name. Idempotent. A refusal is a value, not a throw: it is a normal answer.
+   */
+  async bindTenant(tenantId: string): Promise<boolean> {
+    if (!this.nameAgrees(tenantId)) return false;
+    if (this.tenant && this.tenant.tenantId !== tenantId) return false;
+    if (!this.tenant) this.setBinding({ tenantId, suspended: false });
+    return true;
+  }
+
+  /** The Durable Object's name says which tenant it was made for. It must agree with the tenant asked for. Unknown names (a runtime that hides them) are left to the binding. */
+  private nameAgrees(tenantId: string): boolean {
+    const name = this.ctx.id.name;
+    return name === undefined || tenantOfDoName(name) === tenantId;
+  }
+
+  /**
+   * Suspension (docs/issues/049): the workspace refuses every request, and its dashboard sockets close.
+   * The alarm still runs, so leases still lapse: a suspended tenant never leaves a stuck lock (invariant 3).
+   */
+  async setTenantSuspended(suspended: boolean): Promise<void> {
+    if (!this.tenant) return; // never used: nothing to refuse, and bindTenant has not run
+    if (this.tenant.suspended === suspended) return;
+    this.setBinding({ ...this.tenant, suspended });
+    if (suspended) for (const ws of this.ctx.getWebSockets()) closeSuspended(ws);
+  }
+
+  private setBinding(binding: TenantBinding): void {
+    this.ctx.storage.kv.put(TENANT_KEY, binding);
+    this.tenant = binding;
+    this.engine.bindTenant(binding.tenantId);
+  }
+
+  /**
+   * Checks the tenant a request is stamped with against the one this workspace belongs to. No stamp means
+   * the default tenant. An unbound workspace is a default-tenant workspace that existed before tenants, and is
+   * bound on its first request; it can be bound to a named tenant only by the registry (bindTenant).
+   */
+  private checkTenant(stamp: string | null): Response | undefined {
+    const wanted = stamp ?? DEFAULT_TENANT;
+    if (!this.nameAgrees(wanted)) return json({ error: "not_found" }, 404);
+    if (!this.tenant) {
+      if (wanted !== DEFAULT_TENANT) return json({ error: "not_found" }, 404);
+      this.setBinding({ tenantId: DEFAULT_TENANT, suspended: false });
+    } else if (this.tenant.tenantId !== wanted) {
+      return json({ error: "not_found" }, 404);
+    }
+    if (this.tenant!.suspended) return json({ error: "tenant_suspended", message: "This tenant is suspended." }, 403);
+    return undefined;
+  }
+
+  /** For RPC calls: whether this workspace belongs to `tenantId` and is not suspended. */
+  private acceptsTenant(tenantId: string): boolean {
+    return this.checkTenant(tenantId === DEFAULT_TENANT ? null : tenantId) === undefined;
   }
 
   // Live dashboard sockets (WebSocket Hibernation API). Handling lives in src/dashboard/live.ts.
@@ -397,6 +484,22 @@ export class Coordinator extends DurableObject<Env> {
     }
     if (plan.action === "set") await this.ctx.storage.setAlarm(plan.at);
     else if (plan.action === "delete") await this.ctx.storage.deleteAlarm();
+  }
+}
+
+/** What a workspace remembers about its tenant. Written by the registry (bindTenant) or, for a pre-tenant workspace, on its first request. */
+interface TenantBinding {
+  tenantId: string;
+  suspended: boolean;
+}
+
+const TENANT_KEY = "alm:tenant";
+
+function closeSuspended(ws: WebSocket): void {
+  try {
+    ws.close(1008, "tenant suspended");
+  } catch {
+    // Already closing.
   }
 }
 

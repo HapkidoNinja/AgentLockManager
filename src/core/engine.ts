@@ -46,6 +46,7 @@ import {
   type PathOptions,
   type PathPattern,
 } from "./paths";
+import { DEFAULT_TENANT, equalHashes } from "./tenancy";
 import {
   applyReachability,
   CONTACT_RESOLUTION_MS,
@@ -164,19 +165,26 @@ export interface TakeoverProbePlan {
 /**
  * Who is calling.
  *  - open:     no operator token is configured and no bearer was sent (local development only).
- *  - operator: the deployment secret (API_TOKEN). Manages any workspace; cannot act as an agent.
+ *  - operator: the deployment secret (API_TOKEN). Manages the default tenant's workspaces (those that
+ *              existed before tenants), and tenant lifecycle; it has no access to another tenant's workspaces.
+ *              Cannot act as an agent.
+ *  - tenant_admin: the administrator of the tenant that owns this workspace (docs/issues/049).
  *  - admin:    a workspace admin token. Manages resources, agents and tokens in its workspace.
  *  - agent:    a token bound to one agent. Claims, heartbeats, releases and takes over as that agent.
  */
 export type Principal =
   | { role: "open" }
   | { role: "operator" }
+  /** A tenant's administrator (docs/issues/049): the Worker authenticated its credential. Manages every workspace of its own tenant, and nothing else. */
+  | { role: "tenant_admin"; tenantId: string }
   | { role: "admin"; tokenId: string }
   | { role: "agent"; tokenId: string; agentId: string };
 
 /** What a request asks to do. Adapters map their routes onto these. */
 export type Operation =
   | "read"
+  /** Open the live dashboard socket. Like `read`, but a tenant administrator may not: it opens the dashboard with a workspace token. */
+  | "watch"
   | "define_resource"
   | "register_agent"
   | "manage_tokens"
@@ -197,6 +205,8 @@ export type Credential =
   | { kind: "missing" }
   /** The deployment secret. `hash` is its SHA-256, so a kept credential can be re-checked after rotation. */
   | { kind: "operator"; hash: string }
+  /** The Worker has authenticated the administrator of this tenant (docs/issues/049); the Coordinator checks the tenant is its own. */
+  | { kind: "tenant_admin"; tenantId: string }
   | { kind: "token"; hash: string };
 
 export type AccessErrorCode = "unauthorized" | "forbidden" | "agent_mismatch";
@@ -210,6 +220,8 @@ export class AccessError extends Error {
 }
 
 const TOKEN_PREFIX = "alm_";
+/** Tenant-administrator credentials (docs/issues/049) start with this, so they are told apart from workspace tokens. */
+export const TENANT_TOKEN_PREFIX = "almt_";
 
 /** Hex SHA-256 of a bearer secret. Only this hash is ever stored. */
 export async function hashToken(token: string): Promise<string> {
@@ -218,18 +230,12 @@ export async function hashToken(token: string): Promise<string> {
 }
 
 /** A fresh bearer secret (256 random bits) and its hash. Return the secret to the caller once; store the hash. */
-export async function mintToken(): Promise<{ token: string; hash: string }> {
+export async function mintToken(prefix: string = TOKEN_PREFIX): Promise<{ token: string; hash: string }> {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
-  const token = TOKEN_PREFIX + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const token = prefix + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   return { token, hash: await hashToken(token) };
 }
 
-function equalHashes(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
 
 /**
  * Reads an Authorization header. Hashing is asynchronous, so it happens here, before the
@@ -430,6 +436,8 @@ export class CoordinationEngine {
   readonly config: EngineConfig;
   /** The workspace's path case setting, read once from the store. Only this engine writes it. */
   private pathCaseCache?: PathCase;
+  /** The tenant that owns this workspace (docs/issues/049). Set once by the service; unset only when the engine is used directly. */
+  private tenantId?: string;
 
   constructor(
     private readonly store: Store,
@@ -438,6 +446,17 @@ export class CoordinationEngine {
     config: Partial<EngineConfig> = {},
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+  }
+
+  /**
+   * Records which tenant owns this workspace (docs/issues/049). It can be set once: a second,
+   * different tenant is refused, so a request routed to the wrong workspace cannot rebind it.
+   * From then on the engine refuses credentials that do not belong to that tenant, and every
+   * actor on a ledger row names it.
+   */
+  bindTenant(tenantId: string): void {
+    if (this.tenantId !== undefined && this.tenantId !== tenantId) throw new Error("This workspace belongs to another tenant.");
+    this.tenantId = tenantId;
   }
 
   private log(event: Omit<LedgerEvent, "ts">): void {
@@ -457,18 +476,22 @@ export class CoordinationEngine {
    */
   private actorFor(by: Principal | undefined): Actor | undefined {
     if (!by) return undefined;
+    // The tenant is the workspace's own, set by the service (bindTenant), never read from a request (docs/issues/049).
+    const tenant = this.tenantId !== undefined ? { tenantId: this.tenantId } : {};
     switch (by.role) {
       case "operator":
-        return { role: "operator" };
+        return { role: "operator", ...tenant };
       case "open":
-        return { role: "open" };
+        return { role: "open", ...tenant };
+      case "tenant_admin":
+        return { role: "tenant_admin", tenantId: by.tenantId };
       case "admin": {
         const label = this.store.getToken(by.tokenId)?.label;
-        return { role: "admin", tokenId: by.tokenId, ...(label !== undefined ? { label } : {}) };
+        return { role: "admin", tokenId: by.tokenId, ...(label !== undefined ? { label } : {}), ...tenant };
       }
       case "agent": {
         const label = this.store.getToken(by.tokenId)?.label;
-        return { role: "agent", tokenId: by.tokenId, agentId: by.agentId, ...(label !== undefined ? { label } : {}) };
+        return { role: "agent", tokenId: by.tokenId, agentId: by.agentId, ...(label !== undefined ? { label } : {}), ...tenant };
       }
     }
   }
@@ -619,7 +642,17 @@ export class CoordinationEngine {
       case "open":
         return { role: "open" };
       case "operator":
+        // The deployment secret manages the default tenant's workspaces and tenant lifecycle. It never opens a tenant's workspace.
+        if (this.tenantId !== undefined && this.tenantId !== DEFAULT_TENANT) {
+          throw new AccessError("forbidden", "The operator secret has no access to a tenant's workspace.");
+        }
         return { role: "operator" };
+      case "tenant_admin":
+        // Only the administrator of the tenant that owns this workspace. The default tenant has none: its administrator is the operator.
+        if (this.tenantId === undefined || this.tenantId === DEFAULT_TENANT || credential.tenantId !== this.tenantId) {
+          throw new AccessError("unauthorized", "Invalid or revoked token.");
+        }
+        return { role: "tenant_admin", tenantId: credential.tenantId };
       case "missing":
         throw new AccessError("unauthorized", "A bearer token is required.");
       case "token": {
@@ -646,6 +679,8 @@ export class CoordinationEngine {
     if (credential.kind === "open" && operatorHash !== undefined) {
       throw new AccessError("unauthorized", "A bearer token is now required.");
     }
+    // A tenant administrator's credential lives in the registry, which the Coordinator cannot re-check, so it never opens a socket.
+    if (credential.kind === "tenant_admin") throw new AccessError("unauthorized", "Open the dashboard with a workspace token.");
     if (credential.kind === "operator") {
       const hash = (credential as { hash?: unknown }).hash;
       if (operatorHash === undefined || typeof hash !== "string" || !equalHashes(hash, operatorHash)) {
@@ -666,12 +701,15 @@ export class CoordinationEngine {
     switch (principal.role) {
       case "open":
         return agentOp ? { agentId: claimed } : {};
+      case "tenant_admin":
+        if (op === "watch") throw new AccessError("forbidden", "A tenant administrator opens the dashboard with a workspace token.");
+      // falls through
       case "operator":
       case "admin":
         if (agentOp) throw new AccessError("forbidden", `'${op}' needs an agent token.`);
         return {};
       case "agent":
-        if (!agentOp && op !== "read") throw new AccessError("forbidden", `An agent token cannot '${op}'.`);
+        if (!agentOp && op !== "read" && op !== "watch") throw new AccessError("forbidden", `An agent token cannot '${op}'.`);
         if (agentOp && claimed !== undefined && claimed !== principal.agentId) {
           throw new AccessError("agent_mismatch", "agentId does not match the token's agent.");
         }

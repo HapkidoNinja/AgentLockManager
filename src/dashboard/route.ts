@@ -14,8 +14,10 @@ import { renderDashboardPage } from "./page";
 // stripped before the request goes on, so it never reaches the Durable Object.
 
 const WORKSPACE = "[A-Za-z0-9._-]{1,128}";
-const PAGE_PATH = new RegExp(`^/dashboard(?:/(${WORKSPACE}))?/?$`);
-const LIVE_PATH = new RegExp(`^/v1/workspaces/${WORKSPACE}/live$`);
+const TENANT = "[a-z0-9-]{1,40}";
+// /dashboard, /dashboard/<workspace> (the default tenant) and /dashboard/<tenant>/<workspace> (docs/issues/049).
+const PAGE_PATH = new RegExp(`^/dashboard(?:/(?:${TENANT}/)?(${WORKSPACE}))?/?$`);
+const LIVE_PATH = new RegExp(`^/v1/(?:workspaces|tenants/${TENANT}/workspaces)/${WORKSPACE}/live$`);
 const BEARER_PREFIX = "bearer.";
 
 /**

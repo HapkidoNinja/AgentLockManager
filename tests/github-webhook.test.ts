@@ -20,14 +20,26 @@ function fakeEnv(over: Partial<Env> = {}) {
       githubForget: async (...args: unknown[]) => void calls.push({ workspace: id.name, method: "githubForget", args }),
     }),
   };
+  // The tenant registry: `installations` maps an installation id to the tenant that owns it and the workspaces that tenant has.
+  const installations = new Map<number, { tenantId: string; status: "active" | "suspended"; workspaces: string[] }>();
+  const registry = {
+    idFromName: (name: string) => ({ name }),
+    get: () => ({
+      githubTarget: async (installationId: number, workspace: string) => {
+        const t = installations.get(installationId);
+        return t ? { tenantId: t.tenantId, status: t.status, workspace: t.workspaces.includes(workspace) } : undefined;
+      },
+    }),
+  };
   const env = {
     COORDINATOR: namespace as unknown as Env["COORDINATOR"],
+    TENANTS: registry as unknown as Env["TENANTS"],
     GITHUB_WEBHOOK_SECRET: SECRET,
     GITHUB_APP_ID: "12345",
     GITHUB_APP_PRIVATE_KEY: "unused here: the Worker never calls GitHub",
     ...over,
   } as Env;
-  return { env, calls };
+  return { env, calls, installations };
 }
 
 async function deliver(env: Env, event: string, payload: unknown, opts: { secret?: string; signature?: string | null; origin?: string } = {}) {
@@ -125,6 +137,7 @@ describe("webhook routing", () => {
             },
             detailsUrl: `${ORIGIN}/dashboard/example-org.example-repo`,
           },
+          "default", // the tenant the Coordinator checks against its own (docs/issues/049)
         ],
       },
     ]);
@@ -141,7 +154,7 @@ describe("webhook routing", () => {
   it("forgets a closed pull request", async () => {
     const { env, calls } = fakeEnv();
     await send(env, "pull_request.closed");
-    expect(calls).toEqual([{ workspace: "example-org.example-repo", method: "githubForget", args: [REPO.id, 7] }]);
+    expect(calls).toEqual([{ workspace: "example-org.example-repo", method: "githubForget", args: [REPO.id, 7, "default"] }]);
   });
 
   it("re-runs on check_suite and check_run re-requests, fetching the pull request afresh", async () => {
@@ -190,5 +203,85 @@ describe("webhook routing", () => {
 
   it("tolerates payloads without a repository or installation", () => {
     expect(tasksFor("pull_request", { action: "opened" }, {}, ORIGIN)).toEqual({ tasks: [], note: "no repository or installation in payload" });
+  });
+});
+
+// Tenants (docs/issues/049): the installation that sent a delivery decides which tenant's workspaces it may reach.
+describe("webhook routing by tenant", () => {
+  const WS = "example-org.example-repo";
+  const INSTALLATION = REPO.installationId;
+
+  it("sends an installation a tenant owns to that tenant's workspace of the derived name, and names the tenant to the Coordinator", async () => {
+    const { env, calls, installations } = fakeEnv();
+    installations.set(INSTALLATION, { tenantId: "acme", status: "active", workspaces: [WS] });
+    const res = await send(env, "pull_request.opened");
+    expect(res.body).toMatchObject({ tasks: 1 });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ workspace: `acme:${WS}`, method: "githubTrack" });
+    expect(calls[0].args[1]).toBe("acme");
+    expect((calls[0].args[0] as any).detailsUrl).toBe(`${ORIGIN}/dashboard/acme/${WS}`);
+  });
+
+  it("forgets a closed pull request in the tenant's workspace only", async () => {
+    const { env, calls, installations } = fakeEnv();
+    installations.set(INSTALLATION, { tenantId: "acme", status: "active", workspaces: [WS] });
+    await send(env, "pull_request.closed");
+    expect(calls).toEqual([{ workspace: `acme:${WS}`, method: "githubForget", args: [REPO.id, 7, "acme"] }]);
+  });
+
+  it("never reaches the default tenant's workspace of the same name, or another tenant's", async () => {
+    const { env, calls, installations } = fakeEnv();
+    // The tenant has no workspace for this repository: nothing is tracked anywhere, not even in the default tenant's "example-org.example-repo".
+    installations.set(INSTALLATION, { tenantId: "acme", status: "active", workspaces: [] });
+    expect((await send(env, "pull_request.opened")).body).toMatchObject({ tasks: 0, note: "repository not mapped to a workspace of the tenant" });
+    expect(calls).toEqual([]);
+  });
+
+  it("ignores GITHUB_WORKSPACES for a tenant's installation, so the operator's mapping cannot point a tenant at a workspace outside it", async () => {
+    const { env, calls, installations } = fakeEnv({ GITHUB_WORKSPACES: JSON.stringify({ "example-org/example-repo": "victim-team" }) });
+    installations.set(INSTALLATION, { tenantId: "acme", status: "active", workspaces: [WS] });
+    await send(env, "pull_request.opened");
+    expect(calls.map((c) => c.workspace)).toEqual([`acme:${WS}`]);
+  });
+
+  it("does nothing for a suspended tenant", async () => {
+    const { env, calls, installations } = fakeEnv();
+    installations.set(INSTALLATION, { tenantId: "acme", status: "suspended", workspaces: [WS] });
+    expect((await send(env, "pull_request.opened")).body).toMatchObject({ tasks: 0, note: "tenant suspended" });
+    expect(calls).toEqual([]);
+  });
+
+  it("keeps an unowned installation in the default tenant, as before tenants, unless the deployment requires an owner", async () => {
+    const legacy = fakeEnv();
+    await send(legacy.env, "pull_request.opened");
+    expect(legacy.calls[0]).toMatchObject({ workspace: WS });
+    expect(legacy.calls[0].args[1]).toBe("default");
+
+    const strict = fakeEnv({ GITHUB_REQUIRE_TENANT: "true" });
+    const res = await send(strict.env, "pull_request.opened");
+    expect(res).toMatchObject({ status: 403, body: { error: "unknown_installation" } });
+    expect(strict.calls).toEqual([]);
+  });
+
+  it("still lets a tenant's own installation through when the deployment requires an owner", async () => {
+    const { env, calls, installations } = fakeEnv({ GITHUB_REQUIRE_TENANT: "true" });
+    installations.set(INSTALLATION, { tenantId: "acme", status: "active", workspaces: [WS] });
+    expect((await send(env, "pull_request.opened")).status).toBe(202);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("decides by the installation, so another installation's delivery for the same repository goes to its own tenant", async () => {
+    const { env, calls, installations } = fakeEnv();
+    installations.set(INSTALLATION, { tenantId: "acme", status: "active", workspaces: [WS] });
+    installations.set(9999, { tenantId: "beta", status: "active", workspaces: [WS] });
+    const payload = fixture("pull_request.opened");
+    payload.installation.id = 9999;
+    await deliver(env, "pull_request", payload);
+    expect(calls.map((c) => c.workspace)).toEqual([`beta:${WS}`]);
+  });
+
+  it("maps the repository by name only for a valid derived workspace", () => {
+    const tenant = { tenantId: "acme", workspace: undefined };
+    expect(tasksFor("pull_request", fixture("pull_request.opened"), {}, ORIGIN, tenant)).toEqual({ tasks: [], note: "repository not mapped to a workspace of the tenant" });
   });
 });

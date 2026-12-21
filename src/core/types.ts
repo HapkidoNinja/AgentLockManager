@@ -134,12 +134,16 @@ export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
  * credential, never from a request body. It holds stable ids only: never a secret or its hash.
  * `label` is the free text the token was issued with (data, like every label), copied when the
  * row is written, so the row still names a token after it is revoked.
+ * `tenantId` (docs/issues/049) is the tenant that owns the workspace the row is in. The service sets it from
+ * the workspace's own binding, so it cannot be named by a request. Rows written before tenants have none:
+ * they belong to the default tenant.
  */
 export type Actor =
-  | { role: "operator" }
-  | { role: "open" }
-  | { role: "admin"; tokenId: string; label?: string }
-  | { role: "agent"; tokenId: string; agentId: string; label?: string };
+  | { role: "operator"; tenantId?: string }
+  | { role: "open"; tenantId?: string }
+  | { role: "tenant_admin"; tenantId: string }
+  | { role: "admin"; tokenId: string; label?: string; tenantId?: string }
+  | { role: "agent"; tokenId: string; agentId: string; label?: string; tenantId?: string };
 
 export interface LedgerEvent {
   seq?: number;

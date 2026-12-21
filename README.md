@@ -88,6 +88,24 @@ curl -X POST $W/agents    -H "authorization: Bearer <admin token>" -d '{"name":"
 
 Path resources (`path:src/api/`) need no definition. On Windows PowerShell, use `curl.exe`.
 
+#### Hosting more than one team: tenants
+
+To host several teams or customers on one deployment, give each its own **tenant**. A tenant owns its workspaces, has its own administrator credential, and its credentials can never read or change another tenant's workspaces. The operator secret only creates, suspends and rotates tenants. It does not open a tenant's workspaces, so day-to-day administration does not need it.
+
+```bash
+# The operator creates the tenant and hands its administrator the credential (shown once).
+curl -X POST $ALM_URL/v1/tenants -H "authorization: Bearer $API_TOKEN" -d '{"id":"acme","label":"Acme"}'
+# -> {"tenant":{...},"credential":"almt_..."}
+
+# From here the tenant's administrator works alone.
+T=$ALM_URL/v1/tenants/acme
+curl -X POST $T/workspaces -H "authorization: Bearer $ACME_CRED" -d '{"name":"my-repo"}'
+curl -X POST $T/workspaces/my-repo/tokens -H "authorization: Bearer $ACME_CRED" -d '{"role":"admin"}'
+# then define resources and register agents under $T/workspaces/my-repo/ exactly as above
+```
+
+Agents of a tenant use `/mcp/acme/my-repo`, the dashboard at `/dashboard/acme/my-repo`, and `ALM_TENANT=acme` (or `--tenant`) in the CLI. **Existing workspaces and deployments need no change:** workspaces without a tenant belong to the built-in `default` tenant, at the same URLs, administered with the operator secret as before. See [Tenants](docs/design.md#tenants), including what the operator secret can still do.
+
 ### 3. Connect an agent
 
 Over MCP, with the agent's token in `ALM_TOKEN`:
@@ -127,7 +145,8 @@ Secrets for local development go in `.dev.vars` (never committed). `.dev.vars.ex
 
 ### Tokens
 
-- **Operator**: the `API_TOKEN` secret. Use it to mint each workspace's first admin token: `POST tokens {"role":"admin"}`.
+- **Operator**: the `API_TOKEN` secret. It creates, suspends and rotates tenants, and mints the first admin token of a workspace in the default tenant (`POST tokens {"role":"admin"}`). It does not open another tenant's workspaces.
+- **Tenant administrator**: a tenant's own credential (`almt_...`). It creates the tenant's workspaces and mints their admin tokens.
 - **Admin token**: defines resources, registers agents (each registration returns that agent's token), issues and revokes tokens.
 - **Agent token**: acts as one agent. The server takes the agent from the token; an `agentId` in the body must match it.
 
@@ -135,7 +154,7 @@ Secrets are shown once. Only their hashes are stored. Revoking an agent's last t
 
 ## Documentation
 
-- [docs/design.md](docs/design.md): the model, invariants, identity, path resources, fencing, probes, merge check, expiry.
+- [docs/design.md](docs/design.md): the model, invariants, identity, tenants, path resources, fencing, probes, merge check, expiry.
 - [docs/mcp.md](docs/mcp.md): the MCP server and how to connect clients.
 - [docs/client.md](docs/client.md): the typed client and the `alm` CLI.
 - [docs/github-app.md](docs/github-app.md): creating the GitHub App for the merge check.

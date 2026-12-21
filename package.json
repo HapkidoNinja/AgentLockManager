@@ -6,7 +6,7 @@
   "cloudflare": {
     "bindings": {
       "API_TOKEN": {
-        "description": "Operator secret that mints each workspace admin token. Required: with no value the API is open to anyone. Generate one with `openssl rand -hex 32`."
+        "description": "Operator secret. It creates and manages tenants, and mints the first admin token of the default tenant's workspaces. Required: with no value the API is open to anyone. Generate one with `openssl rand -hex 32`."
       }
     }
   },

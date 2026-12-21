@@ -14,9 +14,10 @@ let counter = 0;
 // The first /mcp request in a test file loads src/mcp/server.ts, the MCP SDK and zod through
 // Vitest's module runner: about 1.3 s alone and several times that with every Vitest project
 // running at once. Load it once here, so the MCP tests below time only their own requests.
+// The default 10 s hook limit was too tight with all three projects running on a busy machine.
 beforeAll(async () => {
   await import("../../src/mcp/server");
-});
+}, 60_000);
 
 function workspace() {
   const name = `lim-${++counter}`;
