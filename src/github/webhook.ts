@@ -14,6 +14,8 @@ import type { Env } from "../do/coordinator";
 import type { PullRequestData } from "./api";
 import { CHECK_NAME, derivedWorkspace, pullFacts, workspaceFor, type PullRef } from "./mapping";
 import { DEFAULT_TENANT, doNameFor } from "../core/tenancy";
+import { opsEvent } from "../ops/events";
+import { HOUR_MS, MAX_SIGNATURE_FAILURES_PER_HOUR } from "../ops/signature-failures";
 import { registry } from "../tenancy/gateway";
 import { verifyWebhookSignature } from "./signature";
 import type { TrackRequest } from "./watcher";
@@ -103,6 +105,88 @@ export function tasksFor(
   }
 }
 
+/** Signature failures this isolate reported in the last hour. */
+let reported: number[] = [];
+
+/**
+ * Reports a failed signature to the registry, which counts across isolates and alerts (docs/issues/076). Each
+ * isolate reports a bounded number an hour, enough to reach the limit, so a flood of unsigned requests is not
+ * passed on to the registry. Never throws: the delivery is refused whatever happens here.
+ */
+async function reportSignatureFailure(env: Env): Promise<void> {
+  const now = Date.now();
+  reported = reported.filter((t) => now - t < HOUR_MS);
+  if (reported.length >= 3 * MAX_SIGNATURE_FAILURES_PER_HOUR) return;
+  reported.push(now);
+  try {
+    await registry(env).githubSignatureFailed();
+  } catch (err) {
+    console.error("github: counting a signature failure failed", { error: String(err) });
+  }
+}
+
+/** Workspaces told at a time when an installation goes away. */
+const FORGET_BATCH = 20;
+
+/**
+ * `installation` and `installation_repositories` events (docs/issues/076). They have no `repository`, and an
+ * installation no tenant owns is expected here, so they are handled before the tenant is looked up.
+ *
+ *  - created: recorded as pending for the operator to bind. A delivery never binds one.
+ *  - deleted: every watch of the installation is forgotten, then it is unbound. In that order, so a failure leaves
+ *    it bound and a redelivery (App settings, Recent Deliveries) finishes the job.
+ *  - repositories removed: those repositories' watches are forgotten.
+ */
+async function handleInstallationEvent(event: string, payload: any, env: Env): Promise<Response> {
+  const action = payload?.action;
+  const answer = (extra: Record<string, unknown>) => reply({ ok: true, event, action: action ?? null, ...extra }, 202);
+  const id = payload?.installation?.id;
+  if (typeof id !== "number") return answer({ note: "no installation in payload" });
+
+  if (event === "installation" && action === "created") {
+    const created = await registry(env).githubInstallationCreated(id, payload.installation.account?.login);
+    if (!created.ok) return reply({ error: created.error, message: created.message }, created.status);
+    opsEvent("github_installation", { action, installation: id, status: created.value.status });
+    return answer({ installation: created.value.status });
+  }
+  const uninstalled = event === "installation" && action === "deleted";
+  if (!uninstalled && !(event === "installation_repositories" && action === "removed")) return answer({ note: `${event}.${action} needs no action` });
+
+  const listed: unknown = uninstalled ? payload.repositories : payload.repositories_removed;
+  const repos = (Array.isArray(listed) ? (listed as Repo[]) : []).filter((r) => typeof r?.id === "number" && typeof r.full_name === "string");
+  try {
+    const bound = await registry(env).githubBinding(id);
+    const tenantId = bound?.tenantId ?? DEFAULT_TENANT;
+    // A tenant's workspaces are all asked, so a repository renamed since is found too. The default tenant has no
+    // list of workspaces: the repositories in the payload say which. Where a tenant is required it has no watches.
+    const workspaces = new Set<string>(bound?.workspaces);
+    if (!bound && !requiresTenant(env)) {
+      for (const repo of repos) {
+        const mapped = workspaceFor(repo.full_name, env.GITHUB_WORKSPACES);
+        if (mapped.ok && mapped.workspace) workspaces.add(mapped.workspace);
+      }
+    }
+    const repoIds = uninstalled ? undefined : repos.map((r) => r.id);
+    const names = [...workspaces];
+    let forgotten = 0;
+    for (let i = 0; i < names.length; i += FORGET_BATCH) {
+      const counts = await Promise.all(
+        names.slice(i, i + FORGET_BATCH).map((name) => env.COORDINATOR.get(env.COORDINATOR.idFromName(doNameFor(tenantId, name))).githubForgetInstallation(id, repoIds, tenantId)),
+      );
+      for (const n of counts) if (n !== false) forgotten += n;
+    }
+    if (uninstalled) {
+      const deleted = await registry(env).githubInstallationDeleted(id);
+      if (!deleted.ok) throw new Error(deleted.message);
+    }
+    opsEvent("github_installation", { action, installation: id, tenant: bound?.tenantId, forgotten });
+    return answer({ forgotten });
+  } catch (err) {
+    console.error(`github: ${event}.${action} for installation ${id} failed: ${(err as Error).message}`);
+    return reply({ error: "internal", message: "The installation change was not fully applied. Redeliver it." }, 500);
+  }
+}
+
 export async function handleGitHubWebhook(request: Request, env: Env): Promise<Response> {
   if (!githubConfigured(env)) return reply({ error: "not_found" }, 404);
   if (request.method !== "POST") return reply({ error: "method_not_allowed" }, 405);
@@ -118,6 +202,7 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
   }
   // Surrounding whitespace is dropped: a secret piped into `wrangler secret put` can pick up a newline.
   if (!(await verifyWebhookSignature(env.GITHUB_WEBHOOK_SECRET!.trim(), body, request.headers.get("x-hub-signature-256")))) {
+    await reportSignatureFailure(env);
     return reply({ error: "unauthorized", message: "Bad or missing X-Hub-Signature-256." }, 401);
   }
 
@@ -129,6 +214,7 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
     return reply({ error: "bad_request", message: "Body is not JSON." }, 400);
   }
   if (event === "ping") return reply({ ok: true, event }, 200);
+  if (event === "installation" || event === "installation_repositories") return handleInstallationEvent(event, payload, env);
 
   // Which tenant owns the installation that sent this (docs/issues/049). A signed delivery is genuine GitHub,
   // but anyone can install a public App, so the installation decides the tenant, never the repository's name.

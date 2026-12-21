@@ -14,6 +14,9 @@ import {
   type TenantInfo,
   type WorkspaceRecord,
 } from "../core/tenancy";
+import { sendAlert, type CanaryEnv } from "../ops/canary";
+import { securityEvent } from "../ops/events";
+import { addSignatureFailure, MAX_SIGNATURE_FAILURES_PER_HOUR, type SignatureFailures } from "../ops/signature-failures";
 import type { Env } from "./coordinator";
 import { TenantSqlStore } from "./tenant-sql-store";
 
@@ -21,6 +24,11 @@ import { TenantSqlStore } from "./tenant-sql-store";
 export type RegistryReply<T> = { ok: true; value: T } | { ok: false; status: number; error: string; message: string };
 
 const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, conflict: 409, invalid_input: 400, limit: 429, unavailable: 503 };
+
+/** Where the registry keeps recent webhook signature failures (docs/issues/076). */
+const SIGNATURE_FAILURES_KEY = "github:signature_failures";
+/** Least time between two resyncs a tenant asks for: each one reads GitHub for every repository of its installations. */
+const RESYNC_COOLDOWN_MS = 60_000;
 
 /** What deleting one workspace proves (docs/issues/071): its Coordinator holds no rows and the registry no record. */
 export interface WorkspaceDeletion {
@@ -55,6 +63,9 @@ export class TenantRegistry extends DurableObject<Env> {
   private readonly directory: TenantDirectory;
   /** Deletions running in this instance, by workspace or tenant, so a concurrent repeat waits for the one running instead of racing it. */
   private readonly running = new Map<string, Promise<unknown>>();
+
+  /** When each tenant last asked for a resync. In memory: a guard on GitHub's API budget, not a safety property. */
+  private readonly lastResync = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -262,7 +273,7 @@ export class TenantRegistry extends DurableObject<Env> {
     return started;
   }
 
-  // ----- GitHub installation lifecycle (docs/issues/071), for the webhook of docs/issues/076 to call -----
+  // ----- GitHub installation lifecycle (docs/issues/071, docs/issues/076): called by the webhook and the resync -----
 
   /** GitHub reported the App uninstalled: unbinds it from its tenant, if any. Returns that tenant, so its watches can be forgotten. */
   githubInstallationDeleted(installationId: number) {
@@ -277,6 +288,45 @@ export class TenantRegistry extends DurableObject<Env> {
   /** Installations waiting for the operator to bind them. Operator. */
   pendingInstallations(by: TenantCaller): Promise<RegistryReply<PendingInstallation[]>> {
     return this.run(() => this.directory.pendingInstallations(by));
+  }
+
+  /** The tenant that owns an installation and all its workspaces, so an uninstall can tell each one. */
+  githubBinding(installationId: number) {
+    return this.directory.installationBinding(installationId);
+  }
+
+  /** Every installation a tenant owns, for the hourly resync. */
+  githubBindings() {
+    return this.directory.installationBindings();
+  }
+
+  /** What a resync covers, for the tenant's administrator. At most one a minute per tenant. */
+  async githubResyncPlan(tenantId: string, by: TenantCaller): Promise<RegistryReply<{ tenantId: string; installations: number[]; workspaces: string[] }>> {
+    const plan = await this.run(() => this.directory.resyncPlan(tenantId, by));
+    if (!plan.ok) return plan;
+    const now = Date.now();
+    if (now - (this.lastResync.get(tenantId) ?? -Infinity) < RESYNC_COOLDOWN_MS) {
+      return { ok: false, status: 429, error: "rate_limited", message: "A resync ran less than a minute ago. Retry later." };
+    }
+    this.lastResync.set(tenantId, now);
+    return plan;
+  }
+
+  /**
+   * Counts a webhook delivery whose signature failed, and alerts when an hour holds more than
+   * MAX_SIGNATURE_FAILURES_PER_HOUR: the App's webhook secret and the Worker's differ, so deliveries are being
+   * lost, or someone is probing. One alert an hour. One the webhook did not take is tried again at the next failure.
+   */
+  async githubSignatureFailed(): Promise<void> {
+    const kv = this.ctx.storage.kv;
+    const { state, alert } = addSignatureFailure(kv.get<SignatureFailures>(SIGNATURE_FAILURES_KEY), Date.now());
+    // Marked before the await, so a failure that arrives while the alert is on its way does not send another.
+    kv.put(SIGNATURE_FAILURES_KEY, alert ? { ...state, alertedAt: Date.now() } : state);
+    if (!alert) return;
+    securityEvent("github_signature_failures", { count: state.times.length, windowMinutes: 60 });
+    const env = this.env as Env & Pick<CanaryEnv, "ALERT_WEBHOOK_URL">;
+    const text = `Agent Lock Manager: more than ${MAX_SIGNATURE_FAILURES_PER_HOUR} GitHub webhook deliveries failed signature verification in the last hour. Check that GITHUB_WEBHOOK_SECRET matches the App's webhook secret; until it does, pull request events are lost.`;
+    if (env.ALERT_WEBHOOK_URL && !(await sendAlert(env, text))) kv.put(SIGNATURE_FAILURES_KEY, state);
   }
 
   /** One read for the Worker's routing decision. Not a RegistryReply: it cannot fail except by throwing. */

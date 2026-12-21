@@ -142,6 +142,14 @@ export interface PendingInstallation {
   createdAt: number;
 }
 
+/** A GitHub App installation, the tenant that owns it, and that tenant's workspaces (issue 076). A tenant being deleted reads as suspended. */
+export interface InstallationBinding {
+  installationId: number;
+  tenantId: string;
+  status: TenantStatus;
+  workspaces: string[];
+}
+
 /** Where a workspace or tenant deletion stands, as the directory decides it (issue 071). */
 export type TenantDeletion =
   | { state: "deleting"; workspaces: string[]; actor: TenantActorRecord }
@@ -736,6 +744,26 @@ export class TenantDirectory {
   pendingInstallations(by: TenantCaller): PendingInstallation[] {
     this.requireOperator(by);
     return this.store.listPendingInstallations();
+  }
+
+  /** The tenant that owns an installation and every workspace it has, whatever the tenant's status. Undefined: no tenant owns it. */
+  installationBinding(installationId: number): InstallationBinding | undefined {
+    const bound = this.tenantForInstallation(installationId);
+    return bound ? { installationId, ...bound, workspaces: this.workspaceNames(bound.tenantId) } : undefined;
+  }
+
+  /** Every installation a tenant owns, for the hourly resync (issue 076). */
+  installationBindings(): InstallationBinding[] {
+    return this.store.listTenants().flatMap((t) => this.store.installationsOf(t.id).flatMap((id) => this.installationBinding(id) ?? []));
+  }
+
+  /** What a resync of one tenant covers (issue 076): its installations and workspaces. The tenant's administrator only. */
+  resyncPlan(tenantId: string, by: TenantCaller): { tenantId: string; installations: number[]; workspaces: string[] } {
+    const t = this.requireTenantAdmin(tenantId, by);
+    this.refuseWhileDeleting(t);
+    if (t.status !== "active") throw new TenantError("forbidden", "The tenant is suspended.");
+    const workspaces = this.store.listWorkspaces(tenantId).filter((w) => w.deletingSince === undefined);
+    return { tenantId, installations: this.store.installationsOf(tenantId), workspaces: workspaces.map((w) => w.name) };
   }
 
   // ----- Routing: used by the Worker only -----

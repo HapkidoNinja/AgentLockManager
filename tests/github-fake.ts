@@ -88,6 +88,9 @@ export class FakeGitHub {
   readonly checkRuns: RecordedCheckRun[] = [];
   readonly tokenRequests: TokenRequest[] = [];
   readonly calls: { method: string; path: string }[] = [];
+  /** What GET /app/installations lists. */
+  readonly installations: { id: number; account: { login: string }; suspended_at: string | null }[] = [];
+  private readonly repos = new Map<number, { id: number; full_name: string }[]>();
   private readonly pulls = new Map<string, { pull: unknown; files: PullFile[] }>();
   private readonly failures: { method: string; pattern: RegExp; status: number; times: number }[] = [];
   private nextId = 1000;
@@ -98,6 +101,14 @@ export class FakeGitHub {
   /** Serves GET pulls/:n and pulls/:n/files for a repository. */
   setPull(repo: string, number: number, pull: unknown, files: PullFile[]): void {
     this.pulls.set(`${repo}#${number}`, { pull, files });
+  }
+
+  /** An installation and the repositories it can access, for the listing endpoints a resync reads. */
+  setInstallation(id: number, repos: { id: number; full_name: string }[], suspended = false): void {
+    const at = this.installations.findIndex((i) => i.id === id);
+    if (at >= 0) this.installations.splice(at, 1);
+    this.installations.push({ id, account: { login: "example-org" }, suspended_at: suspended ? "2026-12-19T09:00:00Z" : null });
+    this.repos.set(id, repos);
   }
 
   /** Makes the next `times` matching calls fail with `status`. */
@@ -141,7 +152,22 @@ export class FakeGitHub {
       return json({ token: `ghs_fake_${m[1]}`, expires_at: "2099-01-01T00:00:00Z" }, 201);
     }
 
+    const page = <T>(items: T[]): T[] => {
+      const perPage = Number(url.searchParams.get("per_page") ?? 30);
+      const n = Number(url.searchParams.get("page") ?? 1);
+      return items.slice((n - 1) * perPage, n * perPage);
+    };
+    if (path === "/app/installations" && request.method === "GET") {
+      if (!(await this.verifyJwt(auth))) return json({ message: "A JSON web token could not be decoded" }, 401);
+      return json(page(this.installations));
+    }
+
     if (!/^ghs_fake_\d+$/.test(auth)) return json({ message: "Bad credentials" }, 401);
+
+    if (path === "/installation/repositories" && request.method === "GET") {
+      const repos = this.repos.get(Number(auth.slice("ghs_fake_".length))) ?? [];
+      return json({ total_count: repos.length, repositories: page(repos) });
+    }
 
     m = path.match(/^\/repos\/([^/]+)\/([^/]+)\/(.+)$/);
     if (!m) return json({ message: "Not Found" }, 404);
@@ -154,6 +180,14 @@ export class FakeGitHub {
       const id = this.nextId++;
       this.checkRuns.push({ repo, id, body });
       return json({ id, name: body.name, head_sha: body.head_sha, conclusion: body.conclusion }, 201);
+    }
+
+    if (rest === "pulls" && request.method === "GET") {
+      // The list endpoint leaves out changed_files, as GitHub's does.
+      const open = [...this.pulls]
+        .filter(([key, e]) => key.startsWith(`${repo}#`) && (e.pull as { state?: string }).state === "open")
+        .map(([, e]) => ({ ...(e.pull as object), changed_files: undefined }));
+      return json(page(open));
     }
 
     m = rest.match(/^pulls\/(\d+)(\/files)?$/);

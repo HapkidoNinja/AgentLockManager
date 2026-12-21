@@ -4,7 +4,7 @@ Staging, the canary and correctness monitoring (issue 075; design in [design.md]
 
 ## Staging
 
-`npx wrangler deploy --env staging` creates a second Worker, `agent-lock-manager-staging`, with its own Durable Objects. Nothing in it touches production data. Only this environment has the cron (`*/5 * * * *`), the canary settings and the Analytics Engine dataset `alm_canary`. Check the bundle with `npx wrangler deploy --dry-run --outdir dist --env staging`.
+`npx wrangler deploy --env staging` creates a second Worker, `agent-lock-manager-staging`, with its own Durable Objects. Nothing in it touches production data. Only this environment has the canary cron (`*/5 * * * *`), the canary settings and the Analytics Engine dataset `alm_canary`. Check the bundle with `npx wrangler deploy --dry-run --outdir dist --env staging`.
 
 ## Secrets and variables (set by the owner, never committed)
 
@@ -17,6 +17,19 @@ Set each secret with `npx wrangler secret put NAME --env staging`.
 | `ALERT_WEBHOOK_URL` | secret | An https URL that accepts `POST {"text": "..."}` (a Slack incoming webhook works). Without it a failure is logged and counted but nobody is told. |
 | `CANARY_TARGET_URL` | variable | Base URL of the deployment to watch, for example production's `https://<name>.<account>.workers.dev`. Empty: staging watches itself. |
 | `CANARY_TENANT`, `CANARY_WORKSPACE` | variables | Default `canary` and `canary`. |
+
+**Production** takes one of these too: set `ALERT_WEBHOOK_URL` there as well (`npx wrangler secret put ALERT_WEBHOOK_URL`) to receive the merge-check alerts below. The canary's other settings stay in staging.
+
+## GitHub merge-check alerts
+
+Issue 076. Both environments run an hourly GitHub resync (`7 * * * *`), which does nothing without the GitHub App's secrets. Alerts go to that Worker's `ALERT_WEBHOOK_URL`, and to its logs whether or not one is set.
+
+| Alert | Log line | What to do |
+| --- | --- | --- |
+| A merge check failed to update 8 times in a row. One alert per run of failures. | `ops_event` `merge_check_stuck` | `npx wrangler tail` shows the `github:` errors. Check GitHub's status, the App's key, and whether the App is still installed on the repository. It retries every 15 minutes by itself. |
+| More than 10 webhook deliveries in an hour failed signature verification. At most one alert an hour. | `security_event` `github_signature_failures` | Compare the App's webhook secret with `GITHUB_WEBHOOK_SECRET`. After fixing it, resync: `POST /v1/tenants/<tenant>/github/resync` (tenant administrator), or wait for the hourly run. If they match, someone is posting to the webhook; those requests are refused. |
+
+`ops_event` `github_resync` reports each resync (`ok`, counts, `failures`), and `github_installation` each uninstall, install and repository removal. Pending installations: `GET /v1/github/installations/pending` with the operator secret. More in [github-app.md](github-app.md#lifecycle-and-resync).
 
 ## Create the canary workspace
 

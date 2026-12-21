@@ -1,7 +1,9 @@
 import { Coordinator, json, type Env } from "./do/coordinator";
 import { TenantRegistry } from "./do/registry";
 import { routeDashboard } from "./dashboard/route";
-import { handleGitHubWebhook } from "./github/webhook";
+import { RESYNC_CRON, resyncAll } from "./github/resync";
+import { handleGitHubRoute } from "./github/routes";
+import { githubConfigured, handleGitHubWebhook } from "./github/webhook";
 import { isHosted, isNotConfigured, isSecured } from "./core/config";
 import { DEFAULT_TENANT } from "./core/tenancy";
 import { runScheduledCanary, type CanaryEnv } from "./ops/canary";
@@ -21,6 +23,9 @@ export { Coordinator, TenantRegistry };
 //   POST /v1/tenants/<t>/enroll {code}  .../recover {recoveryCode}       whoever holds the code (docs/issues/070)
 //   POST /v1/tenants/<t>/rotate | recovery-code                          the tenant's administrator (never the operator)
 //   POST|GET /v1/tenants/<t>/workspaces {name}                           the tenant's administrator
+// GitHub administration (docs/issues/076), served by handleGitHubRoute:
+//   POST /v1/tenants/<t>/github/resync                                   the tenant's administrator
+//   GET  /v1/github/installations/pending                                operator
 // The routes below take the tenant's path prefix too: /v1/tenants/<t>/workspaces/<ws>/<operation>.
 //   POST tokens     { role: "admin" | "agent", agentId?, label? }   admin, operator
 //   GET  tokens                                                    admin, operator
@@ -57,8 +62,8 @@ function isDefaultTenantPath(pathname: string): boolean {
   return /^\/v1\/workspaces(\/|$)/.test(pathname) || /^\/(?:mcp|dashboard)\/(?:default\/)?[^/]+\/?$/.test(pathname);
 }
 
-// Scheduled work (docs/issues/075): the canary, from the cron in `env.staging` (wrangler.jsonc). The production
-// configuration has no cron, so `scheduled` never runs there.
+// Scheduled work, by cron (wrangler.jsonc): the hourly GitHub resync (docs/issues/076), in production and staging, and
+// the canary (docs/issues/075), whose cron exists only in `env.staging`.
 const worker = {
   async fetch(request: Request, env: Env): Promise<Response> {
     // Live dashboard (docs/issues/006): serves /dashboard. A /live socket continues below and is
@@ -87,6 +92,9 @@ const worker = {
     // GitHub merge check (docs/issues/007): checks pull requests against path leases.
     if (url.pathname === "/github/webhook") return handleGitHubWebhook(request, env);
 
+    const github = await handleGitHubRoute(request, env);
+    if (github) return github;
+
     // Tenant lifecycle (docs/issues/049).
     const tenantWorkspace = url.pathname.match(TENANT_WORKSPACE_ROUTE);
     if (!tenantWorkspace) {
@@ -110,7 +118,11 @@ const worker = {
     if (!routed.ok) return routed.response;
     return forward(routed.routed, request, operation, url.search);
   },
-  async scheduled(_controller: ScheduledController, env: Env & CanaryEnv, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env & CanaryEnv, ctx: ExecutionContext): Promise<void> {
+    if (controller.cron === RESYNC_CRON) {
+      if (!isNotConfigured(env) && githubConfigured(env)) ctx.waitUntil(resyncAll(env, "cron"));
+      return;
+    }
     ctx.waitUntil(runScheduledCanary(env, (request) => worker.fetch(request, env)));
   },
 } satisfies ExportedHandler<Env & CanaryEnv>;
