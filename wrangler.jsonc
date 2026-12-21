@@ -16,7 +16,37 @@
     { "tag": "v1", "new_sqlite_classes": ["Coordinator"] },
     { "tag": "v2", "new_sqlite_classes": ["TenantRegistry"] }
   ],
-  "observability": { "enabled": true }
+  "observability": { "enabled": true },
+  // Staging (docs/issues/075, docs/design.md "Monitoring"): `npx wrangler deploy --env staging` makes a separate Worker,
+  // "agent-lock-manager-staging", with its own Durable Objects, so nothing it does touches production data.
+  // The cron canary, its settings and the Analytics Engine dataset live only here: the top-level (production) config
+  // has no cron and no canary. Staging's canary probes CANARY_TARGET_URL, so set that to the deployment you want watched
+  // (production, or staging itself by leaving it unset). Secrets, set with `npx wrangler secret put <NAME> --env staging`:
+  //   CANARY_TOKEN        an agent token of the canary workspace (docs/operations.md, "Staging and the canary")
+  //   ALERT_WEBHOOK_URL   https URL that receives {"text": ...} when the canary or verify fails
+  //   API_TOKEN           the staging operator secret, as in production
+  "env": {
+    "staging": {
+      "durable_objects": {
+        "bindings": [
+          { "name": "COORDINATOR", "class_name": "Coordinator" },
+          { "name": "TENANTS", "class_name": "TenantRegistry" }
+        ]
+      },
+      "migrations": [
+        { "tag": "v1", "new_sqlite_classes": ["Coordinator"] },
+        { "tag": "v2", "new_sqlite_classes": ["TenantRegistry"] }
+      ],
+      "triggers": { "crons": ["*/5 * * * *"] },
+      "analytics_engine_datasets": [{ "binding": "CANARY_METRICS", "dataset": "alm_canary" }],
+      "vars": {
+        "CANARY_TARGET_URL": "",
+        "CANARY_TENANT": "canary",
+        "CANARY_WORKSPACE": "canary"
+      },
+      "observability": { "enabled": true }
+    }
+  }
   // Operator secret: set with `npx wrangler secret put API_TOKEN`. It creates, suspends and rotates tenants and
   // administers the default tenant's workspaces (docs/design.md, "Tenants"). Without it the API is open (local dev only).
   // GitHub App merge check (docs/github-app.md): secrets GITHUB_WEBHOOK_SECRET, GITHUB_APP_ID and

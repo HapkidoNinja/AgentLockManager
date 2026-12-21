@@ -2,9 +2,11 @@ import { DurableObject } from "cloudflare:workers";
 import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Credential, type Operation, type Principal } from "../core/engine";
 import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
+import { verifyStore } from "../core/invariants";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { GitHubWatcher, type TrackRequest } from "../github/watcher";
 import { DEFAULT_TENANT, TENANT_ADMIN_HEADER, TENANT_HEADER, tenantOfDoName } from "../core/tenancy";
+import { opsEvent, securityEvent } from "../ops/events";
 import { runProbes } from "./prober";
 import type { TenantRegistry } from "./registry";
 import { SqlStore } from "./sql-store";
@@ -48,6 +50,7 @@ export const ROUTES: Record<string, Operation> = {
   "GET ledger": "read",
   "GET live": "watch", // dashboard WebSocket (docs/issues/006): read-only, and not for a tenant administrator
   "GET holders": "read",
+  "GET verify": "read", // invariant check (docs/issues/075): read-only
   "POST fence": "read", // validate a fencing token for a write (docs/issues/036): read-only
   "GET tokens": "manage_tokens",
   "POST tokens": "manage_tokens",
@@ -77,6 +80,7 @@ export const ROUTES: Record<string, Operation> = {
  */
 export class Coordinator extends DurableObject<Env> {
   private readonly engine: CoordinationEngine;
+  private readonly store: SqlStore;
   /** Per-token and per-workspace request limits (docs/issues/011). In memory: a guard, not a safety property. */
   private limiter = new RateLimiter();
   private operatorHashCache?: { token: string; hash: string };
@@ -87,7 +91,8 @@ export class Coordinator extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.engine = new CoordinationEngine(new SqlStore(ctx.storage), Date.now, undefined, { allowLocalProbes: allowLocalProbes(env) });
+    this.store = new SqlStore(ctx.storage);
+    this.engine = new CoordinationEngine(this.store, Date.now, undefined, { allowLocalProbes: allowLocalProbes(env) });
     this.tenant = ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
     if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
     this.github = new GitHubWatcher(ctx.storage, this.engine, env);
@@ -101,7 +106,7 @@ export class Coordinator extends DurableObject<Env> {
     if (!op) return json({ error: "not_found" }, 404);
     // Tenant isolation, second layer (docs/issues/049): this workspace belongs to one tenant, and a request
     // stamped with another is refused before anything is read. The Worker stamps it; a client cannot (it is stripped).
-    const refusal = this.checkTenant(request.headers.get(TENANT_HEADER));
+    const refusal = this.checkTenant(request.headers.get(TENANT_HEADER), "http");
     if (refusal) return refusal;
     // Agent text is marked in every reply's headers, and wrapped in the body on request (docs/issues/011).
     const wrap = url.searchParams.get("untrusted") === "wrap";
@@ -148,6 +153,12 @@ export class Coordinator extends DurableObject<Env> {
           return read(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
         case "GET holders":
           return read(this.engine.holders(url.searchParams.get("key") ?? ""));
+        case "GET verify": {
+          // Read-only second opinion on the rules (docs/issues/075). A violation is also an ops_event, for log alerts.
+          const report = verifyStore(this.store, Date.now());
+          if (!report.ok) opsEvent("verify_result", { ok: false, violations: report.violationCount, invariants: [...new Set(report.violations.map((v) => v.invariant))].join(",") });
+          return read(report);
+        }
         case "POST fence":
           return read(this.engine.fence(body.key, body.fencingToken));
         case "GET settings":
@@ -348,14 +359,19 @@ export class Coordinator extends DurableObject<Env> {
    * the default tenant. An unbound workspace is a default-tenant workspace that existed before tenants, and is
    * bound on its first request; it can be bound to a named tenant only by the registry (bindTenant).
    */
-  private checkTenant(stamp: string | null): Response | undefined {
+  private checkTenant(stamp: string | null, source: "http" | "rpc"): Response | undefined {
     const wanted = stamp ?? DEFAULT_TENANT;
-    if (!this.nameAgrees(wanted)) return json({ error: "not_found" }, 404);
+    // Every refusal below is a security_event (docs/issues/075): a request reached a workspace that is not its tenant's.
+    const refuse = (reason: string): Response => {
+      securityEvent("tenant_refused", { source, reason, stamped: wanted, bound: this.tenant?.tenantId, workspace: this.ctx.id.name });
+      return json({ error: "not_found" }, 404);
+    };
+    if (!this.nameAgrees(wanted)) return refuse("name_mismatch");
     if (!this.tenant) {
-      if (wanted !== DEFAULT_TENANT) return json({ error: "not_found" }, 404);
+      if (wanted !== DEFAULT_TENANT) return refuse("unbound_workspace");
       this.setBinding({ tenantId: DEFAULT_TENANT, suspended: false });
     } else if (this.tenant.tenantId !== wanted) {
-      return json({ error: "not_found" }, 404);
+      return refuse("tenant_mismatch");
     }
     if (this.tenant!.suspended) return json({ error: "tenant_suspended", message: "This tenant is suspended." }, 403);
     return undefined;
@@ -363,7 +379,7 @@ export class Coordinator extends DurableObject<Env> {
 
   /** For RPC calls: whether this workspace belongs to `tenantId` and is not suspended. */
   private acceptsTenant(tenantId: string): boolean {
-    return this.checkTenant(tenantId === DEFAULT_TENANT ? null : tenantId) === undefined;
+    return this.checkTenant(tenantId === DEFAULT_TENANT ? null : tenantId, "rpc") === undefined;
   }
 
   // Live dashboard sockets (WebSocket Hibernation API). Handling lives in src/dashboard/live.ts.
