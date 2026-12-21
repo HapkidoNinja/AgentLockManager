@@ -51,6 +51,7 @@ const result = await alm.withLease(
   ```ts
   await alm.withEscalation("drop the legacy tables", ({ fencingToken }) => dropLegacyTables({ fence: fencingToken }), { waitMs: 5 * 60_000 });
   ```
+- **Reachability.** `reachability(agentId?)` calls `GET reachability` and returns `{ serverTime, quietAfterMs, darkAfterMs, agents }`, each agent with its `state` (`active`, `quiet`, `dark` or `unseen`), `lastContactAt`, `via` and live `leases` ([design.md](design.md#reachability)). Every call the client makes with an agent token counts as that agent's contact, so `withLease`'s heartbeats keep it active. Use the view to decide whether to wait for a holder or try a takeover. It is information only: a dark agent's leases end only by release, expiry or takeover.
 - Admin helpers: `defineResource`, `registerAgent`, `revoke`, and for probes `defineProbe` (the first returns the workspace's probe `secret`, once), `listProbes`, `removeProbe`, `rotateProbeSecret`. Reads: `state`, `ledger`.
 
 ## CLI
@@ -70,6 +71,7 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm release <leaseId>` | Releases one lease. |
 | `alm takeover <leaseId> [--probe-confirmed-free]` | Asks for a takeover. Prints the result, and on stderr how the resource was confirmed free: by the service's probe (with its latency) or client-asserted. Where the workspace has a probe for the resource, the service asks it and ignores the flag. Elsewhere, only pass the flag if you checked that the resource is free. |
 | `alm state`, `alm ledger [--since N]` | Print JSON. |
+| `alm agents [<agentId>]` | Prints JSON: which agents are active, quiet, dark or unseen, their last contact and live leases. |
 | `alm fence [<key> [<token>]]` | Asks whether a write to `<key>` may go ahead under `<token>`. Prints the result as JSON. Exits `0` when valid, `6` when refused, with the reason on stderr. |
 | `alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] -- <command...>` | Escalates the whole workspace for a destructive operation (hold no other lease), waits up to `--wait` for other agents' leases to drain, runs the command once the escalation is active, then releases it. The command also sees `ALM_ESCALATION=1`, and its `ALM_FENCING_TOKEN` is valid for writes to every key. Giving up releases the pending escalation and exits `3`. |
 | `alm escalate --reason text [--ttl 5m]` | One attempt, no command. Prints the result (`granted` or `pending`, exit `0`; a refusal, exit `3`). Release the escalation's lease when done. |

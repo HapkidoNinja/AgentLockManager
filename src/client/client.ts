@@ -12,9 +12,9 @@
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
 // Types come from src/core/types.ts as type-only imports (erased at runtime).
 
-import type { ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult } from "../core/types";
+import type { AgentReachability, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult } from "../core/types";
 
-export type { ClaimResult, EscalationResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult };
+export type { AgentReachability, ClaimResult, EscalationResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -288,6 +288,15 @@ export class AlmClient {
    */
   state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease }> {
     return this.request("GET", "state", undefined, signal);
+  }
+
+  /**
+   * Which agents are active, quiet, dark or unseen (`GET reachability`, docs/design.md
+   * "Reachability"), with each one's last contact and live leases. `agentId` narrows it to one
+   * agent. Information only: a dark agent keeps its leases until release, expiry or takeover.
+   */
+  reachability(agentId?: string, signal?: AbortSignal): Promise<ReachabilityView> {
+    return this.request("GET", agentId === undefined ? "reachability" : `reachability?agentId=${encodeURIComponent(agentId)}`, undefined, signal);
   }
 
   /** Up to 500 events after `sinceSeq`. */

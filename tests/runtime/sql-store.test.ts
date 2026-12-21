@@ -9,6 +9,7 @@ import { escalationSuite } from "../escalation.suite";
 import { fenceSuite } from "../fence.suite";
 import { pathNormalizationSuite } from "../path-normalization.suite";
 import { probeSuite } from "../probe.suite";
+import { reachabilitySuite } from "../reachability.suite";
 import { retentionSuite } from "../retention.suite";
 
 let counter = 0;
@@ -64,6 +65,12 @@ describe("ledger actor over SqlStore", () =>
 
 describe("escalation over SqlStore", () =>
   escalationSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("reachability over SqlStore", () =>
+  reachabilitySuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

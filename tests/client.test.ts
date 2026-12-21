@@ -242,6 +242,17 @@ describe("takeover", () => {
   });
 });
 
+describe("reachability (docs/issues/019)", () => {
+  it("reads every agent, or one by id, with a GET and no body", async () => {
+    const view = { serverTime: 1, quietAfterMs: 90_000, darkAfterMs: 180_000, agents: [] };
+    const m = mock(() => reply(view));
+    await expect(client(m).reachability()).resolves.toEqual(view);
+    await client(m).reachability("agent/1");
+    expect(m.calls.map((c) => [c.method, c.path, c.body])).toEqual([["GET", "reachability", undefined], ["GET", "reachability?agentId=agent%2F1", undefined]]);
+    expect(m.calls[0].headers.authorization).toBe("Bearer alm_secret");
+  });
+});
+
 describe("fence", () => {
   const valid = { key: "path:src/api/user.ts", fencingToken: 7, valid: true, lease: { id: "L1", key: "path:src/api/", agentId: "a1", mode: "exclusive", fencingToken: 7 } };
 

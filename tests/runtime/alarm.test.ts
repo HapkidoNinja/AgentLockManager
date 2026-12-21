@@ -14,6 +14,7 @@ import { frames } from "./live-frames";
 
 const ORIGIN = "https://example.test";
 const MIN = 60_000;
+const DAY = 24 * 60 * MIN;
 let counter = 0;
 
 afterEach(() => {
@@ -84,6 +85,10 @@ function workspace() {
     worker.fetch(new Request(`${ORIGIN}/v1/workspaces/${name}/live`, { headers: { upgrade: "websocket" } }), env);
 
   async function setup() {
+    // These tests are about lease expiry. Agents going dark (docs/issues/019) also wake the alarm,
+    // so the dark threshold is put past the alarm's one-day cap, where it never decides the plan.
+    // tests/runtime/reachability.test.ts covers the two together.
+    await post("settings", { reachability: { quietAfterMs: DAY, darkAfterMs: 2 * DAY } });
     await post("resources", { key: "migrations", rank: 10 });
     await post("resources", { key: "db:schema", rank: 20 });
     const a = (await post("agents", { name: "a" })).id as string;

@@ -160,7 +160,7 @@ export const TOOLS = [
     title: "Heartbeat",
     description:
       "Refreshes every live lease you hold. Call it about once a minute while you work: a lease without heartbeats expires after its TTL, " +
-      "and a lease whose heartbeat is stale can be taken over.",
+      "and a lease whose heartbeat is stale can be taken over. Any call you make also tells other agents you are reachable (see `reachability`).",
     inputSchema: z.object({}),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     toCall: () => ({ method: "POST", path: "heartbeat", body: {} }),
@@ -253,6 +253,22 @@ export const TOOLS = [
   }),
 
   tool({
+    name: "reachability",
+    title: "Agent reachability",
+    description:
+      "Shows which agents are `active`, `quiet` (no request for a while, probably a missed heartbeat), `dark` (silent past the workspace's dark threshold, " +
+      "3 minutes by default) or `unseen` (no request yet), with each one's last contact and live leases. Pass `agentId` (for example a holder from a `conflict` result) to see one agent. " +
+      "Use it to decide whether to wait for a holder, ask whether its resource is free, or attempt a takeover. It is information only: a dark agent keeps its leases " +
+      "until it releases them, they expire, or a takeover succeeds, and a takeover still needs a stale heartbeat and a probe. " +
+      `${DATA_RULE}`,
+    inputSchema: z.object({
+      agentId: z.string().min(1).max(LIMITS.id).optional().describe("Optional. One agent's id; omit to list every agent."),
+    }),
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    toCall: ({ agentId }) => ({ method: "GET", path: agentId === undefined ? "reachability" : `reachability?agentId=${encodeURIComponent(agentId)}` }),
+  }),
+
+  tool({
     name: "validate_fence",
     title: "Validate a fencing token",
     description:
@@ -308,6 +324,7 @@ export function findTool(name: string): ToolDef<any> | undefined {
 export const SERVER_INSTRUCTIONS =
   "Agent Lock Manager coordinates agents over shared resources with leases. " +
   "Workflow: `state` or `who_holds` to look, `claim` before touching a resource, `heartbeat` about once a minute while you hold leases, " +
+  "`reachability` to see whether a holder has gone dark (information only: it never frees a lease), " +
   `\`release\` when done. ${RANK_RULE} The lock is the only safety guarantee; check the claim result before you act. ` +
   "For an operation that needs everyone else to stop (a force-push to main, a destructive migration, a production deploy), use `escalate` while holding nothing. " +
   `Your identity is your bearer token; tools never take an agent id. ${DATA_RULE}`;

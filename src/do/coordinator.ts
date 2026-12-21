@@ -43,7 +43,8 @@ const ROUTES: Record<string, Operation> = {
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
   "GET settings": "read",
-  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018), retention (docs/issues/020): admin or operator
+  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018), retention (docs/issues/020), reachability (docs/issues/019): admin or operator
+  "GET reachability": "read", // which agents have gone quiet or dark (docs/issues/019): information only
   "POST resources": "define_resource",
   "POST agents": "register_agent",
   "POST claim": "claim",
@@ -87,6 +88,8 @@ export class Coordinator extends DurableObject<Env> {
     // Agent text is marked in every reply's headers, and wrapped in the body on request (docs/issues/011).
     const wrap = url.searchParams.get("untrusted") === "wrap";
     const reply = (data: unknown) => json(wrap ? quoteUntrusted(data) : data, 200, UNTRUSTED_HEADER);
+    /** Set when this request's contact made an unseen or dark agent reachable: the alarm must be re-planned. */
+    let replan = false;
 
     try {
       // Every await happens first. From authenticate() to the end of the operation the
@@ -101,28 +104,40 @@ export class Coordinator extends DurableObject<Env> {
       // Only authenticated requests count, so callers without a valid token cannot use up a workspace's budget.
       const limited = this.limiter.take(rateKey(principal));
       if (!limited.ok) return rateLimited(limited);
+      // Any authenticated request from an agent is contact (reachability, docs/issues/019).
+      if (principal.role === "agent") replan = this.noteContact(principal.agentId, op);
       const body = parseBody(text);
       const { agentId } = this.engine.authorize(principal, op, body.agentId);
+      if (principal.role === "open" && agentId) replan = this.noteContact(agentId, op); // open mode: the body names the agent
+      // A read normally writes nothing. When contact makes an unseen or dark agent reachable (rare),
+      // the alarm is re-planned and the dashboard told, as after any commit.
+      const read = async (data: unknown) => {
+        if (replan) await this.afterCommit(operatorHash);
+        return reply(data);
+      };
 
       let result: unknown;
       switch (key) {
         case "GET live":
+          if (replan) await this.afterCommit(operatorHash);
           return acceptLiveSocket(this.ctx, request, this.engine, credential);
         case "GET state":
-          return reply(this.engine.state());
+          return read(this.engine.state());
         case "GET ledger":
-          return reply(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
+          return read(this.engine.ledger(Number(url.searchParams.get("since") ?? 0)));
         case "GET holders":
-          return reply(this.engine.holders(url.searchParams.get("key") ?? ""));
+          return read(this.engine.holders(url.searchParams.get("key") ?? ""));
         case "POST fence":
-          return reply(this.engine.fence(body.key, body.fencingToken));
+          return read(this.engine.fence(body.key, body.fencingToken));
         case "GET settings":
-          return reply(this.engine.settings());
+          return read(this.engine.settings());
+        case "GET reachability":
+          return read(this.engine.reachability(url.searchParams.get("agentId") ?? undefined));
         case "POST settings":
-          result = this.engine.updateSettings({ pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention }, principal);
+          result = this.engine.updateSettings({ pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention, reachability: body.reachability }, principal);
           break;
         case "GET tokens":
-          return reply(this.engine.listTokens());
+          return read(this.engine.listTokens());
         case "POST tokens": {
           const info = this.engine.issueToken({ role: body.role, agentId: body.agentId, label: body.label, tokenHash: minted!.hash }, principal);
           result = { ...info, token: minted!.token };
@@ -175,7 +190,7 @@ export class Coordinator extends DurableObject<Env> {
           result = this.engine.escalate({ agentId: agentId!, reason: body.reason, ttlMs: body.ttlMs, etaAt: body.etaAt, nonce: body.nonce });
           break;
         case "GET probes":
-          return reply(this.engine.listProbes());
+          return read(this.engine.listProbes());
         case "POST probes":
           result = this.engine.defineProbe(body, principal);
           break;
@@ -193,6 +208,7 @@ export class Coordinator extends DurableObject<Env> {
       await this.afterCommit(operatorHash);
       return reply(result);
     } catch (err) {
+      if (replan) await this.afterCommit(await this.operatorHash()); // the contact committed even though the request failed
       if (err instanceof AccessError) {
         return json({ error: err.code, message: err.message }, err.code === "unauthorized" ? 401 : 403);
       }
@@ -208,7 +224,8 @@ export class Coordinator extends DurableObject<Env> {
    * Safe to retry: expiry is one idempotent transaction, and each socket is only sent events
    * past its cursor. The alarm is re-armed even when expiry throws; then the error is logged
    * and rethrown so the platform retries, with the re-armed alarm as a backstop.
-   * It also posts the merge checks that are due (docs/issues/007). Posting never throws:
+   * It also records agents that have gone dark (docs/issues/019), which never touches a lease,
+   * and posts the merge checks that are due (docs/issues/007). Posting never throws:
    * GitHub failures are kept and retried with their own backoff.
    */
   async alarm(info?: AlarmInvocationInfo): Promise<void> {
@@ -218,6 +235,12 @@ export class Coordinator extends DurableObject<Env> {
     } catch (err) {
       failure = err;
       console.error("alarm: expiry failed, will retry", { retryCount: info?.retryCount ?? 0, error: String(err) });
+    }
+    try {
+      this.engine.markDarkAgents();
+    } catch (err) {
+      failure ??= err; // the backstop alarm then holds the retry off, so a persistent fault cannot spin
+      console.error("alarm: recording dark agents failed, will retry", { retryCount: info?.retryCount ?? 0, error: String(err) });
     }
     this.noteLeaseChanges(); // an expiry can unblock a pull request
     this.pruneRetention(); // after the cursor is current, so unread rows stay
@@ -315,6 +338,20 @@ export class Coordinator extends DurableObject<Env> {
       } catch {
         // The alarm still re-arms; a persistent fault shows in the log.
       }
+    }
+  }
+
+  /**
+   * Records an authenticated agent request as contact (docs/issues/019). Synchronous, so it runs in
+   * the same step as authentication. True when the agent was unseen or dark until now, so the alarm
+   * must be re-planned. A fault here is logged and never fails the request: contact is information only.
+   */
+  private noteContact(agentId: string, op: Operation): boolean {
+    try {
+      return this.engine.recordContact(agentId, op).reachable;
+    } catch (err) {
+      console.error("recording agent contact failed", { error: String(err) });
+      return false;
     }
   }
 

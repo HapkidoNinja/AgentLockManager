@@ -92,6 +92,13 @@ const PAGE = /* html */ `<!DOCTYPE html>
   tr.ev-escalation_granted { background: color-mix(in srgb, var(--bad) 14%, transparent); font-weight: 600; }
   tr.ev-escalation_ended { background: color-mix(in srgb, var(--ok) 12%, transparent); font-weight: 600; }
   tr.ev-escalation_denied td.ev { color: var(--bad); }
+  .reach { display: inline-block; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line); font-size: 11px; white-space: nowrap; }
+  .reach.active { color: var(--ok); border-color: var(--ok); }
+  .reach.quiet { color: var(--warn); border-color: var(--warn); }
+  .reach.dark { color: var(--bad); border-color: var(--bad); font-weight: 600; }
+  .reach.unseen { color: var(--muted); }
+  tr.ev-agent_dark td.ev { color: var(--bad); }
+  tr.ev-agent_back td.ev { color: var(--ok); }
 </style>
 </head>
 <body>
@@ -115,6 +122,14 @@ const PAGE = /* html */ `<!DOCTYPE html>
     <div class="scroll"><table>
       <thead><tr><th class="num">Order</th><th class="num">Rank</th><th>Resource</th><th>Holders</th><th>Recent contenders</th></tr></thead>
       <tbody id="resources"><tr><td colspan="5" class="empty">No data yet.</td></tr></tbody>
+    </table></div>
+  </section>
+  <section>
+    <h2>Agents</h2>
+    <p class="hint">Reachability, from each agent's last authenticated request: <span id="reach-thresholds">quiet and dark thresholds</span>. Information only: a dark agent keeps its leases until it releases them, they expire, or another agent takes them over (stale heartbeat and probe).</p>
+    <div class="scroll"><table>
+      <thead><tr><th>Agent</th><th>State</th><th>Last contact</th><th>Leases held</th></tr></thead>
+      <tbody id="agents"><tr><td colspan="4" class="empty">No data yet.</td></tr></tbody>
     </table></div>
   </section>
   <section>
@@ -226,7 +241,9 @@ const PAGE = /* html */ `<!DOCTYPE html>
       if (frame.type === "snapshot") { events = []; }
       events = events.concat(Array.isArray(frame.events) ? frame.events : []).slice(-MAX_EVENTS);
       events.forEach(function (e) { if (e.event === "agent_registered" && e.agentId) names.set(e.agentId, String(e.detail || "")); });
-      view = { resources: frame.resources || [], leases: frame.leases || [] };
+      var reach = frame.reachability && typeof frame.reachability === "object" ? frame.reachability : null;
+      if (reach && Array.isArray(reach.agents)) reach.agents.forEach(function (a) { if (a && a.agentId) names.set(a.agentId, String(a.name || "")); });
+      view = { resources: frame.resources || [], leases: frame.leases || [], reachability: reach };
       if (typeof frame.serverTime === "number") skew = frame.serverTime - Date.now();
       render();
     };
@@ -244,6 +261,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (!view) return;
     renderEscalation();
     renderResources();
+    renderAgents();
     renderGrid();
     renderLedger();
   }
@@ -263,6 +281,11 @@ const PAGE = /* html */ `<!DOCTYPE html>
     ];
     if (!pending) bits.push("fence #" + e.fencingToken);
     if (typeof e.etaAt === "number") bits.push("ETA " + until(e.etaAt));
+    // A quiet or dark escalator is shown here (docs/issues/019): an escalation is never taken over,
+    // so waiting agents learn that it ends when it lapses. Being dark ends nothing by itself.
+    var escalatorState = agentStates().get(e.agentId);
+    if (escalatorState === "dark") bits.push("escalator dark: never taken over, the workspace frees when it lapses");
+    else if (escalatorState === "quiet") bits.push("escalator quiet");
     var children = [el("strong", "data", [agentLabel(e.agentId)]), " · ", bits.join(" · "), e.purpose ? el("div", "reason data", [e.purpose]) : null];
     if (pending) {
       var waiting = view.leases.filter(function (l) { return !l.escalation && l.agentId !== e.agentId; });
@@ -270,6 +293,40 @@ const PAGE = /* html */ `<!DOCTYPE html>
         waiting.map(function (l) { return agentLabel(l.agentId) + " on " + l.key; }).join(", ")]));
     }
     replace(body, children);
+  }
+
+  // Reachability (docs/issues/019). The service sends each agent's state; between frames, an agent
+  // not yet recorded dark is re-derived from its last contact on the service clock, as lapsed leases are.
+  function reachState(a, r) {
+    if (a.state === "dark" || a.state === "unseen" || typeof a.lastContactAt !== "number") return a.state;
+    var silent = serverNow() - a.lastContactAt;
+    if (silent >= r.darkAfterMs) return "dark";
+    if (silent >= r.quietAfterMs) return "quiet";
+    return "active";
+  }
+  function agentStates() {
+    var map = new Map(), r = view.reachability;
+    if (r && Array.isArray(r.agents)) r.agents.forEach(function (a) { map.set(a.agentId, reachState(a, r)); });
+    return map;
+  }
+  function renderAgents() {
+    var body = $("agents"), r = view.reachability;
+    if (!r || !Array.isArray(r.agents) || !r.agents.length) {
+      var td = el("td", "empty", ["No agents registered."]); td.colSpan = 4; replace(body, [el("tr", null, [td])]); return;
+    }
+    $("reach-thresholds").textContent = "quiet after " + dur(Math.round(r.quietAfterMs / 1000)) + " without contact, dark after " + dur(Math.round(r.darkAfterMs / 1000));
+    replace(body, r.agents.map(function (a) {
+      var state = reachState(a, r);
+      var contact = typeof a.lastContactAt === "number" ? [ago(a.lastContactAt), a.via ? " via " + String(a.via) : ""].join("") : "never";
+      var title = typeof a.darkSince === "number" ? "recorded dark at " + new Date(a.darkSince).toISOString() : "";
+      var held = Array.isArray(a.leases) ? a.leases : [];
+      return el("tr", null, [
+        el("td", "data", [agentLabel(a.agentId)], a.agentId),
+        el("td", null, [el("span", "reach " + state, [state], title)]),
+        el("td", null, [contact]),
+        el("td", "data mono", [held.length ? held.map(function (l) { return String(l.key); }).join(", ") : ""]),
+      ]);
+    }));
   }
 
   function leasesByKey() {
@@ -300,7 +357,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   }
 
   function renderResources() {
-    var body = $("resources"), byKey = leasesByKey(), grants = lastGrants();
+    var body = $("resources"), byKey = leasesByKey(), grants = lastGrants(), states = agentStates();
     if (!view.resources.length) { replace(body, [el("tr", null, [el("td", "empty", ["No resources defined."])])]); body.firstChild.firstChild.colSpan = 5; return; }
     replace(body, view.resources.map(function (r, i) {
       var holders = byKey.get(r.key) || [];
@@ -309,6 +366,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
         var bits = [l.mode, "fence #" + l.fencingToken, "held " + dur(Math.max(0, Math.round((serverNow() - l.grantedAt) / 1000))), "heartbeat " + ago(l.heartbeatAt)];
         if (typeof l.etaAt === "number") bits.push("ETA " + until(l.etaAt));
         if (lapsed) bits.push("lapsed");
+        var holderState = states.get(l.agentId);
+        if (holderState === "dark" || holderState === "quiet") bits.push("holder " + holderState);
         return el("span", "chip" + (lapsed ? " lapsed" : ""), [
           el("strong", "data", [agentLabel(l.agentId)]), " · ", bits.join(" · "),
           l.purpose ? el("span", "purpose data", [l.purpose], l.purpose) : null,
@@ -422,7 +481,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     retries = 0; everOpened = false; view = null; events = []; names = new Map();
     connect(workspace, token);
   });
-  setInterval(function () { if (view) { renderEscalation(); renderResources(); } }, 1000);
+  setInterval(function () { if (view) { renderEscalation(); renderResources(); renderAgents(); } }, 1000);
 
   var initial = workspaceFromPath();
   if (initial) {

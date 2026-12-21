@@ -146,6 +146,16 @@ describe("other commands", () => {
     expect(h.requests.map((r) => r.path)).toEqual(["heartbeat", "release", "state", "ledger?since=5"]);
   });
 
+  it("agents prints who is active, quiet, dark or unseen, for all or one agent (docs/issues/019)", async () => {
+    const view = { serverTime: 1, quietAfterMs: 90_000, darkAfterMs: 180_000, agents: [{ agentId: "a1", name: "bravo", state: "dark", leases: [] }] };
+    const h = harness(() => reply(view));
+    expect(await runCli(["agents"], h.io)).toBe(0);
+    expect(await runCli(["agents", "a1"], h.io)).toBe(0);
+    expect(h.requests.map((r) => r.path)).toEqual(["reachability", "reachability?agentId=a1"]);
+    expect(JSON.parse(h.out[0])).toEqual(view);
+    expect(await runCli(["agents", "a1", "a2"], h.io)).toBe(2);
+  });
+
   it("release exits 1 when nothing was released", async () => {
     const h = harness(() => reply({ released: false }));
     expect(await runCli(["release", "L9"], h.io)).toBe(1);
