@@ -61,7 +61,9 @@ Keep tokens out of files you commit. The client examples below read the token fr
 
 ## Connecting a client
 
-Replace `<your-worker>` and `<workspace>`, and set `ALM_TOKEN` to the agent's token.
+Replace `<your-worker>` and `<workspace>`, and set `ALM_TOKEN` to the agent's token. Run `alm doctor` ([client.md](client.md#alm-doctor)) with the same settings: it checks this endpoint too.
+
+The MCP tools are **advisory**: they tell an agent who holds what, but cannot stop an agent that skips `claim` from editing. In Claude Code, add the fail-closed `PreToolUse` hook ([client.md](client.md#claude-code-hook-fail-closed)), which blocks `Edit` and `Write` outside a held lease and whenever the service cannot answer.
 
 ### Claude Code
 
@@ -84,6 +86,8 @@ Or in a project's `.mcp.json`, which expands environment variables:
 ```
 
 ### Cursor
+
+Advisory only: Claude Code is the only editor where edits are enforced (by the hook above). Nothing stops a Cursor agent from editing a file it has not claimed, so rely on the merge check ([github-app.md](github-app.md)) at the repository.
 
 In `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`:
 

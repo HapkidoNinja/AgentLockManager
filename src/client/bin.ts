@@ -6,11 +6,36 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { runCli } from "./cli.ts";
 
+// `alm hook pretooluse` must fail closed: Claude Code lets a tool call through when a hook exits
+// with anything but 0 or 2, so any crash in this process becomes exit 2 with the reason on stderr.
+const hook = process.argv[2] === "hook";
+if (hook) {
+  const die = (error: unknown) => {
+    process.stderr.write(`Agent Lock Manager blocked the tool call: the hook crashed (${error instanceof Error ? error.message : String(error)}). Fail closed.\n`);
+    process.exit(2);
+  };
+  process.on("uncaughtException", die);
+  process.on("unhandledRejection", die);
+}
+
 // package.json sits two levels above this file both in the repo (src/client) and in the built package (dist/client).
-const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
+let version = "unknown";
+try {
+  version = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }).version;
+} catch {
+  // Only `alm --version` needs it.
+}
 
 const interrupt = new AbortController();
 for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => interrupt.abort());
+
+const readStdin = (): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    process.stdin.on("data", (c: Buffer) => chunks.push(c));
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    process.stdin.on("error", reject);
+  });
 
 const code = await runCli(process.argv.slice(2), {
   env: process.env,
@@ -18,6 +43,7 @@ const code = await runCli(process.argv.slice(2), {
   stderr: (text) => void process.stderr.write(text),
   signal: interrupt.signal,
   version,
+  stdin: readStdin,
   runCommand: (command, args, extraEnv, signal) =>
     new Promise<number>((resolve, reject) => {
       // No shell: the arguments after `--` are passed through as they are.
@@ -33,3 +59,5 @@ const code = await runCli(process.argv.slice(2), {
     }),
 });
 process.exitCode = code;
+// The hook answers at once: a pending socket must not keep Claude Code waiting.
+if (hook) process.exit(code);
