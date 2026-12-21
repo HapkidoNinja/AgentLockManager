@@ -93,7 +93,7 @@ Then delete the downloaded `.pem`, or move it into a password manager. You can g
 | `GITHUB_APP_ID` | yes | The App ID (a number) or the Client ID. |
 | `GITHUB_APP_PRIVATE_KEY` | yes | The private key PEM, as downloaded (PKCS#1, `BEGIN RSA PRIVATE KEY`) or converted to PKCS#8 (`BEGIN PRIVATE KEY`). A value with literal `\n` escapes is accepted. |
 | `GITHUB_WORKSPACES` | no | A JSON object from repository to workspace, for example `{"owner/repo": "my-workspace"}`. When set, only the repositories listed are checked. When unset, every repository the App is installed on uses the workspace `<owner>.<repo>`. It maps workspaces of the default tenant only; an installation a tenant owns ignores it (see [Tenants](#tenants)). Not a secret, so it can also go in `vars` in `wrangler.jsonc`. |
-| `GITHUB_REQUIRE_TENANT` | no | `true` rejects (403 `unknown_installation`) a delivery from an installation no tenant owns. Unset, such an installation belongs to the default tenant, as before tenants. Set it once every installation you serve is bound to a tenant. Not a secret. |
+| `GITHUB_REQUIRE_TENANT` | no | `true` rejects (403 `unknown_installation`) a delivery from an installation no tenant owns. Unset, such an installation belongs to the default tenant, as before tenants. Set it once every installation you serve is bound to a tenant. `HOSTED_MODE=true` forces it. Not a secret. |
 | `GITHUB_API_URL` | no | The REST API base for GitHub Enterprise Server, for example `https://github.example.com/api/v3`. Defaults to `https://api.github.com`. |
 
 Until all three required secrets are set, `/github/webhook` returns 404 and nothing else changes.

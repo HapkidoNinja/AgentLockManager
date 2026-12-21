@@ -2,6 +2,7 @@ import { Coordinator, json, type Env } from "./do/coordinator";
 import { TenantRegistry } from "./do/registry";
 import { routeDashboard } from "./dashboard/route";
 import { handleGitHubWebhook } from "./github/webhook";
+import { isHosted, isNotConfigured, isSecured } from "./core/config";
 import { DEFAULT_TENANT } from "./core/tenancy";
 import { forward, handleTenantRoute, routeToWorkspace, TENANT_WORKSPACE_ROUTE } from "./tenancy/gateway";
 
@@ -45,17 +46,30 @@ export { Coordinator, TenantRegistry };
 // The MCP interface for agents is /mcp/<workspace>, or /mcp/<tenant>/<workspace> (docs/mcp.md).
 // The GitHub App webhook is POST /github/webhook (docs/github-app.md). It exists only when
 // the App's secrets are set, and is authenticated by GitHub's signature, not a bearer token.
+/** The default tenant's entry points: /v1/workspaces/..., /mcp/<ws> and /dashboard/<ws>, and the same under the tenant name "default". */
+function isDefaultTenantPath(pathname: string): boolean {
+  return /^\/v1\/workspaces(\/|$)/.test(pathname) || /^\/(?:mcp|dashboard)\/(?:default\/)?[^/]+\/?$/.test(pathname);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     // Live dashboard (docs/issues/006): serves /dashboard. A /live socket continues below and is
     // authorized in the Coordinator like GET state; this only moves its token into the header.
+    const url = new URL(request.url);
+    // /health always answers, and says whether the deployment is secured (docs/issues/069).
+    if (url.pathname === "/" || url.pathname === "/health") {
+      return json({ service: "agent-lock-manager", version: "0.1.0", secured: isSecured(env) });
+    }
+    // Fail closed: no API_TOKEN and no ALLOW_OPEN_MODE=true means nothing else is served.
+    if (isNotConfigured(env)) {
+      return json({ error: "not_configured", message: "API_TOKEN is not set. Set it with `wrangler secret put API_TOKEN`; for local development only, set ALLOW_OPEN_MODE=true." }, 503);
+    }
+    // A hosted deployment does not offer the default tenant (docs/issues/069).
+    if (isHosted(env) && isDefaultTenantPath(url.pathname)) return json({ error: "not_found" }, 404);
+
     const dashboard = routeDashboard(request);
     if (dashboard instanceof Response) return dashboard;
     request = dashboard ?? request;
-    const url = new URL(request.url);
-    if (url.pathname === "/" || url.pathname === "/health") {
-      return json({ service: "agent-lock-manager", version: "0.1.0" });
-    }
 
     // Remote MCP server for agents: /mcp/<workspace> or /mcp/<tenant>/<workspace>, Streamable HTTP, same
     // bearer tokens (docs/issues/003, docs/mcp.md). Its tools translate to the routes above.

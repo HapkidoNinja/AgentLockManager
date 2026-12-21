@@ -4,6 +4,13 @@
 #
 # Operator secret. It mints each workspace's first admin token. Generate one with:
 #   node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
-# Leave it empty or unset and the API is OPEN to anyone: local development only.
+# Leave it empty or unset and the service FAILS CLOSED: every route except /health answers 503 not_configured.
 # On a deployment, set it with: npx wrangler secret put API_TOKEN
 API_TOKEN=
+#
+# Local development without a secret: opt in to open mode (the API is open to anyone). Never on a deployment.
+ALLOW_OPEN_MODE=true
+#
+# Multi-tenant hosting: HOSTED_MODE=true hides the default tenant (/v1/workspaces, /mcp/<ws>, /dashboard/<ws>)
+# and rejects GitHub deliveries from installations no tenant owns. Set it as a dashboard variable on a deployment.
+# HOSTED_MODE=true

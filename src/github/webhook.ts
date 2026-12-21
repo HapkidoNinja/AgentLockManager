@@ -8,6 +8,7 @@
 //
 // No Cloudflare runtime imports: unit tests run this in Node with a fake namespace.
 
+import { requiresTenant } from "../core/config";
 import { InputError, LIMITS, readBoundedBytes } from "../core/limits";
 import type { Env } from "../do/coordinator";
 import type { PullRequestData } from "./api";
@@ -140,7 +141,7 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
     if (bound) {
       if (bound.status === "suspended") return reply({ ok: true, event, tasks: 0, note: "tenant suspended" }, 202);
       tenant = { tenantId: bound.tenantId, workspace: derived !== undefined && bound.workspace ? derived : undefined };
-    } else if (env.GITHUB_REQUIRE_TENANT === "true" || env.GITHUB_REQUIRE_TENANT === "1") {
+    } else if (requiresTenant(env)) {
       return reply({ error: "unknown_installation", message: "No tenant owns this GitHub App installation." }, 403);
     }
   }

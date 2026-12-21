@@ -8,6 +8,8 @@ declare global {
       COORDINATOR: DurableObjectNamespace<Coordinator>;
       TENANTS: DurableObjectNamespace<TenantRegistry>;
       API_TOKEN?: string;
+      ALLOW_OPEN_MODE?: string;
+      HOSTED_MODE?: string;
       // GitHub App merge check (runtime-operator project only; see vitest.config.ts).
       GITHUB_WEBHOOK_SECRET?: string;
       GITHUB_APP_ID?: string;

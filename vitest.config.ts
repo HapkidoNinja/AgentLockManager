@@ -37,7 +37,8 @@ export default defineConfig({
         plugins: [
           cloudflareTest({
             wrangler: { configPath: "./wrangler.jsonc" },
-            miniflare: { compatibilityFlags: ["nodejs_compat"] }, // test runner needs node:* modules
+            // ALLOW_OPEN_MODE: without a secret the service fails closed, so this project opts in to open mode (docs/issues/069).
+            miniflare: { compatibilityFlags: ["nodejs_compat"], bindings: { ALLOW_OPEN_MODE: "true" } }, // test runner needs node:* modules
           }),
         ],
         test: { name: "runtime", include: ["tests/runtime/**/*.test.ts"] },

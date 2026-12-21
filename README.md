@@ -58,14 +58,14 @@ See [docs/demo.md](docs/demo.md).
 
 Click **Deploy to Cloudflare** above. Cloudflare copies this repository into your GitHub or GitLab account, builds it with Workers Builds, and deploys a Worker named `agent-lock-manager` (you can rename it on the setup page). A free account is enough: the Durable Object uses the SQLite storage backend.
 
-**Set `API_TOKEN`, or your API is open to anyone.** `API_TOKEN` is the operator secret. The setup page should ask for it. If it is empty or unset, the Worker runs in open mode, where every route is open and agent routes trust the `agentId` in the body. Open mode is for local development only. Generate a value and set it, or check that it is set, from a clone of your copy of the repository:
+**Set `API_TOKEN`, or your API is open to anyone.** `API_TOKEN` is the operator secret. The setup page should ask for it. If it is empty or unset, the Worker fails closed: every route except `/health` answers 503 `not_configured`. (Local development can opt in to an open mode, where every route is open and agent routes trust the `agentId` in the body, with `ALLOW_OPEN_MODE=true` in `.dev.vars`. Never set that on a deployment.) Generate a value and set it, or check that it is set, from a clone of your copy of the repository:
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"   # a new secret
 npx wrangler secret put API_TOKEN                                               # paste it at the prompt
 ```
 
-Keep it in a password manager. The Worker is at `https://agent-lock-manager.<subdomain>.workers.dev`, and `GET /health` answers `{"service":"agent-lock-manager",...}` whether or not `API_TOKEN` is set, so a response does not show that it is secured. The optional GitHub merge check needs three more secrets; see [docs/github-app.md](docs/github-app.md).
+Keep it in a password manager. The Worker is at `https://agent-lock-manager.<subdomain>.workers.dev`, and `GET /health` answers `{"service":"agent-lock-manager","secured":true,...}`; `secured` is false until `API_TOKEN` is set. To host several tenants and not offer the default one, add the dashboard variable `HOSTED_MODE=true` (see [Identity and access](docs/design.md#identity-and-access)). The optional GitHub merge check needs three more secrets; see [docs/github-app.md](docs/github-app.md).
 
 To deploy from a clone instead: `npm ci`, `npx wrangler login`, `npx wrangler deploy`, then set `API_TOKEN` as above.
 
@@ -129,7 +129,7 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 ```bash
 npm ci
 npm run check       # typecheck + unit and runtime tests
-npm run dev         # http://localhost:8787, in open mode unless .dev.vars sets API_TOKEN
+npm run dev         # http://localhost:8787; copy .dev.vars.example to .dev.vars first (ALLOW_OPEN_MODE=true for open mode, or an API_TOKEN)
 ```
 
 ```bash
