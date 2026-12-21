@@ -117,11 +117,19 @@ claude mcp add --transport http agent-locks https://agent-lock-manager.<subdomai
 
 Cursor and any other MCP client are in [docs/mcp.md](docs/mcp.md).
 
-Or with the CLI, which needs **Node 22.18 or newer** (it runs the TypeScript sources directly) and a clone of this repository:
+Or with the CLI. From a clone it needs **Node 22.18 or newer** (it runs the TypeScript sources directly):
 
 ```bash
 export ALM_URL=https://agent-lock-manager.<subdomain>.workers.dev ALM_WORKSPACE=my-repo ALM_TOKEN=alm_...
 npm run alm -- claim migrations --ttl 10m -- npm run migrate
+```
+
+Without a clone, install the built CLI from a release tarball (Node 20 or newer; see [docs/client.md](docs/client.md#install-from-a-release-tarball)):
+
+```bash
+npm install -g ./agent-lock-manager-cli-<version>.tgz   # from the GitHub Release
+alm --version
+alm claim migrations --ttl 10m -- npm run migrate
 ```
 
 ### Local development
