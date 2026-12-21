@@ -251,6 +251,19 @@ export async function readCredential(authorization: string | null | undefined, o
   return { kind: "token", hash };
 }
 
+/** Agent tokens live this long unless the request says otherwise. */
+export const DEFAULT_AGENT_TOKEN_TTL_SECONDS = 90 * 24 * 60 * 60;
+const MAX_TOKEN_TTL_SECONDS = 10 * 365 * 24 * 60 * 60;
+
+/** A requested lifetime: undefined, or a whole number of seconds from 1 to ten years. */
+function checkTokenTtl(v: unknown): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > MAX_TOKEN_TTL_SECONDS) {
+    throw new Error(`expiresInSeconds must be a whole number of seconds from 1 to ${MAX_TOKEN_TTL_SECONDS}.`);
+  }
+  return v;
+}
+
 function tokenInfo({ hash: _hash, ...info }: TokenRecord): TokenInfo {
   return info;
 }
@@ -543,16 +556,17 @@ export class CoordinationEngine {
   }
 
   /** Registers an agent and issues its first agent token, in one transaction. */
-  enrollAgent(name: string, meta: Record<string, string> | undefined, tokenHash: string, label?: string, by?: Principal): { agent: Agent; token: TokenInfo } {
+  enrollAgent(name: string, meta: Record<string, string> | undefined, tokenHash: string, label?: string, by?: Principal, expiresInSeconds?: unknown): { agent: Agent; token: TokenInfo } {
     name = checkName(name);
     meta = checkMeta(meta);
     label = checkLabel(label);
+    const ttlSeconds = checkTokenTtl(expiresInSeconds);
     return this.store.transaction(() => {
       const agent: Agent = { id: this.newId(), name, meta, registeredAt: this.now() };
       this.store.putAgent(agent);
       const actor = this.actorFor(by);
       this.log({ event: "agent_registered", agentId: agent.id, detail: name, actor });
-      const token = this.putToken("agent", tokenHash, agent.id, label, actor);
+      const token = this.putToken("agent", tokenHash, agent.id, label, actor, ttlSeconds);
       return { agent, token };
     });
   }
@@ -657,7 +671,9 @@ export class CoordinationEngine {
         throw new AccessError("unauthorized", "A bearer token is required.");
       case "token": {
         const token = credential.hash ? this.store.getTokenByHash(credential.hash) : undefined;
-        if (!token || token.revokedAt !== undefined) throw new AccessError("unauthorized", "Invalid or revoked token.");
+        if (!token || token.revokedAt !== undefined || this.isExpired(token)) {
+          throw new AccessError("unauthorized", "Invalid or revoked token.");
+        }
         if (token.role === "admin") return { role: "admin", tokenId: token.id };
         if (!token.agentId || !this.isActiveAgent(token.agentId)) {
           throw new AccessError("unauthorized", "Invalid or revoked token.");
@@ -717,17 +733,22 @@ export class CoordinationEngine {
     }
   }
 
-  /** Issues a token. Admin tokens manage the workspace; agent tokens are bound to an existing, active agent. */
-  issueToken(req: { role: TokenRole; tokenHash: string; agentId?: string; label?: string }, by?: Principal): TokenInfo {
+  /**
+   * Issues a token. Admin tokens manage the workspace; agent tokens are bound to an existing, active agent.
+   * `expiresInSeconds` is a lifetime counted on the service clock from now: agent tokens default to 90 days,
+   * admin tokens to no expiry.
+   */
+  issueToken(req: { role: TokenRole; tokenHash: string; agentId?: string; label?: string; expiresInSeconds?: unknown }, by?: Principal): TokenInfo {
     if (req.role !== "admin" && req.role !== "agent") throw new Error("role must be 'admin' or 'agent'.");
     if (req.role === "admin" && req.agentId !== undefined) throw new Error("An admin token is not bound to an agent.");
     const label = checkLabel(req.label);
     const agentId = req.agentId === undefined ? undefined : checkId("agentId", req.agentId);
+    const ttlSeconds = checkTokenTtl(req.expiresInSeconds);
     return this.store.transaction(() => {
       if (req.role === "agent" && (!agentId || !this.isActiveAgent(agentId))) {
         throw new Error("An agent token needs the id of an active agent.");
       }
-      return this.putToken(req.role, req.tokenHash, agentId, label, this.actorFor(by));
+      return this.putToken(req.role, req.tokenHash, agentId, label, this.actorFor(by), ttlSeconds);
     });
   }
 
@@ -776,10 +797,13 @@ export class CoordinationEngine {
     });
   }
 
-  private putToken(role: TokenRole, hash: string, agentId: string | undefined, label: string | undefined, actor: Actor | undefined): TokenInfo {
+  private putToken(role: TokenRole, hash: string, agentId: string | undefined, label: string | undefined, actor: Actor | undefined, ttlSeconds?: number): TokenInfo {
     if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("tokenHash must be a hex SHA-256.");
     if (this.store.getTokenByHash(hash)) throw new Error("Token already exists.");
-    const record: TokenRecord = { id: this.newId(), hash, role, agentId, label, createdAt: this.now() };
+    const createdAt = this.now();
+    const seconds = ttlSeconds ?? (role === "agent" ? DEFAULT_AGENT_TOKEN_TTL_SECONDS : undefined);
+    const record: TokenRecord = { id: this.newId(), hash, role, agentId, label, createdAt };
+    if (seconds !== undefined) record.expiresAt = createdAt + seconds * 1000;
     this.store.putToken(record);
     this.log({ event: "token_issued", agentId, detail: `${record.id} role=${role}${label ? ` label=${label}` : ""}`, actor });
     return tokenInfo(record);
@@ -800,6 +824,11 @@ export class CoordinationEngine {
       this.logEscalationEnd(l, "revoked", actor);
     }
     return leases;
+  }
+
+  /** Expiry is judged on the service clock only (invariant 6). */
+  private isExpired(token: TokenRecord): boolean {
+    return token.expiresAt !== undefined && this.now() >= token.expiresAt;
   }
 
   private isActiveAgent(agentId: string): boolean {

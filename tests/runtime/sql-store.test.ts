@@ -99,3 +99,17 @@ describe("SqlStore", () => {
     expect(second.state().resources.map((r) => r.key)).toEqual(["r"]);
   }));
 });
+
+describe("token expiry over SqlStore", () => {
+  it("round-trips expiresAt and still reads tokens stored without it", () =>
+    inFreshStorage((storage) => {
+      const store = new SqlStore(storage);
+      store.putToken({ id: "old", hash: "a".repeat(64), role: "admin", createdAt: 1 });
+      store.putToken({ id: "new", hash: "b".repeat(64), role: "admin", createdAt: 1, expiresAt: 99 });
+      expect(store.getToken("old")!.expiresAt).toBeUndefined();
+      expect(store.getTokenByHash("b".repeat(64))!.expiresAt).toBe(99);
+      const engine = new CoordinationEngine(store, () => 100, () => crypto.randomUUID());
+      expect(() => engine.authenticate({ kind: "token", hash: "b".repeat(64) })).toThrow("Invalid or revoked token.");
+      expect(engine.authenticate({ kind: "token", hash: "a".repeat(64) }).role).toBe("admin");
+    }));
+});
