@@ -14,7 +14,7 @@
 import { requiresTenant } from "../core/config";
 import { DEFAULT_TENANT, doNameFor, type InstallationBinding, type ResyncPlan } from "../core/tenancy";
 import type { Env } from "../do/coordinator";
-import { opsEvent } from "../ops/events";
+import { errorFields, opsEvent } from "../ops/events";
 import { registry } from "../tenancy/gateway";
 import { GitHubClient } from "./api";
 import { derivedWorkspace, pullFacts, workspaceFor, type PullFacts, type PullRef } from "./mapping";
@@ -85,7 +85,7 @@ async function resyncInstallation(env: Env, client: GitHubClient, installationId
     repos = await client.listInstallationRepos(token);
   } catch (err) {
     sum.failures++;
-    console.error(`github: resync of installation ${installationId} failed: ${(err as Error).message}`);
+    console.error("github: resync of an installation failed", { installation: installationId, ...errorFields(err) });
     return;
   }
   for (const repo of repos) {
@@ -113,7 +113,7 @@ async function resyncInstallation(env: Env, client: GitHubClient, installationId
       sum.skipped += result.skipped;
     } catch (err) {
       sum.failures++;
-      console.error(`github: resync of ${repo.full_name} failed: ${(err as Error).message}`);
+      console.error("github: resync of a repository failed", { installation: installationId, repoId: repo.id, ...errorFields(err) });
     }
   }
 }
@@ -158,7 +158,7 @@ export async function resyncAll(env: Env, trigger: "cron" | "request", opts: { o
     }
   } catch (err) {
     sum.failures++;
-    console.error(`github: resync failed: ${(err as Error).message}`);
+    console.error("github: resync failed", errorFields(err));
   }
   return report(trigger, opts.only, sum);
 }
