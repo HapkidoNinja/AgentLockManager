@@ -265,9 +265,21 @@ describe("cross-tenant isolation over REST", () => {
           expect(refused(r), `${who}: ${method} ${path} -> ${r.status} ${JSON.stringify(r.body)}`).toBe(true);
           expect(r.res.webSocket, `${who}: ${path}`).toBeNull();
         }
+        // Deletion (docs/issues/071): the workspace, and the tenant itself. The operator may delete a tenant (tenant
+        // lifecycle is the operator's), so it is left out of that one; it may never delete a tenant's workspace.
+        const deleteWorkspace = await call("DELETE", victim.base, { token });
+        expect(refused(deleteWorkspace), `${who}: DELETE workspace -> ${deleteWorkspace.status}`).toBe(true);
+        if (token !== OPERATOR) {
+          const deleteTenant = await call("DELETE", `/v1/tenants/${victim.id}`, { token });
+          expect(refused(deleteTenant), `${who}: DELETE tenant -> ${deleteTenant.status}`).toBe(true);
+        }
       }
       const after = (await get(`${victim.base}/ledger?since=0`, victim.admin.token)).body as any[];
       expect(after).toEqual(before);
+      // Nothing was marked for deletion, and the tenant's events show no deletion.
+      expect((await get(`/v1/tenants/${victim.id}`, OPERATOR)).body.deletingSince).toBeUndefined();
+      const events = (await get(`/v1/tenants/${victim.id}/events`, victim.cred)).body as any[];
+      expect(events.some((e) => /delet/.test(e.event))).toBe(false);
       expect(((await get(`${victim.base}/tokens`, victim.admin.token)).body as any[]).length).toBe(tokensBefore.length);
       expect((await get(`${victim.base}/state`, victim.agent.token)).status).toBe(200); // the owner is unaffected
     }

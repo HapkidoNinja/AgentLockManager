@@ -81,23 +81,30 @@ export const ROUTES: Record<string, Operation> = {
  * is what a local, file-based lock directory cannot provide off-box.
  */
 export class Coordinator extends DurableObject<Env> {
-  private readonly engine: CoordinationEngine;
-  private readonly store: SqlStore;
+  // Not readonly: a purge (docs/issues/071) replaces them with fresh ones over the emptied storage.
+  private engine!: CoordinationEngine;
+  private store!: SqlStore;
   /** Per-token and per-workspace request limits (docs/issues/011). In memory: a guard, not a safety property. */
   private limiter = new RateLimiter();
   private operatorHashCache?: { token: string; hash: string };
   /** GitHub merge check state (docs/issues/007): watched pull requests, posted from the alarm. */
-  private readonly github: GitHubWatcher;
+  private github!: GitHubWatcher;
   /** The tenant that owns this workspace (docs/issues/049), kept in storage so it survives eviction. Unset until the first request or bindTenant. */
   private tenant?: TenantBinding;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.store = new SqlStore(ctx.storage);
-    this.engine = new CoordinationEngine(this.store, Date.now, undefined, { allowLocalProbes: allowLocalProbes(env) });
-    this.tenant = ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
+    this.open();
+  }
+
+  /** Builds the in-memory state from storage: at start, and again after a purge has emptied it. */
+  private open(): void {
+    this.store = new SqlStore(this.ctx.storage);
+    this.engine = new CoordinationEngine(this.store, Date.now, undefined, { allowLocalProbes: allowLocalProbes(this.env) });
+    this.tenant = this.ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
     if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
-    this.github = new GitHubWatcher(ctx.storage, this.engine, env);
+    this.github = new GitHubWatcher(this.ctx.storage, this.engine, this.env);
+    this.limiter = new RateLimiter();
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -388,6 +395,43 @@ export class Coordinator extends DurableObject<Env> {
     return undefined;
   }
 
+  // Deletion (docs/issues/071). RPC only: the registry calls it when a tenant administrator deletes the workspace,
+  // or the tenant is deleted. It is not an HTTP route, so no API client can reach it.
+
+  /**
+   * Deletes everything this workspace stores: the alarm, then all storage (`deleteAll`: leases, tokens, the ledger,
+   * probes and their secret, merge-check watches, contacts, settings and the tenant binding). Dashboard sockets are
+   * closed (1008) and the in-memory state is rebuilt over the empty storage, so nothing of the old workspace
+   * survives in this instance either. Returns the rows left, which is zero.
+   *
+   * Refused (purged: false) for the default tenant, and for a tenant that is not this workspace's: by its stored
+   * binding or by its Durable Object name. Safe to repeat: a purged workspace has no binding, so a second call for
+   * the same tenant purges an empty store again.
+   */
+  async purge(tenantId: string): Promise<{ purged: boolean; rows: number }> {
+    const mismatch = tenantId === DEFAULT_TENANT ? "default_tenant" : !this.nameAgrees(tenantId) ? "name_mismatch" : this.tenant && this.tenant.tenantId !== tenantId ? "tenant_mismatch" : undefined;
+    if (mismatch) {
+      securityEvent("tenant_refused", { source: "rpc", reason: `purge_${mismatch}`, stamped: tenantId, bound: this.tenant?.tenantId, workspace: this.ctx.id.name });
+      return { purged: false, rows: this.storedRows() };
+    }
+    for (const ws of this.ctx.getWebSockets()) closeSocket(ws, "workspace deleted");
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+    this.open();
+    // The registry's workspace_deleted event is the record of the purge; the reply carries the proof.
+    return { purged: true, rows: this.storedRows() };
+  }
+
+  /** Rows in every table this workspace stores, plus its key-value entries: what a purge must bring to zero. */
+  storedRows(): number {
+    const sql = this.ctx.storage.sql;
+    const tables = sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_cf\\_%' ESCAPE '\\'").toArray();
+    let rows = 0;
+    for (const { name } of tables) rows += Number(sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM "${name.replace(/"/g, '""')}"`).one().n);
+    for (const _ of this.ctx.storage.kv.list()) rows++;
+    return rows;
+  }
+
   /** For RPC calls: whether this workspace belongs to `tenantId` and is not suspended. */
   private acceptsTenant(tenantId: string): boolean {
     return this.checkTenant(tenantId === DEFAULT_TENANT ? null : tenantId, "rpc") === undefined;
@@ -523,8 +567,12 @@ interface TenantBinding {
 const TENANT_KEY = "alm:tenant";
 
 function closeSuspended(ws: WebSocket): void {
+  closeSocket(ws, "tenant suspended");
+}
+
+function closeSocket(ws: WebSocket, reason: string): void {
   try {
-    ws.close(1008, "tenant suspended");
+    ws.close(1008, reason);
   } catch {
     // Already closing.
   }

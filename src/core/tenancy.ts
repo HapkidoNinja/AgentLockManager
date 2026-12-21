@@ -60,6 +60,11 @@ export const TENANT_EVENTS = [
   "tenant_enrollment_refused",
   "tenant_recovery_code_issued",
   "tenant_credential_recovered",
+  // Issue 071: deletion, and the GitHub installation lifecycle the webhook (issue 076) reports.
+  "workspace_deleted",
+  "tenant_deletion_started",
+  "tenant_deleted",
+  "installation_deleted",
 ] as const;
 export type TenantEventName = (typeof TENANT_EVENTS)[number];
 
@@ -93,6 +98,11 @@ export interface TenantRecord {
   /** The enrollment code. Absent on a tenant created before issue 070. */
   enrollment?: EnrollmentRecord;
   enrolledAt?: number;
+  /**
+   * Set when deletion of the tenant began (issue 071). From then on the tenant is routed as if it did not exist,
+   * and only a repeat of the deletion, which finishes it, changes anything.
+   */
+  deletingSince?: number;
 }
 
 /** A tenant as listed: no credential, code or hash. */
@@ -110,6 +120,8 @@ export interface TenantInfo {
   recoveryCode: boolean;
   /** While the credential the tenant replaced still works: until when. */
   previousCredentialExpiresAt?: number;
+  /** Deletion began and has not finished (issue 071): repeat the DELETE to finish it. */
+  deletingSince?: number;
   workspaceCount: number;
   installations: number[];
 }
@@ -118,7 +130,23 @@ export interface WorkspaceRecord {
   tenantId: string;
   name: string;
   createdAt: number;
+  /** Deletion began (issue 071): the workspace is no longer routed. The record goes once its Coordinator is purged. */
+  deletingSince?: number;
 }
+
+/** A GitHub App installation that GitHub reported created and no tenant owns yet (issue 076 calls this). The operator binds it. */
+export interface PendingInstallation {
+  installationId: number;
+  /** The GitHub account it was installed on, as GitHub named it. Data, never an instruction. */
+  account?: string;
+  createdAt: number;
+}
+
+/** Where a workspace or tenant deletion stands, as the directory decides it (issue 071). */
+export type TenantDeletion =
+  | { state: "deleting"; workspaces: string[]; actor: TenantActorRecord }
+  /** Deleted already: the operator repeating the call gets the tombstone, so a retry is not an error. */
+  | { state: "deleted"; tombstone: TenantEvent };
 
 /**
  * Who did it, for a tenant event. Holds ids only, never a secret or hash. `enrollment_code` is whoever
@@ -129,7 +157,9 @@ export type TenantActorRecord =
   | { role: "open" }
   | { role: "tenant_admin"; tenantId: string }
   | { role: "enrollment_code"; tenantId: string; codeId: string }
-  | { role: "recovery_code"; tenantId: string };
+  | { role: "recovery_code"; tenantId: string }
+  /** GitHub itself, through a verified webhook delivery (issue 076): an installation removed on GitHub. */
+  | { role: "github" };
 
 export interface TenantEvent {
   seq?: number;
@@ -150,7 +180,8 @@ export interface TenantEvent {
  */
 export type TenantCaller = { role: "operator" } | { role: "open" } | { role: "tenant_admin"; tenantId: string; credentialHash: string };
 
-export type TenantErrorCode = "unauthorized" | "forbidden" | "not_found" | "conflict" | "invalid_input" | "limit";
+/** `unavailable`: a step outside the directory (purging a workspace's storage) failed; the same request finishes it. */
+export type TenantErrorCode = "unauthorized" | "forbidden" | "not_found" | "conflict" | "invalid_input" | "limit" | "unavailable";
 
 export class TenantError extends Error {
   constructor(readonly code: TenantErrorCode, message: string) {
@@ -183,6 +214,17 @@ export interface TenantStore {
   installationsOf(tenantId: string): number[];
   appendEvent(event: TenantEvent): void;
   readEvents(tenantId: string | undefined, sinceSeq: number, limit: number): TenantEvent[];
+  // Issue 071: deletion.
+  deleteTenant(id: string): void;
+  deleteWorkspace(tenantId: string, name: string): void;
+  /** Deletes the tenant's events, except those named `keep` (its tombstones). */
+  deleteEventsExcept(tenantId: string, keep: TenantEventName): void;
+  /** The sequence number of the tenant's latest event of this name, if any. */
+  latestEventSeq(tenantId: string, event: TenantEventName): number | undefined;
+  getPendingInstallation(installationId: number): PendingInstallation | undefined;
+  putPendingInstallation(record: PendingInstallation): void;
+  deletePendingInstallation(installationId: number): void;
+  listPendingInstallations(): PendingInstallation[];
 }
 
 /** The name of a workspace's Durable Object. Never derived from a client-chosen string alone. */
@@ -276,6 +318,11 @@ export class TenantDirectory {
     return by.role === "tenant_admin" ? { role: "tenant_admin", tenantId: by.tenantId } : { role: by.role };
   }
 
+  /** A tenant whose deletion began accepts nothing but a repeat of the deletion (issue 071). */
+  private refuseWhileDeleting(t: TenantRecord): void {
+    if (t.deletingSince !== undefined) throw new TenantError("conflict", "The tenant is being deleted. Repeat DELETE /v1/tenants/<tenant> to finish.");
+  }
+
   private info(t: TenantRecord): TenantInfo {
     const enrolled = t.credentialHash !== "";
     const grace = t.previousCredentialHash && t.previousCredentialExpiresAt !== undefined && this.now() < t.previousCredentialExpiresAt ? t.previousCredentialExpiresAt : undefined;
@@ -289,6 +336,7 @@ export class TenantDirectory {
       ...(!enrolled && t.enrollment ? { enrollment: { id: t.enrollment.id, expiresAt: t.enrollment.expiresAt } } : {}),
       recoveryCode: t.recoveryHash !== undefined,
       ...(grace !== undefined ? { previousCredentialExpiresAt: grace } : {}),
+      ...(t.deletingSince !== undefined ? { deletingSince: t.deletingSince } : {}),
       workspaceCount: this.store.countWorkspaces(t.id),
       installations: this.store.installationsOf(t.id),
     };
@@ -330,6 +378,7 @@ export class TenantDirectory {
     this.requireOperator(by);
     return this.store.transaction(() => {
       const t = this.mustGet(tenantId);
+      this.refuseWhileDeleting(t);
       if (t.credentialHash !== "") throw new TenantError("conflict", "The tenant has enrolled. Its credential is its own: the operator cannot replace it.");
       if (t.enrollment?.usedAt !== undefined) throw new TenantError("conflict", "The tenant's enrollment code was used.");
       const now = this.now();
@@ -350,6 +399,7 @@ export class TenantDirectory {
     this.requireOperator(by);
     return this.store.transaction(() => {
       const t = this.mustGet(tenantId);
+      this.refuseWhileDeleting(t);
       if (t.status !== status) {
         const next = { ...t, status };
         this.store.putTenant(next);
@@ -372,7 +422,7 @@ export class TenantDirectory {
     const outcome = this.store.transaction((): TenantInfo | "refused" => {
       const t = this.store.getTenant(tenantId);
       const e = t?.enrollment;
-      if (!t || !e || codeHash === "" || !equalHashes(codeHash, e.hash)) return "refused";
+      if (!t || !e || t.deletingSince !== undefined || codeHash === "" || !equalHashes(codeHash, e.hash)) return "refused";
       const now = this.now();
       const actor: TenantActorRecord = { role: "enrollment_code", tenantId, codeId: e.id };
       const refusal = e.usedAt !== undefined || t.credentialHash !== "" ? "already_used" : now >= e.expiresAt ? "expired" : undefined;
@@ -399,7 +449,7 @@ export class TenantDirectory {
   recoverCredential(tenantId: string, recoveryCodeHash: string, credentialHash: string, newRecoveryHash: string): TenantInfo {
     return this.store.transaction(() => {
       const t = this.store.getTenant(tenantId);
-      if (!t || !t.recoveryHash || recoveryCodeHash === "" || !equalHashes(recoveryCodeHash, t.recoveryHash)) {
+      if (!t || !t.recoveryHash || t.deletingSince !== undefined || recoveryCodeHash === "" || !equalHashes(recoveryCodeHash, t.recoveryHash)) {
         throw new TenantError("unauthorized", "Invalid recovery code.");
       }
       const now = this.now();
@@ -422,6 +472,7 @@ export class TenantDirectory {
     if (by.role === "operator") throw new TenantError("forbidden", "The operator cannot rotate a tenant's credential. The tenant rotates its own, or uses its recovery code.");
     return this.store.transaction(() => {
       const t = this.requireTenantAdmin(tenantId, by, true);
+      this.refuseWhileDeleting(t);
       if (t.credentialHash === "") throw new TenantError("conflict", "The tenant has not enrolled.");
       const now = this.now();
       const next: TenantRecord = { ...t, credentialHash, credentialRotatedAt: now, previousCredentialHash: t.credentialHash, previousCredentialExpiresAt: now + ROTATION_GRACE_MS };
@@ -440,6 +491,7 @@ export class TenantDirectory {
     if (by.role === "operator") throw new TenantError("forbidden", "Only the tenant's administrator may obtain its recovery code.");
     return this.store.transaction(() => {
       const t = this.requireTenantAdmin(tenantId, by, true);
+      this.refuseWhileDeleting(t);
       if (t.credentialHash === "") throw new TenantError("conflict", "The tenant has not enrolled.");
       if (t.recoveryHash !== undefined) throw new TenantError("conflict", "The tenant already has a recovery code. Use it to recover, which issues a new one.");
       const now = this.now();
@@ -456,11 +508,13 @@ export class TenantDirectory {
     const id = checkInstallation(installationId);
     return this.store.transaction(() => {
       const t = this.mustGet(tenantId);
+      this.refuseWhileDeleting(t);
       const owner = this.store.getInstallation(id);
       if (owner !== undefined && owner !== tenantId) throw new TenantError("conflict", "That installation belongs to another tenant.");
       if (owner === undefined) {
         if (this.store.installationsOf(tenantId).length >= MAX_INSTALLATIONS_PER_TENANT) throw new TenantError("limit", "Too many installations for this tenant.");
         this.store.putInstallation(id, tenantId);
+        this.store.deletePendingInstallation(id); // bound: no longer waiting for the operator
         this.store.appendEvent({ ts: this.now(), event: "installation_bound", tenantId, installationId: id, actor: this.actorOf(by) });
       }
       return this.info(t);
@@ -493,8 +547,12 @@ export class TenantDirectory {
     const checked = checkWorkspaceName(name);
     return this.store.transaction(() => {
       const t = this.requireTenantAdmin(tenantId, by);
+      this.refuseWhileDeleting(t);
       if (t.status !== "active") throw new TenantError("forbidden", "The tenant is suspended.");
       const existing = this.store.getWorkspace(tenantId, checked);
+      if (existing?.deletingSince !== undefined) {
+        throw new TenantError("conflict", "That workspace is being deleted. Repeat its DELETE to finish, then create it again.");
+      }
       if (existing) return { workspace: existing, created: false };
       if (this.store.countWorkspaces(tenantId) >= MAX_WORKSPACES_PER_TENANT) throw new TenantError("limit", "This tenant has the most workspaces the service allows.");
       const workspace = { tenantId, name: checked, createdAt: this.now() };
@@ -509,11 +567,175 @@ export class TenantDirectory {
     return this.store.listWorkspaces(tenantId);
   }
 
-  /** The tenant's lifecycle events: its administrator and the operator may read them. */
+  /**
+   * The tenant's lifecycle events: its administrator and the operator may read them. A tenant created again under
+   * the id of a deleted one starts after the old tombstone, so it never sees the earlier tenant's deletion. Of a
+   * deleted tenant, only the operator may read what remains: its tombstones (issue 071).
+   */
   events(tenantId: string, sinceSeq: number, by: TenantCaller): TenantEvent[] {
+    const since = Number.isFinite(sinceSeq) && sinceSeq > 0 ? sinceSeq : 0;
     if (!this.isOperator(by)) this.requireTenantAdmin(tenantId, by);
-    this.mustGet(tenantId);
-    return this.store.readEvents(tenantId, Number.isFinite(sinceSeq) && sinceSeq > 0 ? sinceSeq : 0, EVENT_READ_LIMIT);
+    if (!this.store.getTenant(tenantId)) {
+      if (this.isOperator(by) && this.store.latestEventSeq(tenantId, "tenant_deleted") !== undefined) {
+        return this.store.readEvents(tenantId, since, EVENT_READ_LIMIT).filter((e) => e.event === "tenant_deleted");
+      }
+      throw new TenantError("not_found", "No such tenant.");
+    }
+    const tombstone = this.store.latestEventSeq(tenantId, "tenant_deleted") ?? 0;
+    return this.store.readEvents(tenantId, Math.max(since, tombstone), EVENT_READ_LIMIT);
+  }
+
+  // ----- Deletion (issue 071) -----
+  //
+  // Deleting is three steps, because a workspace's data lives in its own Durable Object, which the directory's
+  // transaction cannot reach: (1) mark the record deleting, which stops routing at once; (2) the adapter purges
+  // each workspace's Coordinator; (3) remove the record and write the event. A failure after (1) leaves the mark,
+  // so the same request, repeated, finishes the job; every step is safe to repeat. The record is never removed
+  // before the Coordinator is purged, so no workspace's data is ever left without a record pointing at it.
+
+  /**
+   * Step 1 for one workspace: the tenant's administrator, with its current credential (deletion cannot be undone,
+   * so a credential in its rotation grace period may not). The operator is refused: it has no access to a tenant's
+   * workspaces. Repeating it on a workspace already marked returns it unchanged.
+   */
+  beginWorkspaceDeletion(tenantId: string, name: unknown, by: TenantCaller): { workspace: WorkspaceRecord; actor: TenantActorRecord } {
+    if (tenantId === DEFAULT_TENANT) throw new TenantError("forbidden", "The default tenant's workspaces cannot be deleted through this route.");
+    const checked = checkWorkspaceName(name);
+    return this.store.transaction(() => {
+      const t = this.requireTenantAdmin(tenantId, by, true);
+      this.refuseWhileDeleting(t);
+      const w = this.store.getWorkspace(tenantId, checked);
+      if (!w) throw new TenantError("not_found", "No such workspace.");
+      if (w.deletingSince !== undefined) return { workspace: w, actor: this.actorOf(by) };
+      const next: WorkspaceRecord = { ...w, deletingSince: this.now() };
+      this.store.putWorkspace(next);
+      return { workspace: next, actor: this.actorOf(by) };
+    });
+  }
+
+  /**
+   * Step 3 for one workspace, after its Coordinator was purged: removes the record and writes `workspace_deleted`.
+   * Only a record marked deleting is removed, so a workspace created again meanwhile is never touched. False when
+   * there was nothing to remove (another request finished it). Used by the registry only.
+   */
+  finishWorkspaceDeletion(tenantId: string, name: string, actor: TenantActorRecord): boolean {
+    return this.store.transaction(() => {
+      const w = this.store.getWorkspace(tenantId, name);
+      if (!w || w.deletingSince === undefined) return false;
+      this.store.deleteWorkspace(tenantId, name);
+      this.store.appendEvent({ ts: this.now(), event: "workspace_deleted", tenantId, workspace: name, actor });
+      return true;
+    });
+  }
+
+  /**
+   * Step 1 for a tenant: the operator (tenant lifecycle stays with the operator), or the tenant's administrator with
+   * its current credential. Marks the tenant and every workspace deleting, once, with a `tenant_deletion_started`
+   * event, and returns the workspaces to purge. The default tenant is refused. The operator repeating the call on a
+   * tenant already deleted gets its tombstone, so a retry whose reply was lost is not an error.
+   */
+  beginTenantDeletion(tenantId: string, by: TenantCaller): TenantDeletion {
+    if (tenantId === DEFAULT_TENANT) throw new TenantError("forbidden", "The default tenant cannot be deleted.");
+    return this.store.transaction((): TenantDeletion => {
+      const existing = this.store.getTenant(tenantId);
+      if (!existing && this.isOperator(by)) {
+        const tombstone = this.latestTombstone(tenantId);
+        if (tombstone) return { state: "deleted", tombstone };
+      }
+      const t = this.isOperator(by) ? this.mustGet(tenantId) : this.requireTenantAdmin(tenantId, by, true);
+      const now = this.now();
+      const actor = this.actorOf(by);
+      if (t.deletingSince === undefined) {
+        this.store.putTenant({ ...t, deletingSince: now });
+        this.store.appendEvent({ ts: now, event: "tenant_deletion_started", tenantId, actor });
+      }
+      const workspaces = this.store.listWorkspaces(tenantId);
+      for (const w of workspaces) if (w.deletingSince === undefined) this.store.putWorkspace({ ...w, deletingSince: now });
+      return { state: "deleting", workspaces: workspaces.map((w) => w.name), actor };
+    });
+  }
+
+  /**
+   * Step 3 for a tenant, after every workspace was purged and removed: unbinds its GitHub installations, removes
+   * its record (and with it every credential, recovery and enrollment hash), deletes its events, and writes one
+   * `tenant_deleted` tombstone: ids, counts and the actor, never a secret or a hash. Refused (409) while a workspace
+   * record remains. Repeating it after it finished returns the tombstone. Used by the registry only.
+   */
+  finishTenantDeletion(tenantId: string, actor: TenantActorRecord): TenantEvent {
+    return this.store.transaction(() => {
+      const t = this.store.getTenant(tenantId);
+      if (!t) {
+        const tombstone = this.latestTombstone(tenantId);
+        if (tombstone) return tombstone;
+        throw new TenantError("not_found", "No such tenant.");
+      }
+      if (t.deletingSince === undefined) throw new TenantError("conflict", "The tenant's deletion has not begun.");
+      if (this.store.countWorkspaces(tenantId) > 0) throw new TenantError("conflict", "The tenant still has workspaces. Repeat the DELETE to finish.");
+      const started = this.store.latestEventSeq(tenantId, "tenant_deletion_started") ?? 0;
+      const purged = this.store.readEvents(tenantId, started, Number.MAX_SAFE_INTEGER).filter((e) => e.event === "workspace_deleted").length;
+      const installations = this.store.installationsOf(tenantId);
+      for (const id of installations) this.store.deleteInstallation(id);
+      this.store.deleteTenant(tenantId);
+      this.store.deleteEventsExcept(tenantId, "tenant_deleted");
+      const tombstone: TenantEvent = {
+        ts: this.now(),
+        event: "tenant_deleted",
+        tenantId,
+        actor,
+        detail: `workspaces purged: ${purged}; installations unbound: ${installations.length}; deletion began at ${t.deletingSince}`,
+      };
+      this.store.appendEvent(tombstone);
+      return this.latestTombstone(tenantId) ?? tombstone;
+    });
+  }
+
+  private latestTombstone(tenantId: string): TenantEvent | undefined {
+    const seq = this.store.latestEventSeq(tenantId, "tenant_deleted");
+    return seq === undefined ? undefined : this.store.readEvents(tenantId, seq - 1, 1)[0];
+  }
+
+  // ----- GitHub installation lifecycle: the webhook (issue 076) calls these after verifying a delivery -----
+
+  /**
+   * GitHub reports the App uninstalled (`installation.deleted`). Unbinds the installation from its tenant, if one
+   * owns it, with an `installation_deleted` event whose actor is GitHub, and forgets it if it was pending. Returns
+   * the tenant it belonged to, so the caller can forget that tenant's watches. Idempotent.
+   */
+  installationDeleted(installationId: unknown): { tenantId?: string } {
+    const id = checkInstallation(installationId);
+    return this.store.transaction(() => {
+      this.store.deletePendingInstallation(id);
+      const owner = this.store.getInstallation(id);
+      if (owner === undefined) return {};
+      this.store.deleteInstallation(id);
+      this.store.appendEvent({ ts: this.now(), event: "installation_deleted", tenantId: owner, installationId: id, actor: { role: "github" } });
+      return { tenantId: owner };
+    });
+  }
+
+  /**
+   * GitHub reports the App installed (`installation.created`). An installation a tenant owns stays bound (a
+   * reinstall under the same id). Any other is recorded as pending, for the operator to bind: an installation id
+   * is guessable, so a delivery never binds one by itself. Idempotent: a repeat keeps the first record.
+   */
+  installationCreated(installationId: unknown, account?: unknown): { status: "bound"; tenantId: string } | { status: "pending"; pending: PendingInstallation } {
+    const id = checkInstallation(installationId);
+    const login = checkLabel(account);
+    return this.store.transaction(() => {
+      const owner = this.store.getInstallation(id);
+      if (owner !== undefined) return { status: "bound" as const, tenantId: owner };
+      const existing = this.store.getPendingInstallation(id);
+      if (existing) return { status: "pending" as const, pending: existing };
+      const pending: PendingInstallation = { installationId: id, ...(login !== undefined ? { account: login } : {}), createdAt: this.now() };
+      this.store.putPendingInstallation(pending);
+      return { status: "pending" as const, pending };
+    });
+  }
+
+  /** Installations waiting for the operator to bind them. Operator only. */
+  pendingInstallations(by: TenantCaller): PendingInstallation[] {
+    this.requireOperator(by);
+    return this.store.listPendingInstallations();
   }
 
   // ----- Routing: used by the Worker only -----
@@ -525,24 +747,26 @@ export class TenantDirectory {
    */
   resolve(tenantId: string, workspace: string, credentialHash: string): Resolution {
     const t = this.store.getTenant(tenantId);
-    if (!t) return { tenant: "unknown", workspace: false, admin: false };
+    // A tenant being deleted is routed as if it were already gone (issue 071).
+    if (!t || t.deletingSince !== undefined) return { tenant: "unknown", workspace: false, admin: false };
     return {
       tenant: t.status,
-      workspace: this.store.getWorkspace(tenantId, workspace) !== undefined,
+      workspace: this.hasWorkspace(tenantId, workspace),
       admin: this.credentialKind(t, credentialHash) !== undefined,
     };
   }
 
-  /** The tenant a GitHub App installation belongs to, with its status. Undefined: not bound. */
+  /** The tenant a GitHub App installation belongs to, with its status. Undefined: not bound. A tenant being deleted reads as suspended, so its deliveries are ignored. */
   tenantForInstallation(installationId: number): { tenantId: string; status: TenantStatus } | undefined {
     const tenantId = this.store.getInstallation(installationId);
     const t = tenantId === undefined ? undefined : this.store.getTenant(tenantId);
-    return t ? { tenantId: t.id, status: t.status } : undefined;
+    return t ? { tenantId: t.id, status: t.deletingSince !== undefined ? "suspended" : t.status } : undefined;
   }
 
-  /** Whether a workspace belongs to a tenant. For the GitHub mapping, which has no credential to present. */
+  /** Whether a workspace belongs to a tenant and is not being deleted. For the GitHub mapping, which has no credential to present. */
   hasWorkspace(tenantId: string, workspace: string): boolean {
-    return this.store.getWorkspace(tenantId, workspace) !== undefined;
+    const w = this.store.getWorkspace(tenantId, workspace);
+    return w !== undefined && w.deletingSince === undefined;
   }
 
   /** Names of the tenant's workspaces, for suspension to tell each one. Used by the registry only. */
@@ -562,18 +786,22 @@ export class MemoryTenantStore implements TenantStore {
   private tenants = new Map<string, TenantRecord>();
   private workspaces = new Map<string, WorkspaceRecord>();
   private installations = new Map<number, string>();
+  private pending = new Map<number, PendingInstallation>();
   private events: TenantEvent[] = [];
+  private seq = 0;
 
   transaction<T>(fn: () => T): T {
     // Snapshot and restore on a throw, so a failed change leaves nothing behind (as transactionSync does).
-    const snapshot = { t: new Map(this.tenants), w: new Map(this.workspaces), i: new Map(this.installations), e: this.events.slice() };
+    const snapshot = { t: new Map(this.tenants), w: new Map(this.workspaces), i: new Map(this.installations), p: new Map(this.pending), e: this.events.slice(), s: this.seq };
     try {
       return fn();
     } catch (err) {
       this.tenants = snapshot.t;
       this.workspaces = snapshot.w;
       this.installations = snapshot.i;
+      this.pending = snapshot.p;
       this.events = snapshot.e;
+      this.seq = snapshot.s;
       throw err;
     }
   }
@@ -588,8 +816,20 @@ export class MemoryTenantStore implements TenantStore {
   putInstallation(installationId: number, tenantId: string) { this.installations.set(installationId, tenantId); }
   deleteInstallation(installationId: number) { this.installations.delete(installationId); }
   installationsOf(tenantId: string) { return [...this.installations].filter(([, t]) => t === tenantId).map(([i]) => i).sort((a, b) => a - b); }
-  appendEvent(event: TenantEvent) { this.events.push({ ...event, seq: this.events.length + 1 }); }
+  // Sequence numbers are never reused, as with SQLite's AUTOINCREMENT, so a deleted event leaves a gap.
+  appendEvent(event: TenantEvent) { this.events.push({ ...event, seq: ++this.seq }); }
   readEvents(tenantId: string | undefined, sinceSeq: number, limit: number) {
     return this.events.filter((e) => (e.seq ?? 0) > sinceSeq && (tenantId === undefined || e.tenantId === tenantId)).slice(0, limit);
   }
+  deleteTenant(id: string) { this.tenants.delete(id); }
+  deleteWorkspace(tenantId: string, name: string) { this.workspaces.delete(`${tenantId}\u0000${name}`); }
+  deleteEventsExcept(tenantId: string, keep: TenantEventName) { this.events = this.events.filter((e) => e.tenantId !== tenantId || e.event === keep); }
+  latestEventSeq(tenantId: string, event: TenantEventName) {
+    const seqs = this.events.filter((e) => e.tenantId === tenantId && e.event === event).map((e) => e.seq ?? 0);
+    return seqs.length ? Math.max(...seqs) : undefined;
+  }
+  getPendingInstallation(installationId: number) { return this.pending.get(installationId); }
+  putPendingInstallation(record: PendingInstallation) { this.pending.set(record.installationId, record); }
+  deletePendingInstallation(installationId: number) { this.pending.delete(installationId); }
+  listPendingInstallations() { return [...this.pending.values()].sort((a, b) => a.installationId - b.installationId); }
 }

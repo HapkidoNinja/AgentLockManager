@@ -6,7 +6,9 @@ import {
   RECOVERY_CODE_PREFIX,
   TenantDirectory,
   TenantError,
+  type PendingInstallation,
   type Resolution,
+  type TenantActorRecord,
   type TenantCaller,
   type TenantEvent,
   type TenantInfo,
@@ -18,7 +20,26 @@ import { TenantSqlStore } from "./tenant-sql-store";
 /** The reply of every registry call: a value, or the refusal as an HTTP status and code. RPC does not keep error classes, so errors travel as values. */
 export type RegistryReply<T> = { ok: true; value: T } | { ok: false; status: number; error: string; message: string };
 
-const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, conflict: 409, invalid_input: 400, limit: 429 };
+const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, conflict: 409, invalid_input: 400, limit: 429, unavailable: 503 };
+
+/** What deleting one workspace proves (docs/issues/071): its Coordinator holds no rows and the registry no record. */
+export interface WorkspaceDeletion {
+  tenantId: string;
+  workspace: string;
+  deleted: true;
+  /** Rows the workspace's Coordinator reported after the purge: always 0, or the deletion would have failed. */
+  coordinatorRows: number;
+  registryRecord: false;
+}
+
+export interface TenantDeletionReply {
+  tenantId: string;
+  deleted: true;
+  /** The operator repeated a deletion that had finished: nothing was done, and this is its tombstone. */
+  alreadyDeleted?: true;
+  workspaces: WorkspaceDeletion[];
+  tombstone: TenantEvent;
+}
 
 /**
  * The tenant registry (docs/issues/049, docs/design.md "Tenants"): one Durable Object for the
@@ -32,6 +53,8 @@ const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_
  */
 export class TenantRegistry extends DurableObject<Env> {
   private readonly directory: TenantDirectory;
+  /** Deletions running in this instance, by workspace or tenant, so a concurrent repeat waits for the one running instead of racing it. */
+  private readonly running = new Map<string, Promise<unknown>>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -168,6 +191,92 @@ export class TenantRegistry extends DurableObject<Env> {
 
   events(tenantId: string, since: number, by: TenantCaller): Promise<RegistryReply<TenantEvent[]>> {
     return this.run(() => this.directory.events(tenantId, since, by));
+  }
+
+  // ----- Deletion (docs/issues/071) -----
+  //
+  // The order makes a failure at any point safe to repeat: the directory marks the record deleting first (routing
+  // stops at once), then each workspace's Coordinator is purged, and only then is the record removed. A failure
+  // leaves the mark, the reply is 503 `unavailable`, and the same DELETE picks up where it stopped. Nothing is ever
+  // left in a Coordinator without a registry record pointing at it.
+
+  /** Deletes one of the tenant's workspaces: its administrator, with its current credential. */
+  deleteWorkspace(tenantId: string, name: unknown, by: TenantCaller): Promise<RegistryReply<WorkspaceDeletion>> {
+    return this.run(async () => {
+      const { workspace, actor } = this.directory.beginWorkspaceDeletion(tenantId, name, by);
+      return this.completeWorkspaceDeletion(tenantId, workspace.name, actor);
+    });
+  }
+
+  /**
+   * Deletes a tenant: the operator or the tenant's administrator (current credential). Every workspace is purged
+   * and removed, then its installations, credentials and events go, leaving one `tenant_deleted` tombstone.
+   */
+  deleteTenant(tenantId: string, by: TenantCaller): Promise<RegistryReply<TenantDeletionReply>> {
+    return this.run(async (): Promise<TenantDeletionReply> => {
+      const begun = this.directory.beginTenantDeletion(tenantId, by);
+      if (begun.state === "deleted") return { tenantId, deleted: true, alreadyDeleted: true, workspaces: [], tombstone: begun.tombstone };
+      return this.once(`tenant\u0000${tenantId}`, async () => {
+        const workspaces: WorkspaceDeletion[] = [];
+        for (const name of begun.workspaces) workspaces.push(await this.completeWorkspaceDeletion(tenantId, name, begun.actor));
+        const tombstone = this.directory.finishTenantDeletion(tenantId, begun.actor);
+        return { tenantId, deleted: true as const, workspaces, tombstone };
+      });
+    });
+  }
+
+  /** Steps 2 and 3 for a workspace already marked deleting: purge its Coordinator, then remove its record. */
+  private completeWorkspaceDeletion(tenantId: string, name: string, actor: TenantActorRecord): Promise<WorkspaceDeletion> {
+    return this.once(`workspace\u0000${tenantId}\u0000${name}`, async () => {
+      const coordinatorRows = await this.purgeCoordinator(tenantId, name);
+      this.directory.finishWorkspaceDeletion(tenantId, name, actor);
+      return { tenantId, workspace: name, deleted: true as const, coordinatorRows, registryRecord: false as const };
+    });
+  }
+
+  /**
+   * Purges a workspace's Coordinator and returns the rows it reports left (0). Any failure, or a Coordinator that
+   * refuses or keeps a row, is `unavailable`: the record stays marked, and repeating the request finishes it.
+   */
+  private async purgeCoordinator(tenantId: string, name: string): Promise<number> {
+    let result: { purged: boolean; rows: number };
+    try {
+      result = await this.env.COORDINATOR.get(this.env.COORDINATOR.idFromName(doNameFor(tenantId, name))).purge(tenantId);
+    } catch (err) {
+      console.error("registry: purging a workspace failed", { error: String(err) });
+      throw new TenantError("unavailable", "The workspace's data could not be deleted. Nothing is routed to it any more; repeat the DELETE to finish.");
+    }
+    if (!result.purged || result.rows !== 0) {
+      console.error("registry: a workspace's purge was refused or incomplete", { purged: result.purged, rows: result.rows });
+      throw new TenantError("unavailable", "The workspace's data could not be verified deleted. Repeat the DELETE to finish.");
+    }
+    return result.rows;
+  }
+
+  /** Runs `fn` once per key at a time in this instance: a concurrent call with the same key gets the running call's result. */
+  private once<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const current = this.running.get(key);
+    if (current) return current as Promise<T>;
+    const started = fn().finally(() => this.running.delete(key));
+    this.running.set(key, started);
+    return started;
+  }
+
+  // ----- GitHub installation lifecycle (docs/issues/071), for the webhook of docs/issues/076 to call -----
+
+  /** GitHub reported the App uninstalled: unbinds it from its tenant, if any. Returns that tenant, so its watches can be forgotten. */
+  githubInstallationDeleted(installationId: number) {
+    return this.run(() => this.directory.installationDeleted(installationId));
+  }
+
+  /** GitHub reported the App installed: an installation no tenant owns is recorded as pending, for the operator to bind. */
+  githubInstallationCreated(installationId: number, account?: string) {
+    return this.run(() => this.directory.installationCreated(installationId, account));
+  }
+
+  /** Installations waiting for the operator to bind them. Operator. */
+  pendingInstallations(by: TenantCaller): Promise<RegistryReply<PendingInstallation[]>> {
+    return this.run(() => this.directory.pendingInstallations(by));
   }
 
   /** One read for the Worker's routing decision. Not a RegistryReply: it cannot fail except by throwing. */
