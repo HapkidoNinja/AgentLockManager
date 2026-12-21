@@ -8,6 +8,7 @@
 //   alm heartbeat | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
 //   alm agents [<agentId>]                                who is active, quiet, dark or unseen
+//   alm metrics [--days N]                                pilot metrics per week (admin token)
 //   alm fence [<key> [<token>]]                           may a write go ahead under this token?
 //   alm escalate --reason "drop legacy tables" --wait 5m -- npm run migrate:destructive
 //   alm doctor [--json]                                   check settings, service, token, MCP, GitHub; claim a canary
@@ -53,6 +54,7 @@ Usage:
   alm state
   alm ledger [--since N]
   alm agents [<agentId>]
+  alm metrics [--days N]
   alm fence [<key> [<token>]]
   alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] [-- command args...]
   alm doctor [--json]
@@ -80,6 +82,9 @@ hook pretooluse is a Claude Code PreToolUse hook (docs/client.md): it reads the 
 and exits 0 only if this agent holds a live exclusive lease covering the file; otherwise, and on any
 error or timeout, it exits 2 with the reason on stderr (fail closed).
 
+metrics prints claims, refused conflicts, takeovers, escalations, merge checks and active agents for
+the last N UTC days (default 7, at most 90), by week. It needs an admin token in ALM_TOKEN.
+
 Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
 ALM_TENANT or --tenant names the tenant that owns the workspace; leave it unset for a workspace that predates tenants.
 Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
@@ -106,7 +111,7 @@ interface Parsed {
   rest: string[] | undefined;
 }
 
-const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason"]);
+const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason", "days"]);
 const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help", "version", "json"]);
 
 function parseArgs(argv: string[]): Parsed {
@@ -247,6 +252,13 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         if (p.positional.length > 1) throw new UsageError("agents takes at most one agent id.");
         out(await client.reachability(p.positional[0], io.signal));
         return 0;
+      case "metrics": {
+        if (p.positional.length > 0) throw new UsageError("metrics takes no positional arguments.");
+        const days = str(p.flags.get("days"));
+        if (days !== undefined && !/^\d+$/.test(days)) throw new UsageError(`Not a number of days: ${days}.`);
+        out(await client.metrics(days === undefined ? undefined : Number(days), io.signal));
+        return 0;
+      }
       case "fence": {
         if (p.positional.length > 2) throw new UsageError("fence takes at most a key and a token.");
         const key = need(p.positional[0] ?? io.env.ALM_RESOURCE_KEY, "a resource key (or run inside alm claim -- command, which sets ALM_RESOURCE_KEY)");

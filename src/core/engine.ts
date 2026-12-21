@@ -19,6 +19,7 @@ import {
   clampDetail,
   InputError,
 } from "./limits";
+import { metricsReport, rollUpMetrics, type MergeVerdict } from "./metrics";
 import {
   applyRetention,
   retentionChanges,
@@ -102,6 +103,7 @@ import {
   type LedgerEvent,
   type MergeGateMode,
   type MergeGateResult,
+  type MetricsReport,
   type ReachabilityState,
   type ReachabilityView,
   type ResourceSpec,
@@ -237,7 +239,9 @@ export type Operation =
   | "takeover"
   | "manage_probes"
   | "record_gate"
-  | "escalate";
+  | "escalate"
+  /** The pilot metrics (docs/issues/087): admins only, not agents. */
+  | "read_metrics";
 
 const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate", "escalate"]);
 
@@ -1918,6 +1922,29 @@ export class CoordinationEngine {
     return this.store.readLedger(sinceSeq, limit);
   }
 
+  // ----- Pilot metrics (docs/issues/087) -----
+
+  /** Counts for the last `days` UTC days (default 7, at most 90), from the ledger and its day roll-ups. Read-only. */
+  metrics(days?: unknown): MetricsReport {
+    return metricsReport(this.store, this.now(), days);
+  }
+
+  /**
+   * Records what a merge check found for a commit, when that first is so or changes, so the metrics
+   * can count checks blocked by leases. Ids and counts only. The adapter posts the check itself.
+   */
+  recordMergeCheck(input: { sha: string; pr: number; verdict: MergeVerdict; agentId?: string; blocking: number }): void {
+    const sha = checkSha(input.sha);
+    this.store.transaction(() => {
+      this.log({
+        event: "merge_check",
+        ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
+        // The SHA leads and the verdict follows, as in gate_result rows: metrics.ts reads them back.
+        detail: `${sha} ${input.verdict} pr=${Math.trunc(input.pr)} blocking=${Math.trunc(input.blocking)}`,
+      });
+    });
+  }
+
   // ----- Retention (docs/issues/020) -----
 
   /** The retention policy in force: the stored settings over the defaults. */
@@ -1931,8 +1958,9 @@ export class CoordinationEngine {
    * alarm, never on a request's path.
    *
    * Never deleted: a row at or after `unreadFrom` (the merge check watcher has not read it yet),
-   * any row that names a lease that is still live (its grant, upgrade or takeover), and any
-   * `gate_result` row for a commit in `keepGateShas` (the head of a pull request still watched).
+   * any row that names a lease that is still live (its grant, upgrade or takeover), any
+   * `gate_result` row for a commit in `keepGateShas` (the head of a pull request still watched),
+   * and any row the pilot metrics have not counted yet (docs/issues/087).
    * They wait until they are no longer needed. A run that deleted ledger rows writes one `ledger_pruned` summary row,
    * unless it only deleted earlier summaries, so an idle workspace settles instead of cycling.
    */
@@ -1944,6 +1972,9 @@ export class CoordinationEngine {
       const t = this.now();
       const policy = this.retention();
       const nonces = this.store.deleteNoncesBefore(t - policy.nonceWindowMs, PRUNE_BATCH);
+      // Count rows for the pilot metrics before any is deleted, in the same transaction (docs/issues/087).
+      const counted = rollUpMetrics(this.store);
+      const keepFrom = Math.min(opts.unreadFrom ?? Infinity, counted.through + 1);
 
       const bounds = this.store.ledgerBounds();
       const doomed: LedgerEvent[] = [];
@@ -1967,7 +1998,7 @@ export class CoordinationEngine {
           for (const e of batch) {
             const seq = e.seq ?? 0;
             if (!(seq <= capLine || e.ts < ageLine)) break scan; // oldest first: nothing later is over a limit
-            if (opts.unreadFrom !== undefined && seq >= opts.unreadFrom) break scan; // all later rows are unread too
+            if (seq >= keepFrom) break scan; // all later rows are unread or uncounted too
             if (needed(e)) continue;
             if (doomed.length >= PRUNE_BATCH) {
               more = true;
@@ -1989,7 +2020,7 @@ export class CoordinationEngine {
           }
         }
       }
-      more = more || nonces >= PRUNE_BATCH;
+      more = more || nonces >= PRUNE_BATCH || counted.more;
       this.store.putMeta(PRUNE_NOT_BEFORE, t + (more ? PRUNE_CONTINUE_MS : PRUNE_INTERVAL_MS));
       return { ledgerRows: doomed.length, nonces, more };
     });

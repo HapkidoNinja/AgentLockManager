@@ -15,6 +15,13 @@ The pilot is judged on the validation criteria and kill signals in the memo. The
 
 **Gate:** F - required before design partners.
 
+**Built as**
+- `GET metrics` (admin, operator or tenant administrator), `alm metrics` and a dashboard panel. Definitions and targets: `docs/pilot/metrics.md`.
+- Merge checks were not in the ledger, so the watcher now writes a `merge_check` row when a commit's verdict changes.
+- Counts are rolled into day buckets before retention prunes, so 90 days stay reportable.
+
+**Open:** the acceptance run against staging needs a deployment of this version. Run it as in `docs/pilot/metrics.md` and record the output.
+
 **Depends on:** #81. Effort: 1 day.
 
 **Related:** #84, #24.
