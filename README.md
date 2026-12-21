@@ -146,7 +146,7 @@ This is v0.1. Most of these are tracked on the [roadmap](docs/roadmap.md) and in
 - Tokens do not expire; revoke them. MCP clients authenticate with workspace bearer tokens, with no OAuth or Cloudflare Access in front yet.
 - Agent tokens can read the whole workspace's state and ledger, including other agents' purposes. On a public repository, the merge check's output is as visible as the repository, so keep secrets out of lease purposes.
 - The merge check does not handle merge queues and can lag lease changes by seconds. Without `meta.github` bindings, the agent a pull request names is asserted, not authenticated.
-- Path keys are case-sensitive and not Unicode-normalized.
+- Path keys are normalized to NFC and case-sensitive by default. Teams on case-insensitive file systems (Windows, macOS) can set the workspace to `insensitive`, which folds case one code point for one: no `ß` to `ss`, no locale rules.
 - The nonce table and ledger grow without bound. Scans over leases are linear in their number.
 - Rate limits count only authenticated requests. Anonymous floods are left to Cloudflare's edge protections.
 - The Deploy button deploys the Worker only. It does not set the optional GitHub secrets or create the GitHub App.
@@ -162,6 +162,8 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `revoke` | `{ tokenId }` or `{ agentId }` | admin, operator |
 | POST | `resources` | `{ key, rank, modes? }` | admin, operator |
 | POST | `agents` | `{ name, meta?, label? }` | admin, operator |
+| POST | `settings` | `{ pathCase: "sensitive" \| "insensitive" }`: how path keys compare case; returns `updated`, `unchanged` or `refused` | admin, operator |
+| GET | `settings` | returns `{ pathCase }` | any |
 | POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce }` | agent |
 | POST | `heartbeat` | `{ etaAt? }` | agent |
 | POST | `release` | `{ leaseId }` | agent |

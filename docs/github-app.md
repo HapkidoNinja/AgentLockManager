@@ -144,7 +144,7 @@ GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordina
 - **Merge queues are not supported yet.** The check runs on pull request events and lease changes, not on `merge_group` events. Don't make it required in a merge queue: GitHub would wait for a check this App never posts on the merge group's commit.
 - **A short window.** A lease granted moments before a merge may not have updated the check yet. The update follows within seconds.
 - **Large pull requests.** GitHub lists at most 3,000 changed files, so a larger pull request fails the check.
-- **Path spelling.** Paths are compared case-sensitively and without Unicode normalization (issue #37). Agents should use the spelling git records.
+- **Path spelling.** Changed file names and lease keys are compared in NFC, so a file name in NFD (as some macOS tools write it) matches a lease on the NFC spelling, and the other way round. Case is compared as the workspace's `pathCase` setting says: `sensitive` by default, as git compares, so a lease on `path:src/api.ts` does not block a change to `src/Api.ts`. Workspaces whose checkouts live on case-insensitive file systems can set it to `insensitive` (`POST settings {"pathCase":"insensitive"}` with an admin token). An `ALM-Fence:` key matches its lease under any such spelling. See [design.md](design.md#path-resources).
 - **Forks.** Pull requests from forks are checked on every event, but **Re-run** on a fork pull request does nothing, because GitHub sends no pull request with that event. Push again instead.
 
 ## Local development

@@ -5,6 +5,7 @@ import { SqlStore } from "../../src/do/sql-store";
 import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
 import { fenceSuite } from "../fence.suite";
+import { pathNormalizationSuite } from "../path-normalization.suite";
 
 let counter = 0;
 
@@ -23,6 +24,12 @@ describe("engine over SqlStore", () =>
 
 describe("overlap queries over SqlStore", () =>
   changeCheckSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("path normalization over SqlStore", () =>
+  pathNormalizationSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

@@ -36,6 +36,8 @@ const ROUTES: Record<string, Operation> = {
   "GET tokens": "manage_tokens",
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
+  "GET settings": "read",
+  "POST settings": "configure", // path case (docs/issues/037): admin only
   "POST resources": "define_resource",
   "POST agents": "register_agent",
   "POST claim": "claim",
@@ -100,6 +102,11 @@ export class Coordinator extends DurableObject<Env> {
           return reply(this.engine.holders(url.searchParams.get("key") ?? ""));
         case "POST fence":
           return reply(this.engine.fence(body.key, body.fencingToken));
+        case "GET settings":
+          return reply(this.engine.settings());
+        case "POST settings":
+          result = this.engine.setPathCase(body.pathCase);
+          break;
         case "GET tokens":
           return reply(this.engine.listTokens());
         case "POST tokens": {

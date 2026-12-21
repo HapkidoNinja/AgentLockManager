@@ -30,6 +30,10 @@ export interface Store {
 
   nextFencingToken(): number;
 
+  /** Workspace settings, such as `pathCase`. */
+  getSetting(name: string): string | undefined;
+  putSetting(name: string, value: string): void;
+
   /** Idempotency: the stored result for a (agentId, nonce) pair, if any. */
   getNonceResult(agentId: string, nonce: string): string | undefined;
   putNonceResult(agentId: string, nonce: string, result: string): void;
@@ -47,6 +51,7 @@ export class MemoryStore implements Store {
   private nonces = new Map<string, string>();
   private ledger: LedgerEvent[] = [];
   private fence = 0;
+  private settings = new Map<string, string>();
 
   transaction<T>(fn: () => T): T {
     const snapshot = this.snapshot();
@@ -67,6 +72,7 @@ export class MemoryStore implements Store {
       nonces: new Map(this.nonces),
       ledger: [...this.ledger],
       fence: this.fence,
+      settings: new Map(this.settings),
     };
   }
 
@@ -78,6 +84,7 @@ export class MemoryStore implements Store {
     this.nonces = s.nonces;
     this.ledger = s.ledger;
     this.fence = s.fence;
+    this.settings = s.settings;
   }
 
   getResource(key: string) { return this.resources.get(key); }
@@ -101,6 +108,9 @@ export class MemoryStore implements Store {
   deleteLease(id: string) { this.leases.delete(id); }
 
   nextFencingToken() { return ++this.fence; }
+
+  getSetting(name: string) { return this.settings.get(name); }
+  putSetting(name: string, value: string) { this.settings.set(name, value); }
 
   getNonceResult(agentId: string, nonce: string) { return this.nonces.get(`${agentId}\u0000${nonce}`); }
   putNonceResult(agentId: string, nonce: string, result: string) { this.nonces.set(`${agentId}\u0000${nonce}`, result); }

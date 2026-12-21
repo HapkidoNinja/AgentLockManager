@@ -18,14 +18,19 @@ import {
 } from "./limits";
 import {
   ALL_PATHS,
+  canonicalPath,
   comparePathKeys,
   coversPath,
   isPathKey,
   parseFilePath,
   parsePathKey,
+  PATH_CASES,
   pathsOverlap,
   patternCovers,
+  samePathKey,
   subtreeBefore,
+  type PathCase,
+  type PathOptions,
   type PathPattern,
 } from "./paths";
 import {
@@ -44,6 +49,7 @@ import {
   type LeaseMode,
   type LedgerEvent,
   type ResourceSpec,
+  type SettingsResult,
   type TakeoverResult,
   type TokenInfo,
   type TokenRecord,
@@ -95,6 +101,7 @@ export type Operation =
   | "define_resource"
   | "register_agent"
   | "manage_tokens"
+  | "configure"
   | "claim"
   | "heartbeat"
   | "release"
@@ -165,10 +172,10 @@ function tokenInfo({ hash: _hash, ...info }: TokenRecord): TokenInfo {
  * segment, so a directory sorts just before its contents (`src` < `src/a.ts` < `src-old`).
  * Claiming keys in this order always passes the ranking check, unless two of them overlap.
  */
-export function compareOrder(a: { rank: number; key: string }, b: { rank: number; key: string }): number {
+export function compareOrder(a: { rank: number; key: string }, b: { rank: number; key: string }, opts: PathOptions = {}): number {
   if (a.rank !== b.rank) return a.rank - b.rank;
   if (isPathKey(a.key) && isPathKey(b.key)) {
-    const bySegment = comparePathKeys(a.key, b.key);
+    const bySegment = comparePathKeys(a.key, b.key, opts);
     if (bySegment !== 0) return bySegment;
   }
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
@@ -276,6 +283,8 @@ function validateFences(fences: unknown): { key: string; fencingToken: number }[
  */
 export class CoordinationEngine {
   readonly config: EngineConfig;
+  /** The workspace's path case setting, read once from the store. Only this engine writes it. */
+  private pathCaseCache?: PathCase;
 
   constructor(
     private readonly store: Store,
@@ -308,8 +317,11 @@ export class CoordinationEngine {
     if (spec.modes === undefined) delete spec.modes;
     if (spec.description === undefined) delete spec.description;
     if (isPathKey(spec.key)) {
-      const parsed = parsePathKey(spec.key);
+      const parsed = this.parsePath(spec.key);
       if (!parsed.ok) throw new Error(`Invalid path key: ${parsed.reason}.`);
+      // One definition per path: another spelling of the same key updates that definition.
+      const equivalent = this.findPathResource(spec.key);
+      if (equivalent) spec.key = equivalent.key;
       if (spec.rank !== undefined && spec.rank !== this.config.pathRank) {
         throw new Error(`Path resources all have rank ${this.config.pathRank} (config.pathRank).`);
       }
@@ -538,7 +550,7 @@ export class CoordinationEngine {
 
     let path: PathPattern | undefined;
     if (isPathKey(req.key)) {
-      const parsed = parsePathKey(req.key);
+      const parsed = this.parsePath(req.key);
       if (!parsed.ok) {
         this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: `invalid_key: ${parsed.reason}` });
         return { status: "invalid_key", key: req.key, reason: parsed.reason };
@@ -560,9 +572,9 @@ export class CoordinationEngine {
     // For path keys that means after the whole span, so a waiter only ever waits on a
     // resource that sorts after everything it holds, even when resources overlap.
     const requested = this.span(resource.key, resource.rank);
-    const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => l.key !== req.key);
+    const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => !this.sameKey(l.key, req.key));
     const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
-    const highest = offending.reduce<Lease | undefined>((max, l) => (!max || compareOrder(l, max) > 0 ? l : max), undefined);
+    const highest = this.highestOf(offending);
     if (highest) {
       this.log({
         event: "claim_denied",
@@ -579,7 +591,8 @@ export class CoordinationEngine {
 
     // Re-claiming a resource the agent already holds refreshes that lease instead of duplicating it.
     // The sweep above has run, so an existing lease is live.
-    const existing = this.store.leasesForKey(req.key).find((l) => l.agentId === req.agentId);
+    // Another spelling of the same key (NFD, or a case variant in an insensitive workspace) is the same lease.
+    const existing = this.store.leasesForAgent(req.agentId).find((l) => this.sameKey(l.key, req.key));
     const upgrade = existing?.mode === "shared" && mode === "exclusive";
 
     const others = this.liveLeases(this.overlappingLeases(req.key, path)).filter((l) => l.agentId !== req.agentId);
@@ -601,7 +614,7 @@ export class CoordinationEngine {
     const t = this.now();
     const lease: Lease = {
       id: existing?.id ?? this.newId(),
-      key: req.key,
+      key: existing?.key ?? req.key,
       agentId: req.agentId,
       mode,
       rank: resource.rank,
@@ -613,8 +626,8 @@ export class CoordinationEngine {
       purpose: req.purpose,
     };
     this.store.putLease(lease);
-    this.log({ event: "claim_granted", agentId: req.agentId, key: req.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
-    if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: req.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
+    this.log({ event: "claim_granted", agentId: req.agentId, key: lease.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
+    if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: lease.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
     return { status: "granted", lease };
   }
 
@@ -682,7 +695,7 @@ export class CoordinationEngine {
     const requested = this.span(lease.key, lease.rank);
     const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => l.id !== lease.id);
     const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
-    const highest = offending.reduce<Lease | undefined>((max, l) => (!max || compareOrder(l, max) > 0 ? l : max), undefined);
+    const highest = this.highestOf(offending);
     if (highest) {
       this.log({
         event: "takeover_denied",
@@ -812,7 +825,7 @@ export class CoordinationEngine {
     if (!Number.isSafeInteger(fencingToken)) throw new InputError("fencingToken", "fencingToken must be an integer.");
     let path: PathPattern | undefined;
     if (isPathKey(key)) {
-      const parsed = parsePathKey(key);
+      const parsed = this.parsePath(key);
       if (!parsed.ok) throw new InputError("key", `Invalid path key: ${parsed.reason}.`);
       path = parsed.pattern;
     }
@@ -839,11 +852,11 @@ export class CoordinationEngine {
     key = checkKey(key);
     let path: PathPattern | undefined;
     if (isPathKey(key)) {
-      const parsed = parsePathKey(key);
+      const parsed = this.parsePath(key);
       if (!parsed.ok) throw new InputError("key", `Invalid path key: ${parsed.reason}.`);
       path = parsed.pattern;
     }
-    return this.liveLeases(this.overlappingLeases(key, path)).sort((a, b) => compareOrder(a, b) || a.fencingToken - b.fencingToken);
+    return this.liveLeases(this.overlappingLeases(key, path)).sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken);
   }
 
   /**
@@ -860,12 +873,13 @@ export class CoordinationEngine {
     const actor = this.resolveActor(agentId, identity);
     const own = actor.status === "recognised" ? actor.agentId : undefined;
 
-    const segments = paths.map((p) => (parseFilePath(p) as { ok: true; segments: string[] }).segments);
+    const opts = this.pathOptions();
+    const segments = paths.map((p) => (parseFilePath(p, opts) as { ok: true; segments: string[] }).segments);
     const live = this.liveLeases(this.store.allLeases()).filter((l) => isPathKey(l.key));
     const blocking: ChangeHolder[] = [];
     const coveredByOwn = new Set<number>();
     const coveredByAny = new Set<number>();
-    for (const lease of live.sort((a, b) => compareOrder(a, b) || a.fencingToken - b.fencingToken)) {
+    for (const lease of live.sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken)) {
       const pattern = this.pathPattern(lease.key);
       const hit: number[] = [];
       segments.forEach((s, i) => {
@@ -909,7 +923,7 @@ export class CoordinationEngine {
 
   /** A declared fence is valid when a live lease on exactly that key has that token and belongs to `own`. */
   private checkFence(f: { key: string; fencingToken: number }, own: string | undefined): FenceCheck {
-    const live = this.liveLeases(this.store.leasesForKey(f.key));
+    const live = this.liveLeases(this.leasesOnKey(f.key));
     const match = live.find((l) => l.fencingToken === f.fencingToken);
     const newest = live.reduce<number | undefined>((max, l) => (max === undefined || l.fencingToken > max ? l.fencingToken : max), undefined);
     const base = { key: f.key, fencingToken: f.fencingToken };
@@ -919,6 +933,71 @@ export class CoordinationEngine {
     if (match) return { ...base, valid: false, problem: "not_yours" };
     if (newest !== undefined && newest > f.fencingToken) return { ...base, valid: false, problem: "superseded", ...current };
     return { ...base, valid: false, problem: "not_held", ...current };
+  }
+
+  /** The workspace's settings (docs/design.md, Path resources). */
+  settings(): { pathCase: PathCase } {
+    return { pathCase: this.pathCase };
+  }
+
+  /** How this workspace compares the case of path names: `sensitive` (default) or `insensitive`. */
+  get pathCase(): PathCase {
+    if (this.pathCaseCache === undefined) {
+      const stored = this.store.getSetting("pathCase");
+      this.pathCaseCache = stored === "insensitive" ? "insensitive" : "sensitive";
+    }
+    return this.pathCaseCache;
+  }
+
+  /** Options for every path comparison in this workspace. The one place paths.ts learns the setting. */
+  pathOptions(): PathOptions {
+    return { case: this.pathCase };
+  }
+
+  /**
+   * Changes how path names compare (issue 037). An admin operation. Refused, with nothing
+   * changed, if two other agents' live leases would then overlap in conflicting modes, or two
+   * path definitions would become one key. Going to `sensitive` only splits names, so it never
+   * conflicts. Ranking needs no check: every claim is ranked against what its agent holds,
+   * in the order of the moment, so leases granted under the old setting cannot form a cycle.
+   */
+  setPathCase(input: unknown): SettingsResult {
+    if (typeof input !== "string" || !(PATH_CASES as readonly string[]).includes(input)) {
+      throw new InputError("pathCase", `pathCase must be one of: ${PATH_CASES.join(", ")}.`);
+    }
+    const next = input as PathCase;
+    const result = this.store.transaction((): SettingsResult => {
+      const current = this.pathCase;
+      if (next === current) return { status: "unchanged", pathCase: current };
+      const opts: PathOptions = { case: next };
+      const live = this.liveLeases(this.store.allLeases()).filter((l) => isPathKey(l.key));
+      const patterns = live.map((l) => {
+        const parsed = parsePathKey(l.key, opts);
+        return parsed.ok ? parsed.pattern : ALL_PATHS;
+      });
+      const clashing = new Set<string>();
+      for (let i = 0; i < live.length; i++) {
+        for (let j = i + 1; j < live.length; j++) {
+          const [a, b] = [live[i], live[j]];
+          if (a.agentId === b.agentId || !modesConflict(a.mode, b.mode)) continue;
+          if (pathsOverlap(patterns[i], patterns[j])) clashing.add(a.key).add(b.key);
+        }
+      }
+      if (clashing.size > 0) return { status: "refused", reason: "lease_conflict", pathCase: current, keys: [...clashing].sort() };
+      const byCanonical = new Map<string, string[]>();
+      for (const r of this.store.listResources().filter((r) => isPathKey(r.key))) {
+        const c = canonicalPath(r.key, opts);
+        byCanonical.set(c, [...(byCanonical.get(c) ?? []), r.key]);
+      }
+      const merged = [...byCanonical.values()].filter((keys) => keys.length > 1).flat();
+      if (merged.length > 0) return { status: "refused", reason: "definition_conflict", pathCase: current, keys: merged.sort() };
+      this.store.putSetting("pathCase", next);
+      this.log({ event: "settings_changed", detail: `pathCase: ${current} -> ${next}` });
+      return { status: "updated", pathCase: next };
+    });
+    // The transaction has committed (a throw rolls back and skips this).
+    if (result.status === "updated") this.pathCaseCache = result.pathCase;
+    return result;
   }
 
   /** `nextExpiryAt` is when the earliest live lease lapses (service clock), for the dashboard. */
@@ -940,9 +1019,14 @@ export class CoordinationEngine {
    * `config.pathRank`, whatever rank was stored, so they stay in one block of the order.
    */
   private resolveResource(key: string): ResourceSpec | undefined {
-    const stored = this.store.getResource(key);
-    if (!isPathKey(key)) return stored;
+    if (!isPathKey(key)) return this.store.getResource(key);
+    const stored = this.findPathResource(key);
     return { modes: ["exclusive", "shared"], ...stored, key, rank: this.config.pathRank };
+  }
+
+  /** The definition of a path key under any spelling of it (NFC, and case in an insensitive workspace). */
+  private findPathResource(key: string): ResourceSpec | undefined {
+    return this.store.getResource(key) ?? this.store.listResources().find((r) => isPathKey(r.key) && this.sameKey(r.key, key));
   }
 
   private span(key: string, rank: number): OrderSpan {
@@ -956,9 +1040,33 @@ export class CoordinationEngine {
     return this.store.allLeases().filter((l) => isPathKey(l.key) && pathsOverlap(this.pathPattern(l.key), path));
   }
 
+  /** Leases on exactly this key. A path key matches every spelling of itself (samePathKey). */
+  private leasesOnKey(key: string): Lease[] {
+    if (!isPathKey(key)) return this.store.leasesForKey(key);
+    return this.store.allLeases().filter((l) => isPathKey(l.key) && this.sameKey(l.key, key));
+  }
+
+  /** Exact key identity: equal strings, or for path keys equal normalized forms. */
+  private sameKey(a: string, b: string): boolean {
+    if (a === b) return true;
+    return isPathKey(a) && isPathKey(b) && samePathKey(a, b, this.pathOptions());
+  }
+
+  private compare(a: { rank: number; key: string }, b: { rank: number; key: string }): number {
+    return compareOrder(a, b, this.pathOptions());
+  }
+
+  private highestOf(leases: Lease[]): Lease | undefined {
+    return leases.reduce<Lease | undefined>((max, l) => (!max || this.compare(l, max) > 0 ? l : max), undefined);
+  }
+
+  private parsePath(key: string) {
+    return parsePathKey(key, this.pathOptions());
+  }
+
   /** A stored path key that does not parse (it predates validation) is treated as covering every path. */
   private pathPattern(key: string): PathPattern {
-    const parsed = parsePathKey(key);
+    const parsed = this.parsePath(key);
     return parsed.ok ? parsed.pattern : ALL_PATHS;
   }
 }

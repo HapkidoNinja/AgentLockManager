@@ -12,4 +12,10 @@ Path keys compare as exact strings (`src/core/paths.ts`; see the known limitatio
 - Tests for overlap and ordering under both settings, including NFC/NFD pairs.
 - Update the known limitation in `docs/design.md`.
 
+**Decisions** (as built)
+- Keys are stored and echoed as written; only comparisons use the normalized form (`canonicalPath`), so no stored key needs migrating. Existing leases match, fence and release under the new rules at once; two leases on two spellings of one name are left in place and simply overlap from then on.
+- The setting is `pathCase`, read with `GET settings` and changed with `POST settings` (admin or operator), logged as `settings_changed`. Going `insensitive` is refused while it would merge other agents' conflicting live leases or two path definitions. Going `sensitive` is never refused.
+- The case fold is one code point for one (upper, then lower, without locale or context), so `?` keeps matching one character. `ß` is not expanded to `ss`.
+- The merge check stores changed-file names in NFC (existing rows are rewritten once) so a case-sensitive workspace can still narrow re-checks by prefix; an insensitive workspace scans them all.
+
 Related: key syntax refuses `[`, `]`, `{`, `}` and `\`, so a file whose name contains them, such as a Next.js route `app/[slug]/page.tsx`, can be locked only through a parent directory or a glob (`path:app/*/page.tsx`). The merge check reads changed file names literally, so it still matches them against such keys.

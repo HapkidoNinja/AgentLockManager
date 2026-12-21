@@ -208,6 +208,47 @@ describe("GitHub merge check, end to end", () => {
     expect(fake.latest()!.body.output.summary).toContain("- `path:docs/client.md`: shared lease of `agent-b`");
   });
 
+  it("matches changed file names in NFC, and case-folded in an insensitive workspace (docs/issues/037)", async () => {
+    const { admin, a, b, stub } = await setup();
+    const files = [
+      { sha: "d".repeat(40), filename: "docs/cafe\u0301.md", status: "modified", additions: 1, deletions: 0, changes: 1 }, // NFD, as some macOS tools write
+      { sha: "e".repeat(40), filename: "src/API/client.ts", status: "modified", additions: 1, deletions: 0, changes: 1 },
+    ];
+    fake.setPull(REPO.fullName, 7, { ...(fixture("pulls.get", a.id) as object), changed_files: files.length }, files as any);
+    try {
+      await send("pull_request.opened", a.id, (p) => {
+        p.pull_request.changed_files = files.length;
+      });
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("success");
+
+      // A lease on the NFC spelling covers the NFD file name, and the lease change finds the pull request.
+      const cafe = await rest("claim", b.token, { key: "path:docs/caf\u00e9.md", nonce: "b-1" });
+      expect(cafe.status).toBe("granted");
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("failure");
+      await rest("release", b.token, { leaseId: cafe.lease.id });
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("success");
+
+      // Case-sensitive (the default): a lease on src/api/ does not cover src/API/client.ts.
+      const api = await rest("claim", b.token, { key: "path:src/api/", nonce: "b-2" });
+      expect(api.status).toBe("granted");
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("success");
+      await rest("release", b.token, { leaseId: api.lease.id });
+
+      expect(await rest("settings", admin, { pathCase: "insensitive" })).toEqual({ status: "updated", pathCase: "insensitive" });
+      expect((await rest("claim", b.token, { key: "path:src/api/", nonce: "b-3" })).status).toBe("granted");
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("failure");
+      expect(fake.latest()!.body.output.summary).toContain("`path:src/api/`");
+    } finally {
+      // The fixtures' workspace is shared by every test here.
+      await rest("settings", admin, { pathCase: "sensitive" });
+    }
+  });
+
   it("follows a takeover to the new holder, and ignores a takeover refused for ranking (docs/issues/034)", async () => {
     const { a, b, stub } = await setup();
     const held = await rest("claim", a.token, { key: "path:src/api/", nonce: "a-own" });
