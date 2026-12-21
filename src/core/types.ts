@@ -180,7 +180,11 @@ export type ClaimResult =
    * The shared lease is kept. Release it, then claim exclusive (docs/design.md, invariant 2).
    */
   | { status: "upgrade_conflict"; key: string; holders: Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">[] }
-  | { status: "rank_violation"; requested: { key: string; rank: number }; highestHeld: { key: string; rank: number } }
+  /**
+   * `message` says which key should have come first, or that the two keys overlap and cannot be
+   * held together (issue 096). Set by this service; written from keys only, never from agent text.
+   */
+  | { status: "rank_violation"; requested: { key: string; rank: number }; highestHeld: { key: string; rank: number }; message?: string }
   | { status: "unknown_resource"; key: string }
   | { status: "invalid_key"; key: string; reason: string }
   | { status: "unknown_agent"; agentId: string }
@@ -191,6 +195,29 @@ export type ClaimResult =
    * they can finish and drain). `escalation` is its lease. Retry after it ends.
    */
   | { status: "escalated"; escalation: Lease };
+
+/**
+ * The reply to a batch claim (issue 096): every key granted, or none.
+ *  - `granted`: one lease per key, in acquisition order, each with its own fencing token.
+ *  - A refusal: the single-claim result for the first key that was refused, in acquisition order,
+ *    plus `failedKey` (that key, as given) and `order` (the batch's claimable keys, as given, in
+ *    acquisition order). Keys that cannot be claimed at all (unknown or malformed) are refused
+ *    before any other. Nothing new is held, and leases the agent already held are unchanged.
+ */
+export type BatchClaimResult =
+  | { status: "granted"; leases: Lease[] }
+  | { status: "unknown_agent"; agentId: string }
+  | (Exclude<ClaimResult, { status: "granted" | "unknown_agent" }> & { failedKey: string; order: string[] });
+
+/**
+ * Keys in acquisition order (issue 096), as the ranked check compares them: by rank, then path
+ * keys segment by segment under the workspace's path case. Keys are returned as given, once each.
+ * `invalid` lists keys that cannot be claimed (unknown resources, malformed or reserved keys).
+ */
+export interface KeyOrder {
+  order: { key: string; rank: number }[];
+  invalid: { key: string; status: "unknown_resource" | "invalid_key"; reason?: string }[];
+}
 
 /** The reply to `escalate` (issue 017). */
 export type EscalationResult =

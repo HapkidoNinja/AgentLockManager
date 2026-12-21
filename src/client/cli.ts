@@ -3,6 +3,8 @@
 //
 //   alm claim migrations --ttl 10m -- npm run migrate    hold a lease while a command runs
 //   alm claim path:src/api/ --purpose "refactor"          one claim, no command (prints the lease)
+//   alm claim path:README.md path:docs/design.md          several keys: one batch claim, all or none
+//   alm sort path:README.md path:docs/design.md           the keys in the service's acquisition order
 //   alm heartbeat | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
 //   alm agents [<agentId>]                                who is active, quiet, dark or unseen
@@ -16,7 +18,7 @@
 // 4 lease lost while the command ran; 5 rate limited (after the client's own waits); 6 fence refused;
 // 130 interrupted.
 
-import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type EscalationResult, type FenceValidation, type LeaseMode, type TakeoverResult } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseMode, type TakeoverResult } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -37,6 +39,8 @@ export const USAGE = `alm: client for Agent Lock Manager
 Usage:
   alm --version
   alm claim <key> [--ttl 10m] [--mode exclusive|shared] [--purpose text] [--wait 30s] [--heartbeat 30s] [-- command args...]
+  alm claim <key> <key>... [--ttl 10m] [--mode exclusive|shared] [--purpose text]
+  alm sort <key>...
   alm heartbeat
   alm release <leaseId>
   alm takeover <leaseId> [--probe-confirmed-free]
@@ -48,6 +52,8 @@ Usage:
 
 With "-- command", claim holds the lease while the command runs, heartbeats in the background,
 and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
+claim with several keys (and no command) is one batch claim: the service sorts the keys into its
+acquisition order and grants all or none. sort prints keys in that order, one per line.
 fence asks the service whether a write to <key> may go ahead under <token>. Inside such a
 command, the key defaults to ALM_RESOURCE_KEY and the token to ALM_FENCING_TOKEN.
 takeover needs the holder's heartbeat to be stale and the resource confirmed free. Where the
@@ -137,6 +143,15 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       case "claim": {
         const key = need(p.positional[0], "a resource key");
         const options = claimOptions(p.flags);
+        if (p.positional.length > 1) {
+          if (p.rest !== undefined) throw new UsageError("With -- command, claim one key. To hold several keys, claim them without a command (all or none) and release each lease when done.");
+          if (p.flags.has("wait") || p.flags.has("heartbeat")) throw new UsageError("--wait and --heartbeat need -- command; a batch claim is one attempt.");
+          const result = await client.claimBatch(p.positional, options, io.signal);
+          out(result);
+          if (result.status === "granted") return 0;
+          if (result.status !== "unknown_agent") io.stderr(`alm: nothing claimed: ${result.failedKey}: ${describeRefusal(result)}\n`);
+          return 3;
+        }
         if (p.rest === undefined) {
           const result = await client.claim(key, options, io.signal);
           out(result);
@@ -167,6 +182,13 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
           },
         );
         return exit;
+      }
+      case "sort": {
+        if (p.positional.length === 0) throw new UsageError("Give one or more resource keys.");
+        const { order, invalid } = await client.sortKeys(p.positional, io.signal);
+        for (const o of order) io.stdout(`${o.key}\n`);
+        for (const i of invalid) io.stderr(`alm: cannot claim ${i.key}: ${i.status}${i.reason ? ` (${i.reason})` : ""}\n`);
+        return invalid.length > 0 ? 1 : 0;
       }
       case "heartbeat":
         out(await client.heartbeat(undefined, io.signal));
@@ -312,10 +334,15 @@ export function describeTakeoverProbe(r: TakeoverResult): string | undefined {
 }
 
 function describeDenied(error: LeaseDeniedError): string {
-  const r = error.result;
+  return describeRefusal(error.result);
+}
+
+/** One line on why a claim (single or batch) was refused, from fields the service controls. */
+function describeRefusal(r: Exclude<ClaimResult, { status: "granted" }>): string {
   if (r.status === "conflict") return `held by ${r.holders.map((h) => `${h.agentId} on ${h.key}`).join(", ")}`;
   if (r.status === "upgrade_conflict") return `cannot upgrade ${r.key} to exclusive while ${r.holders.map((h) => h.agentId).join(", ")} also hold it. Release your shared lease, then claim exclusive.`;
-  if (r.status === "rank_violation") return `rank violation: ${r.requested.key} sorts before ${r.highestHeld.key}, which you hold. Release first.`;
+  // The service's message names the key that should have come first (docs/issues/096); older services send none.
+  if (r.status === "rank_violation") return `rank violation: ${r.message ?? `${r.requested.key} sorts before ${r.highestHeld.key}, which you hold. Release first.`}`;
   if (r.status === "escalated") return `the workspace is escalated (${r.escalation.escalation?.state ?? "active"}) by ${r.escalation.agentId}. Wait until it ends.`;
   return r.status;
 }

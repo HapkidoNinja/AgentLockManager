@@ -28,6 +28,8 @@ export { Coordinator, TenantRegistry };
 //   POST resources  { key, rank, modes? }                          admin, operator
 //   POST agents     { name, meta?, label? }  -> agent + its token  admin, operator
 //   POST claim      { key, mode?, ttlMs?, etaAt?, purpose?, nonce } agent
+//   POST claim/batch { keys[], mode?, ttlMs?, etaAt?, purpose?, nonce }  all or none, sorted by the service (096)  agent
+//   POST sort       { keys[] }  keys in acquisition order (096)    any
 //   POST heartbeat  { etaAt? }                                      agent
 //   POST release    { leaseId }                                     agent
 //   POST takeover   { leaseId, nonce, probeConfirmedFree? }         agent (a configured probe decides; docs/design.md "Probes")

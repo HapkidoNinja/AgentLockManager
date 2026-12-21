@@ -80,6 +80,7 @@ import {
   MERGE_GATE_MODES,
   type Agent,
   type AgentReachability,
+  type BatchClaimResult,
   type ChangeActorStatus,
   type ChangeCheckRequest,
   type ChangeCheckResult,
@@ -94,6 +95,7 @@ import {
   type GateCheck,
   type GateRecord,
   type GateStatus,
+  type KeyOrder,
   type Lease,
   type LeaseHolder,
   type LeaseMode,
@@ -119,6 +121,46 @@ export interface ClaimRequest {
   purpose?: string;
   /** Required. A retry with the same nonce returns the original result. */
   nonce: string;
+}
+
+/**
+ * A batch claim (issue 096): several keys in any order, one mode, TTL and purpose for all. The
+ * service puts them in acquisition order and grants every one or none.
+ */
+export interface BatchClaimRequest {
+  agentId: string;
+  /** 1 to MAX_BATCH_KEYS keys, in any order. A key given twice (in any spelling) counts once. */
+  keys: string[];
+  mode?: LeaseMode;
+  ttlMs?: number;
+  etaAt?: number;
+  purpose?: string;
+  /** Required. A retry with the same nonce returns the original result. */
+  nonce: string;
+}
+
+/** Most keys in one batch claim or one sort (issue 096). */
+export const MAX_BATCH_KEYS = 100;
+
+function checkBatchKeys(keys: unknown): string[] {
+  if (!Array.isArray(keys) || keys.length === 0 || keys.length > MAX_BATCH_KEYS) {
+    throw new InputError("keys", `keys must be a list of 1 to ${MAX_BATCH_KEYS} resource keys.`);
+  }
+  return keys.map((k) => checkKey(k));
+}
+
+/**
+ * Thrown inside a batch claim's transaction when one key is refused, so the store rolls back the
+ * grants made for the keys before it. Carries the reply and the refusal's ledger row, which the
+ * engine then writes in a transaction of their own.
+ */
+class BatchRefused extends Error {
+  constructor(
+    readonly result: BatchClaimResult,
+    readonly denial: Omit<LedgerEvent, "ts">,
+  ) {
+    super("batch claim refused");
+  }
 }
 
 /** A workspace escalation request (issue 017). */
@@ -282,6 +324,24 @@ export function compareOrder(a: { rank: number; key: string }, b: { rank: number
     if (bySegment !== 0) return bySegment;
   }
   return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+}
+
+/**
+ * What a claim's `rank_violation` tells the agent (issue 096): the key that should have come first,
+ * or, when the two keys' spans overlap (a directory or glob over the other), that one agent cannot
+ * hold both. Composed from keys only, which are validated; never from purposes or other agent text.
+ */
+function rankViolationMessage(requested: string, held: string, requestedFirst: boolean): string {
+  if (requestedFirst) {
+    return (
+      `${requested} should have come first: it sorts before ${held}, which you hold. ` +
+      `Release ${held} and anything else after ${requested}, then claim in order, or claim the keys together in one batch claim, which orders them for you.`
+    );
+  }
+  return (
+    `${requested} overlaps ${held}, which you hold (a directory or glob spans everything under it), so one agent cannot hold both. ` +
+    `Claim one key that covers both, or release ${held} first.`
+  );
 }
 
 /**
@@ -869,33 +929,136 @@ export class CoordinationEngine {
     });
   }
 
-  private decideClaim(req: ClaimRequest): ClaimResult {
-    const mode = req.mode ?? "exclusive";
-    if (!this.isActiveAgent(req.agentId)) return { status: "unknown_agent", agentId: req.agentId };
-    if (req.key === ESCALATION_KEY) {
-      const reason = "reserved for the workspace escalation (use escalate)";
-      this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: `invalid_key: ${reason}` });
-      return { status: "invalid_key", key: req.key, reason };
+  /**
+   * Claims several keys at once (issue 096): the service sorts them into acquisition order with
+   * the comparator the ranked check uses, then claims each in turn by the single-claim rules, in
+   * one transaction. If any key is refused, the transaction rolls back, so nothing new is held and
+   * leases the agent already held are as they were; the reply is that key's refusal. Each granted
+   * key gets its own lease, fencing token and `claim_granted` row, as a single claim does.
+   */
+  claimBatch(input: BatchClaimRequest): BatchClaimResult {
+    // Validated before the transaction, so text that breaks a limit never reaches the ledger.
+    const keys = checkBatchKeys(input.keys);
+    const base: Omit<ClaimRequest, "key"> = {
+      agentId: checkId("agentId", input.agentId),
+      mode: checkMode(input.mode),
+      ttlMs: checkTtl(input.ttlMs),
+      etaAt: checkEta(input.etaAt),
+      purpose: checkPurpose(input.purpose),
+      nonce: checkNonce(input.nonce),
+    };
+    try {
+      return this.store.transaction(() => {
+        const prior = this.store.getNonceResult(base.agentId, base.nonce);
+        if (prior) return JSON.parse(prior) as BatchClaimResult;
+        this.sweepLapsed(this.now());
+        const result = this.decideBatch(base, keys);
+        this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(result), this.now());
+        return result;
+      });
+    } catch (err) {
+      if (!(err instanceof BatchRefused)) throw err;
+      // The attempt rolled back whole, its grants and its rows. Nothing ran in between (the engine is
+      // synchronous), so the refusal is recorded now, with its nonce, in a transaction of its own.
+      return this.store.transaction(() => {
+        this.sweepLapsed(this.now());
+        this.log(err.denial);
+        this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(err.result), this.now());
+        return err.result;
+      });
     }
+  }
 
-    let path: PathPattern | undefined;
-    if (isPathKey(req.key)) {
-      const parsed = this.parsePath(req.key);
-      if (!parsed.ok) {
-        this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: `invalid_key: ${parsed.reason}` });
-        return { status: "invalid_key", key: req.key, reason: parsed.reason };
+  private decideBatch(base: Omit<ClaimRequest, "key">, keys: string[]): BatchClaimResult {
+    if (!this.isActiveAgent(base.agentId)) return { status: "unknown_agent", agentId: base.agentId };
+    const { order, invalid } = this.keyOrder(keys);
+    const ordered = order.map((o) => o.key);
+    // Keys that cannot be claimed at all are refused first, before anything is granted.
+    const sequence = [...invalid.map((i) => i.key), ...ordered];
+    const leases: Lease[] = [];
+    for (const key of sequence) {
+      const { result, denial } = this.evaluateClaim({ ...base, key });
+      if (result.status === "granted") {
+        leases.push(result.lease);
+        continue;
       }
+      if (result.status === "unknown_agent" || !denial) throw new Error("unreachable: the agent was checked above");
+      const detail = `${denial.detail}; batch of ${sequence.length}: nothing granted`;
+      throw new BatchRefused({ ...result, failedKey: key, order: ordered }, { ...denial, detail });
+    }
+    return { status: "granted", leases };
+  }
+
+  /**
+   * Puts keys in acquisition order (issue 096): the order of `compareOrder`, which the ranked check
+   * uses, under this workspace's path case. Read-only. Keys come back as given, each once (another
+   * spelling of a key already listed is dropped). Keys that cannot be claimed are listed in `invalid`.
+   */
+  sortKeys(keys: unknown): KeyOrder {
+    return this.keyOrder(checkBatchKeys(keys));
+  }
+
+  private keyOrder(keys: string[]): KeyOrder {
+    const order: KeyOrder["order"] = [];
+    const invalid: KeyOrder["invalid"] = [];
+    const seen: string[] = [];
+    for (const key of keys) {
+      if (seen.some((k) => this.sameKey(k, key))) continue;
+      seen.push(key);
+      const r = this.resolveClaimKey(key);
+      if (r.ok) order.push({ key, rank: r.resource.rank });
+      else if (r.result.status === "invalid_key") invalid.push({ key, status: "invalid_key", reason: r.result.reason });
+      else invalid.push({ key, status: "unknown_resource" });
+    }
+    order.sort((a, b) => this.compare(a, b));
+    return { order, invalid };
+  }
+
+  /** The resource a claim names, or why it cannot be claimed. Shared by claims and the key order. */
+  private resolveClaimKey(
+    key: string,
+  ):
+    | { ok: true; resource: ResourceSpec; path: PathPattern | undefined }
+    | { ok: false; result: Extract<ClaimResult, { status: "invalid_key" | "unknown_resource" }>; detail: string } {
+    if (key === ESCALATION_KEY) {
+      const reason = "reserved for the workspace escalation (use escalate)";
+      return { ok: false, result: { status: "invalid_key", key, reason }, detail: `invalid_key: ${reason}` };
+    }
+    let path: PathPattern | undefined;
+    if (isPathKey(key)) {
+      const parsed = this.parsePath(key);
+      if (!parsed.ok) return { ok: false, result: { status: "invalid_key", key, reason: parsed.reason }, detail: `invalid_key: ${parsed.reason}` };
       path = parsed.pattern;
     }
+    const resource = this.resolveResource(key);
+    if (!resource) return { ok: false, result: { status: "unknown_resource", key }, detail: "unknown_resource" };
+    return { ok: true, resource, path };
+  }
 
-    const resource = this.resolveResource(req.key);
-    if (!resource) {
-      this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: "unknown_resource" });
-      return { status: "unknown_resource", key: req.key };
-    }
+  private decideClaim(req: ClaimRequest): ClaimResult {
+    const { result, denial } = this.evaluateClaim(req);
+    if (denial) this.log(denial);
+    return result;
+  }
+
+  /**
+   * Decides one claim. A grant is applied, with its ledger rows. A refusal changes nothing and comes
+   * back with the `claim_denied` row that records it, unwritten: a single claim writes it at once,
+   * a batch claim after rolling back the batch (issue 096).
+   */
+  private evaluateClaim(req: ClaimRequest): { result: ClaimResult; denial?: Omit<LedgerEvent, "ts"> } {
+    const mode = req.mode ?? "exclusive";
+    if (!this.isActiveAgent(req.agentId)) return { result: { status: "unknown_agent", agentId: req.agentId } };
+    const deny = (result: ClaimResult, detail: string, leaseId?: string) => ({
+      result,
+      denial: { event: "claim_denied" as const, agentId: req.agentId, key: req.key, ...(leaseId !== undefined ? { leaseId } : {}), detail },
+    });
+
+    const resolved = this.resolveClaimKey(req.key);
+    if (!resolved.ok) return deny(resolved.result, resolved.detail);
+    const { resource, path } = resolved;
     if (resource.modes && !resource.modes.includes(mode)) {
-      this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: `mode_not_allowed:${mode}` });
-      return { status: "mode_not_allowed", key: req.key, mode };
+      return deny({ status: "mode_not_allowed", key: req.key, mode }, `mode_not_allowed:${mode}`);
     }
 
     // Ranked acquisition: the requested resource must lie entirely after everything held.
@@ -906,25 +1069,20 @@ export class CoordinationEngine {
     const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
     const highest = this.highestOf(offending);
     if (highest) {
-      this.log({
-        event: "claim_denied",
-        agentId: req.agentId,
-        key: req.key,
-        detail: `rank_violation: holds ${highest.key}@${highest.rank}`,
-      });
-      return {
-        status: "rank_violation",
-        requested: { key: resource.key, rank: resource.rank },
-        highestHeld: { key: highest.key, rank: highest.rank },
-      };
+      return deny(
+        {
+          status: "rank_violation",
+          requested: { key: resource.key, rank: resource.rank },
+          highestHeld: { key: highest.key, rank: highest.rank },
+          message: rankViolationMessage(resource.key, highest.key, wholeBefore(requested, this.span(highest.key, highest.rank))),
+        },
+        `rank_violation: holds ${highest.key}@${highest.rank}`,
+      );
     }
 
     // A workspace escalation stops new work (issue 017). Checked after ranking, before conflicts.
     const escalation = this.escalationBlocking(req.agentId);
-    if (escalation) {
-      this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: escalatedDetail(escalation) });
-      return { status: "escalated", escalation };
-    }
+    if (escalation) return deny({ status: "escalated", escalation }, escalatedDetail(escalation));
 
     // Re-claiming a resource the agent already holds refreshes that lease instead of duplicating it.
     // The sweep above has run, so an existing lease is live.
@@ -940,12 +1098,8 @@ export class CoordinationEngine {
       // it: two shared holders upgrading would each wait on the other forever. It is granted
       // only at once, never waited for. The agent keeps its shared lease and is told to release
       // it and claim exclusive, which is ordinary ranked acquisition (docs/issues/035).
-      if (upgrade) {
-        this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, leaseId: existing.id, detail: "upgrade_conflict" });
-        return { status: "upgrade_conflict", key: req.key, holders };
-      }
-      this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: "conflict" });
-      return { status: "conflict", holders };
+      if (upgrade) return deny({ status: "upgrade_conflict", key: req.key, holders }, "upgrade_conflict", existing.id);
+      return deny({ status: "conflict", holders }, "conflict");
     }
 
     const t = this.now();
@@ -965,7 +1119,7 @@ export class CoordinationEngine {
     this.store.putLease(lease);
     this.log({ event: "claim_granted", agentId: req.agentId, key: lease.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
     if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: lease.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
-    return { status: "granted", lease };
+    return { result: { status: "granted", lease } };
   }
 
   /** Refreshes every lease the agent holds. Heartbeats are state writes, never messages. */

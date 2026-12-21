@@ -47,6 +47,11 @@ const result = await alm.withLease(
   if (!check.valid) throw new Error(`stale write: ${check.problem}`);
   ```
 - **Path keys.** `pathKey("src/api/")` returns `path:src/api/`; any key is passed through unchanged, and the service validates it and decides overlap ([design.md](design.md#path-resources)).
+- **Several keys at once (issue 096).** `claimBatch(keys, options)` calls `POST claim/batch`. Give the keys in any order: the service sorts them into its [acquisition order](#acquisition-order) and grants all or none. `granted` carries `leases`, one per key in acquisition order, each with its own fencing token. A refusal is the single-claim result for the first key that failed (`conflict` with `holders`, `rank_violation`, `unknown_resource`, ...) plus `failedKey` and `order`. Nothing new is held and leases you already held are unchanged, so retry the whole batch. Keys you already hold are refreshed, as `claim` does; anything else you hold must sort before the batch. One `mode`, `ttlMs` and `purpose` apply to every key, at most 100 keys. `sortKeys(keys)` calls `POST sort` and returns `{ order, invalid }`: the keys in acquisition order, each once with its rank, and the keys that cannot be claimed. Both use the service's comparator: the client never compares keys itself.
+  ```ts
+  const r = await alm.claimBatch([pathKey("README.md"), pathKey("docs/design.md"), pathKey("src/index.ts")], { ttlMs: 2 * 3_600_000, purpose: "release notes" });
+  if (r.status !== "granted") throw new Error(`nothing claimed: ${r.status}`);
+  ```
 - **Takeover and probes.** `takeover({ leaseId, probeConfirmedFree? })` returns the service's answer. Its `probe` says whether the service's own probe confirmed the resource free (`source: "server"`, with `verdict`, `latencyMs` and one `check` per probe) or the client asserted it (`source: "client"`). Where a probe covers the key, `probeConfirmedFree` is ignored and a probe that says busy or does not answer refuses the takeover (`probe_busy`, `probe_failed`). See [design.md](design.md#probes).
 - **Escalation (issue 017).** `escalate(reason, { ttlMs?, etaAt?, nonce? })` is one attempt at the whole workspace, for a destructive operation; `granted`, `pending` (with `waitingOn`), `escalation_conflict` and `rank_violation` come back as results. `withEscalation(reason, fn, options)` does the rest: it asks again every `pollMs` (default 2 s) for up to `waitMs` (default 0) while the escalation is pending or another agent's is live, heartbeating so the pending escalation stays alive; then it runs `fn` like `withLease` (heartbeats, loss, release in `finally`). `fn`'s `fencingToken` is valid for writes to every key while the escalation is active. Giving up, or an abort while waiting, releases the pending escalation and rejects with `EscalationDeniedError` (its `result` is the last answer) or the abort reason. Hold no other lease when you call it. See [design.md](design.md#escalation).
   ```ts
@@ -55,6 +60,24 @@ const result = await alm.withLease(
 - **Reachability.** `reachability(agentId?)` calls `GET reachability` and returns `{ serverTime, quietAfterMs, darkAfterMs, agents }`, each agent with its `state` (`active`, `quiet`, `dark` or `unseen`), `lastContactAt`, `via` and live `leases` ([design.md](design.md#reachability)). Every call the client makes with an agent token counts as that agent's contact, so `withLease`'s heartbeats keep it active. Use the view to decide whether to wait for a holder or try a takeover. It is information only: a dark agent's leases end only by release, expiry or takeover.
 - **Token expiry.** Agent tokens expire 90 days after they are issued (admins may ask for another lifetime with `expiresInSeconds` on `POST agents` or `POST tokens`). Past that, every call gets `401`, the same as for a revoked token, and `withLease` treats it as a definite refusal. Ask an admin for a new token before the old one lapses; `GET tokens` shows each token's `expiresAt`. Tokens issued before expiry existed never expire.
 - Admin helpers: `defineResource`, `registerAgent`, `revoke`, and for probes `defineProbe` (the first returns the workspace's probe `secret`, once), `listProbes`, `removeProbe`, `rotateProbeSecret`. Reads: `state`, `ledger`.
+
+## Acquisition order
+
+The ranked rule (claim only what sorts after everything you hold) uses one order, `compareOrder` in `src/core/engine.ts`:
+
+1. Lower rank first. Every path key has rank `pathRank` (0 by default); named resources have the rank they were defined with.
+2. Within a rank, path keys compare **segment by segment** (split on `/`), so a directory comes just before its contents: `src/` < `src/a.ts` < `src-old/`.
+3. Segments compare as strings after normalizing to NFC. Case follows the workspace's `pathCase` setting: `sensitive` (the default) compares as is, so ASCII uppercase sorts before lowercase; `insensitive` folds case first.
+4. Other keys compare as plain strings.
+
+A plain string sort of whole keys gets two common cases wrong:
+
+| Keys | Plain sort | ALM's order |
+|---|---|---|
+| `path:README.md`, `path:docs/design.md` | `README.md` first (`R` < `d`) | `docs/design.md` first in an `insensitive` workspace (`docs` < `readme.md`); `README.md` first in a `sensitive` one |
+| `path:tests/runtime-operator/y`, `path:tests/runtime/x` | `tests/runtime-operator/y` first (`-` < `/`) | `tests/runtime/x` first in every workspace: the segment `runtime` comes before `runtime-operator` |
+
+Claiming one key at a time in a plain-sorted order gets `rank_violation`; its `message` names the key that should have come first. Don't sort keys yourself. Claim the set with `claimBatch`, `alm claim` with several keys, or the MCP tool `claim_batch`, all of which sort on the service, or ask for the order with `sortKeys` or `alm sort`.
 
 ## CLI
 
@@ -87,6 +110,8 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm --version` | Prints the release version. Needs no URL or workspace. |
 | `alm claim <key> [--ttl 10m] [--mode exclusive\|shared] [--purpose text] [--wait 30s] [--heartbeat 30s] -- <command...>` | Holds the lease while the command runs. Heartbeats in the background, releases afterwards, and exits with the command's exit code. |
 | `alm claim <key> [options]` | One claim, no command. Prints the result. The lease lapses without heartbeats. |
+| `alm claim <key> <key>... [--ttl 10m] [--mode exclusive\|shared] [--purpose text]` | Several keys, no command: one batch claim. The service sorts the keys and grants all or none. Prints the result. On a refusal nothing is held: exit `3`, with the failed key and the reason (such as its holder) on stderr. Release each lease when done. With `-- <command>`, give one key. |
+| `alm sort <key>...` | Prints the keys in the service's [acquisition order](#acquisition-order), one per line. Keys that cannot be claimed go to stderr, with exit `1`. Claims nothing. |
 | `alm heartbeat` | Refreshes your leases. |
 | `alm release <leaseId>` | Releases one lease. |
 | `alm takeover <leaseId> [--probe-confirmed-free]` | Asks for a takeover. Prints the result, and on stderr how the resource was confirmed free: by the service's probe (with its latency) or client-asserted. Where the workspace has a probe for the resource, the service asks it and ignores the flag. Elsewhere, only pass the flag if you checked that the resource is free. |

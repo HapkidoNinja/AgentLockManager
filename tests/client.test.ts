@@ -668,3 +668,31 @@ describe("escalation (docs/issues/017)", () => {
     expect(m.calls.at(-1)).toMatchObject({ path: "release", body: { leaseId: "E1" } });
   });
 });
+
+describe("batch claims and the key order (docs/issues/096)", () => {
+  it("claimBatch posts every key once with one nonce, and returns a refusal as a result", async () => {
+    const refused = { status: "conflict", holders: [{ agentId: "west", key: "path:docs/design.md", mode: "exclusive", heartbeatAt: 1 }], failedKey: "path:docs/design.md", order: ["path:docs/design.md", "path:README.md"] };
+    const m = mock((_c, n) => (n < 2 ? Promise.reject(new TypeError("fetch failed")) : reply(refused)));
+    const result = await client(m).claimBatch(["path:README.md", "path:docs/design.md"], { ttlMs: 60_000, purpose: "batch" });
+    expect(result).toEqual(refused);
+    expect(m.calls).toHaveLength(2);
+    for (const c of m.calls) {
+      expect(c).toMatchObject({ method: "POST", path: "claim/batch", body: { keys: ["path:README.md", "path:docs/design.md"], ttlMs: 60_000, purpose: "batch", nonce: "nonce-1" } });
+      expect(c.body).not.toHaveProperty("agentId");
+    }
+  });
+
+  it("claimBatch passes a caller's nonce through", async () => {
+    const m = mock(() => reply({ status: "granted", leases: [lease()] }));
+    expect(await client(m).claimBatch(["migrations"], { nonce: "mine" })).toEqual({ status: "granted", leases: [lease()] });
+    expect(m.calls[0].body.nonce).toBe("mine");
+  });
+
+  it("sortKeys asks the service for its order (no ordering rules in the client)", async () => {
+    const order = { order: [{ key: "path:docs/design.md", rank: 0 }, { key: "path:README.md", rank: 0 }], invalid: [] };
+    const m = mock(() => reply(order));
+    expect(await client(m).sortKeys(["path:README.md", "path:docs/design.md"])).toEqual(order);
+    expect(m.calls[0]).toMatchObject({ method: "POST", path: "sort", body: { keys: ["path:README.md", "path:docs/design.md"] } });
+    expect(m.calls[0].body).not.toHaveProperty("nonce");
+  });
+});
