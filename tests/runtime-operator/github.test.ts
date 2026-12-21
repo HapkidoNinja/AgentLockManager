@@ -1,6 +1,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../../src/index";
+import { SqlStore } from "../../src/do/sql-store";
 import { signWebhookBody } from "../../src/github/signature";
 import { CHECK_NAME } from "../../src/github/mapping";
 import { FakeGitHub } from "../github-fake";
@@ -165,6 +166,39 @@ describe("GitHub merge check, end to end", () => {
     expect(fake.checkRuns).toHaveLength(2);
     expect(fake.latest()!.body.conclusion).toBe("failure");
     expect(fake.latest()!.body.output.summary).toContain("- `path:docs/client.md`: shared lease of `agent-b`");
+  });
+
+  it("follows a takeover to the new holder, and ignores a takeover refused for ranking (docs/issues/034)", async () => {
+    const { a, b, stub } = await setup();
+    const held = await rest("claim", a.token, { key: "path:src/api/", nonce: "a-own" });
+    await send("pull_request.opened", a.id, (p) => {
+      p.pull_request.body += `\nALM-Fence: path:src/api/ ${held.lease.fencingToken}\n`;
+    });
+    await settle(stub);
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success"]); // a's own lease
+
+    // a went quiet 4 minutes ago: stale (over 3 x 60 s), still live, so a takeover may apply.
+    await runInDurableObject(stub, (_i, state) => {
+      new SqlStore(state.storage).putLease({ ...held.lease, heartbeatAt: Date.now() - 4 * 60_000 });
+    });
+
+    // b holds a path that sorts after src/api/: taking over a's lease would be out of order.
+    const later = await rest("claim", b.token, { key: "path:src/web/", nonce: "b-later" });
+    const refused = await rest("takeover", b.token, { leaseId: held.lease.id, nonce: "b-t1", probeConfirmedFree: true });
+    expect(refused).toMatchObject({ status: "denied", reason: "rank_violation", highestHeld: { key: "path:src/web/" } });
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(1); // nothing changed hands
+
+    // In order: b releases first, then takes over. The check re-runs by itself and fails on b's lease.
+    await rest("release", b.token, { leaseId: later.lease.id });
+    const taken = await rest("takeover", b.token, { leaseId: held.lease.id, nonce: "b-t2", probeConfirmedFree: true });
+    expect(taken).toMatchObject({ status: "granted", previousHolder: a.id });
+    expect(taken.lease.fencingToken).toBeGreaterThan(later.lease.fencingToken);
+    await settle(stub);
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success", "failure"]);
+    const summary = fake.latest()!.body.output.summary;
+    expect(summary).toContain(`- \`path:src/api/\`: exclusive lease of \`agent-b\` (\`${b.id}\`), fencing token ${taken.lease.fencingToken}`);
+    expect(summary).toContain(`token ${held.lease.fencingToken}: **stale.** The lease was granted again or taken over since; the current token is ${taken.lease.fencingToken}.`);
   });
 
   it("re-checks when a lease expires on the alarm", async () => {

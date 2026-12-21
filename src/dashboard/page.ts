@@ -290,10 +290,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
     var head = $("grid-head"), body = $("grid-body");
     var agents = [], seen = new Set(), grants = lastGrants();
     view.leases.forEach(function (l) { if (!seen.has(l.agentId)) { seen.add(l.agentId); agents.push(l.agentId); } });
-    // Refused out-of-order claims since that agent's last grant on the key.
+    // Refused out-of-order claims and takeovers since that agent's last grant on the key.
     var refused = new Map();
     events.forEach(function (e) {
-      if (e.event !== "claim_denied" || !e.agentId || !e.key || String(e.detail || "").indexOf("rank_violation") !== 0) return;
+      if ((e.event !== "claim_denied" && e.event !== "takeover_denied") || !e.agentId || !e.key || String(e.detail || "").indexOf("rank_violation") !== 0) return;
       if ((grants.get(e.agentId + "\\u0000" + e.key) || 0) > (e.seq || 0)) return;
       if (serverNow() - e.ts > CONTENDER_WINDOW_MS) return;
       if (!seen.has(e.agentId)) { seen.add(e.agentId); agents.push(e.agentId); }
@@ -324,7 +324,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     var rows = events.filter(function (e) { return showHb || e.event !== "heartbeat"; }).slice().reverse();
     if (!rows.length) { var td = el("td", "empty", ["No events yet."]); td.colSpan = 7; replace(body, [el("tr", null, [td])]); return; }
     replace(body, rows.map(function (e) {
-      var violation = e.event === "claim_denied" && String(e.detail || "").indexOf("rank_violation") === 0;
+      var violation = (e.event === "claim_denied" || e.event === "takeover_denied") && String(e.detail || "").indexOf("rank_violation") === 0;
       var tr = el("tr", "ev-" + String(e.event).replace(/[^a-z_]/g, "") + (violation ? " violation" : ""), [
         el("td", "num", [String(e.seq || "")]),
         el("td", "num", [time(e.ts)], typeof e.ts === "number" ? new Date(e.ts).toISOString() : ""),

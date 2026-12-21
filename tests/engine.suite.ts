@@ -383,6 +383,129 @@ export function engineSuite(
       expect(engine.validateFence("migrations", lease.fencingToken)).toBe(false);
       expect(engine.validateFence("migrations", r.lease.fencingToken)).toBe(true);
     });
+
+    describe("ranking (issue 034)", () => {
+      const lastEvent = () => engine.ledger(0, 100_000).at(-1)!;
+      const grantTo = (agentId: string, key: string, mode: LeaseMode = "exclusive", ttlMs?: number) => {
+        const r = engine.claim({ agentId, key, mode, ttlMs, nonce: nonce() });
+        if (r.status !== "granted") throw new Error(`expected grant of ${key}, got ${r.status}`);
+        return r.lease;
+      };
+
+      it("refuses a takeover below a resource the taker holds, logs it, and leaves the lease and its fence alone", () => {
+        const { a, b, lease } = setup(); // a holds migrations (10)
+        grantTo(b, "db:schema"); // rank 20
+        clock += 4 * MIN;
+        const r = engine.takeover({ agentId: b, leaseId: lease.id, nonce: nonce(), probeConfirmedFree: true });
+        expect(r).toEqual({
+          status: "denied",
+          reason: "rank_violation",
+          requested: { key: "migrations", rank: 10 },
+          highestHeld: { key: "db:schema", rank: 20 },
+        });
+        expect(lastEvent()).toMatchObject({
+          event: "takeover_denied",
+          agentId: b,
+          key: "migrations",
+          leaseId: lease.id,
+          detail: "rank_violation: holds db:schema@20",
+        });
+        expect(engine.holders("migrations").map((l) => [l.id, l.agentId, l.fencingToken])).toEqual([[lease.id, a, lease.fencingToken]]);
+        expect(engine.validateFence("migrations", lease.fencingToken)).toBe(true);
+      });
+
+      it("checks ranking before the heartbeat, so an out-of-order taker is not told to wait", () => {
+        const { b, lease } = setup();
+        grantTo(b, "deploy:prod");
+        const r = engine.takeover({ agentId: b, leaseId: lease.id, nonce: nonce(), probeConfirmedFree: false });
+        expect(r).toMatchObject({ status: "denied", reason: "rank_violation", highestHeld: { key: "deploy:prod", rank: 30 } });
+      });
+
+      it("stores the refusal under the nonce; after releasing, a new nonce takes over with a higher fencing token", () => {
+        const { a, b, lease } = setup();
+        const high = grantTo(b, "db:schema");
+        clock += 4 * MIN;
+        const once = { agentId: b, leaseId: lease.id, nonce: nonce(), probeConfirmedFree: true };
+        const refused = engine.takeover(once);
+        expect(refused).toMatchObject({ status: "denied", reason: "rank_violation" });
+
+        expect(engine.release(b, high.id)).toBe(true);
+        expect(engine.takeover(once)).toEqual(refused); // same nonce, same answer
+        const r = engine.takeover({ ...once, nonce: nonce() });
+        if (r.status !== "granted") throw new Error(`expected takeover, got ${JSON.stringify(r)}`);
+        expect(r.previousHolder).toBe(a);
+        expect(r.lease.fencingToken).toBeGreaterThan(high.fencingToken);
+        expect(lastEvent()).toMatchObject({ event: "takeover", agentId: b, key: "migrations", leaseId: r.lease.id, fencingToken: r.lease.fencingToken, detail: `from ${a}` });
+        expect(engine.validateFence("migrations", lease.fencingToken)).toBe(false);
+      });
+
+      it("allows a takeover ranked after everything the taker holds", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        const target = grantTo(a, "db:schema"); // 20
+        const low = grantTo(b, "migrations"); // 10
+        clock += 4 * MIN;
+        const r = engine.takeover({ agentId: b, leaseId: target.id, nonce: nonce(), probeConfirmedFree: true });
+        if (r.status !== "granted") throw new Error(`expected takeover, got ${JSON.stringify(r)}`);
+        expect(r.lease.fencingToken).toBeGreaterThan(Math.max(target.fencingToken, low.fencingToken));
+        expect(engine.state().leases.filter((l) => l.agentId === b).map((l) => l.key).sort()).toEqual(["db:schema", "migrations"]);
+      });
+
+      it("lets a taker that holds nothing take over at any rank", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        grantTo(a, "migrations");
+        const top = grantTo(a, "deploy:prod");
+        clock += 4 * MIN;
+        expect(engine.takeover({ agentId: b, leaseId: top.id, nonce: nonce(), probeConfirmedFree: true }).status).toBe("granted");
+      });
+
+      it("ignores the taker's lapsed leases, which the next sweep expires once (issue 002)", () => {
+        const { a, b, lease } = setup();
+        const lapsed = grantTo(b, "deploy:prod", "exclusive", MIN);
+        clock += 4 * MIN; // a is stale; b's own lease has lapsed but has not been swept
+        const r = engine.takeover({ agentId: b, leaseId: lease.id, nonce: nonce(), probeConfirmedFree: true });
+        expect(r).toMatchObject({ status: "granted", previousHolder: a });
+        expect(engine.expireStale().expired.map((l) => l.id)).toEqual([lapsed.id]);
+        expect(engine.expireStale().expired).toEqual([]);
+      });
+
+      it("refuses a taker that already holds the key in another lease", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        const target = grantTo(a, "migrations", "shared");
+        grantTo(b, "migrations", "shared");
+        clock += 4 * MIN;
+        engine.heartbeat(b);
+        const r = engine.takeover({ agentId: b, leaseId: target.id, nonce: nonce(), probeConfirmedFree: true });
+        expect(r).toMatchObject({ status: "denied", reason: "rank_violation", highestHeld: { key: "migrations", rank: 10 } });
+      });
+
+      it("cannot get around upgrade_conflict; release, take over, then upgrade (issue 035)", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        const dead = grantTo(a, "migrations", "shared");
+        const mine = grantTo(b, "migrations", "shared");
+        clock += 4 * MIN;
+        engine.heartbeat(b); // a is stale, b is alive
+        const upgrade = { agentId: b, key: "migrations", mode: "exclusive" as const };
+        expect(engine.claim({ ...upgrade, nonce: nonce() }).status).toBe("upgrade_conflict");
+        expect(engine.takeover({ agentId: b, leaseId: dead.id, nonce: nonce(), probeConfirmedFree: true })).toMatchObject({ status: "denied", reason: "rank_violation" });
+
+        expect(engine.release(b, mine.id)).toBe(true);
+        const taken = engine.takeover({ agentId: b, leaseId: dead.id, nonce: nonce(), probeConfirmedFree: true });
+        expect(taken).toMatchObject({ status: "granted", previousHolder: a, lease: { mode: "shared" } });
+        const r = engine.claim({ ...upgrade, nonce: nonce() });
+        expect(r).toMatchObject({ status: "granted", lease: { key: "migrations", agentId: b, mode: "exclusive" } });
+        expect(engine.state().leases.map((l) => [l.agentId, l.mode])).toEqual([[b, "exclusive"]]);
+      });
+
+      it("lets an agent take over its own stale lease when nothing it holds sorts after it", () => {
+        const a = agent("a");
+        const own = grantTo(a, "migrations");
+        clock += 4 * MIN;
+        const r = engine.takeover({ agentId: a, leaseId: own.id, nonce: nonce(), probeConfirmedFree: true });
+        if (r.status !== "granted") throw new Error(`expected takeover, got ${JSON.stringify(r)}`);
+        expect(r.lease.fencingToken).toBeGreaterThan(own.fencingToken);
+        expect(engine.state().leases.map((l) => l.id)).toEqual([r.lease.id]);
+      });
+    });
   });
 
   describe("ledger", () => {
@@ -648,6 +771,62 @@ export function engineSuite(
         if (first.status !== "granted" || again.status !== "granted") throw new Error("expected grants");
         expect(again.lease.id).toBe(first.lease.id);
         expect(again.lease.fencingToken).toBeGreaterThan(first.lease.fencingToken);
+      });
+
+      describe("takeover (issue 034)", () => {
+        const takeover = (agentId: string, leaseId: string) => engine.takeover({ agentId, leaseId, nonce: nonce(), probeConfirmedFree: true });
+        const leaseOf = (r: ClaimResult) => {
+          if (r.status !== "granted") throw new Error(`expected grant, got ${r.status}`);
+          return r.lease;
+        };
+
+        it("refuses taking over a path that sorts before one the taker holds", () => {
+          const [a, b] = [agent("a"), agent("b")];
+          const target = leaseOf(claimAs(a, "path:src/a.ts"));
+          claimAs(b, "path:src-old/");
+          clock += 4 * MIN;
+          expect(takeover(b, target.id)).toEqual({
+            status: "denied",
+            reason: "rank_violation",
+            requested: { key: "path:src/a.ts", rank: 0 },
+            highestHeld: { key: "path:src-old/", rank: 0 },
+          });
+        });
+
+        it("refuses taking over a file inside a directory the taker holds", () => {
+          const [a, b] = [agent("a"), agent("b")];
+          const target = leaseOf(claimAs(a, "path:src/a.ts", "shared"));
+          claimAs(b, "path:src/", "shared");
+          clock += 4 * MIN;
+          engine.heartbeat(b);
+          expect(takeover(b, target.id)).toMatchObject({ status: "denied", reason: "rank_violation", highestHeld: { key: "path:src/" } });
+        });
+
+        it("gives a held glob the span of its literal prefix", () => {
+          const [a, b] = [agent("a"), agent("b")];
+          const target = leaseOf(claimAs(a, "path:src/zzz.ts"));
+          claimAs(b, "path:src/**/*.test.ts");
+          clock += 4 * MIN;
+          expect(takeover(b, target.id)).toMatchObject({ status: "denied", reason: "rank_violation" });
+        });
+
+        it("allows taking over a path wholly after everything the taker holds", () => {
+          const [a, b] = [agent("a"), agent("b")];
+          const target = leaseOf(claimAs(a, "path:src/a.ts"));
+          claimAs(b, "path:docs/");
+          claimAs(b, "path:src/0.ts"); // sorts before src/a.ts
+          clock += 4 * MIN;
+          const r = takeover(b, target.id);
+          expect(r).toMatchObject({ status: "granted", previousHolder: a });
+        });
+
+        it("orders path keys before other resources at the default pathRank", () => {
+          const [a, b] = [agent("a"), agent("b")];
+          const target = leaseOf(claimAs(a, "path:src/a.ts"));
+          claimAs(b, "migrations"); // rank 10, after every path key (pathRank 0)
+          clock += 4 * MIN;
+          expect(takeover(b, target.id)).toMatchObject({ status: "denied", reason: "rank_violation", requested: { rank: 0 }, highestHeld: { key: "migrations", rank: 10 } });
+        });
       });
     });
 

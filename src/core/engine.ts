@@ -650,7 +650,8 @@ export class CoordinationEngine {
   /**
    * Takes over a lease from a holder that appears dead. Both conditions are required:
    * the heartbeat is stale beyond staleFactor x interval, AND an independent probe
-   * confirms the resource is free. Either alone is not evidence.
+   * confirms the resource is free. Either alone is not evidence. A takeover is an
+   * acquisition, so it must also follow the ranked order (`rank_violation` otherwise).
    */
   takeover(input: TakeoverRequest): TakeoverResult {
     const req: TakeoverRequest = {
@@ -673,6 +674,30 @@ export class CoordinationEngine {
     if (!this.isActiveAgent(req.agentId)) return { status: "denied", reason: "unknown_agent" };
     const lease = this.store.getLease(req.leaseId);
     if (!lease) return { status: "denied", reason: "no_such_lease" };
+
+    // Ranked acquisition covers takeover too: the taken-over lease must lie entirely after
+    // every other live lease the taker holds, the same span check as a claim. Only the lease
+    // being taken over is left out, so a taker already holding the key is refused as well.
+    // Checked before the heartbeat, so an out-of-order taker is never told to wait and retry.
+    const requested = this.span(lease.key, lease.rank);
+    const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => l.id !== lease.id);
+    const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
+    const highest = offending.reduce<Lease | undefined>((max, l) => (!max || compareOrder(l, max) > 0 ? l : max), undefined);
+    if (highest) {
+      this.log({
+        event: "takeover_denied",
+        agentId: req.agentId,
+        key: lease.key,
+        leaseId: lease.id,
+        detail: `rank_violation: holds ${highest.key}@${highest.rank}`,
+      });
+      return {
+        status: "denied",
+        reason: "rank_violation",
+        requested: { key: requested.key, rank: requested.rank },
+        highestHeld: { key: highest.key, rank: highest.rank },
+      };
+    }
 
     const staleAfter = this.config.heartbeatIntervalMs * this.config.staleFactor;
     if (this.now() - lease.heartbeatAt <= staleAfter) {
