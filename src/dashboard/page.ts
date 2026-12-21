@@ -83,6 +83,15 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .probe.server-busy, .probe.server-error { color: var(--bad); border-color: var(--bad); }
   .probe.client { color: var(--warn); border-color: var(--warn); }
   .scroll { overflow-x: auto; }
+  .escalation { border: 2px solid var(--bad); border-radius: 6px; padding: 10px 14px; background: color-mix(in srgb, var(--bad) 10%, transparent); }
+  .escalation.pending { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+  .escalation h2 { color: var(--bad); }
+  .escalation.pending h2 { color: var(--warn); }
+  .escalation .reason { margin-top: 4px; font-weight: 600; }
+  tr.ev-escalation_requested { background: color-mix(in srgb, var(--warn) 14%, transparent); font-weight: 600; }
+  tr.ev-escalation_granted { background: color-mix(in srgb, var(--bad) 14%, transparent); font-weight: 600; }
+  tr.ev-escalation_ended { background: color-mix(in srgb, var(--ok) 12%, transparent); font-weight: 600; }
+  tr.ev-escalation_denied td.ev { color: var(--bad); }
 </style>
 </head>
 <body>
@@ -96,6 +105,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
   <span id="status" class="status">not connected</span>
 </header>
 <main>
+  <section id="escalation" class="escalation" hidden>
+    <h2>Workspace escalation</h2>
+    <div id="escalation-body"></div>
+  </section>
   <section>
     <h2>Resources in acquisition order</h2>
     <p class="hint">Agents must claim top to bottom: a claim is refused unless the resource comes after everything the agent already holds. Waiting is not queued yet, so "recent contenders" are agents refused for a conflict who have not since got the lease.</p>
@@ -229,9 +242,34 @@ const PAGE = /* html */ `<!DOCTYPE html>
 
   function render() {
     if (!view) return;
+    renderEscalation();
     renderResources();
     renderGrid();
     renderLedger();
+  }
+
+  // The workspace escalation (docs/issues/017): one lease that stops everyone else, shown first.
+  // Its reason is agent text and, like every value here, becomes a Text node.
+  function renderEscalation() {
+    var box = $("escalation"), body = $("escalation-body"), e = null;
+    view.leases.forEach(function (l) { if (l.escalation && !e) e = l; });
+    if (!e) { box.hidden = true; replace(body, []); return; }
+    var pending = e.escalation.state === "pending";
+    box.hidden = false;
+    box.className = "escalation " + (pending ? "pending" : "active");
+    var bits = [
+      pending ? "PENDING: waiting for current leases to drain; agents holding nothing cannot start" : "ACTIVE: every other agent is stopped",
+      "requested " + ago(e.escalation.requestedAt), "heartbeat " + ago(e.heartbeatAt), "lapses " + until(e.heartbeatAt + e.ttlMs),
+    ];
+    if (!pending) bits.push("fence #" + e.fencingToken);
+    if (typeof e.etaAt === "number") bits.push("ETA " + until(e.etaAt));
+    var children = [el("strong", "data", [agentLabel(e.agentId)]), " · ", bits.join(" · "), e.purpose ? el("div", "reason data", [e.purpose]) : null];
+    if (pending) {
+      var waiting = view.leases.filter(function (l) { return !l.escalation && l.agentId !== e.agentId; });
+      children.push(el("div", "muted data", ["Waiting on " + waiting.length + " lease(s): " +
+        waiting.map(function (l) { return agentLabel(l.agentId) + " on " + l.key; }).join(", ")]));
+    }
+    replace(body, children);
   }
 
   function leasesByKey() {
@@ -384,7 +422,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     retries = 0; everOpened = false; view = null; events = []; names = new Map();
     connect(workspace, token);
   });
-  setInterval(function () { if (view) { renderResources(); } }, 1000);
+  setInterval(function () { if (view) { renderEscalation(); renderResources(); } }, 1000);
 
   var initial = workspaceFromPath();
   if (initial) {

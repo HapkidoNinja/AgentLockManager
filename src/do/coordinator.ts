@@ -50,6 +50,7 @@ const ROUTES: Record<string, Operation> = {
   "POST heartbeat": "heartbeat",
   "POST release": "release",
   "POST takeover": "takeover",
+  "POST escalate": "escalate", // workspace escalation for a destructive operation (docs/issues/017): agent token
   // Server-side probes (docs/issues/016): admin only. A probe's secret is returned once, when issued.
   "GET probes": "manage_probes",
   "POST probes": "manage_probes",
@@ -169,6 +170,10 @@ export class Coordinator extends DurableObject<Env> {
           result = this.engine.takeover(req, outcomes);
           break;
         }
+        case "POST escalate":
+          requireFields({ ...body, agentId }, ["agentId", "reason", "nonce"]);
+          result = this.engine.escalate({ agentId: agentId!, reason: body.reason, ttlMs: body.ttlMs, etaAt: body.etaAt, nonce: body.nonce });
+          break;
         case "GET probes":
           return reply(this.engine.listProbes());
         case "POST probes":

@@ -6,6 +6,7 @@
 //   alm heartbeat | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
 //   alm fence [<key> [<token>]]                           may a write go ahead under this token?
+//   alm escalate --reason "drop legacy tables" --wait 5m -- npm run migrate:destructive
 //
 // Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (or --url, --workspace). The token is read only from
 // the environment, so it never shows up in a process list.
@@ -14,7 +15,7 @@
 // 4 lease lost while the command ran; 5 rate limited (after the client's own waits); 6 fence refused;
 // 130 interrupted.
 
-import { AlmClient, AlmError, AlmNetworkError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type FenceValidation, type LeaseMode, type TakeoverResult } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type EscalationResult, type FenceValidation, type LeaseMode, type TakeoverResult } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -38,6 +39,7 @@ Usage:
   alm state
   alm ledger [--since N]
   alm fence [<key> [<token>]]
+  alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] [-- command args...]
 
 With "-- command", claim holds the lease while the command runs, heartbeats in the background,
 and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
@@ -46,6 +48,11 @@ command, the key defaults to ALM_RESOURCE_KEY and the token to ALM_FENCING_TOKEN
 takeover needs the holder's heartbeat to be stale and the resource confirmed free. Where the
 workspace has a probe for the resource, the service asks it and ignores --probe-confirmed-free.
 Elsewhere, pass --probe-confirmed-free only after checking yourself (it is recorded as client-asserted).
+escalate stops the whole workspace for a destructive operation (force-push, destructive migration,
+production deploy). Hold no other lease. It waits up to --wait for other agents' leases to drain;
+with "-- command" it runs the command once active, heartbeats, and releases afterwards. The command
+gets ALM_LEASE_ID and ALM_FENCING_TOKEN (valid for writes to every key) and ALM_ESCALATION=1.
+Without a command, it prints one attempt's result (granted or pending); release the lease when done.
 
 Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
 Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
@@ -72,7 +79,7 @@ interface Parsed {
   rest: string[] | undefined;
 }
 
-const VALUE_FLAGS = new Set(["url", "workspace", "ttl", "mode", "purpose", "wait", "heartbeat", "since"]);
+const VALUE_FLAGS = new Set(["url", "workspace", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason"]);
 const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help"]);
 
 function parseArgs(argv: string[]): Parsed {
@@ -182,6 +189,43 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         io.stderr(`alm: fence refused: ${describeFence(result)}\n`);
         return 6;
       }
+      case "escalate": {
+        if (p.positional.length > 0) throw new UsageError("escalate takes no positional arguments. Give --reason.");
+        const reason = need(str(p.flags.get("reason")), "--reason: what destructive operation needs the whole workspace");
+        const ttl = str(p.flags.get("ttl"));
+        const wait = str(p.flags.get("wait"));
+        const beat = str(p.flags.get("heartbeat"));
+        const ttlMs = ttl ? parseDuration(ttl) : undefined;
+        if (p.rest === undefined) {
+          const result = await client.escalate(reason, { ttlMs }, io.signal);
+          out(result);
+          if (result.status !== "granted" && result.status !== "pending") io.stderr(`alm: escalation not granted: ${describeEscalation(result)}\n`);
+          return result.status === "granted" || result.status === "pending" ? 0 : 3;
+        }
+        if (p.rest.length === 0) throw new UsageError("Give a command after --.");
+        const [command, ...args] = p.rest;
+        let exit = 0;
+        await client.withEscalation(
+          reason,
+          async ({ lease, fencingToken, signal }) => {
+            io.stderr(`alm: workspace escalated (fencing token ${fencingToken})\n`);
+            exit = await io.runCommand(
+              command,
+              args,
+              { ALM_RESOURCE_KEY: lease.key, ALM_LEASE_ID: lease.id, ALM_FENCING_TOKEN: String(fencingToken), ALM_ESCALATION: "1" },
+              signal,
+            );
+          },
+          {
+            ttlMs,
+            waitMs: wait ? parseDuration(wait) : undefined,
+            heartbeatIntervalMs: beat ? parseDuration(beat) : undefined,
+            signal: io.signal,
+            onHeartbeatError: (e) => io.stderr(`alm: heartbeat failed: ${message(e)}\n`),
+          },
+        );
+        return exit;
+      }
       default:
         throw new UsageError(`Unknown command: ${p.command}.`);
     }
@@ -192,6 +236,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
     }
     if (error instanceof LeaseDeniedError) {
       io.stderr(`alm: lease not granted: ${describeDenied(error)}\n`);
+      return 3;
+    }
+    if (error instanceof EscalationDeniedError) {
+      io.stderr(`alm: escalation not granted: ${describeEscalation(error.result)}\n`);
       return 3;
     }
     if (error instanceof LeaseLostError) {
@@ -251,6 +299,15 @@ function describeDenied(error: LeaseDeniedError): string {
   if (r.status === "conflict") return `held by ${r.holders.map((h) => `${h.agentId} on ${h.key}`).join(", ")}`;
   if (r.status === "upgrade_conflict") return `cannot upgrade ${r.key} to exclusive while ${r.holders.map((h) => h.agentId).join(", ")} also hold it. Release your shared lease, then claim exclusive.`;
   if (r.status === "rank_violation") return `rank violation: ${r.requested.key} sorts before ${r.highestHeld.key}, which you hold. Release first.`;
+  if (r.status === "escalated") return `the workspace is escalated (${r.escalation.escalation?.state ?? "active"}) by ${r.escalation.agentId}. Wait until it ends.`;
+  return r.status;
+}
+
+/** One line on why an escalation is not active, from fields the service controls (the reason stays in the JSON). */
+function describeEscalation(r: EscalationResult): string {
+  if (r.status === "pending") return `still waiting for ${r.waitingOn.length} lease(s) of other agents: ${r.waitingOn.map((h) => `${h.agentId} on ${h.key}`).join(", ")}. The pending escalation was released.`;
+  if (r.status === "escalation_conflict") return `${r.escalation.agentId} already holds the workspace escalation (${r.escalation.escalation?.state ?? "active"}). Escalations are not queued; try again after it ends.`;
+  if (r.status === "rank_violation") return `you hold ${r.highestHeld.key}. An escalation comes before every resource: release your leases first.`;
   return r.status;
 }
 

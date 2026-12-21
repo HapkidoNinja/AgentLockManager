@@ -13,6 +13,7 @@ import {
   checkNonce,
   checkPurpose,
   checkRank,
+  checkReason,
   checkSha,
   checkTtl,
   clampDetail,
@@ -63,6 +64,8 @@ import {
 } from "./probes";
 import {
   DEFAULT_CONFIG,
+  ESCALATION_KEY,
+  ESCALATION_RANK,
   GATE_STATUSES,
   LEDGER_EVENTS,
   MERGE_GATE_MODES,
@@ -71,7 +74,9 @@ import {
   type ChangeCheckRequest,
   type ChangeCheckResult,
   type ChangeHolder,
+  type ChangeEscalation,
   type ClaimResult,
+  type EscalationResult,
   type FenceCheck,
   type FenceValidation,
   type EngineConfig,
@@ -80,6 +85,7 @@ import {
   type GateRecord,
   type GateStatus,
   type Lease,
+  type LeaseHolder,
   type LeaseMode,
   type LedgerEvent,
   type MergeGateMode,
@@ -99,6 +105,18 @@ export interface ClaimRequest {
   ttlMs?: number;
   etaAt?: number;
   purpose?: string;
+  /** Required. A retry with the same nonce returns the original result. */
+  nonce: string;
+}
+
+/** A workspace escalation request (issue 017). */
+export interface EscalateRequest {
+  agentId: string;
+  /** Required: the destructive operation that needs the workspace. Shown to other agents as data. */
+  reason: string;
+  /** At most `config.escalationMaxTtlMs`. Defaults to `config.escalationTtlMs`. */
+  ttlMs?: number;
+  etaAt?: number;
   /** Required. A retry with the same nonce returns the original result. */
   nonce: string;
 }
@@ -157,9 +175,10 @@ export type Operation =
   | "release"
   | "takeover"
   | "manage_probes"
-  | "record_gate";
+  | "record_gate"
+  | "escalate";
 
-const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate"]);
+const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate", "escalate"]);
 
 /** A bearer credential, reduced to what can be checked synchronously inside a transaction. */
 export type Credential =
@@ -225,6 +244,8 @@ function tokenInfo({ hash: _hash, ...info }: TokenRecord): TokenInfo {
  * Claiming keys in this order always passes the ranking check, unless two of them overlap.
  */
 export function compareOrder(a: { rank: number; key: string }, b: { rank: number; key: string }, opts: PathOptions = {}): number {
+  // The workspace escalation (issue 017) is first in the order, whatever a resource's rank.
+  if ((a.key === ESCALATION_KEY) !== (b.key === ESCALATION_KEY)) return a.key === ESCALATION_KEY ? -1 : 1;
   if (a.rank !== b.rank) return a.rank - b.rank;
   if (isPathKey(a.key) && isPathKey(b.key)) {
     const bySegment = comparePathKeys(a.key, b.key, opts);
@@ -242,6 +263,8 @@ interface OrderSpan {
   key: string;
   /** Set for path keys: the subtree this key spans. */
   subtree?: string[];
+  /** Set for the workspace escalation (issue 017): it comes before every resource. */
+  first?: true;
 }
 
 /**
@@ -249,6 +272,7 @@ interface OrderSpan {
  * an ordinary key falls wholly before or after it ("path:" is a prefix of every path key).
  */
 function wholeBefore(a: OrderSpan, b: OrderSpan): boolean {
+  if (a.first || b.first) return a.first === true && b.first !== true;
   if (a.rank !== b.rank) return a.rank < b.rank;
   if (a.subtree && b.subtree) return subtreeBefore(a.subtree, b.subtree);
   if (a.subtree) return b.key > a.key;
@@ -258,6 +282,20 @@ function wholeBefore(a: OrderSpan, b: OrderSpan): boolean {
 
 function modesConflict(a: LeaseMode, b: LeaseMode): boolean {
   return a === "exclusive" || b === "exclusive";
+}
+
+/** True for the workspace escalation lease (issue 017). */
+export function isEscalation(lease: Pick<Lease, "key">): boolean {
+  return lease.key === ESCALATION_KEY;
+}
+
+function holderOf({ agentId, key, mode, etaAt, heartbeatAt }: Lease): LeaseHolder {
+  return { agentId, key, mode, etaAt, heartbeatAt };
+}
+
+/** The ledger detail of a claim or takeover an escalation refused. */
+function escalatedDetail(escalation: Lease): string {
+  return `escalated: ${escalation.escalation?.state ?? "active"} by ${escalation.agentId}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +461,7 @@ export class CoordinationEngine {
     };
     if (spec.modes === undefined) delete spec.modes;
     if (spec.description === undefined) delete spec.description;
+    if (spec.key === ESCALATION_KEY) throw new InputError("key", `'${ESCALATION_KEY}' is reserved for the workspace escalation.`);
     if (isPathKey(spec.key)) {
       const parsed = this.parsePath(spec.key);
       if (!parsed.ok) throw new Error(`Invalid path key: ${parsed.reason}.`);
@@ -693,6 +732,7 @@ export class CoordinationEngine {
     for (const l of leases) {
       this.store.deleteLease(l.id);
       this.log({ event: "release", agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked", actor });
+      this.logEscalationEnd(l, "revoked", actor);
     }
     return leases;
   }
@@ -731,6 +771,11 @@ export class CoordinationEngine {
   private decideClaim(req: ClaimRequest): ClaimResult {
     const mode = req.mode ?? "exclusive";
     if (!this.isActiveAgent(req.agentId)) return { status: "unknown_agent", agentId: req.agentId };
+    if (req.key === ESCALATION_KEY) {
+      const reason = "reserved for the workspace escalation (use escalate)";
+      this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: `invalid_key: ${reason}` });
+      return { status: "invalid_key", key: req.key, reason };
+    }
 
     let path: PathPattern | undefined;
     if (isPathKey(req.key)) {
@@ -771,6 +816,13 @@ export class CoordinationEngine {
         requested: { key: resource.key, rank: resource.rank },
         highestHeld: { key: highest.key, rank: highest.rank },
       };
+    }
+
+    // A workspace escalation stops new work (issue 017). Checked after ranking, before conflicts.
+    const escalation = this.escalationBlocking(req.agentId);
+    if (escalation) {
+      this.log({ event: "claim_denied", agentId: req.agentId, key: req.key, detail: escalatedDetail(escalation) });
+      return { status: "escalated", escalation };
     }
 
     // Re-claiming a resource the agent already holds refreshes that lease instead of duplicating it.
@@ -840,8 +892,150 @@ export class CoordinationEngine {
       if (!lease || lease.agentId !== agentId) return false;
       this.store.deleteLease(leaseId);
       this.log({ event: "release", agentId, key: lease.key, leaseId, fencingToken: lease.fencingToken });
+      this.logEscalationEnd(lease, "released");
       return true;
     });
+  }
+
+  // ----- Workspace escalation (docs/issues/017) -----
+
+  /**
+   * Asks for the whole workspace, for a destructive operation. The escalation is one lease on the
+   * reserved key `ESCALATION_KEY`, first in the acquisition order, so:
+   *  - The agent must hold no live lease (`rank_violation` otherwise): it is acquired first, like
+   *    the lowest-ranked resource. While it waits it holds nothing anyone else waits on.
+   *  - Only one at a time. Another agent's live escalation refuses this one (`escalation_conflict`),
+   *    never queued: two pending escalations would only wait on each other's drain.
+   *  - If another agent holds a live lease, it is stored `pending` and the result lists those leases.
+   *    New claims and takeovers by agents holding nothing are refused meanwhile (`escalated`); agents
+   *    holding leases may go on claiming in order, so they can finish and release. Blocking them too
+   *    would deadlock: the escalation would wait on them while they wait on it.
+   *  - Once no other agent holds a live lease, it becomes `active` with a new fencing token, which
+   *    covers every key. Calling escalate again (a new nonce) is how a pending escalation checks; an
+   *    active one is returned as is. Heartbeats keep it, release ends it, and its TTL is short.
+   * Every step is logged: `escalation_requested`, `escalation_granted`, `escalation_denied`, and
+   * `escalation_ended` after the `release` or `expire` that ends it.
+   */
+  escalate(input: EscalateRequest): EscalationResult {
+    const req: EscalateRequest = {
+      agentId: checkId("agentId", input.agentId),
+      reason: checkReason(input.reason),
+      ttlMs: this.checkEscalationTtl(input.ttlMs),
+      etaAt: checkEta(input.etaAt),
+      nonce: checkNonce(input.nonce),
+    };
+    return this.store.transaction(() => {
+      const prior = this.store.getNonceResult(req.agentId, req.nonce);
+      if (prior) return JSON.parse(prior) as EscalationResult;
+      this.sweepLapsed(this.now());
+      const result = this.decideEscalation(req);
+      this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
+      return result;
+    });
+  }
+
+  private decideEscalation(req: EscalateRequest): EscalationResult {
+    if (!this.isActiveAgent(req.agentId)) return { status: "unknown_agent", agentId: req.agentId };
+    const row = { agentId: req.agentId, key: ESCALATION_KEY };
+
+    // First in the order: nothing may be held before it. The agent's own escalation is not counted.
+    const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => !isEscalation(l));
+    const highest = this.highestOf(held);
+    if (highest) {
+      this.log({ event: "escalation_denied", ...row, detail: `rank_violation: holds ${highest.key}@${highest.rank}` });
+      return { status: "rank_violation", requested: { key: ESCALATION_KEY, rank: ESCALATION_RANK }, highestHeld: { key: highest.key, rank: highest.rank } };
+    }
+
+    const current = this.liveEscalation();
+    if (current && current.agentId !== req.agentId) {
+      this.log({ event: "escalation_denied", ...row, leaseId: current.id, detail: `escalation_conflict: ${current.escalation?.state ?? "active"} by ${current.agentId}` });
+      return { status: "escalation_conflict", escalation: current };
+    }
+    if (current?.escalation?.state === "active") return { status: "granted", lease: current };
+
+    const waitingOn = this.escalationWaitsOn(req.agentId);
+    let lease = current;
+    if (!lease) {
+      const t = this.now();
+      lease = {
+        id: this.newId(),
+        key: ESCALATION_KEY,
+        agentId: req.agentId,
+        mode: "exclusive",
+        rank: ESCALATION_RANK,
+        fencingToken: 0, // none until it is active: a pending escalation authorizes no write
+        grantedAt: t,
+        heartbeatAt: t,
+        ttlMs: req.ttlMs ?? this.config.escalationTtlMs,
+        etaAt: req.etaAt,
+        purpose: req.reason,
+        escalation: { state: "pending", requestedAt: t },
+      };
+      this.store.putLease(lease);
+      this.log({ event: "escalation_requested", ...row, leaseId: lease.id, detail: req.reason });
+    }
+    if (waitingOn.length > 0) return { status: "pending", lease, waitingOn: waitingOn.map(holderOf) };
+
+    // Drained: nobody else holds a live lease, and nobody else can get one now. Grant it.
+    const t = this.now();
+    const active: Lease = {
+      ...lease,
+      fencingToken: this.store.nextFencingToken(),
+      grantedAt: t,
+      heartbeatAt: t,
+      escalation: { state: "active", requestedAt: lease.escalation?.requestedAt ?? t },
+    };
+    this.store.putLease(active);
+    this.log({ event: "escalation_granted", ...row, leaseId: active.id, fencingToken: active.fencingToken, detail: active.purpose });
+    return { status: "granted", lease: active };
+  }
+
+  /** The live escalation, if any. There is at most one: escalate refuses a second. */
+  liveEscalation(): Lease | undefined {
+    return this.liveLeases(this.store.leasesForKey(ESCALATION_KEY))[0];
+  }
+
+  /** Other agents' live leases, which a pending escalation waits for, in acquisition order. */
+  private escalationWaitsOn(agentId: string): Lease[] {
+    return this.liveLeases(this.store.allLeases())
+      .filter((l) => l.agentId !== agentId && !isEscalation(l))
+      .sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken);
+  }
+
+  /**
+   * The escalation that refuses new work by `agentId`, if any: an active one held by someone else,
+   * or a pending one when the agent holds no live lease (its own pending one included: it waits
+   * holding nothing). An agent holding a lease may go on during a pending escalation, so it can finish.
+   */
+  private escalationBlocking(agentId: string): Lease | undefined {
+    const escalation = this.liveEscalation();
+    if (!escalation) return undefined;
+    if (escalation.escalation?.state === "pending") {
+      const holds = this.liveLeases(this.store.leasesForAgent(agentId)).some((l) => !isEscalation(l));
+      return holds ? undefined : escalation;
+    }
+    return escalation.agentId === agentId ? undefined : escalation;
+  }
+
+  private logEscalationEnd(lease: Lease, how: "released" | "expired" | "revoked", actor?: Actor): void {
+    if (!isEscalation(lease)) return;
+    this.log({
+      ...(actor ? { actor } : {}),
+      event: "escalation_ended",
+      agentId: lease.agentId,
+      key: lease.key,
+      leaseId: lease.id,
+      fencingToken: lease.fencingToken,
+      detail: `${how} (${lease.escalation?.state ?? "active"})`,
+    });
+  }
+
+  private checkEscalationTtl(ttlMs: unknown): number | undefined {
+    const ttl = checkTtl(ttlMs);
+    if (ttl !== undefined && ttl > this.config.escalationMaxTtlMs) {
+      throw new InputError("ttlMs", `An escalation's ttlMs is at most ${this.config.escalationMaxTtlMs} ms. Heartbeat to keep it longer.`);
+    }
+    return ttl;
   }
 
   /**
@@ -898,6 +1092,14 @@ export class CoordinationEngine {
     if (!this.isActiveAgent(req.agentId)) return { ok: false, result: { status: "denied", reason: "unknown_agent" } };
     const lease = this.store.getLease(req.leaseId);
     if (!lease) return { ok: false, result: { status: "denied", reason: "no_such_lease" } };
+    // The escalation has a short TTL and covers the whole workspace: it lapses, it is never taken over.
+    if (isEscalation(lease)) {
+      return {
+        ok: false,
+        result: { status: "denied", reason: "escalation_lease" },
+        event: { event: "takeover_denied", agentId: req.agentId, key: lease.key, leaseId: lease.id, detail: "escalation_lease" },
+      };
+    }
 
     // Ranked acquisition covers takeover too: the taken-over lease must lie entirely after
     // every other live lease the taker holds, the same span check as a claim. Only the lease
@@ -917,6 +1119,17 @@ export class CoordinationEngine {
           highestHeld: { key: highest.key, rank: highest.rank },
         },
         event: { event: "takeover_denied", agentId: req.agentId, key: lease.key, leaseId: lease.id, detail: `rank_violation: holds ${highest.key}@${highest.rank}` },
+      };
+    }
+
+    // A takeover starts work like a claim, so a workspace escalation refuses it by the same rule (issue 017).
+    // Checked before the heartbeat, so a refused taker is never told to wait and retry, and no probe is called.
+    const escalation = this.escalationBlocking(req.agentId);
+    if (escalation) {
+      return {
+        ok: false,
+        result: { status: "denied", reason: "escalated", escalation },
+        event: { event: "takeover_denied", agentId: req.agentId, key: lease.key, leaseId: lease.id, detail: escalatedDetail(escalation) },
       };
     }
 
@@ -1039,6 +1252,7 @@ export class CoordinationEngine {
     for (const l of lapsed) {
       this.store.deleteLease(l.id);
       this.log({ event: "expire", agentId: l.agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken });
+      this.logEscalationEnd(l, "expired");
     }
     return lapsed;
   }
@@ -1066,14 +1280,17 @@ export class CoordinationEngine {
       if (!parsed.ok) throw new InputError("key", `Invalid path key: ${parsed.reason}.`);
       path = parsed.pattern;
     }
-    const live = this.liveLeases(this.overlappingLeases(key, path));
+    // An active escalation (issue 017) covers every key. A pending one has no token and covers nothing.
+    const live = this.liveLeases(this.overlappingLeases(key, path)).filter((l) => !isEscalation(l));
+    const escalation = this.liveEscalation();
+    if (escalation?.escalation?.state === "active") live.push(escalation);
     const match = live.find((l) => l.fencingToken === fencingToken);
     const newest = live.reduce<number | undefined>((max, l) => (max === undefined || l.fencingToken > max ? l.fencingToken : max), undefined);
     const base = { key, fencingToken };
     const current = newest !== undefined && newest !== fencingToken ? { currentToken: newest } : {};
     if (match) {
       const lease = { id: match.id, key: match.key, agentId: match.agentId, mode: match.mode, fencingToken: match.fencingToken };
-      if (!path || patternCovers(this.pathPattern(match.key), path)) return { ...base, valid: true, lease };
+      if (!path || isEscalation(match) || patternCovers(this.pathPattern(match.key), path)) return { ...base, valid: true, lease };
       return { ...base, valid: false, problem: "not_covering", lease, ...current };
     }
     if (newest !== undefined && newest > fencingToken) return { ...base, valid: false, problem: "superseded", ...current };
@@ -1140,8 +1357,9 @@ export class CoordinationEngine {
     const fenceChecks = fences.map((f) => this.checkFence(f, own));
     const gate = headSha === undefined ? undefined : this.checkGate(headSha, own);
     const gateOk = this.mergeGate !== "required" || gate?.status === "passed";
+    const escalation = this.changeEscalation(own);
     return {
-      ok: blocking.length === 0 && fenceChecks.every((f) => f.valid) && gateOk,
+      ok: blocking.length === 0 && fenceChecks.every((f) => f.valid) && gateOk && !escalation?.blocks,
       checkedAt: this.now(),
       actor,
       blocking,
@@ -1149,6 +1367,26 @@ export class CoordinationEngine {
       unleasedPaths: paths.length - coveredByAny.size,
       fences: fenceChecks,
       ...(gate ? { gate } : {}),
+      ...(escalation ? { escalation } : {}),
+    };
+  }
+
+  /**
+   * The live escalation as a change sees it (issue 017). Applying a change is a write, so an active
+   * escalation held by another agent blocks it. A pending one blocks nothing: it waits for holders
+   * to finish, and finishing may mean merging.
+   */
+  private changeEscalation(own: string | undefined): ChangeEscalation | undefined {
+    const l = this.liveEscalation();
+    if (!l) return undefined;
+    const state = l.escalation?.state ?? "active";
+    const mine = own !== undefined && l.agentId === own;
+    const { id, agentId, fencingToken, grantedAt, heartbeatAt, etaAt, purpose } = l;
+    return {
+      lease: { id, agentId, fencingToken, grantedAt, heartbeatAt, etaAt, purpose, state, requestedAt: l.escalation?.requestedAt ?? grantedAt },
+      agentName: this.store.getAgent(agentId)?.name,
+      own: mine,
+      blocks: state === "active" && !mine,
     };
   }
 
@@ -1351,9 +1589,18 @@ export class CoordinationEngine {
     return result;
   }
 
-  /** `nextExpiryAt` is when the earliest live lease lapses (service clock), for the dashboard. */
-  state(): { resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number } {
-    return { resources: this.store.listResources(), leases: this.liveLeases(this.store.allLeases()), nextExpiryAt: this.nextExpiryAt() };
+  /**
+   * `nextExpiryAt` is when the earliest live lease lapses (service clock), for the dashboard.
+   * `escalation` is the live workspace escalation (issue 017), which is also among `leases`.
+   */
+  state(): { resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease } {
+    const escalation = this.liveEscalation();
+    return {
+      resources: this.store.listResources(),
+      leases: this.liveLeases(this.store.allLeases()),
+      nextExpiryAt: this.nextExpiryAt(),
+      ...(escalation ? { escalation } : {}),
+    };
   }
 
   ledger(sinceSeq?: number, limit?: number) {
@@ -1485,6 +1732,7 @@ export class CoordinationEngine {
   }
 
   private span(key: string, rank: number): OrderSpan {
+    if (key === ESCALATION_KEY) return { rank: ESCALATION_RANK, key, first: true };
     if (!isPathKey(key)) return { rank, key };
     return { rank: this.config.pathRank, key, subtree: this.pathPattern(key).literalPrefix };
   }

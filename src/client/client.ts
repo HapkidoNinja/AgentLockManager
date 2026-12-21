@@ -12,9 +12,9 @@
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
 // Types come from src/core/types.ts as type-only imports (erased at runtime).
 
-import type { ClaimResult, FenceValidation, GateRecord, GateStatus, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult } from "../core/types";
+import type { ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult } from "../core/types";
 
-export type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult };
+export type { ClaimResult, EscalationResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -102,6 +102,16 @@ export class LeaseDeniedError extends Error {
   }
 }
 
+/** `withEscalation` could not get the workspace. `result` is the service's last answer (pending, escalation_conflict, ...). */
+export class EscalationDeniedError extends Error {
+  readonly result: Exclude<EscalationResult, { status: "granted" }>;
+  constructor(result: Exclude<EscalationResult, { status: "granted" }>, message?: string) {
+    super(message ?? `Escalation not granted: ${result.status}`);
+    this.name = "EscalationDeniedError";
+    this.result = result;
+  }
+}
+
 /** The lease was lost while `withLease` was running: it expired, was taken over, or could not be refreshed. */
 export class LeaseLostError extends Error {
   readonly lease: Lease;
@@ -147,6 +157,36 @@ export interface ProbeDefinition {
   timeoutMs?: number;
   /** Extra attempts after a timeout, network error, 429 or 5xx, 0 to 2. Default 1. */
   retries?: number;
+}
+
+/** Options for `escalate` (docs/design.md, "Escalation"). The reason is a separate, required argument. */
+export interface EscalateOptions {
+  /** Lifetime without a heartbeat. At most 10 minutes; the service default (5 minutes) applies when omitted. */
+  ttlMs?: number;
+  /** Estimated end, as the service's clock sees it. */
+  etaAt?: number;
+  /** Pass the same nonce to retry a call whose answer you never received. Generated when omitted. */
+  nonce?: string;
+}
+
+/** How `withLease` and `withEscalation` keep a lease while `fn` runs. */
+interface HoldOptions {
+  /** Heartbeat period. Default: a third of the lease TTL, at most 60 s. */
+  heartbeatIntervalMs?: number;
+  /** Aborts waiting, and aborts the `signal` that `fn` receives. */
+  signal?: AbortSignal;
+  /** Called when a background heartbeat fails. The lease is only declared lost once its TTL could have run out. */
+  onHeartbeatError?: (error: unknown) => void;
+}
+
+export interface WithEscalationOptions extends EscalateOptions, HoldOptions {
+  /**
+   * How long to wait for other agents' leases to drain, or for another agent's escalation to end.
+   * Default 0: give up unless granted at once. A pending escalation is released on giving up.
+   */
+  waitMs?: number;
+  /** Pause between attempts while waiting. Default 2000. */
+  pollMs?: number;
 }
 
 export interface WithLeaseOptions extends ClaimOptions {
@@ -229,10 +269,24 @@ export class AlmClient {
     return this.request<TakeoverResult>("POST", "takeover", { ...rest, nonce: nonce ?? this.nonce() }, signal);
   }
 
+  /**
+   * One escalation attempt (`POST escalate`, docs/design.md "Escalation"): asks for the whole
+   * workspace for a destructive operation. `pending`, `escalation_conflict` and `rank_violation`
+   * come back as results. A pending escalation becomes active by calling this again (a new nonce)
+   * once other agents' leases are gone; heartbeat meanwhile. Release its lease to end it.
+   */
+  escalate(reason: string, options: EscalateOptions = {}, signal?: AbortSignal): Promise<EscalationResult> {
+    const { nonce, ...rest } = options;
+    return this.request<EscalationResult>("POST", "escalate", { reason, ...rest, nonce: nonce ?? this.nonce() }, signal);
+  }
+
   // ----- Reads (any valid token) -----
 
-  /** `nextExpiryAt`: when the earliest live lease lapses, on the service clock (absent if none). */
-  state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number }> {
+  /**
+   * `nextExpiryAt`: when the earliest live lease lapses, on the service clock (absent if none).
+   * `escalation`: the live workspace escalation, if any (also among `leases`).
+   */
+  state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease }> {
     return this.request("GET", "state", undefined, signal);
   }
 
@@ -318,7 +372,55 @@ export class AlmClient {
    *   reported when `fn` itself succeeded.
    */
   async withLease<T>(key: string, fn: (handle: LeaseHandle) => Promise<T> | T, options: WithLeaseOptions = {}): Promise<T> {
-    const lease = await this.acquire(key, options);
+    return this.hold(await this.acquire(key, options), fn, options);
+  }
+
+  /**
+   * Escalates (see `escalate`), runs `fn` once the escalation is active, heartbeating in the
+   * background, then releases it in `finally`. Hold no other lease when calling it.
+   *
+   * - While pending it heartbeats and asks again every `pollMs`, for up to `waitMs`. Giving up
+   *   (time up, or the signal aborts) releases the pending escalation and rejects with
+   *   `EscalationDeniedError` (or the abort reason).
+   * - `fn` gets the escalation's fencing token, valid for writes to every key while it is active,
+   *   and a signal that aborts if it is lost. Loss and errors behave as in `withLease`.
+   */
+  async withEscalation<T>(reason: string, fn: (handle: LeaseHandle) => Promise<T> | T, options: WithEscalationOptions = {}): Promise<T> {
+    return this.hold(await this.acquireEscalation(reason, options), fn, options);
+  }
+
+  private async acquireEscalation(reason: string, options: WithEscalationOptions): Promise<Lease> {
+    const { waitMs = 0, pollMs = 2000, signal, ttlMs, etaAt, nonce } = options;
+    const deadline = Date.now() + waitMs;
+    let pending: Lease | undefined;
+    let lastBeat = Date.now();
+    try {
+      for (let attempt = 0; ; attempt++) {
+        // A pending result is remembered under its nonce, so each later attempt needs a new one.
+        const result = await this.escalate(reason, { ttlMs, etaAt, nonce: attempt === 0 ? nonce : undefined }, signal);
+        if (result.status === "granted") return result.lease;
+        pending = result.status === "pending" ? result.lease : undefined;
+        const waitable = result.status === "pending" || result.status === "escalation_conflict";
+        if (!waitable || Date.now() + pollMs > deadline) {
+          if (pending) await this.release(pending.id).catch(() => false);
+          pending = undefined;
+          throw new EscalationDeniedError(result);
+        }
+        // Keep the pending escalation alive while waiting: asking again does not refresh it.
+        if (pending && Date.now() - lastBeat >= Math.min(MAX_HEARTBEAT_MS, pending.ttlMs / 3)) {
+          await this.heartbeat(undefined, signal);
+          lastBeat = Date.now();
+        }
+        await this.sleepFn(pollMs, signal);
+      }
+    } catch (error) {
+      // Aborted or failed while pending: give the workspace back rather than leave it blocked.
+      if (pending) await this.release(pending.id).catch(() => false);
+      throw error;
+    }
+  }
+
+  private async hold<T>(lease: Lease, fn: (handle: LeaseHandle) => Promise<T> | T, options: HoldOptions): Promise<T> {
     const lost = new AbortController();
     let lostError: LeaseLostError | undefined;
     let stopped = false;

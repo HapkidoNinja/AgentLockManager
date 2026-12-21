@@ -8,6 +8,7 @@ A reproducible demo (issue 008) of what a local lock cannot do. Three agents on 
 4. Crash recovery: an agent is killed, the alarm expires its lease, and another agent gets the resource with a higher token.
 5. Takeover of a hung agent's lease: refused while its heartbeat is fresh, granted once it is stale and the probe confirms. Then a takeover out of ranked order is refused, stale heartbeat or not. Optionally, the service asks its own probe and refuses a takeover the client swears is safe (#16).
 6. The merge check: a pull request touching a leased file goes red naming the holder, then green after the release.
+7. Optionally, an escalation for a destructive migration: new work stops, a holder finishes, then the escalation runs alone (#17).
 
 The demo uses only the `alm` CLI (`src/client/bin.ts`), the MCP endpoint and the REST API. A small driver, `examples/demo/alm-demo.ts`, adds setup, the crash and checks of the ledger. It decides nothing: every outcome comes from the service.
 
@@ -386,6 +387,25 @@ Close the pull request without merging and delete its branch (the command `merge
 ```powershell
 gh pr close alm/<alpha id>/demo-merge-check-<stamp> --delete-branch
 ```
+
+## Beat 7 (optional): escalate for a destructive migration
+
+A migration that drops a table needs every other agent to stop (issue 017). Start from nothing held (`alm-demo reset` on machine 1). Window B (laptop-bravo) runs an ordinary migration that takes half a minute:
+
+```powershell
+alm claim migrations --ttl 2m --purpose "demo: routine migration" '--' powershell -NoProfile -Command "Start-Sleep 30"
+```
+
+Window C (cloud-charlie) asks for the whole workspace while bravo is still working:
+
+```powershell
+alm escalate --reason "demo: drop the legacy tables" --wait 2m '--' powershell -NoProfile -Command "Start-Sleep 10"
+```
+
+- **Pending.** The dashboard shows an amber **Workspace escalation** banner: charlie's reason, and "waiting on 1 lease(s)": bravo's `migrations`. The ledger has `escalation_requested`.
+- Window A (laptop-alpha), which holds nothing, tries to start: `alm claim db:schema` exits `3` with `the workspace is escalated (pending) by <charlie's id>`. Bravo, which holds a lease, could still claim `db:schema` or `deploy:staging` to finish its work.
+- **Active.** When bravo's command ends and releases, charlie's escalation becomes active within two seconds: the banner turns red, the ledger shows `escalation_granted` with a fencing token newer than bravo's, and charlie's command runs with `ALM_FENCING_TOKEN` set to it. While the escalation is active, that token is valid for writes to any key: `alm fence db:schema <token>` from window C exits `0`. Meanwhile every other claim is refused, and the merge check fails every other agent's pull request.
+- **Ended.** Charlie's command finishes, the escalation is released (`escalation_ended`, `released (active)`), the banner disappears, and alpha's claim succeeds.
 
 ## Afterwards
 

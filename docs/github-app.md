@@ -12,6 +12,7 @@ This page is the hand-off for creating and installing the App. The code is in `s
   - a fencing token the pull request declares is stale;
   - GitHub cannot list every changed file (it lists at most 3,000);
   - the workspace requires a green gate and there is no passed gate result for the pull request's exact head commit (see **Green gate** below);
+  - another agent's workspace escalation is active (issue 017), whatever files the pull request changes. A pending escalation is shown but does not fail it, because holders may need to merge to finish. The escalating agent's own pull requests are not blocked;
   - the check cannot run at all (the output says why), or has failed to update 8 times in a row after an earlier pass ("Could not re-check leases").
 - **The pull request's own agent is never blocked by its own leases.** The agent is named by either:
   - a branch called `alm/<agent id>/<anything>` (or just `alm/<agent id>`), or
@@ -30,7 +31,7 @@ This page is the hand-off for creating and installing the App. The code is in `s
   - when the pull request is opened, reopened, pushed to (`synchronize`), edited or marked ready for review;
   - when someone clicks **Re-run**;
   - when a lease on a path key overlapping one of its files is granted, released, expires or is taken over;
-  - when a gate result for its head commit is recorded, or a workspace setting changes.
+  - when a gate result for its head commit is recorded, a workspace setting changes, or a workspace escalation is requested, becomes active or ends.
 
   A lease change posts a new check run only if the outcome changed.
 - **The output names each blocking holder:** its agent name and id, the lease key and mode, the fencing token, its purpose, when it was granted, its last heartbeat and its ETA, and the changed files under it. Text written by agents and authors is quoted in code spans and never acted on.

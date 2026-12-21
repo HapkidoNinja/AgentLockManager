@@ -208,3 +208,45 @@ describe("renderUnverified (docs/issues/057)", () => {
     expect(r.summary).toContain("after 8 attempts in a row, so its earlier pass may no longer hold");
   });
 });
+
+describe("renderCheck: workspace escalation (docs/issues/017)", () => {
+  const esc = (state: "pending" | "active", over: Partial<NonNullable<ChangeCheckResult["escalation"]>> = {}): NonNullable<ChangeCheckResult["escalation"]> => ({
+    lease: { id: "E1", agentId: "agent-e", fencingToken: state === "active" ? 41 : 0, grantedAt: T, heartbeatAt: T + 60_000, purpose: "drop `tables` @here", state, requestedAt: T - 60_000 },
+    agentName: "Agent E",
+    own: false,
+    blocks: state === "active",
+    ...over,
+  });
+
+  it("fails while another agent's escalation is active, naming it, with the reason as data", () => {
+    const r = render(result({ ok: false, escalation: esc("active") }));
+    expect(r.conclusion).toBe("failure");
+    expect(r.title).toBe("Blocked: workspace escalated by another agent");
+    expect(r.summary).toContain("### Workspace escalation");
+    expect(r.summary).toContain("**Active.** `Agent E` (`agent-e`) holds the whole workspace for a destructive operation (fencing token 41).");
+    expect(r.summary).toContain("- Reason: ``drop `tables` @here``");
+    expect(r.summary).toContain(CHECK_DATA_RULE);
+  });
+
+  it("shows a pending escalation without failing, and its own agent's escalation as not blocking", () => {
+    const p = render(result({ escalation: esc("pending") }));
+    expect(p.conclusion).toBe("success");
+    expect(p.title).toBe("No conflicting leases");
+    expect(p.summary).toContain("**Pending.**");
+    const own = render(result({ escalation: esc("active", { own: true, blocks: false }) }));
+    expect(own.conclusion).toBe("success");
+    expect(own.summary).toContain("held by this pull request's own agent");
+  });
+
+  it("posts again when the escalation starts, becomes active or ends (the decision changes)", () => {
+    const none = render(result()).decision;
+    const pending = render(result({ escalation: esc("pending") })).decision;
+    const active = render(result({ ok: false, escalation: esc("active") })).decision;
+    expect(new Set([none, pending, active].map((d) => JSON.stringify(d))).size).toBe(3);
+  });
+
+  it("names both causes when leases also block", () => {
+    const r = render(result({ ok: false, escalation: esc("active"), blocking: [holder("p")] }));
+    expect(r.title).toBe("Blocked: workspace escalated by another agent; 1 lease held by other agents");
+  });
+});
