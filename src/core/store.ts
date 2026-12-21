@@ -45,7 +45,12 @@ export interface Store {
 
   /** Idempotency: the stored result for a (agentId, nonce) pair, if any. */
   getNonceResult(agentId: string, nonce: string): string | undefined;
-  putNonceResult(agentId: string, nonce: string, result: string): void;
+  /** `ts` is the service time of the request, so results can be expired (docs/issues/020). */
+  putNonceResult(agentId: string, nonce: string, result: string, ts: number): void;
+  /** Deletes up to `limit` nonce results stamped before `ts`, oldest first. Returns how many. */
+  deleteNoncesBefore(ts: number, limit: number): number;
+  /** The stamp of the oldest nonce result, if there are any. */
+  oldestNonceAt(): number | undefined;
 
   appendLedger(event: LedgerEvent): void;
   readLedger(sinceSeq?: number, limit?: number): LedgerEvent[];
@@ -57,6 +62,14 @@ export interface Store {
   /** The workspace's probe signing secret. Stored as is: the service needs it to sign. Never listed or logged. */
   getProbeSecret(): string | undefined;
   putProbeSecret(secret: string): void;
+  /** Lowest and highest sequence number in the ledger, or undefined if it is empty. */
+  ledgerBounds(): { minSeq: number; maxSeq: number } | undefined;
+  /** Deletes ledger rows by sequence number (retention). Sequence numbers are never reused. */
+  deleteLedgerRows(seqs: number[]): void;
+
+  /** Named numbers kept for the adapter's scheduling, such as when pruning may next run. */
+  getMeta(name: string): number | undefined;
+  putMeta(name: string, value: number): void;
 }
 
 /** In-memory Store for tests and local reasoning. transaction() rolls back on throw. */
@@ -65,8 +78,10 @@ export class MemoryStore implements Store {
   private agents = new Map<string, Agent>();
   private tokens = new Map<string, TokenRecord>();
   private leases = new Map<string, Lease>();
-  private nonces = new Map<string, string>();
+  private nonces = new Map<string, { result: string; ts: number }>();
   private ledger: LedgerEvent[] = [];
+  private lastSeq = 0;
+  private meta = new Map<string, number>();
   private fence = 0;
   private settings = new Map<string, string>();
   private probes = new Map<string, ProbeSpec>();
@@ -91,6 +106,8 @@ export class MemoryStore implements Store {
       leases: new Map([...this.leases].map(([k, v]) => [k, { ...v }])),
       nonces: new Map(this.nonces),
       ledger: [...this.ledger],
+      lastSeq: this.lastSeq,
+      meta: new Map(this.meta),
       fence: this.fence,
       settings: new Map(this.settings),
       probes: new Map(this.probes),
@@ -106,6 +123,8 @@ export class MemoryStore implements Store {
     this.leases = s.leases;
     this.nonces = s.nonces;
     this.ledger = s.ledger;
+    this.lastSeq = s.lastSeq;
+    this.meta = s.meta;
     this.fence = s.fence;
     this.settings = s.settings;
     this.probes = s.probes;
@@ -152,10 +171,20 @@ export class MemoryStore implements Store {
     for (const id of [...this.gates.keys()].slice(0, Math.max(0, this.gates.size - keep))) this.gates.delete(id);
   }
 
-  getNonceResult(agentId: string, nonce: string) { return this.nonces.get(`${agentId}\u0000${nonce}`); }
-  putNonceResult(agentId: string, nonce: string, result: string) { this.nonces.set(`${agentId}\u0000${nonce}`, result); }
+  getNonceResult(agentId: string, nonce: string) { return this.nonces.get(`${agentId}\u0000${nonce}`)?.result; }
+  putNonceResult(agentId: string, nonce: string, result: string, ts: number) { this.nonces.set(`${agentId}\u0000${nonce}`, { result, ts }); }
+  deleteNoncesBefore(ts: number, limit: number) {
+    const old = [...this.nonces].filter(([, v]) => v.ts < ts).sort((a, b) => a[1].ts - b[1].ts).slice(0, limit);
+    for (const [k] of old) this.nonces.delete(k);
+    return old.length;
+  }
+  oldestNonceAt() {
+    let oldest: number | undefined;
+    for (const v of this.nonces.values()) if (oldest === undefined || v.ts < oldest) oldest = v.ts;
+    return oldest;
+  }
 
-  appendLedger(event: LedgerEvent) { this.ledger.push({ ...event, seq: this.ledger.length + 1 }); }
+  appendLedger(event: LedgerEvent) { this.ledger.push({ ...event, seq: ++this.lastSeq }); }
   readLedger(sinceSeq = 0, limit = 500) { return this.ledger.filter((e) => (e.seq ?? 0) > sinceSeq).slice(0, limit); }
 
   listProbes() { return [...this.probes.values()].map((p) => ({ ...p })).sort((a, b) => (a.prefix < b.prefix ? -1 : a.prefix > b.prefix ? 1 : 0)); }
@@ -163,4 +192,14 @@ export class MemoryStore implements Store {
   deleteProbe(prefix: string) { this.probes.delete(prefix); }
   getProbeSecret() { return this.probeSecret; }
   putProbeSecret(secret: string) { this.probeSecret = secret; }
+  ledgerBounds() {
+    return this.ledger.length === 0 ? undefined : { minSeq: this.ledger[0].seq!, maxSeq: this.ledger[this.ledger.length - 1].seq! };
+  }
+  deleteLedgerRows(seqs: number[]) {
+    const gone = new Set(seqs);
+    this.ledger = this.ledger.filter((e) => !gone.has(e.seq!));
+  }
+
+  getMeta(name: string) { return this.meta.get(name); }
+  putMeta(name: string, value: number) { this.meta.set(name, value); }
 }

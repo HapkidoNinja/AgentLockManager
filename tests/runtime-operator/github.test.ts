@@ -1,5 +1,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CoordinationEngine } from "../../src/core/engine";
+import { DEFAULT_RETENTION } from "../../src/core/retention";
 import worker from "../../src/index";
 import { SqlStore } from "../../src/do/sql-store";
 import { signWebhookBody } from "../../src/github/signature";
@@ -167,6 +169,8 @@ describe("GitHub merge check, end to end", () => {
     const { a, b, stub } = await setup();
     const clock = await useFutureClock(stub); // issue 48: see useFutureClock
     const alarm = () => runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
+    // With no lease to lapse and nothing due for GitHub, the only wake left is retention (docs/issues/020).
+    const retentionWake = () => runInDurableObject(stub, (i) => (i as unknown as { engine: CoordinationEngine }).engine.nextPruneAt() ?? null);
     const ttlMs = 60 * 60_000;
     const held = await rest("claim", b.token, { key: "path:src/api/", ttlMs, nonce: "b-far" });
     const dueAt = held.lease.heartbeatAt + ttlMs;
@@ -187,7 +191,43 @@ describe("GitHub merge check, end to end", () => {
     expect(await alarm()).toBe(clock.now); // the release makes the check due now
     await settle(stub);
     expect(fake.latest()!.body.conclusion).toBe("success");
-    expect(await alarm()).toBeNull(); // no leases, nothing due
+    expect(await alarm()).toBe(await retentionWake()); // no leases, nothing due
+  });
+
+  it("keeps checking after retention prunes the ledger, and tells it where the unread rows start (docs/issues/020)", async () => {
+    const { admin, a, b, stub } = await setup();
+    const clock = await useFutureClock(stub);
+    const real = clock.now;
+    const ledgerOf = () => runInDurableObject(stub, (i) => (i as unknown as { engine: CoordinationEngine }).engine.ledger(0, 100_000));
+    const unreadFrom = () => runInDurableObject(stub, (i) => (i as unknown as { github: { unreadFrom(): number | undefined } }).github.unreadFrom());
+    await rest("settings", admin, { retention: { ledgerMaxAgeMs: 3_600_000 } });
+    try {
+      const held = await rest("claim", b.token, { key: "path:src/api/", ttlMs: 6 * 3_600_000, nonce: "b-ret" });
+      await send("pull_request.opened", a.id);
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("failure");
+      const seen = await ledgerOf();
+      expect(await unreadFrom()).toBe(seen[seen.length - 1].seq! + 1); // the watcher has read to the end
+      // Retention is told which commits are watched, so it keeps their gate_result rows (the rows
+      // themselves are not written here: another test in this shared workspace counts them).
+      const watched = await runInDurableObject(stub, (i) => [...(i as unknown as { github: { watchedHeadShas(): Set<string> } }).github.watchedHeadShas()]);
+      expect(watched).toEqual([HEAD_SHA]);
+
+      clock.now = real + 2 * 3_600_000; // everything so far is now past the age limit
+      await runDurableObjectAlarm(stub);
+      const after = await ledgerOf();
+      expect(after.some((e) => e.event === "ledger_pruned")).toBe(true);
+      expect(after.some((e) => e.event === "claim_granted" && e.leaseId === held.lease.id)).toBe(true); // a live lease's grant stays
+      expect(after.length).toBeLessThan(seen.length + 1);
+
+      // Back to a clock GitHub accepts. The check still follows the lease.
+      clock.now = real;
+      await rest("release", b.token, { leaseId: held.lease.id });
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("success");
+    } finally {
+      await rest("settings", admin, { retention: { ledgerMaxAgeMs: DEFAULT_RETENTION.ledgerMaxAgeMs } }); // the workspace is shared between tests
+    }
   });
 
   it("turns red when an overlapping lease is claimed later, and ignores leases elsewhere", async () => {

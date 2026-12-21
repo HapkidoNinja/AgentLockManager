@@ -412,7 +412,7 @@ export function changeCheckSuite(
       expect(() => engine.setMergeGate("on")).toThrow(InputError);
       expect(engine.setMergeGate("off")).toEqual({ status: "unchanged", mergeGate: "off" });
       require();
-      expect(engine.settings()).toEqual({ pathCase: "sensitive", mergeGate: "required" });
+      expect(engine.settings()).toMatchObject({ pathCase: "sensitive", mergeGate: "required" });
       expect(engine.setMergeGate("off")).toEqual({ status: "updated", mergeGate: "off" });
       expect(engine.ledger().filter((e) => e.event === "settings_changed").map((e) => e.detail)).toEqual(["mergeGate: off -> required", "mergeGate: required -> off"]);
     });

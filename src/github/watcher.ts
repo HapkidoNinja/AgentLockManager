@@ -443,6 +443,20 @@ export class GitHubWatcher {
     }
   }
 
+  /**
+   * The lowest ledger seq the watcher has not read yet, or undefined if nothing is watched.
+   * Retention must not delete rows from here on (docs/issues/020).
+   */
+  unreadFrom(): number | undefined {
+    return this.anyWatch() ? this.cursor() + 1 : undefined;
+  }
+
+  /** The head commits of the pull requests being watched. Retention keeps their `gate_result` rows (docs/issues/020). */
+  watchedHeadShas(): Set<string> {
+    const rows = this.sql.exec("SELECT DISTINCT json_extract(watch, '$.facts.headSha') AS sha FROM github_pulls").toArray() as { sha: string | null }[];
+    return new Set(rows.flatMap((r) => (typeof r.sha === "string" ? [r.sha] : [])));
+  }
+
   private cursor(): number {
     const r = this.sql.exec("SELECT value FROM github_meta WHERE name = 'cursor'").toArray()[0] as { value: number } | undefined;
     return r ? Number(r.value) : 0;

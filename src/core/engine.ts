@@ -19,6 +19,16 @@ import {
   InputError,
 } from "./limits";
 import {
+  applyRetention,
+  retentionChanges,
+  PRUNE_BATCH,
+  PRUNE_CONTINUE_MS,
+  PRUNE_INTERVAL_MS,
+  readRetention,
+  type PruneResult,
+  type RetentionPolicy,
+} from "./retention";
+import {
   ALL_PATHS,
   canonicalPath,
   comparePathKeys,
@@ -256,6 +266,31 @@ function modesConflict(a: LeaseMode, b: LeaseMode): boolean {
 // service clock, and the sweep removes exactly the leases that are not live. The alarm is
 // only a wake-up: it never says what is due, so one that fires early or twice is harmless.
 // ---------------------------------------------------------------------------
+
+const GATE_SHA = /^([0-9a-f]{40}|[0-9a-f]{64})(?: |$)/;
+
+/** The commit a `gate_result` ledger row is for: recordGate writes the SHA first in its detail. */
+export function gateShaOf(detail: string | undefined): string | undefined {
+  return detail?.match(GATE_SHA)?.[1];
+}
+
+function checkPathCase(input: unknown): PathCase {
+  if (typeof input !== "string" || !(PATH_CASES as readonly string[]).includes(input)) {
+    throw new InputError("pathCase", `pathCase must be one of: ${PATH_CASES.join(", ")}.`);
+  }
+  return input as PathCase;
+}
+
+function checkMergeGate(input: unknown): MergeGateMode {
+  if (typeof input !== "string" || !(MERGE_GATE_MODES as readonly string[]).includes(input)) {
+    throw new InputError("mergeGate", `mergeGate must be one of: ${MERGE_GATE_MODES.join(", ")}.`);
+  }
+  return input as MergeGateMode;
+}
+
+const RETENTION_SETTING = "retention";
+/** Meta key: the earliest time the next prune run may start. */
+const PRUNE_NOT_BEFORE = "prune_not_before";
 
 /** After an alarm fails, wake again this soon even if the platform gives up retrying. */
 export const EXPIRY_RETRY_MS = 30_000;
@@ -657,7 +692,7 @@ export class CoordinationEngine {
       // is a new lease (new id) and the old one still gets its single `expire` row.
       this.sweepLapsed(this.now());
       const result = this.decideClaim(req);
-      this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result));
+      this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
   }
@@ -796,7 +831,7 @@ export class CoordinationEngine {
       if (prior) return JSON.parse(prior) as TakeoverResult;
 
       const result = this.decideTakeover(req, probes);
-      this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result));
+      this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
   }
@@ -1157,9 +1192,58 @@ export class CoordinationEngine {
     return { ...base, valid: false, problem: "not_held", ...current };
   }
 
-  /** The workspace's settings (docs/design.md, Path resources). */
-  settings(): { pathCase: PathCase; mergeGate: MergeGateMode } {
-    return { pathCase: this.pathCase, mergeGate: this.mergeGate };
+  /** The workspace's settings (docs/design.md, Path resources, Merge check and Retention). */
+  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy } {
+    return { pathCase: this.pathCase, mergeGate: this.mergeGate, retention: this.retention() };
+  }
+
+  /**
+   * Changes workspace settings: any of `pathCase` (see setPathCase), `mergeGate` (setMergeGate) and
+   * `retention` (a partial policy, applyRetention). One transaction: every value is checked first,
+   * a refused path case changes nothing, and one that is not valid changes nothing. The reply names
+   * the settings that were in the request, with their values now in force. Retention takes effect
+   * at the next alarm.
+   */
+  updateSettings(input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown }): SettingsResult {
+    if (input.pathCase === undefined && input.mergeGate === undefined && input.retention === undefined) {
+      this.setPathCase(undefined); // as before: names the field that is missing
+    }
+    // Everything is checked before anything changes.
+    if (input.pathCase !== undefined) checkPathCase(input.pathCase);
+    if (input.mergeGate !== undefined) checkMergeGate(input.mergeGate);
+    const before = this.retention();
+    const nextRetention = input.retention === undefined ? undefined : applyRetention(before, input.retention);
+    try {
+      return this.store.transaction((): SettingsResult => {
+        const reply: { status: "updated" | "unchanged"; pathCase?: PathCase; mergeGate?: MergeGateMode; retention?: RetentionPolicy } = { status: "unchanged" };
+        const note = (status: string) => { if (status === "updated") reply.status = "updated"; };
+        if (input.pathCase !== undefined) {
+          const r = this.setPathCase(input.pathCase);
+          if (r.status === "refused") return r; // nothing else is applied
+          reply.pathCase = r.pathCase;
+          note(r.status);
+        }
+        if (input.mergeGate !== undefined) {
+          const r = this.setMergeGate(input.mergeGate);
+          reply.mergeGate = r.mergeGate;
+          note(r.status);
+        }
+        if (nextRetention !== undefined) {
+          const changes = retentionChanges(before, nextRetention);
+          if (changes.length > 0) {
+            this.store.putSetting(RETENTION_SETTING, JSON.stringify(nextRetention));
+            this.log({ event: "settings_changed", detail: `retention: ${changes.join("; ")}` });
+            this.store.putMeta(PRUNE_NOT_BEFORE, 0); // a tighter policy takes effect at once
+            note("updated");
+          }
+          reply.retention = nextRetention;
+        }
+        return reply;
+      });
+    } catch (err) {
+      this.pathCaseCache = undefined; // a rolled back path case must not stay cached
+      throw err;
+    }
   }
 
   /** Whether the merge check requires a passed gate for the exact head SHA (issue 018). `off` unless an admin set it. */
@@ -1169,10 +1253,7 @@ export class CoordinationEngine {
 
   /** Turns the merge check's gate requirement on (`required`) or off. An admin operation. */
   setMergeGate(input: unknown): MergeGateResult {
-    if (typeof input !== "string" || !(MERGE_GATE_MODES as readonly string[]).includes(input)) {
-      throw new InputError("mergeGate", `mergeGate must be one of: ${MERGE_GATE_MODES.join(", ")}.`);
-    }
-    const next = input as MergeGateMode;
+    const next = checkMergeGate(input);
     return this.store.transaction((): MergeGateResult => {
       const current = this.mergeGate;
       if (next === current) return { status: "unchanged", mergeGate: current };
@@ -1204,10 +1285,7 @@ export class CoordinationEngine {
    * in the order of the moment, so leases granted under the old setting cannot form a cycle.
    */
   setPathCase(input: unknown): SettingsResult {
-    if (typeof input !== "string" || !(PATH_CASES as readonly string[]).includes(input)) {
-      throw new InputError("pathCase", `pathCase must be one of: ${PATH_CASES.join(", ")}.`);
-    }
-    const next = input as PathCase;
+    const next = checkPathCase(input);
     const result = this.store.transaction((): SettingsResult => {
       const current = this.pathCase;
       if (next === current) return { status: "unchanged", pathCase: current };
@@ -1249,6 +1327,110 @@ export class CoordinationEngine {
 
   ledger(sinceSeq?: number, limit?: number) {
     return this.store.readLedger(sinceSeq, limit);
+  }
+
+  // ----- Retention (docs/issues/020) -----
+
+  /** The retention policy in force: the stored settings over the defaults. */
+  retention(): RetentionPolicy {
+    return readRetention(this.store.getSetting(RETENTION_SETTING));
+  }
+
+  /**
+   * One small batch of retention work, in one transaction: expired nonce results, then ledger
+   * rows past the age or row limit, oldest first, at most PRUNE_BATCH of each. Call it from the
+   * alarm, never on a request's path.
+   *
+   * Never deleted: a row at or after `unreadFrom` (the merge check watcher has not read it yet),
+   * any row that names a lease that is still live (its grant, upgrade or takeover), and any
+   * `gate_result` row for a commit in `keepGateShas` (the head of a pull request still watched).
+   * They wait until they are no longer needed. A run that deleted ledger rows writes one `ledger_pruned` summary row,
+   * unless it only deleted earlier summaries, so an idle workspace settles instead of cycling.
+   */
+  pruneRetention(opts: { unreadFrom?: number; keepGateShas?: ReadonlySet<string> } = {}): PruneResult {
+    // The alarm is a wake-up, not evidence: it may fire for a lease or a merge check, or early.
+    const dueAt = this.nextPruneAt();
+    if (dueAt === undefined || dueAt > this.now()) return { ledgerRows: 0, nonces: 0, more: false };
+    return this.store.transaction(() => {
+      const t = this.now();
+      const policy = this.retention();
+      const nonces = this.store.deleteNoncesBefore(t - policy.nonceWindowMs, PRUNE_BATCH);
+
+      const bounds = this.store.ledgerBounds();
+      const doomed: LedgerEvent[] = [];
+      let more = false;
+      if (bounds) {
+        // seq <= capLine is over the cap. One slot is kept for the summary row this run may write,
+        // so after it the span is exactly the cap and an idle workspace does not prune again.
+        const capLine = policy.ledgerMaxRows === null ? -Infinity : bounds.maxSeq + 1 - policy.ledgerMaxRows;
+        const ageLine = policy.ledgerMaxAgeMs === null ? -Infinity : t - policy.ledgerMaxAgeMs; // ts < ageLine is too old
+        const live = new Set(this.liveLeases(this.store.allLeases()).map((l) => l.id));
+        const keepShas = opts.keepGateShas;
+        const needed = (e: LedgerEvent) =>
+          (e.leaseId !== undefined && live.has(e.leaseId)) ||
+          (keepShas !== undefined && keepShas.size > 0 && e.event === "gate_result" && keepShas.has(gateShaOf(e.detail) ?? ""));
+        scan: for (let cursor = 0; ; ) {
+          const batch = this.store.readLedger(cursor, PRUNE_BATCH);
+          if (batch.length === 0) break;
+          for (const e of batch) {
+            const seq = e.seq ?? 0;
+            if (!(seq <= capLine || e.ts < ageLine)) break scan; // oldest first: nothing later is over a limit
+            if (opts.unreadFrom !== undefined && seq >= opts.unreadFrom) break scan; // all later rows are unread too
+            if (needed(e)) continue;
+            if (doomed.length >= PRUNE_BATCH) {
+              more = true;
+              break scan;
+            }
+            doomed.push(e);
+          }
+          cursor = batch[batch.length - 1].seq ?? cursor;
+        }
+        if (doomed.length) {
+          this.store.deleteLedgerRows(doomed.map((e) => e.seq!));
+          if (doomed.some((e) => e.event !== "ledger_pruned")) {
+            const first = doomed[0].seq;
+            const last = doomed[doomed.length - 1].seq;
+            this.log({
+              event: "ledger_pruned",
+              detail: `deleted ${doomed.length} ledger row(s), seq ${first} to ${last}; ${nonces} nonce result(s)`,
+            });
+          }
+        }
+      }
+      more = more || nonces >= PRUNE_BATCH;
+      this.store.putMeta(PRUNE_NOT_BEFORE, t + (more ? PRUNE_CONTINUE_MS : PRUNE_INTERVAL_MS));
+      return { ledgerRows: doomed.length, nonces, more };
+    });
+  }
+
+  /** Holds retention work off for `ms`, for example after a fault, so a persistent one cannot spin the alarm. */
+  deferPruning(ms: number): void {
+    this.store.putMeta(PRUNE_NOT_BEFORE, this.now() + ms);
+  }
+
+  /**
+   * When retention work next becomes due, or undefined if none can be: nothing is over a limit
+   * and no row or nonce result will age past one. Read-only, a handful of indexed reads. Never
+   * earlier than the pause a previous run set, so a row that cannot be deleted yet (a protected
+   * one) does not spin the alarm.
+   */
+  nextPruneAt(): number | undefined {
+    const policy = this.retention();
+    const t = this.now();
+    let due: number | undefined;
+    const soonest = (at: number) => { due = due === undefined ? at : Math.min(due, at); };
+    const bounds = this.store.ledgerBounds();
+    if (bounds) {
+      if (policy.ledgerMaxRows !== null && bounds.maxSeq - bounds.minSeq + 1 > policy.ledgerMaxRows) soonest(t);
+      if (policy.ledgerMaxAgeMs !== null) {
+        const oldest = this.store.readLedger(bounds.minSeq - 1, 1)[0];
+        if (oldest) soonest(oldest.ts + policy.ledgerMaxAgeMs + 1);
+      }
+    }
+    const oldestNonce = this.store.oldestNonceAt();
+    if (oldestNonce !== undefined) soonest(oldestNonce + policy.nonceWindowMs + 1);
+    if (due === undefined) return undefined;
+    return Math.max(due, this.store.getMeta(PRUNE_NOT_BEFORE) ?? 0);
   }
 
   private liveLeases(leases: Lease[]): Lease[] {
