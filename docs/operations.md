@@ -18,9 +18,11 @@ Set each secret with `npx wrangler secret put NAME --env staging`.
 | `CANARY_TARGET_URL` | variable | Base URL of the deployment to watch, for example production's `https://<name>.<account>.workers.dev`. Empty: staging watches itself. |
 | `CANARY_TENANT`, `CANARY_WORKSPACE` | variables | Default `canary` and `canary`. |
 
+**Dashboard variables and deploys.** `wrangler deploy` deletes dashboard variables that are not in `wrangler.jsonc`, unless it runs with `--keep-vars`. `HOSTED_MODE` is not in that file: set it as a secret (`npx wrangler secret put HOSTED_MODE`), which a deploy never removes, or keep it as a dashboard variable and run every deploy as `npx wrangler deploy --keep-vars`. The `CANARY_TARGET_URL`, `CANARY_TENANT` and `CANARY_WORKSPACE` variables are in `wrangler.jsonc` (`env.staging.vars`), so each staging deploy sets them to the file's values, with or without the flag: change them there, or pass `--var NAME:value`.
+
 ## Create the canary workspace
 
-1. Create the tenant and workspace on the deployment the canary targets, with that deployment's operator secret: `POST /v1/tenants {"id":"canary"}`, then `POST /v1/tenants/canary/workspaces {"name":"canary"}` with the tenant administrator credential the first call returned (once).
+1. With the deployment's operator secret, `POST /v1/tenants {"id":"canary"}` on the deployment the canary targets. The reply holds a one-time enrollment code (valid 24 hours), not a credential. Redeem it with `POST /v1/tenants/canary/enroll {"code":"almenroll_..."}`: that reply holds the tenant administrator credential and the recovery code, once, so store both. Then, with the credential, `POST /v1/tenants/canary/workspaces {"name":"canary"}`.
 2. As that administrator, `POST /v1/tenants/canary/workspaces/canary/agents {"name":"canary"}`. The reply's `token` is `CANARY_TOKEN`.
 
 ## Reading it

@@ -70,7 +70,7 @@ All of the following is built, tested and merged **[Fact]**:
 - **Self-hosting** through a Deploy to Cloudflare button, designed for the free plan. It has not yet been verified end to end with a fresh account.
 - **Scale of the build.** About 7,900 lines of TypeScript and 1,013 automated tests, including runtime tests against real Durable Object storage and a fake GitHub API (counting method in [Appendix A](#appendix-a-what-is-built)).
 
-It has a first slice of multi-tenancy (issue 49): tenants own workspaces, each with its own administrator credential, and one tenant's credentials cannot read or change another's. It is **not** yet a hosted service: there is one operator, no SSO, billing, per-tenant quotas, data export or support, and the operator secret can still take over any tenant (see [Security and reliability risks](#security-and-reliability-risks)). The techniques are decades old and credited in [prior-art.md](prior-art.md). For the design invariants see [Appendix A](#appendix-a-what-is-built), and for why Durable Objects fit see [Appendix B](#appendix-b-why-cloudflare-durable-objects).
+It has a first slice of multi-tenancy (issue 49): tenants own workspaces, each with its own administrator credential, and one tenant's credentials cannot read or change another's. It is **not** yet a hosted service: there is one operator, no SSO, billing, per-tenant quotas, data export or support. The operator secret cannot rotate or reset a tenant's credential, but whoever controls the Cloudflare account can read or change stored data (see [Security and reliability risks](#security-and-reliability-risks)). The techniques are decades old and credited in [prior-art.md](prior-art.md). For the design invariants see [Appendix A](#appendix-a-what-is-built), and for why Durable Objects fit see [Appendix B](#appendix-b-why-cloudflare-durable-objects).
 
 ## 3. Who buys, and how
 
@@ -206,7 +206,7 @@ Ordered by what blocks the next step (issues in [Appendix C](#appendix-c-gaps-an
    - measurement of the validation metrics;
    - a tenant per partner on the existing deployment (built, issue 49: each partner administers its own workspaces and the operator secret is not shared with them; since issue 70 the operator never holds a tenant's credential: it hands over a one-time enrollment code, and cannot rotate or reset the credential).
 2. **Before charging anyone:**
-   - **Multi-tenancy and per-tenant isolation.** The isolation boundary is built (issue 49): tenants, per-tenant administrators, workspaces owned by a tenant, GitHub installations bound to a tenant, suspension and credential rotation, with the tenant in every ledger actor. Still open before charging: per-tenant quotas and rate limits, billing, data export and deletion, a per-tenant GitHub repository mapping, (a credential the operator cannot rotate is built: issue 70).
+   - **Multi-tenancy and per-tenant isolation.** The isolation boundary is built (issue 49): tenants, per-tenant administrators, workspaces owned by a tenant, GitHub installations bound to a tenant, suspension and credential rotation, with the tenant in every ledger actor. Still open before charging: per-tenant quotas and rate limits, billing, data export, a per-tenant GitHub repository mapping. (Tenant and workspace deletion is built: issue 71. A credential the operator cannot rotate is built: issue 70.)
    - **SSO for operators and OAuth for agents**, plus expiring tokens.
    - **Merge queue support.** Large teams use merge queues, and the check cannot be required in one yet.
    - **Data retention.** Built: the ledger and nonce table are bounded per workspace (issue 20). Archiving old ledger rows is not.
@@ -279,7 +279,7 @@ Design invariants, condensed from [design.md](design.md#invariants):
 4. **Takeover needs two signals:** a heartbeat older than `staleFactor × interval` (3 × 60 s by default) and a probe confirming the resource is free. Where an admin has configured a probe for the key, the service calls that https endpoint (HMAC-signed, bounded timeout and retries, SSRF-checked URL) and only its signed answer counts. Elsewhere the client's `probeConfirmedFree` counts, labelled client-asserted in the result and the ledger (#16). The taker must also pass the ranking check.
 5. **Fencing.** Every grant or takeover, and an escalation when it becomes active, issues a strictly increasing token. An active escalation's token covers every key. `POST fence` is a read-only check: valid when a live lease with that token covers the key, including a covering path lease (#36). It protects a write only if the downstream system calls it at write time. Ideally that system also rejects tokens lower than the highest it has seen.
 6. **One clock.** The service stamps every time.
-7. **Transactional ledger.** Each change and its ledger row commit in one SQLite transaction. The engine accepts only events from a closed list of 24. Administrative rows name the acting credential: an admin token's id, or `operator` (#56). Retention prunes rows by age and count in small batches from the alarm, never rows a live lease or the merge check still needs, and logs each prune (#20).
+7. **Transactional ledger.** Each change and its ledger row commit in one SQLite transaction. The engine accepts only events from a closed list (`LEDGER_EVENTS`, `src/core/types.ts`). Administrative rows name the acting credential: an admin token's id, or `operator` (#56). Retention prunes rows by age and count in small batches from the alarm, never rows a live lease or the merge check still needs, and logs each prune (#20).
 8. **Idempotent mutations.** `claim`, `takeover` and `escalate` take a nonce, honoured for a retry window (24 hours by default).
 9. **Agent text is data.** It is bounded and validated on input, and wrapped as `untrusted_text` on output (#11).
 10. **Identity comes from the credential**, never from the request body.
@@ -328,7 +328,7 @@ One object per unit of coordination matches Cloudflare's own guidance, and a sin
 | Gap | Issue | Priority (section 9) |
 |---|---|---|
 | Demo video (the demo, #8, is built) | none | Before pilots |
-| Multi-tenancy: isolation boundary built; quotas, billing, export and deletion, per-tenant repository mapping and customer-held keys not | #49 | Before charging |
+| Multi-tenancy: isolation boundary and deletion built; quotas, billing, export, per-tenant repository mapping and customer-held keys not | #49 | Before charging |
 | OAuth and SSO; token expiry | #50 | Before charging |
 | Merge queues (`merge_group`) | #51 | Before charging |
 | Ledger archiving to R2 and paginated ledger reads (retention itself is built: age and row limits, a nonce window; each heartbeat still adds a row, about 1,440 per agent-day, until pruned) | #20 | Before charging |
