@@ -370,6 +370,59 @@ describe("GitHub merge check, end to end", () => {
     expect(fake.latest()!.body.output.summary).toContain("bound to another GitHub account");
   });
 
+  it("with requireGithubBinding on, blocks a pull request naming an unbound agent with that agent's own leases (docs/issues/077)", async () => {
+    const { admin, b, stub } = await setup();
+    await useFutureClock(stub);
+    try {
+      fake.setPull(REPO.fullName, 7, fixture("pulls.get", b.id), fixture("pulls.files"));
+      await rest("claim", b.token, { key: "path:src/", nonce: "b-1" });
+      // Off (the default): agent-b has no meta.github, so it is recognised whoever authored the pull request.
+      await send("pull_request.opened", b.id);
+      await settle(stub);
+      expect(fake.latest()!.body).toMatchObject({ conclusion: "success", output: { title: "No conflicting leases" } });
+
+      // On: the same pull request is no longer agent-b's, and agent-b's lease blocks it.
+      expect(await rest("settings", admin, { requireGithubBinding: true })).toEqual({ status: "updated", requireGithubBinding: true });
+      expect((await rest("settings", admin)).requireGithubBinding).toBe(true);
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("failure");
+      expect(fake.latest()!.body.output.summary).toContain("requires agents to be bound to a GitHub account");
+      expect(fake.latest()!.body.output.summary).toContain("agent-b");
+
+      // Off again: back to the old behaviour.
+      await rest("settings", admin, { requireGithubBinding: false });
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("success");
+      const rows = (await rest("ledger", admin)).filter((e: any) => e.event === "settings_changed").map((e: any) => e.detail);
+      expect(rows.slice(-2)).toEqual(["requireGithubBinding: false -> true", "requireGithubBinding: true -> false"]);
+    } finally {
+      await stub.githubForget(REPO.id, 7);
+      await rest("settings", admin, { requireGithubBinding: false });
+    }
+  });
+
+  it("with requireGithubBinding on, still recognises an agent bound to the pull request's author (docs/issues/077)", async () => {
+    const { admin, a, stub } = await setup();
+    await useFutureClock(stub);
+    try {
+      await rest("settings", admin, { requireGithubBinding: true });
+      await rest("claim", a.token, { key: "path:src/", nonce: "a-1" });
+      await send("pull_request.opened", a.id);
+      await settle(stub);
+      expect(fake.latest()!.body).toMatchObject({ conclusion: "success", output: { title: "No conflicting leases" } });
+      await send("pull_request.opened", a.id, (p) => {
+        p.action = "edited";
+        p.pull_request.user.login = "someone-else";
+      });
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("failure");
+      expect(fake.latest()!.body.output.summary).toContain("bound to another GitHub account");
+    } finally {
+      await stub.githubForget(REPO.id, 7);
+      await rest("settings", admin, { requireGithubBinding: false });
+    }
+  });
+
   it("verifies declared fencing tokens and fails once the lease is granted again", async () => {
     const { a, stub } = await setup();
     const first = await rest("claim", a.token, { key: "path:src/", nonce: "a-1" });

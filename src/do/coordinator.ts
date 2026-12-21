@@ -166,7 +166,10 @@ export class Coordinator extends DurableObject<Env> {
         case "GET reachability":
           return read(this.engine.reachability(url.searchParams.get("agentId") ?? undefined));
         case "POST settings":
-          result = this.engine.updateSettings({ pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention, reachability: body.reachability }, principal);
+          result = this.engine.updateSettings(
+            { pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention, reachability: body.reachability, requireGithubBinding: body.requireGithubBinding },
+            principal,
+          );
           break;
         case "GET tokens":
           return read(this.engine.listTokens());

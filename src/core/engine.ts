@@ -359,6 +359,13 @@ function checkMergeGate(input: unknown): MergeGateMode {
 
 const RETENTION_SETTING = "retention";
 const REACHABILITY_SETTING = "reachability";
+/** Issue 077: when "true", the merge check recognises only agents with a matching `meta.github`. */
+const REQUIRE_GITHUB_BINDING_SETTING = "requireGithubBinding";
+
+function checkRequireGithubBinding(v: unknown): boolean {
+  if (typeof v !== "boolean") throw new InputError("requireGithubBinding", "requireGithubBinding must be true or false.");
+  return v;
+}
 /** Order of states in the reachability view: the ones a waiting agent cares about first. */
 const STATE_ORDER: Record<ReachabilityState, number> = { dark: 0, quiet: 1, active: 2, unseen: 3 };
 /** Meta key: the earliest time the next prune run may start. */
@@ -1542,10 +1549,18 @@ export class CoordinationEngine {
     if (agentId === undefined || agentId === "") return { status: "none" };
     const agent = this.store.getAgent(String(agentId));
     if (!agent || agent.revokedAt !== undefined) return { status: "unknown_agent", agentId: String(agentId) };
+    const named = { agentId: agent.id, agentName: agent.name };
+    if (this.requireGithubBinding) {
+      // Issue 077: the agent must be bound to a GitHub account, and the change authored by it.
+      const github = agent.meta?.github;
+      if (github === undefined || github === "") return { status: "unbound", ...named };
+      const proven = identity?.provider === "github" && github.toLowerCase() === String(identity.login).toLowerCase();
+      return { status: proven ? "recognised" : "identity_mismatch", ...named };
+    }
     const bound = identity ? agent.meta?.[identity.provider] : undefined;
     const status: ChangeActorStatus =
       bound !== undefined && bound.toLowerCase() !== String(identity!.login).toLowerCase() ? "identity_mismatch" : "recognised";
-    return { status, agentId: agent.id, agentName: agent.name };
+    return { status, ...named };
   }
 
   /** A declared fence is valid when a live lease on exactly that key has that token and belongs to `own`. */
@@ -1563,8 +1578,14 @@ export class CoordinationEngine {
   }
 
   /** The workspace's settings (docs/design.md, Path resources, Merge check and Retention). */
-  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy; reachability: ReachabilityPolicy } {
-    return { pathCase: this.pathCase, mergeGate: this.mergeGate, retention: this.retention(), reachability: this.reachabilityPolicy() };
+  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy; reachability: ReachabilityPolicy; requireGithubBinding: boolean } {
+    return {
+      pathCase: this.pathCase,
+      mergeGate: this.mergeGate,
+      retention: this.retention(),
+      reachability: this.reachabilityPolicy(),
+      requireGithubBinding: this.requireGithubBinding,
+    };
   }
 
   /**
@@ -1572,22 +1593,32 @@ export class CoordinationEngine {
    * `retention` (a partial policy, applyRetention). One transaction: every value is checked first,
    * a refused path case changes nothing, and one that is not valid changes nothing. The reply names
    * the settings that were in the request, with their values now in force. Retention takes effect
-   * at the next alarm.
+   * at the next alarm. `requireGithubBinding` (issue 077) is a boolean.
    */
-  updateSettings(input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown; reachability?: unknown }, by?: Principal): SettingsResult {
-    if (input.pathCase === undefined && input.mergeGate === undefined && input.retention === undefined && input.reachability === undefined) {
+  updateSettings(
+    input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown; reachability?: unknown; requireGithubBinding?: unknown },
+    by?: Principal,
+  ): SettingsResult {
+    if (
+      input.pathCase === undefined &&
+      input.mergeGate === undefined &&
+      input.retention === undefined &&
+      input.reachability === undefined &&
+      input.requireGithubBinding === undefined
+    ) {
       this.setPathCase(undefined); // as before: names the field that is missing
     }
     // Everything is checked before anything changes.
     if (input.pathCase !== undefined) checkPathCase(input.pathCase);
     if (input.mergeGate !== undefined) checkMergeGate(input.mergeGate);
+    const nextBinding = input.requireGithubBinding === undefined ? undefined : checkRequireGithubBinding(input.requireGithubBinding);
     const before = this.retention();
     const nextRetention = input.retention === undefined ? undefined : applyRetention(before, input.retention);
     const reachBefore = this.reachabilityPolicy();
     const nextReach = input.reachability === undefined ? undefined : applyReachability(reachBefore, input.reachability);
     try {
       return this.store.transaction((): SettingsResult => {
-        const reply: { status: "updated" | "unchanged"; pathCase?: PathCase; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy } = { status: "unchanged" };
+        const reply: Extract<SettingsResult, { status: "updated" | "unchanged" }> = { status: "unchanged" };
         const note = (status: string) => { if (status === "updated") reply.status = "updated"; };
         if (input.pathCase !== undefined) {
           const r = this.setPathCase(input.pathCase, by);
@@ -1619,12 +1650,26 @@ export class CoordinationEngine {
           }
           reply.reachability = nextReach;
         }
+        if (nextBinding !== undefined) {
+          const current = this.requireGithubBinding;
+          if (nextBinding !== current) {
+            this.store.putSetting(REQUIRE_GITHUB_BINDING_SETTING, String(nextBinding));
+            this.log({ event: "settings_changed", detail: `requireGithubBinding: ${current} -> ${nextBinding}`, actor: this.actorFor(by) });
+            note("updated");
+          }
+          reply.requireGithubBinding = nextBinding;
+        }
         return reply;
       });
     } catch (err) {
       this.pathCaseCache = undefined; // a rolled back path case must not stay cached
       throw err;
     }
+  }
+
+  /** Whether the merge check recognises only agents bound to the change's GitHub author (issue 077). Off unless an admin set it. */
+  get requireGithubBinding(): boolean {
+    return this.store.getSetting(REQUIRE_GITHUB_BINDING_SETTING) === "true";
   }
 
   /** Whether the merge check requires a passed gate for the exact head SHA (issue 018). `off` unless an admin set it. */

@@ -161,6 +161,70 @@ export function changeCheckSuite(
       expect(as(plain, "anyone").actor.status).toBe("recognised");
     });
 
+    describe("requireGithubBinding (docs/issues/077)", () => {
+      const github = (login: string) => ({ provider: "github", login });
+
+      it("is off by default and changes only as asked, with a settings_changed row", () => {
+        expect(engine.settings().requireGithubBinding).toBe(false);
+        expect(engine.updateSettings({ requireGithubBinding: false })).toEqual({ status: "unchanged", requireGithubBinding: false });
+        expect(engine.updateSettings({ requireGithubBinding: true })).toEqual({ status: "updated", requireGithubBinding: true });
+        expect(engine.settings().requireGithubBinding).toBe(true);
+        expect(engine.updateSettings({ requireGithubBinding: true }).status).toBe("unchanged");
+        expect(engine.updateSettings({ requireGithubBinding: false }).status).toBe("updated");
+        const rows = engine.ledger().filter((e) => e.event === "settings_changed").map((e) => e.detail);
+        expect(rows).toEqual(["requireGithubBinding: false -> true", "requireGithubBinding: true -> false"]);
+      });
+
+      it("refuses a value that is not a boolean, and changes nothing else in that request", () => {
+        for (const bad of ["true", 1, null, "on"]) {
+          expect(() => engine.updateSettings({ requireGithubBinding: bad, mergeGate: "required" })).toThrow(InputError);
+        }
+        expect(engine.settings()).toMatchObject({ requireGithubBinding: false, mergeGate: "off" });
+        expect(engine.ledger().some((e) => e.event === "settings_changed")).toBe(false);
+      });
+
+      it("with the setting on, a change naming an unbound agent is blocked by that agent's own leases", () => {
+        const plain = agent("plain");
+        claim(plain, "path:src/");
+        const check = () => engine.checkChange({ agentId: plain, identity: github("anyone"), paths: ["src/a.ts"] });
+        expect(check()).toMatchObject({ ok: true, actor: { status: "recognised" }, ownPaths: 1 });
+
+        engine.updateSettings({ requireGithubBinding: true });
+        const r = check();
+        expect(r.ok).toBe(false);
+        expect(r.actor).toEqual({ status: "unbound", agentId: plain, agentName: "plain" });
+        expect(r.blocking.map((h) => [h.lease.agentId, h.paths])).toEqual([[plain, ["src/a.ts"]]]);
+        expect(r.ownPaths).toBe(0);
+        // A binding for another provider is not a GitHub binding.
+        const other = agent("other", { gitlab: "anyone" });
+        claim(other, "path:lib/");
+        expect(engine.checkChange({ agentId: other, identity: github("anyone"), paths: ["lib/x.ts"] }).actor.status).toBe("unbound");
+      });
+
+      it("with the setting on, recognises a bound agent only when the author matches its meta.github", () => {
+        const a = agent("a", { github: "Agent-Bot[bot]" });
+        claim(a, "path:src/");
+        engine.updateSettings({ requireGithubBinding: true });
+        expect(engine.checkChange({ agentId: a, identity: github("agent-bot[bot]"), paths: ["src/a.ts"] })).toMatchObject({ ok: true, actor: { status: "recognised" } });
+        expect(engine.checkChange({ agentId: a, identity: github("someone-else"), paths: ["src/a.ts"] })).toMatchObject({ ok: false, actor: { status: "identity_mismatch" } });
+        // No author to check, or an author from another provider: not proven.
+        expect(engine.checkChange({ agentId: a, paths: ["src/a.ts"] })).toMatchObject({ ok: false, actor: { status: "identity_mismatch" } });
+        expect(engine.checkChange({ agentId: a, identity: { provider: "gitlab", login: "Agent-Bot[bot]" }, paths: ["src/a.ts"] }).actor.status).toBe("identity_mismatch");
+      });
+
+      it("does not count an unbound agent's own gate result, and still names no agent for unknown ids", () => {
+        const plain = agent("plain");
+        const HEAD = "a".repeat(40);
+        engine.setMergeGate("required");
+        engine.recordGate(plain, { sha: HEAD, status: "passed" });
+        expect(engine.checkChange({ agentId: plain, identity: github("x"), paths: ["x"], headSha: HEAD }).ok).toBe(true);
+        engine.updateSettings({ requireGithubBinding: true });
+        expect(engine.checkChange({ agentId: plain, identity: github("x"), paths: ["x"], headSha: HEAD })).toMatchObject({ ok: false, gate: { status: "missing" } });
+        expect(engine.checkChange({ agentId: "nobody", paths: ["x"] }).actor.status).toBe("unknown_agent");
+        expect(engine.checkChange({ paths: ["x"] }).actor.status).toBe("none");
+      });
+    });
+
     it("ignores lapsed leases and non-path resources", () => {
       const [a, b] = [agent("a"), agent("b")];
       claim(b, "path:src/", { ttlMs: MIN });
