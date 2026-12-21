@@ -76,5 +76,6 @@ Then tell Claude to release its lease.
 ## Next
 
 - Make your agents claim before they edit: the [`CLAUDE.md` block](onboarding.md#9-developer-connect-claude-code).
-- [Install the `alm` CLI](onboarding.md#7-developer-install-the-cli) to hold a lease around a command.
+- [Install the `alm` CLI](onboarding.md#7-developer-install-the-cli), run `alm doctor`, and hold a lease around a command.
+- [Add the Claude Code hook](onboarding.md#12-developer-block-edits-without-a-lease-claude-code-hook) to block edits made without a lease.
 - [Turn on the GitHub merge check](onboarding.md#6-github-install-the-app-bind-it-require-the-check).

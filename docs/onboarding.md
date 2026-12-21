@@ -14,7 +14,7 @@ A lease is the record of who holds what. Most of the ways to use it **advise**; 
 |---|---|---|
 | MCP tools (`claim`, `release`, ...) | Nothing by itself. It works only if the agent claims, and obeys `conflict`. **Advisory.** | The tool call returns an error. The agent can still edit files. |
 | CLI `alm claim <key> -- <command>` | That one command from **starting** without the lease. Nothing outside the command. | The command does not start. A command already running is sent SIGTERM once heartbeats have failed for longer than the lease TTL. |
-| Claude Code `PreToolUse` hook (**available after [#82](https://github.com/HapkidoNinja/AgentLockManager/issues/82)**, in review) | Claude Code's file-editing tools, outside a lease. Fail-closed, with `onFailure: "block"`. It does not cover `Bash` or other tools that change files. | By design, edits are blocked. |
+| Claude Code `PreToolUse` hook ([step 12](#12-developer-block-edits-without-a-lease-claude-code-hook)) | `Edit`, `Write`, `MultiEdit` and `NotebookEdit` calls on a file the agent holds no exclusive lease on. **Fail-closed**, with `"onFailure": "block"`. It does not cover `Bash` or other tools that change files. | Those edits are blocked. |
 | Cursor | Nothing. **Advisory only**: Cursor can use the MCP tools, and nothing stops it from editing without a lease. | Editing continues. |
 | GitHub merge check | A merge while another agent holds a lease on a changed file, **only if** the repository makes the check required. **Advisory**: it is a guard at merge, not a guarantee. It lags lease changes by seconds, checks path leases only, does not handle merge queues, and repository administrators control whether it applies. | No new result can be posted. GitHub keeps the last result on a commit; a new commit gets none, so a required check stays pending. |
 | Fencing (`alm fence`, `validate_fence`) | Nothing by itself. **Advisory**: the answer can be stale by the time you write. Only a system that checks the token inside its own write enforces it ([example](../examples/fenced-migration/README.md)). | The check fails; treat that as "do not write". |
@@ -25,7 +25,7 @@ Details of CLI behaviour:
 - A refused heartbeat (for example a revoked token) counts as lost at the next heartbeat. Heartbeats go out every third of the TTL, at most every 60 seconds.
 - On Windows, stopping the command ends only the process `alm` started. Processes that one started itself (for example under `cmd /c`) can keep running.
 
-Also: **a lease whose holder stops sending heartbeats can be taken over.** After 3 minutes without one, another agent can take it if a configured probe says the resource is free, or, where there is no probe, if that agent asserts it is (recorded as client-asserted). Without heartbeats a lease also expires after its TTL (15 minutes by default). MCP agents do not heartbeat unless the model calls the `heartbeat` tool.
+Also: **a lease whose holder stops sending heartbeats can be taken over.** After 3 minutes without one, another agent can take it if a configured probe says the resource is free, or, where there is no probe, if that agent asserts it is (recorded as client-asserted). Without heartbeats a lease also expires after its TTL (15 minutes by default). MCP agents do not heartbeat unless the model calls the `heartbeat` tool; with the hook, each edit it checks also heartbeats.
 
 ## Who does what
 
@@ -201,16 +201,17 @@ alm state
 
 **PowerShell:** npm installs `alm` as a `.ps1` script, and PowerShell **drops a bare `--`** on the way to a script. `alm claim path:a.ts -- node -v` then silently claims `path:a.ts` and `node` as two keys. Write `'--'`, or call `alm.cmd`. See [Windows PowerShell](#windows-powershell).
 
-## 8. Check the setup
+## 8. Developer: check the setup
 
-**`alm doctor` is available after [#82](https://github.com/HapkidoNinja/AgentLockManager/issues/82).** It is not in the current code. Until then, check by hand:
+In the same shell:
 
-| Check | Command | Expected |
-|---|---|---|
-| Service | `curl $ALM_URL/health` | `"secured":true` |
-| URL, tenant, workspace, token | `alm state` | JSON, not an error |
-| Token can act as the agent | `alm heartbeat` | a JSON list (empty if you hold nothing) |
-| Settings | `curl $ALM_URL/v1/tenants/$ALM_TENANT/workspaces/$ALM_WORKSPACE/settings -H "authorization: Bearer $ALM_TOKEN"` | what you set in step 5 |
+```bash
+alm doctor
+```
+
+It checks the URL, TLS, the workspace, the token, the MCP endpoint and the GitHub App, then claims and releases a canary key. Each line is `ok`, `warn`, `FAIL` or `skip`; a failure or warning says how to fix it, and any failure makes it exit `1` ([what each check does](client.md#alm-doctor)). Fix every failure before going on.
+
+It cannot read the agent's `meta.github` binding or the workspace's repository mapping, so [step 11](#11-test-the-merge-check) still has to be done.
 
 ## 9. Developer: connect Claude Code
 
@@ -253,7 +254,7 @@ Run `/mcp` in Claude Code: `agent-locks` should be connected. Then add this to t
 - Do not call `takeover` or `escalate` without asking.
 ```
 
-These instructions are a request to the model, not enforcement ([what enforces what](#read-this-first-what-enforces-what)).
+These instructions are a request to the model, not enforcement ([what enforces what](#read-this-first-what-enforces-what)). The [hook](#12-developer-block-edits-without-a-lease-claude-code-hook) is what blocks an edit.
 
 ## 10. First claim and release
 
@@ -289,9 +290,35 @@ Watch leases on the dashboard: `$ALM_URL/dashboard/<tenant>/<workspace>`, with a
 
 If nothing appears, see [Troubleshooting](#troubleshooting).
 
-## 12. Claude Code hook (available after #82)
+## 12. Developer: block edits without a lease (Claude Code hook)
 
-A `PreToolUse` hook that blocks Claude Code's edits unless the agent holds a lease covering the file, and blocks when the service cannot answer (`onFailure: "block"`), is in review in [#82](https://github.com/HapkidoNinja/AgentLockManager/issues/82). It is **not** in the current code, so this runbook gives no configuration for it yet. Until it ships, nothing in the editor stops an edit without a lease. Cursor stays advisory-only after it ships.
+This is the one step that stops an edit. `alm hook pretooluse` lets `Edit`, `Write`, `MultiEdit` and `NotebookEdit` through only when the agent holds a live **exclusive** lease whose `path:` key covers the file. Otherwise, including when the service does not answer, it blocks and tells the agent what to claim.
+
+1. Claude Code **v2.1.295 or newer** (`claude --version`). Older versions let the edit through when the hook cannot start.
+2. Set `ALM_URL`, `ALM_TENANT`, `ALM_WORKSPACE` and `ALM_TOKEN` in the shell you start `claude` from, with **the same agent's token the MCP server uses**. With another agent's token, the hook does not see the leases claimed over MCP and blocks. `claude mcp add` in step 9 does not set these variables.
+3. Run `alm doctor` in that shell.
+4. Add the hook to `.claude/settings.local.json` (only you) or `.claude/settings.json` (the team):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          { "type": "command", "command": "alm hook pretooluse", "timeout": 10, "onFailure": "block" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+5. Start Claude Code from the repository root and test it. Ask: "Add a blank line to README.md without claiming it." The edit is blocked, and the message names the key to claim. Then: "Claim `path:README.md`, make the edit, undo it, and release."
+
+A file **outside** the project is blocked too, which includes files Claude Code writes under your home directory. Set `ALM_HOOK_OUTSIDE=allow` to let those through. Settings, paths and limits are in [client.md](client.md#claude-code-hook-fail-closed).
+
+**Cursor has no equivalent: it stays advisory only.**
 
 ## What the service stores
 
@@ -301,8 +328,12 @@ Stored, among other things: lease keys (file and directory paths), agent names, 
 
 ## Troubleshooting
 
+Start with `alm doctor` (step 8).
+
 | Symptom | Cause and fix |
 |---|---|
+| Claude Code: `Agent Lock Manager blocked ...` | The message says why. Usually: claim the file with mode `exclusive` and retry. If it names a missing setting or a refused token, fix the variables where `claude` started. |
+| The hook blocks although the agent holds a lease | `ALM_TOKEN` belongs to another agent than the MCP token, the lease is `shared` or has expired, or `claude` was not started at the repository root (keys are relative to the project root). |
 | Every route says `503 not_configured` | The operator has not set `API_TOKEN`. |
 | `401 Invalid or revoked token.` | A wrong, revoked or expired token; a token from another workspace; or a wrong tenant id or workspace name in the URL (an unknown one answers the same to anyone but the tenant administrator). Check `ALM_TENANT`, `ALM_WORKSPACE`, then `GET $W/tokens`. |
 | `403 forbidden`, "operator secret has no access" | Use the tenant credential for a tenant's workspaces. |
