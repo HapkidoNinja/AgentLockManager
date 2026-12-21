@@ -9,6 +9,7 @@
 //
 // This file also serves the tenant lifecycle routes (/v1/tenants/...).
 
+import { isHosted } from "../core/config";
 import { hashToken } from "../core/engine";
 import { InputError, readBoundedText } from "../core/limits";
 import { DEFAULT_TENANT, doNameFor, equalHashes, TENANT_ADMIN_HEADER, TENANT_HEADER, TENANT_ID, type TenantCaller } from "../core/tenancy";
@@ -65,6 +66,8 @@ async function isOperator(env: Env, hash: string): Promise<boolean> {
  */
 export async function routeToWorkspace(env: Env, tenant: string, workspace: string, authorization: string | null): Promise<RouteResult> {
   if (tenant === DEFAULT_TENANT) {
+    // A hosted deployment has no default tenant, by any path (docs/issues/069).
+    if (isHosted(env)) return { ok: false, response: json({ error: "not_found" }, 404) };
     return { ok: true, routed: { stub: env.COORDINATOR.get(env.COORDINATOR.idFromName(doNameFor(DEFAULT_TENANT, workspace))), tenant, authorization } };
   }
   // Anonymous callers never wake the registry or a workspace.
