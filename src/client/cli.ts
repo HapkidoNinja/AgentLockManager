@@ -3,7 +3,7 @@
 //
 //   alm claim migrations --ttl 10m -- npm run migrate    hold a lease while a command runs
 //   alm claim path:src/api/ --purpose "refactor"          one claim, no command (prints the lease)
-//   alm heartbeat | release <leaseId> | takeover <leaseId> --probe-confirmed-free
+//   alm heartbeat | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
 //   alm fence [<key> [<token>]]                           may a write go ahead under this token?
 //
@@ -14,7 +14,7 @@
 // 4 lease lost while the command ran; 5 rate limited (after the client's own waits); 6 fence refused;
 // 130 interrupted.
 
-import { AlmClient, AlmError, AlmNetworkError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type FenceValidation, type LeaseMode } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type FenceValidation, type LeaseMode, type TakeoverResult } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -34,7 +34,7 @@ Usage:
   alm claim <key> [--ttl 10m] [--mode exclusive|shared] [--purpose text] [--wait 30s] [--heartbeat 30s] [-- command args...]
   alm heartbeat
   alm release <leaseId>
-  alm takeover <leaseId> --probe-confirmed-free
+  alm takeover <leaseId> [--probe-confirmed-free]
   alm state
   alm ledger [--since N]
   alm fence [<key> [<token>]]
@@ -43,6 +43,9 @@ With "-- command", claim holds the lease while the command runs, heartbeats in t
 and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
 fence asks the service whether a write to <key> may go ahead under <token>. Inside such a
 command, the key defaults to ALM_RESOURCE_KEY and the token to ALM_FENCING_TOKEN.
+takeover needs the holder's heartbeat to be stale and the resource confirmed free. Where the
+workspace has a probe for the resource, the service asks it and ignores --probe-confirmed-free.
+Elsewhere, pass --probe-confirmed-free only after checking yourself (it is recorded as client-asserted).
 
 Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
 Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
@@ -159,6 +162,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
           io.signal,
         );
         out(result);
+        const note = describeTakeoverProbe(result);
+        if (note) io.stderr(`alm: ${note}\n`);
         return result.status === "granted" ? 0 : 3;
       }
       case "state":
@@ -221,6 +226,24 @@ function describeFence(r: FenceValidation): string {
   if (r.problem === "not_covering") return `token ${r.fencingToken} belongs to the lease on ${r.lease?.key}, which covers only part of ${r.key}${current}`;
   if (r.problem === "not_held") return `no live lease on ${r.key} has token ${r.fencingToken} (released or expired)${current}`;
   return `${r.problem ?? "invalid"}${current}`;
+}
+
+/**
+ * One line on how "the resource is free" was established for a takeover (docs/issues/016), from
+ * fields the service controls. A probe's own note is untrusted text: it stays in the JSON only.
+ */
+export function describeTakeoverProbe(r: TakeoverResult): string | undefined {
+  if (!("probe" in r) || !r.probe) return undefined;
+  const p = r.probe;
+  if (p.source === "client") {
+    return p.confirmed
+      ? "no probe is configured for this resource; the takeover relied on your --probe-confirmed-free (client-asserted)."
+      : "takeover refused: no probe is configured for this resource, so check it is free yourself, then pass --probe-confirmed-free.";
+  }
+  if (p.verdict === "free") return `the service's probe confirmed the resource free (${p.checks.map((c) => c.host).join(", ")}, ${p.latencyMs} ms).`;
+  if (p.verdict === "busy") return `takeover refused: the service's probe says the resource is in use (${p.checks.filter((c) => c.verdict === "busy").map((c) => c.prefix).join(", ")}).`;
+  const failed = p.checks.filter((c) => c.verdict === "error").map((c) => `${c.prefix} ${c.error}${c.status ? ` ${c.status}` : ""}`);
+  return `takeover refused: the service's probe gave no usable answer (${failed.join(", ")}). Your --probe-confirmed-free does not count where a probe is configured.`;
 }
 
 function describeDenied(error: LeaseDeniedError): string {

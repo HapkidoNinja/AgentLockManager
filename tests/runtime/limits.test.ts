@@ -93,7 +93,7 @@ describe("untrusted text in REST replies", () => {
   it("names the agent-written fields in a header on every reply", async () => {
     const { w } = await setup();
     const res = await w.get("state");
-    expect(res.headers.get("x-untrusted-fields")).toBe("purpose, name, description, detail, label, meta");
+    expect(res.headers.get("x-untrusted-fields")).toBe("purpose, name, description, detail, label, meta, note");
   });
 
   it("keeps the plain shape by default and wraps on ?untrusted=wrap, as MCP does", async () => {

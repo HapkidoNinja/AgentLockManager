@@ -23,6 +23,7 @@ Agent Lock Manager is one authority per workspace (usually one repository), host
 - **Ranked, deadlock-free acquisition.** Every resource has a rank, and an agent may only acquire resources that rank after everything it already holds. Circular waits cannot form.
 - **Leases, not locks.** Every hold has a heartbeat and a hard TTL. A crashed agent's lease expires on a Durable Object alarm. It does not wait for a human.
 - **Safe takeover.** A lease can be taken over only when its heartbeat is stale **and** a probe confirms the resource is free, and only in ranked order, like a claim.
+- **Server-side probes.** A workspace admin can point a key prefix (`db:`, `path:infra/`) at an https probe endpoint. Before a takeover there, the service calls it with an HMAC-signed request, a short timeout and bounded retries, and only a signed "free" answer lets the takeover through. The client's own assertion is ignored there, and elsewhere it is labelled client-asserted. The outcome and latency go into the result, the ledger and the dashboard ([design](docs/design.md#probes)).
 - **Fencing tokens.** Every grant or takeover issues a strictly increasing token. `fence` tells a downstream system whether a write's token still holds a live lease that covers what it writes.
 - **Path resources.** Claim `path:src/api/` or `path:src/**/*.test.ts` without defining it first. Overlapping paths conflict, shared and exclusive modes are supported.
 - **MCP server.** Each workspace has a remote MCP endpoint, so Claude Code, Cursor and other MCP clients get `claim`, `heartbeat`, `release`, `takeover`, `who_holds` and more as tools ([docs/mcp.md](docs/mcp.md)).
@@ -41,6 +42,7 @@ GitHub webhook ──────▶ Worker (signature check) ─RPC─▶ │
                                                    ├─ SQLite (state and ledger in one transaction)
                                                    ├─ alarm: expire lapsed leases, re-arm
                                                    ├─ dashboard sockets
+                                                   ├─ takeover probes (signed) ──▶ your probe endpoints
                                                    └─ merge check ──▶ GitHub REST API
 ```
 
@@ -131,7 +133,7 @@ Secrets are shown once. Only their hashes are stored. Revoking an agent's last t
 
 ## Documentation
 
-- [docs/design.md](docs/design.md): the model, invariants, identity, path resources, fencing, merge check, expiry.
+- [docs/design.md](docs/design.md): the model, invariants, identity, path resources, fencing, probes, merge check, expiry.
 - [docs/mcp.md](docs/mcp.md): the MCP server and how to connect clients.
 - [docs/client.md](docs/client.md): the typed client and the `alm` CLI.
 - [docs/github-app.md](docs/github-app.md): creating the GitHub App for the merge check.
@@ -141,7 +143,7 @@ Secrets are shown once. Only their hashes are stored. Revoking an agent's last t
 
 This is v0.1. Most of these are tracked on the [roadmap](docs/roadmap.md) and in [design.md](docs/design.md#known-limitations-v01).
 
-- `probeConfirmedFree` is asserted by the client. Server-side probes are not built yet.
+- Where no probe is configured for a resource, a takeover still relies on the client's `probeConfirmedFree` (labelled client-asserted). Probes are webhooks you host; there are no built-in checks yet.
 - Conflicts are reported, not queued: callers retry. There is no fair wait queue yet.
 - Tokens do not expire; revoke them. MCP clients authenticate with workspace bearer tokens, with no OAuth or Cloudflare Access in front yet.
 - Agent tokens can read the whole workspace's state and ledger, including other agents' purposes. On a public repository, the merge check's output is as visible as the repository, so keep secrets out of lease purposes.
@@ -167,7 +169,11 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce }` | agent |
 | POST | `heartbeat` | `{ etaAt? }` | agent |
 | POST | `release` | `{ leaseId }` | agent |
-| POST | `takeover` | `{ leaseId, nonce, probeConfirmedFree }` | agent |
+| POST | `takeover` | `{ leaseId, nonce, probeConfirmedFree? }`. Where a probe covers the key, the service asks it and ignores `probeConfirmedFree` | agent |
+| POST | `probes` | `{ prefix, url, timeoutMs?, retries? }`. The first probe returns the workspace's probe `secret`, once | admin, operator |
+| GET | `probes` | the configured probes, without the secret | admin, operator |
+| POST | `probes/remove` | `{ prefix }` | admin, operator |
+| POST | `probes/secret` | `{}`: issues a new probe secret, returned once | admin, operator |
 | GET | `state` | returns `{ resources, leases, nextExpiryAt? }` | any |
 | GET | `ledger?since=<seq>` | | any |
 | GET | `holders?key=<key>` | live leases on the key, or on any path key overlapping it | any |
@@ -180,7 +186,9 @@ Send `Authorization: Bearer <token>`. Agent routes take the agent from the token
 
 **Live dashboard.** Open `http://localhost:8787/dashboard/my-repo`. It shows live leases (holder, purpose, age, heartbeat, ETA, fencing token), recent contenders, holds laid out in acquisition order, and the ledger tail. It is read-only. Any valid token for the workspace (agent, admin or operator) can view it: enter it on the page. The page sends the token as the WebSocket subprotocol `bearer.<base64url token>`, because browsers cannot set an `Authorization` header on a WebSocket. If the token is revoked while the page is open, the stream closes with code 1008.
 
-A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `upgrade_conflict`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`. Re-claiming a key you hold refreshes the lease. Upgrading it from shared to exclusive succeeds only if no one else holds it at that moment. Otherwise the answer is `upgrade_conflict`, and you release and then claim exclusive. A takeover returns `granted` (with a new fencing token) or `denied` with a `reason`: `rank_violation` (with `requested` and `highestHeld`, like a claim), `heartbeat_fresh`, `probe_not_confirmed`, `no_such_lease` or `unknown_agent`.
+A claim returns `granted`, `conflict` (with the current holders and their ETAs), `rank_violation`, `upgrade_conflict`, `mode_not_allowed`, `unknown_resource` or `unknown_agent`. Re-claiming a key you hold refreshes the lease. Upgrading it from shared to exclusive succeeds only if no one else holds it at that moment. Otherwise the answer is `upgrade_conflict`, and you release and then claim exclusive. A takeover returns `granted` (with a new fencing token) or `denied` with a `reason`: `rank_violation` (with `requested` and `highestHeld`, like a claim), `heartbeat_fresh`, `probe_busy` or `probe_failed` (the service's probe said in use, or gave no usable answer), `probe_not_confirmed`, `no_such_lease` or `unknown_agent`. Granted and probe-refused results carry `probe`: `{ source: "server", verdict, latencyMs, checks }` when the service asked its probes, or `{ source: "client", confirmed }` when it took the client's word.
+
+**Probes.** A probe endpoint receives `POST` JSON describing the takeover, signed with `x-alm-probe-signature: sha256=HMAC(secret, "<timestamp>.<body>")`, and answers `{"probeId", "free", "note"?}` signed with `HMAC(secret, body)`. `src/core/probe-protocol.ts` has the helpers (`verifyProbeRequest`, `probeAnswer`) and imports nothing, so a Node probe can use it as is; `examples/demo/probe.ts` is a complete one. Probe URLs must be public https; see [design.md](docs/design.md#probes).
 
 **Demo.** Three agents on two machines, from Windows PowerShell: ranked claims, path conflicts, fencing, crash recovery, takeover and the merge check, step by step in [docs/demo.md](docs/demo.md) (harness in `examples/demo/`).
 
@@ -190,7 +198,7 @@ A claim returns `granted`, `conflict` (with the current holders and their ETAs),
 
 ```
 src/core/      the rules: engine, types, Store interface, in-memory store
-src/do/        Durable Object adapter: SQLite store, routes, alarm-driven expiry
+src/do/        Durable Object adapter: SQLite store, routes, alarm-driven expiry, takeover probe calls
 src/dashboard/ live dashboard: page, WebSocket stream (hibernation API)
 src/client/    typed client with withLease, and the `alm` CLI (docs/client.md)
 src/github/    GitHub App merge check: webhook, App auth, check runs (docs/github-app.md)

@@ -15,7 +15,11 @@ export { Coordinator };
 //   POST claim      { key, mode?, ttlMs?, etaAt?, purpose?, nonce } agent
 //   POST heartbeat  { etaAt? }                                      agent
 //   POST release    { leaseId }                                     agent
-//   POST takeover   { leaseId, nonce, probeConfirmedFree }          agent
+//   POST takeover   { leaseId, nonce, probeConfirmedFree? }         agent (a configured probe decides; docs/design.md "Probes")
+//   POST probes     { prefix, url, timeoutMs?, retries? }          admin, operator (first probe returns the probe secret once)
+//   GET  probes                                                    admin, operator
+//   POST probes/remove { prefix }                                  admin, operator
+//   POST probes/secret  -> a new probe secret, once                 admin, operator
 //   GET  state                                                      any
 //   GET  ledger?since=<seq>                                         any
 //   GET  holders?key=<key>   live leases overlapping a key          any

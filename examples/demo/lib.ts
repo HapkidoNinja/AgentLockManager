@@ -59,7 +59,7 @@ export function meetsNodeRequirement(version: string): boolean {
 
 // ----- Arguments -----
 
-const VALUE_FLAGS = new Set(["url", "workspace", "github", "agent", "ids", "ttl", "purpose", "wait"]);
+const VALUE_FLAGS = new Set(["url", "workspace", "github", "agent", "ids", "ttl", "purpose", "wait", "probe-url", "prefix", "port"]);
 const BOOLEAN_FLAGS = new Set(["force"]);
 
 export interface DemoArgs {
@@ -397,6 +397,20 @@ export function withTakeoverRanking(report: BeatReport, events: LedgerEvent[], t
   return { ok: true, summary: `${report.summary} Holding it, ${taken.agentId} was refused ${lowerKey}: ${refused.detail}.`, excerpt: [...report.excerpt, refused] };
 }
 
+/**
+ * Beat 5's optional part 3 (#16): with the demo probe configured for `key`, a takeover the probe
+ * called busy is refused whatever the client asserted, then granted once the probe says free.
+ * Added to the report when present; it is optional, so its absence changes nothing.
+ */
+export function withServerProbe(report: BeatReport, events: LedgerEvent[], key: string): BeatReport {
+  if (!report.ok) return report;
+  const taken = latest(events, (e) => e.event === "takeover" && e.key === key && e.probe?.source === "server");
+  const busy = latest(taken ? before(events, taken) : events, (e) => e.event === "takeover_denied" && e.key === key && e.probe?.source === "server" && e.probe.verdict === "busy");
+  if (!busy && !taken) return report;
+  const parts = [busy ? `The service's probe said ${key} was busy, so ${busy.agentId} was refused.` : "", taken ? `Once it said free, ${taken.agentId} took over ${key} with token ${taken.fencingToken}.` : ""];
+  return { ok: true, summary: `${report.summary} ${parts.filter(Boolean).join(" ")}`, excerpt: [...report.excerpt, ...[busy, taken].filter((e): e is LedgerEvent => !!e)] };
+}
+
 export const BEATS = ["1", "2", "3", "4", "5", "6"] as const;
 export type Beat = (typeof BEATS)[number];
 
@@ -411,7 +425,7 @@ export function verifyBeat(beat: Beat, events: LedgerEvent[]): BeatReport {
     case "4":
       return verifyExpiryRegrant(events, "migrations");
     case "5":
-      return withTakeoverRanking(verifyTakeover(events, "deploy:staging"), events, "deploy:staging", "db:schema");
+      return withServerProbe(withTakeoverRanking(verifyTakeover(events, "deploy:staging"), events, "deploy:staging", "db:schema"), events, "db:schema");
     case "6":
       return verifyMergeCheckLease(events, `path:${SANDBOX_FILE}`);
   }
@@ -428,7 +442,14 @@ export function formatEvent(e: LedgerEvent, names: Record<string, string> = {}):
   const parts = [`#${e.seq ?? "?"}`, `${time}Z`, e.event.padEnd(15), who.padEnd(13), e.key ?? "-"];
   if (e.fencingToken !== undefined) parts.push(`token=${e.fencingToken}`);
   if (e.detail) parts.push(`detail=${JSON.stringify(e.detail)}`);
+  if (e.probe) parts.push(`probe=${describeProbe(e.probe)}`);
   return parts.join("  ");
+}
+
+/** How a takeover's "resource is free" was established (#16), from fields the service controls. */
+function describeProbe(p: NonNullable<LedgerEvent["probe"]>): string {
+  if (p.source === "client") return p.confirmed ? "client-asserted" : "client:not-confirmed";
+  return `server:${p.verdict}(${p.latencyMs}ms)`;
 }
 
 export function namesOf(state: DemoState): Record<string, string> {
@@ -484,4 +505,28 @@ export function mergeCheckPlan(state: DemoState, agentName: string, stamp: strin
     ],
     cleanup: [`gh pr close ${branch} --delete-branch`],
   };
+}
+
+// ----- Beat 5, part 3: the service's own probe (#16) -----
+
+/**
+ * Points a probe for `prefix` at the demo probe's public URL (admin token). The workspace's probe
+ * secret is returned only when it is issued, so if this machine does not hold it yet
+ * (`haveSecret` false) and the workspace already had one, a new secret is issued. The caller
+ * stores it outside the repository; nothing here prints it.
+ */
+export async function setupProbe(opts: {
+  url: string;
+  workspace: string;
+  adminToken: string;
+  probeUrl: string;
+  prefix: string;
+  haveSecret: boolean;
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+}): Promise<{ host: string; secret?: string; rotated: boolean }> {
+  const admin = new AlmClient({ baseUrl: opts.url, workspace: opts.workspace, token: opts.adminToken, fetch: opts.fetch });
+  const defined = await admin.defineProbe({ prefix: opts.prefix, url: opts.probeUrl, timeoutMs: 5000, retries: 1 });
+  if (defined.secret) return { host: defined.probe.host, secret: defined.secret, rotated: false };
+  if (opts.haveSecret) return { host: defined.probe.host, rotated: false };
+  return { host: defined.probe.host, secret: (await admin.rotateProbeSecret()).secret, rotated: true };
 }

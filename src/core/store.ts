@@ -1,4 +1,4 @@
-import type { Agent, Lease, LedgerEvent, ResourceSpec, TokenRecord } from "./types";
+import type { Agent, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "./types";
 
 /**
  * Persistence used by the engine. Every engine operation runs inside transaction(),
@@ -40,6 +40,14 @@ export interface Store {
 
   appendLedger(event: LedgerEvent): void;
   readLedger(sinceSeq?: number, limit?: number): LedgerEvent[];
+
+  /** Server-side probes (docs/issues/016), by prefix. */
+  listProbes(): ProbeSpec[];
+  putProbe(spec: ProbeSpec): void;
+  deleteProbe(prefix: string): void;
+  /** The workspace's probe signing secret. Stored as is: the service needs it to sign. Never listed or logged. */
+  getProbeSecret(): string | undefined;
+  putProbeSecret(secret: string): void;
 }
 
 /** In-memory Store for tests and local reasoning. transaction() rolls back on throw. */
@@ -52,6 +60,8 @@ export class MemoryStore implements Store {
   private ledger: LedgerEvent[] = [];
   private fence = 0;
   private settings = new Map<string, string>();
+  private probes = new Map<string, ProbeSpec>();
+  private probeSecret: string | undefined;
 
   transaction<T>(fn: () => T): T {
     const snapshot = this.snapshot();
@@ -73,6 +83,8 @@ export class MemoryStore implements Store {
       ledger: [...this.ledger],
       fence: this.fence,
       settings: new Map(this.settings),
+      probes: new Map(this.probes),
+      probeSecret: this.probeSecret,
     };
   }
 
@@ -85,6 +97,8 @@ export class MemoryStore implements Store {
     this.ledger = s.ledger;
     this.fence = s.fence;
     this.settings = s.settings;
+    this.probes = s.probes;
+    this.probeSecret = s.probeSecret;
   }
 
   getResource(key: string) { return this.resources.get(key); }
@@ -117,4 +131,10 @@ export class MemoryStore implements Store {
 
   appendLedger(event: LedgerEvent) { this.ledger.push({ ...event, seq: this.ledger.length + 1 }); }
   readLedger(sinceSeq = 0, limit = 500) { return this.ledger.filter((e) => (e.seq ?? 0) > sinceSeq).slice(0, limit); }
+
+  listProbes() { return [...this.probes.values()].map((p) => ({ ...p })).sort((a, b) => (a.prefix < b.prefix ? -1 : a.prefix > b.prefix ? 1 : 0)); }
+  putProbe(spec: ProbeSpec) { this.probes.set(spec.prefix, { ...spec }); }
+  deleteProbe(prefix: string) { this.probes.delete(prefix); }
+  getProbeSecret() { return this.probeSecret; }
+  putProbeSecret(secret: string) { this.probeSecret = secret; }
 }

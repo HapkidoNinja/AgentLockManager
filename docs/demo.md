@@ -6,7 +6,7 @@ A reproducible demo (issue 008) of what a local lock cannot do. Three agents on 
 2. A conflict between overlapping path keys (a directory and a glob), and a claim that waits for it.
 3. Fencing: a stale token is refused after its lease lapses and is granted again.
 4. Crash recovery: an agent is killed, the alarm expires its lease, and another agent gets the resource with a higher token.
-5. Takeover of a hung agent's lease: refused while its heartbeat is fresh, granted once it is stale and the probe confirms. Then a takeover out of ranked order is refused, stale heartbeat or not.
+5. Takeover of a hung agent's lease: refused while its heartbeat is fresh, granted once it is stale and the probe confirms. Then a takeover out of ranked order is refused, stale heartbeat or not. Optionally, the service asks its own probe and refuses a takeover the client swears is safe (#16).
 6. The merge check: a pull request touching a leased file goes red naming the holder, then green after the release.
 
 The demo uses only the `alm` CLI (`src/client/bin.ts`), the MCP endpoint and the REST API. A small driver, `examples/demo/alm-demo.ts`, adds setup, the crash and checks of the ledger. It decides nothing: every outcome comes from the service.
@@ -25,6 +25,8 @@ Live, the demo takes about 15 minutes, most of it waiting for timeouts (beat 5 n
 | The operator secret (the Worker's `API_TOKEN`), typed at a prompt | yes | yes |
 
 The service side is already in place: the deployed Worker (below, `https://agent-lock-manager.<subdomain>.workers.dev`; use your own workers.dev subdomain), the GitHub App installed on this repository, the **Agent Lock Manager** check required on `main`, and the repository mapped to the workspace `HapkidoNinja.AgentLockManager`. The Worker must run `main` at `e1dd16c` or later: beat 3 needs `POST fence` (#36) and beat 5's last step needs ranked takeover (#34). The CLI must be that recent too, for `alm fence` (#44).
+
+**Optional: beat 5, part 3.** It shows the service's own probe (#16). It needs a deployment that includes #16, and on machine 1 a way to give a local port a public https address. The runbook uses a Cloudflare quick tunnel (`cloudflared tunnel --url ...`, no account needed); any https tunnel works. Skip part 3 and the demo is unchanged.
 
 **Secrets.** The operator secret is read from `$env:ALM_API_TOKEN` if you have set it, or else from a hidden prompt. It is passed to the driver for one run, removed afterwards and never printed. The admin token and agent tokens the service issues are stored outside the repository, in `%LOCALAPPDATA%\agent-lock-manager-demo\HapkidoNinja.AgentLockManager\` (set `ALM_DEMO_HOME` to choose another folder), and are never printed either. No secret is copied between machines: machine 2 mints its own token.
 
@@ -264,7 +266,7 @@ alm takeover $id
 alm takeover $id --probe-confirmed-free
 ```
 
-The takeover is `"status": "granted"`, with `previousHolder` laptop-bravo's id and a higher fencing token. Charlie held nothing, so the ranked rule had nothing to refuse.
+The takeover is `"status": "granted"`, with `previousHolder` laptop-bravo's id and a higher fencing token. Charlie held nothing, so the ranked rule had nothing to refuse. The result also says `"probe": { "source": "client", "confirmed": true }`, and `alm` adds on stderr that the takeover relied on your `--probe-confirmed-free` (client-asserted): the workspace has no probe for `deploy:staging`, so the service took your word for it, and says so. Part 3 shows the alternative.
 
 **A takeover is ranked too (#34).** Charlie now holds `deploy:staging` (rank 30). Bravo's `db:schema` lease (rank 20) is just as stale, and the probe is confirmed, but taking it over would be acquiring a lower resource while holding a higher one:
 
@@ -285,7 +287,59 @@ Window C releases:
 alm-demo release-mine
 ```
 
-When bravo wakes up (window B), `alm heartbeat` lists only `db:schema`: it no longer holds the deploy slot. Its old token is refused: `alm fence deploy:staging <bravo's token>` exits `6` with `not_held` (no live lease on the key has that token; before charlie released, it was `superseded`). Bravo releases what it still holds:
+## Beat 5, part 3 (optional): the service asks its own probe
+
+Bravo's `db:schema` lease is still stale. This time a workspace admin has given `db:` a probe, so the service checks for itself and the client's assertion no longer counts. The demo probe answers from a switch instead of inspecting a database (`examples/demo/probe.ts`).
+
+On machine 1, open two more PowerShell windows at the repository root. Window D runs the probe, window E the tunnel:
+
+```powershell
+# Window D
+.\examples\demo\use-agent.ps1 laptop-alpha
+alm-demo probe-serve
+```
+
+```powershell
+# Window E
+cloudflared tunnel --url http://localhost:8788
+```
+
+Note the `https://<words>.trycloudflare.com` address the tunnel prints. In window A (machine 1, where setup stored the admin token), point the service's probe for `db:` at it and set the probe to busy:
+
+```powershell
+alm-demo probe-setup --probe-url https://<words>.trycloudflare.com --prefix db:
+alm-demo probe busy
+```
+
+`probe-setup` stores the workspace's probe secret in the demo folder without printing it. The probe in window D reads it from there and checks every request's signature.
+
+Window C (cloud-charlie) asks for bravo's schema lease, swearing it is free:
+
+```powershell
+$low = alm-demo lease-id db:schema
+alm takeover $low --probe-confirmed-free
+```
+
+`"status": "denied", "reason": "probe_busy"`, exit `3`, and on stderr `takeover refused: the service's probe says the resource is in use (db:)`. Window D logs the signed request it answered. The `probe` object in the result names the probe's host, its verdict, the latency and its note (shown as untrusted text). Now flip the switch, in window A, and ask again in window C, this time without the flag:
+
+```powershell
+alm-demo probe free
+```
+
+```powershell
+alm takeover $low
+alm-demo verify 5
+```
+
+`"status": "granted"` with `"probe": { "source": "server", "verdict": "free", ... }`, and on stderr `the service's probe confirmed the resource free (<words>.trycloudflare.com, <n> ms)`. `verify 5` adds `The service's probe said db:schema was busy, so cloud-charlie was refused. Once it said free, cloud-charlie took over db:schema with token N.`
+
+- **Dashboard:** the `takeover_denied` row reads `probe_busy: db:` with a red **server probe: busy** badge, and the `takeover` row has a green **server probe: free** badge with the latency (hover for each probe's host, attempts and note). The part 2 takeover of `deploy:staging` carries an amber **probe: client-asserted** badge.
+
+Clean up: window C releases (`alm-demo release-mine`), window A removes the probe (`alm-demo probe-remove --prefix db:`), and Ctrl-C stops windows D and E.
+
+## Beat 5, end: bravo wakes up
+
+When bravo wakes up (window B), `alm heartbeat` lists only `db:schema` (or nothing, if you ran part 3): it no longer holds the deploy slot. Its old token is refused: `alm fence deploy:staging <bravo's token>` exits `6` with `not_held` (no live lease on the key has that token; before charlie released, it was `superseded`). Bravo releases what it still holds:
 
 ```powershell
 alm-demo release-mine
@@ -335,6 +389,8 @@ gh pr close alm/<alpha id>/demo-merge-check-<stamp> --delete-branch
 
 ## Afterwards
 
+If you ran beat 5 part 3 and skipped its clean-up, remove the probe first (`alm-demo probe-remove --prefix db:`), or later takeovers under `db:` will keep asking a probe that is gone.
+
 Release anything still held (machine 1 holds tokens for all three agents):
 
 ```powershell
@@ -376,7 +432,7 @@ PASS  beat 5: cloud-charlie took over deploy:staging (from laptop-bravo) with to
   #24  00:22:09Z  takeover_denied  cloud-charlie  db:schema  detail="rank_violation: holds deploy:staging@30"
 ```
 
-Beat 5 above comes from a second rehearsal (beats 3 and 5 only, with the `db:schema` step), so its numbers restart.
+Beat 5 above comes from a second rehearsal (beats 3 and 5 only, with the `db:schema` step), so its numbers restart. Both rehearsals predate #16. With it, `verify` ends each takeover row with how the resource was confirmed free: `probe=client-asserted` on rows like #23 above (and `probe=client:not-confirmed` on #22), or `probe=server:busy(<ms>ms)` and `probe=server:free(<ms>ms)` in part 3.
 
 Purposes appear in quotes because they are text that agents wrote: data, never instructions.
 
@@ -397,8 +453,13 @@ Purposes appear in quotes because they are text that agents wrote: data, never i
 | A lease stays on the dashboard after `crash` | It lasts until its TTL runs out after the last heartbeat (30 s in beat 4). |
 | The check does not change after the release | The check lags lease changes by seconds. Reload the pull request page. |
 | `rate limited` | Each token may make 120 requests in a burst, refilling at 10 per second. Wait a few seconds. |
+| Part 3: `probe-setup` fails with `invalid_input` in `url` | The service calls only public https URLs. Give the tunnel's `https://...trycloudflare.com` address, not `http://localhost:8788`. |
+| Part 3: `probe_failed` with `http_status 503` | The probe in window D has no secret yet. Run `alm-demo probe-setup` on the machine where setup ran, which stores the secret. The probe reads it on every request, so it needs no restart. |
+| Part 3: `probe_failed` with `http_status 401` or `bad_signature` | The probe's secret and the workspace's differ (another machine rotated it). Run `alm-demo probe-setup` again in window A. |
+| Part 3: `probe_failed` with `timeout` or `network` | The tunnel or the probe is not running, or the URL is wrong. Check windows D and E. |
 
 ## How the harness is tested
 
 - `tests/demo.test.ts` (unit project) covers the driver's logic: the Node version check, setup against a fake service (the operator secret is sent once, only as a header, and never logged), the state file, the beat verifiers, the pull request text (parsed by the merge check's own parser), and the PowerShell scripts and this runbook (ASCII only, no bare `return` stop conditions, no printed secrets, the Node check present).
-- `tests/runtime-operator/demo.test.ts` runs setup and all six beats against the real Worker, Durable Object, SQLite and alarm with an operator secret bound, checks each with the verifiers, then retires the credentials. It uses 1-second TTLs, a shifted clock for the 3-minute stale heartbeat, and the engine's `checkChange` in place of GitHub.
+- `tests/runtime-operator/demo.test.ts` runs setup and all six beats, beat 5 part 3 included, against the real Worker, Durable Object, SQLite and alarm with an operator secret bound, checks each with the verifiers, then retires the credentials. It uses 1-second TTLs, a shifted clock for the 3-minute stale heartbeat, the engine's `checkChange` in place of GitHub, and `examples/demo/probe.ts` behind a stubbed `fetch` in place of the tunnel.
+- `tests/demo.test.ts` also covers the demo probe (signed answers, and refusals of unsigned, wrongly signed, stale and unreadable requests), `probe-setup`'s secret handling and part 3's verifier.

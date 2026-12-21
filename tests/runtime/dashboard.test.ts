@@ -138,6 +138,14 @@ describe("live dashboard: page", () => {
     expect((await worker.fetch(new Request(`${ORIGIN}/dashboard`), env)).status).toBe(200);
     expect((await worker.fetch(new Request(`${ORIGIN}/dashboard/x`, { method: "POST" }), env)).status).toBe(404);
   });
+
+  it("labels takeovers by how the resource was confirmed free, with text nodes only (docs/issues/016)", async () => {
+    const html = await (await worker.fetch(new Request(`${ORIGIN}/dashboard`), env)).text();
+    expect(html).toContain("function probeBadge(p)");
+    expect(html).toContain('"server probe: " + verdict');
+    expect(html).toContain("probe: client-asserted");
+    expect(html).not.toMatch(/innerHTML|insertAdjacentHTML|outerHTML/);
+  });
 });
 
 describe("ledgerTail", () => {

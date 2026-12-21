@@ -1,7 +1,7 @@
 // Untrusted text (docs/issues/011, design invariant 9).
 //
 // Purposes, names, descriptions, labels, metadata and ledger details are written by
-// agents and admins and read by other agents. They are data, never instructions. Every
+// agents and admins, and probe notes by probe endpoints, and read by other agents. They are data, never instructions. Every
 // interface that hands them out marks them the same way, with this one wrapper:
 //
 //   "purpose": { "untrusted_text": "..." }
@@ -11,8 +11,8 @@
 //
 // No Cloudflare imports: the unit tests run this file in Node.
 
-/** Fields whose values are free text written by an agent or admin. */
-export const UNTRUSTED_FIELDS: readonly string[] = ["purpose", "name", "description", "detail", "label", "meta"];
+/** Fields whose values are free text written by an agent or admin, or (`note`) by a probe (docs/issues/016). */
+export const UNTRUSTED_FIELDS: readonly string[] = ["purpose", "name", "description", "detail", "label", "meta", "note"];
 const FIELDS: ReadonlySet<string> = new Set(UNTRUSTED_FIELDS);
 
 /** The note that goes with wrapped text: in MCP tool descriptions, server instructions and results. */

@@ -78,6 +78,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
   tr.ev-takeover td.ev, tr.ev-expire td.ev { color: var(--warn); }
   tr.violation { background: color-mix(in srgb, var(--bad) 12%, transparent); }
   .empty { color: var(--muted); font-style: italic; }
+  .probe { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line); font-size: 11px; white-space: nowrap; }
+  .probe.server-free { color: var(--ok); border-color: var(--ok); }
+  .probe.server-busy, .probe.server-error { color: var(--bad); border-color: var(--bad); }
+  .probe.client { color: var(--warn); border-color: var(--warn); }
   .scroll { overflow-x: auto; }
 </style>
 </head>
@@ -319,6 +323,21 @@ const PAGE = /* html */ `<!DOCTYPE html>
     }));
   }
 
+  // How a takeover's "resource is free" was established (docs/issues/016): by the service's probe,
+  // with its verdict and latency, or asserted by the client. Probe notes are shown as text, in the title.
+  function probeBadge(p) {
+    if (!p || typeof p !== "object") return null;
+    if (p.source === "client") return el("span", "probe client", [p.confirmed ? "probe: client-asserted" : "probe: not confirmed (client)"], "No probe is configured for this resource; the taker's own check was taken at its word.");
+    if (p.source !== "server") return null;
+    var checks = Array.isArray(p.checks) ? p.checks : [];
+    var title = checks.map(function (c) {
+      return String(c.prefix) + " @ " + String(c.host) + ": " + String(c.verdict) + (c.error ? " (" + String(c.error) + (c.status ? " " + c.status : "") + ")" : "") +
+        ", " + String(c.latencyMs) + " ms, " + String(c.attempts) + " attempt(s)" + (c.note ? " · note: " + String(c.note) : "");
+    }).join("\n");
+    var verdict = p.verdict === "free" || p.verdict === "busy" ? p.verdict : "error";
+    return el("span", "probe server-" + verdict, ["server probe: " + verdict + " · " + String(p.latencyMs) + " ms"], title);
+  }
+
   function renderLedger() {
     var body = $("ledger"), showHb = $("show-heartbeats").checked;
     var rows = events.filter(function (e) { return showHb || e.event !== "heartbeat"; }).slice().reverse();
@@ -332,7 +351,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
         el("td", "data", [agentLabel(e.agentId)], e.agentId || ""),
         el("td", "data mono", [e.key || ""]),
         el("td", "num", [e.fencingToken === undefined ? "" : String(e.fencingToken)]),
-        el("td", "data", [e.detail || ""]),
+        el("td", "data", [e.detail || "", probeBadge(e.probe)]),
       ]);
       return tr;
     }));

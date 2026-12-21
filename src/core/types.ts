@@ -84,6 +84,10 @@ export const LEDGER_EVENTS = [
   "token_revoked",
   "agent_revoked",
   "settings_changed",
+  // Server-side probes (docs/issues/016). The secret itself is never written to the ledger.
+  "probe_defined",
+  "probe_removed",
+  "probe_secret_issued",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -96,6 +100,8 @@ export interface LedgerEvent {
   leaseId?: string;
   fencingToken?: number;
   detail?: string;
+  /** On `takeover` and probe-related `takeover_denied` rows: how "the resource is free" was established. */
+  probe?: ProbeEvidence;
 }
 
 export type ClaimResult =
@@ -114,8 +120,16 @@ export type ClaimResult =
   | { status: "mode_not_allowed"; key: string; mode: LeaseMode };
 
 export type TakeoverResult =
-  | { status: "granted"; lease: Lease; previousHolder: string }
-  | { status: "denied"; reason: "heartbeat_fresh" | "probe_not_confirmed" | "no_such_lease" | "unknown_agent" }
+  /** `probe` says whether the service's probes confirmed the resource free, or the client asserted it. */
+  | { status: "granted"; lease: Lease; previousHolder: string; probe: ProbeEvidence }
+  | { status: "denied"; reason: "heartbeat_fresh" | "no_such_lease" | "unknown_agent" }
+  /** No probe is configured for the key, and the taker did not assert `probeConfirmedFree`. */
+  | { status: "denied"; reason: "probe_not_confirmed"; probe: Extract<ProbeEvidence, { source: "client" }> }
+  /**
+   * A probe is configured for the key and the service called it: `probe_busy` when a probe said the
+   * resource is in use, `probe_failed` when one gave no usable answer. The client's assertion does not count.
+   */
+  | { status: "denied"; reason: "probe_busy" | "probe_failed"; probe: Extract<ProbeEvidence, { source: "server" }> }
   /** The taker holds a live lease that does not lie wholly before the one it asked for (ranked acquisition). */
   | { status: "denied"; reason: "rank_violation"; requested: { key: string; rank: number }; highestHeld: { key: string; rank: number } };
 
@@ -229,6 +243,11 @@ export interface EngineConfig {
   defaultTtlMs: number;
   /** The one rank every `path:` resource has. Path resources must share a rank to stay deadlock-free. */
   pathRank: number;
+  /**
+   * Also accept probe URLs on loopback hosts (http or https, any port). Local development only:
+   * the Durable Object sets it from ALLOW_LOCAL_PROBES.
+   */
+  allowLocalProbes: boolean;
 }
 
 export const DEFAULT_CONFIG: EngineConfig = {
@@ -236,4 +255,87 @@ export const DEFAULT_CONFIG: EngineConfig = {
   staleFactor: 3,
   defaultTtlMs: 15 * 60_000,
   pathRank: 0,
+  allowLocalProbes: false,
 };
+
+// ---------------------------------------------------------------------------
+// Server-side probes (docs/issues/016). The rules are in src/core/probes.ts.
+// ---------------------------------------------------------------------------
+
+/** A probe as configured by a workspace admin. */
+export interface ProbeSpec {
+  /**
+   * Which resources it covers. A `path:` prefix is a path key (directory, file or glob) and covers
+   * every path key that overlaps it. Any other prefix covers every non-path key that starts with it,
+   * so the exact key of a resource covers that resource (and any key that extends it).
+   */
+  prefix: string;
+  /** https URL the service POSTs to. Never shown to agents: results name only its host. */
+  url: string;
+  timeoutMs: number;
+  retries: number;
+  /** Service time of the definition. */
+  definedAt: number;
+}
+
+/** What a probe's definition shows to admins (`GET probes`): the spec, without the secret, which is never listed. */
+export type ProbeInfo = ProbeSpec & { host: string };
+
+export type ProbeVerdict = "free" | "busy" | "error";
+
+/**
+ * Why a probe gave no usable answer:
+ *  - timeout: no complete answer within timeoutMs, on every attempt.
+ *  - network: the request failed (DNS, TLS, connection), on every attempt.
+ *  - http_status: a non-2xx status (`status` has it). 429 and 5xx were retried.
+ *  - redirect: a 3xx. Redirects are never followed.
+ *  - too_large: the answer is over 4 KiB.
+ *  - bad_signature: the answer is not signed with the workspace's probe secret.
+ *  - bad_response: not JSON of the expected shape, or for another probeId.
+ *  - blocked_url: the URL is not one the service will call (see probeUrlProblem).
+ *  - no_secret: the workspace has no probe secret.
+ *  - not_probed: the probe was added or changed while the takeover was being checked. Retry.
+ */
+export type ProbeErrorCode =
+  | "timeout"
+  | "network"
+  | "http_status"
+  | "redirect"
+  | "too_large"
+  | "bad_signature"
+  | "bad_response"
+  | "blocked_url"
+  | "no_secret"
+  | "not_probed";
+
+/** One probe's outcome, as recorded in the takeover result and the ledger. */
+export interface ProbeCheck {
+  prefix: string;
+  /** The probe URL's host. */
+  host: string;
+  verdict: ProbeVerdict;
+  /** From the first request to the final answer or give-up, retries included. */
+  latencyMs: number;
+  attempts: number;
+  /** HTTP status of the last answer, if one came. */
+  status?: number;
+  error?: ProbeErrorCode;
+  /** The probe's own note: untrusted text, one line, at most 200 characters. */
+  note?: string;
+}
+
+/**
+ * How the "resource is free" half of a takeover was established (invariant 4).
+ *  - server: the service called the configured probes. Only `free` from every one counts.
+ *  - client: no probe is configured for the key, so the taker's `probeConfirmedFree` was taken
+ *    at its word (client-asserted).
+ */
+export type ProbeEvidence =
+  | { source: "client"; confirmed: boolean }
+  | { source: "server"; verdict: ProbeVerdict; latencyMs: number; checks: ProbeCheck[] };
+
+/** A probe's outcome as the adapter hands it to the engine: which spec it called, and what came back. */
+export interface ProbeOutcome {
+  spec: Pick<ProbeSpec, "prefix" | "url">;
+  check: ProbeCheck;
+}

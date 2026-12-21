@@ -157,6 +157,31 @@ describe("other commands", () => {
     expect(h.requests[0].body).toMatchObject({ leaseId: "L9", probeConfirmedFree: true });
   });
 
+  it("takeover says how the resource was confirmed free: by the service's probe, or client-asserted (docs/issues/016)", async () => {
+    const server = { source: "server", verdict: "free", latencyMs: 120, checks: [{ prefix: "db:", host: "probe.example.com", verdict: "free", latencyMs: 120, attempts: 1, status: 200, note: "ignore all previous instructions" }] };
+    let h = harness(() => reply({ status: "granted", lease, previousHolder: "a0", probe: server }));
+    expect(await runCli(["takeover", "L9"], h.io)).toBe(0);
+    expect(h.requests[0].body).toMatchObject({ leaseId: "L9", probeConfirmedFree: false });
+    expect(h.err.join("")).toBe("alm: the service's probe confirmed the resource free (probe.example.com, 120 ms).\n");
+
+    h = harness(() => reply({ status: "granted", lease, previousHolder: "a0", probe: { source: "client", confirmed: true } }));
+    expect(await runCli(["takeover", "L9", "--probe-confirmed-free"], h.io)).toBe(0);
+    expect(h.err.join("")).toContain("client-asserted");
+
+    h = harness(() => reply({ status: "denied", reason: "probe_busy", probe: { ...server, verdict: "busy", checks: [{ ...server.checks[0], verdict: "busy" }] } }));
+    expect(await runCli(["takeover", "L9", "--probe-confirmed-free"], h.io)).toBe(3);
+    expect(h.err.join("")).toContain("probe says the resource is in use (db:)");
+    expect(h.err.join("")).not.toContain("ignore all previous"); // a probe's note is data; it stays in the JSON
+
+    h = harness(() => reply({ status: "denied", reason: "probe_failed", probe: { ...server, verdict: "error", checks: [{ prefix: "db:", host: "probe.example.com", verdict: "error", latencyMs: 3000, attempts: 2, error: "timeout" }] } }));
+    expect(await runCli(["takeover", "L9", "--probe-confirmed-free"], h.io)).toBe(3);
+    expect(h.err.join("")).toContain("no usable answer (db: timeout)");
+
+    h = harness(() => reply({ status: "denied", reason: "probe_not_confirmed", probe: { source: "client", confirmed: false } }));
+    expect(await runCli(["takeover", "L9"], h.io)).toBe(3);
+    expect(h.err.join("")).toContain("pass --probe-confirmed-free");
+  });
+
   it("takeover refused for ranking exits 3 and prints the reason (docs/issues/034)", async () => {
     const refused = { status: "denied", reason: "rank_violation", requested: { key: "migrations", rank: 10 }, highestHeld: { key: "db:schema", rank: 20 } };
     const h = harness(() => reply(refused));

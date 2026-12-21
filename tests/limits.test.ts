@@ -282,6 +282,8 @@ describe("untrusted wrapping (shared by REST, MCP and the dashboard)", () => {
     expect(quoted.token.label).toEqual({ untrusted_text: "laptop" });
     expect(containsQuoted(quoted)).toBe(true);
     expect(containsQuoted(quoteUntrusted({ leases: [{ id: "l1" }] }))).toBe(false);
-    expect([...UNTRUSTED_FIELDS].sort()).toEqual(["description", "detail", "label", "meta", "name", "purpose"]);
+    expect([...UNTRUSTED_FIELDS].sort()).toEqual(["description", "detail", "label", "meta", "name", "note", "purpose"]);
+    // A takeover's `reason` is the service's own code, not text: it must stay unwrapped (probe notes are `note`).
+    expect(quoteUntrusted({ status: "denied", reason: "probe_busy" })).toEqual({ status: "denied", reason: "probe_busy" });
   });
 });
