@@ -1,27 +1,113 @@
 # Agent Lock Manager
 
-**Deadlock-free coordination for AI agents, over any shared resource, across every machine.** Runs on Cloudflare Workers and Durable Objects.
+**Coordination for multiple coding agents working in one codebase: leases, ranked acquisition, fencing tokens and merge-time enforcement, hosted on Cloudflare Workers and Durable Objects.**
 
-> Status: early prototype (v0.1). The coordination engine, MCP server, live dashboard, CLI client and GitHub merge check are built and tested. Nothing is deployed yet (issue 033). See the [roadmap](docs/roadmap.md).
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/HapkidoNinja/AgentLockManager)
 
-When several coding agents work on one repository, they collide: two agents edit the same file, run the same migration, or deploy over each other. Today's fixes mostly live on one machine (a lock directory, a local SQLite file, a local MCP server). They stop working when a second laptop, a CI runner or a cloud agent joins.
+> Status: early prototype (v0.1). The coordination engine, MCP server, live dashboard, CLI client and GitHub merge check are built and tested. See [Known limitations](#known-limitations) and the [roadmap](docs/roadmap.md).
 
-Agent Lock Manager is one authority per workspace, hosted at the edge, that every agent can reach:
+## Why
+
+When several coding agents work on one repository, they collide: two agents edit the same file, run the same migration, or deploy over each other. Most fixes live on one machine (a lock directory, a local SQLite file, a local MCP server). They stop working when a second laptop, a CI runner or a cloud agent joins.
+
+Agent Lock Manager is one authority per workspace (usually one repository), hosted at the edge, that every agent can reach over HTTP or MCP.
+
+**Why not a lock file?** A lock file in the working tree, say `.lock/migrations`, fails in three ways:
+
+- *It is invisible across machines.* Agent A on a laptop writes `.lock/migrations` and starts a migration. Agent B on a cloud VM has its own checkout, sees no lock, and starts the same migration.
+- *It never expires safely.* If agent A crashes, the file stays. A human must decide whether it is stale, or agents delete it and race. Here every hold is a lease with a heartbeat and a TTL, and a lapsed lease blocks nobody.
+- *It cannot stop a late write.* Agent A stalls, its lock is taken over, and then it wakes up and writes anyway. Every grant here carries a fencing token that increases each time, and a downstream system can ask the service whether a write's token is still valid.
+
+## What it does
 
 - **Ranked, deadlock-free acquisition.** Every resource has a rank, and an agent may only acquire resources that rank after everything it already holds. Circular waits cannot form.
 - **Leases, not locks.** Every hold has a heartbeat and a hard TTL. A crashed agent's lease expires on a Durable Object alarm. It does not wait for a human.
-- **Safe takeover.** A lease can be taken over only when its heartbeat is stale **and** an independent probe confirms the resource is free, and only in ranked order, like a claim. Fencing tokens stop the old holder's late writes.
-- **One clock.** The service stamps every grant and heartbeat. Clients never supply times.
-- **A ledger that can't drift.** Each state change and its ledger entry commit in the same SQLite transaction. The event vocabulary is closed.
-- **Safe retries.** Every mutating call carries a nonce. A retry returns the original answer.
-- **Any resource.** Files and paths, database migrations, deploy slots, ports, test environments, API quotas.
+- **Safe takeover.** A lease can be taken over only when its heartbeat is stale **and** a probe confirms the resource is free, and only in ranked order, like a claim.
+- **Fencing tokens.** Every grant or takeover issues a strictly increasing token. `fence` tells a downstream system whether a write's token still holds a live lease that covers what it writes.
+- **Path resources.** Claim `path:src/api/` or `path:src/**/*.test.ts` without defining it first. Overlapping paths conflict, shared and exclusive modes are supported.
+- **MCP server.** Each workspace has a remote MCP endpoint, so Claude Code, Cursor and other MCP clients get `claim`, `heartbeat`, `release`, `takeover`, `who_holds` and more as tools ([docs/mcp.md](docs/mcp.md)).
+- **CLI and typed client.** `alm claim migrations --ttl 10m -- npm run migrate` holds a lease around a command, heartbeating and releasing for you ([docs/client.md](docs/client.md)).
+- **Merge-time enforcement.** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes ([docs/github-app.md](docs/github-app.md)).
+- **Live dashboard.** Leases, holders, ETAs, fencing tokens and the ledger tail, streamed over a WebSocket. Read-only.
+- **One clock, a ledger that can't drift, safe retries.** The service stamps every time. Each state change and its ledger entry commit in one SQLite transaction. Every `claim` and `takeover` carries a nonce, so a retry returns the original answer.
+- **Tokens and untrusted text.** Operator, admin and agent credentials, stored as hashes. Text written by agents is bounded, validated and handed to other agents as quoted data, never as instructions.
+
+The lock is the safety property. Messages, dashboards and the merge check are hints and guards, not the source of truth. See [docs/design.md](docs/design.md).
+
+```
+agent (MCP / HTTP) ──▶ Worker (routing) ──────────▶ Durable Object per workspace
+GitHub webhook ──────▶ Worker (signature check) ─RPC─▶ │
+                                                   ├─ CoordinationEngine (rules, authn/authz)
+                                                   ├─ SQLite (state and ledger in one transaction)
+                                                   ├─ alarm: expire lapsed leases, re-arm
+                                                   ├─ dashboard sockets
+                                                   └─ merge check ──▶ GitHub REST API
+```
+
+## Demo
+
+See [docs/demo.md](docs/demo.md).
 
 ## Quick start
 
+### 1. Deploy
+
+Click **Deploy to Cloudflare** above. Cloudflare copies this repository into your GitHub or GitLab account, builds it with Workers Builds, and deploys a Worker named `agent-lock-manager` (you can rename it on the setup page). A free account is enough: the Durable Object uses the SQLite storage backend.
+
+**Set `API_TOKEN`, or your API is open to anyone.** `API_TOKEN` is the operator secret. The setup page should ask for it. If it is empty or unset, the Worker runs in open mode, where every route is open and agent routes trust the `agentId` in the body. Open mode is for local development only. Generate a value and set it, or check that it is set, from a clone of your copy of the repository:
+
 ```bash
-npm install
-npm run check       # typecheck + unit tests
-npm run dev         # http://localhost:8787
+node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"   # a new secret
+npx wrangler secret put API_TOKEN                                               # paste it at the prompt
+```
+
+Keep it in a password manager. The Worker is at `https://agent-lock-manager.<subdomain>.workers.dev`, and `GET /health` answers `{"service":"agent-lock-manager",...}` whether or not `API_TOKEN` is set, so a response does not show that it is secured. The optional GitHub merge check needs three more secrets; see [docs/github-app.md](docs/github-app.md).
+
+To deploy from a clone instead: `npm ci`, `npx wrangler login`, `npx wrangler deploy`, then set `API_TOKEN` as above.
+
+### 2. Mint a workspace token
+
+A workspace is one Durable Object, created by its first request. Use the operator secret to mint the workspace's first admin token, then use that token to define resources and register agents. The secret `token` in each response is shown once; only its hash is stored.
+
+```bash
+export ALM_URL=https://agent-lock-manager.<subdomain>.workers.dev
+W=$ALM_URL/v1/workspaces/my-repo
+
+export API_TOKEN=...   # the operator secret from step 1
+curl -X POST $W/tokens -H "authorization: Bearer $API_TOKEN" -d '{"role":"admin","label":"setup"}'
+# -> {"token":"alm_...", ...}   the admin token
+
+curl -X POST $W/resources -H "authorization: Bearer <admin token>" -d '{"key":"migrations","rank":10}'
+curl -X POST $W/agents    -H "authorization: Bearer <admin token>" -d '{"name":"laptop-agent"}'
+# -> {"id": ..., "token": "alm_..."}   the agent's token
+```
+
+Path resources (`path:src/api/`) need no definition. On Windows PowerShell, use `curl.exe`.
+
+### 3. Connect an agent
+
+Over MCP, with the agent's token in `ALM_TOKEN`:
+
+```bash
+claude mcp add --transport http agent-locks https://agent-lock-manager.<subdomain>.workers.dev/mcp/my-repo \
+  --header "Authorization: Bearer $ALM_TOKEN"
+```
+
+Cursor and any other MCP client are in [docs/mcp.md](docs/mcp.md).
+
+Or with the CLI, which needs **Node 22.18 or newer** (it runs the TypeScript sources directly) and a clone of this repository:
+
+```bash
+export ALM_URL=https://agent-lock-manager.<subdomain>.workers.dev ALM_WORKSPACE=my-repo ALM_TOKEN=alm_...
+npm run alm -- claim migrations --ttl 10m -- npm run migrate
+```
+
+### Local development
+
+```bash
+npm ci
+npm run check       # typecheck + unit and runtime tests
+npm run dev         # http://localhost:8787, in open mode unless .dev.vars sets API_TOKEN
 ```
 
 ```bash
@@ -33,7 +119,7 @@ curl $W/state
 curl $W/ledger
 ```
 
-Locally, with no `API_TOKEN`, the API is open and agent routes also accept `agentId` in the body. Deploy to your own account with `npm run deploy`, then set the operator secret with `npx wrangler secret put API_TOKEN`. A one-click **Deploy to Cloudflare** button is planned (issue 009).
+Secrets for local development go in `.dev.vars` (never committed). `.dev.vars.example` lists the one the deploy button asks for.
 
 ### Tokens
 
@@ -42,6 +128,28 @@ Locally, with no `API_TOKEN`, the API is open and agent routes also accept `agen
 - **Agent token**: acts as one agent. The server takes the agent from the token; an `agentId` in the body must match it.
 
 Secrets are shown once. Only their hashes are stored. Revoking an agent's last token releases its leases. See [Identity and access](docs/design.md#identity-and-access).
+
+## Documentation
+
+- [docs/design.md](docs/design.md): the model, invariants, identity, path resources, fencing, merge check, expiry.
+- [docs/mcp.md](docs/mcp.md): the MCP server and how to connect clients.
+- [docs/client.md](docs/client.md): the typed client and the `alm` CLI.
+- [docs/github-app.md](docs/github-app.md): creating the GitHub App for the merge check.
+- [docs/prior-art.md](docs/prior-art.md) and [docs/roadmap.md](docs/roadmap.md).
+
+## Known limitations
+
+This is v0.1. Most of these are tracked on the [roadmap](docs/roadmap.md) and in [design.md](docs/design.md#known-limitations-v01).
+
+- `probeConfirmedFree` is asserted by the client. Server-side probes are not built yet.
+- Conflicts are reported, not queued: callers retry. There is no fair wait queue yet.
+- Tokens do not expire; revoke them. MCP clients authenticate with workspace bearer tokens, with no OAuth or Cloudflare Access in front yet.
+- Agent tokens can read the whole workspace's state and ledger, including other agents' purposes. On a public repository, the merge check's output is as visible as the repository, so keep secrets out of lease purposes.
+- The merge check does not handle merge queues and can lag lease changes by seconds. Without `meta.github` bindings, the agent a pull request names is asserted, not authenticated.
+- Path keys are case-sensitive and not Unicode-normalized.
+- The nonce table and ledger grow without bound. Scans over leases are linear in their number.
+- Rate limits count only authenticated requests. Anonymous floods are left to Cloudflare's edge protections.
+- The Deploy button deploys the Worker only. It does not set the optional GitHub secrets or create the GitHub App.
 
 ## API (v0.1)
 
