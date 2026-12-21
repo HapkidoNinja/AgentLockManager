@@ -205,9 +205,9 @@ Then, in Claude Code, claim before editing (MCP `claim` with `path:src/api/`, or
 
 ### What the hook does not cover
 
-- Only the matched tools. `Bash` and other tools that change files (`sed -i`, `git checkout`, a script) are not checked: the hook cannot tell which files a command touches. Restrict them with Claude Code's permission rules, and rely on the merge check ([github-app.md](github-app.md)) for what reaches the repository.
+- Only the matched tools. `Bash` and other tools that change files (`sed -i`, `git checkout`, a script) are not checked: the hook cannot tell which files a command touches. Restrict them with Claude Code's permission rules. The merge check ([github-app.md](github-app.md)) looks at what reaches a pull request; it is advisory.
 - It guards one editor for one agent. The service decides who holds what; the hook only asks.
 
 ### Cursor: advisory only
 
-Claude Code is the only editor the hook enforces in. Cursor can use the MCP tools ([mcp.md](mcp.md#cursor)), but nothing stops a Cursor agent from editing a file it has not claimed. Treat leases taken from Cursor as coordination hints, and rely on the merge check for enforcement at the repository.
+Claude Code is the only editor the hook enforces in. Cursor can use the MCP tools ([mcp.md](mcp.md#cursor)), but nothing stops a Cursor agent from editing a file it has not claimed. Treat leases taken from Cursor as coordination hints. At the repository, the merge check ([github-app.md](github-app.md)) is a further guard; it is advisory too.

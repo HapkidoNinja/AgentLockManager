@@ -1,10 +1,12 @@
 # Agent Lock Manager
 
-**Coordination for multiple coding agents working in one codebase: leases, ranked acquisition, fencing tokens and merge-time enforcement, hosted on Cloudflare Workers and Durable Objects.**
+**Coordination for multiple coding agents working in one codebase: leases, ranked acquisition, fencing tokens and an advisory merge check, hosted on Cloudflare Workers and Durable Objects.**
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/HapkidoNinja/AgentLockManager)
 
 > Status: early prototype (v0.1). The coordination engine, MCP server, live dashboard, CLI client and GitHub merge check are built and tested. See [Known limitations](#known-limitations) and the [roadmap](docs/roadmap.md).
+
+**New here?** Follow the [10-minute quickstart](docs/quickstart.md) (one developer, one agent) or the [onboarding runbook](docs/onboarding.md) (a team on a shared deployment, with the GitHub merge check).
 
 ## Why
 
@@ -25,12 +27,12 @@ Agent Lock Manager is one authority per workspace (usually one repository), host
 - **Safe takeover.** A lease can be taken over only when its heartbeat is stale **and** a probe confirms the resource is free, and only in ranked order, like a claim.
 - **Server-side probes.** A workspace admin can point a key prefix (`db:`, `path:infra/`) at an https probe endpoint. Before a takeover there, the service calls it with an HMAC-signed request, a short timeout and bounded retries, and only a signed "free" answer lets the takeover through. The client's own assertion is ignored there, and elsewhere it is labelled client-asserted. The outcome and latency go into the result, the ledger and the dashboard ([design](docs/design.md#probes)).
 - **Reachability.** Every authenticated request an agent makes counts as contact, so the service can tell a slow agent from one that has gone dark: `active`, `quiet` (90 s without contact by default) or `dark` (180 s), per workspace. The alarm writes one `agent_dark` row when an agent goes dark and contact writes one `agent_back` when it returns. Other agents read it over REST, MCP, the CLI and the dashboard to decide whether to wait, probe or take over. It is information only: a dark agent's leases still end only by release, expiry or takeover ([design](docs/design.md#reachability)).
-- **Fencing tokens.** Every grant or takeover issues a strictly increasing token. `fence` tells a downstream system whether a write's token still holds a live lease that covers what it writes.
+- **Fencing tokens.** Every grant or takeover issues a strictly increasing token. `fence` tells a downstream system whether a write's token still holds a live lease that covers what it writes. The answer is advisory: only a system that checks the token inside its own write enforces it ([example](examples/fenced-migration/README.md)).
 - **Escalation for destructive operations.** `alm escalate --reason "drop legacy tables" -- npm run migrate:destructive` asks for the whole workspace. New work stops at once, agents already holding leases finish, and once they have drained the escalation is active: every other claim, takeover and merge is refused until it ends. It has a required reason, a short TTL (10 minutes at most, renewed by heartbeats) and its own fencing token, valid for every key. It is never queued, and it stays deadlock-free under the ranked order ([design](docs/design.md#escalation)).
 - **Path resources.** Claim `path:src/api/` or `path:src/**/*.test.ts` without defining it first. Overlapping paths conflict, shared and exclusive modes are supported.
 - **MCP server.** Each workspace has a remote MCP endpoint, so Claude Code, Cursor and other MCP clients get `claim`, `heartbeat`, `release`, `takeover`, `who_holds` and more as tools ([docs/mcp.md](docs/mcp.md)).
 - **CLI and typed client.** `alm claim migrations --ttl 10m -- npm run migrate` holds a lease around a command, heartbeating and releasing for you ([docs/client.md](docs/client.md)).
-- **Merge-time enforcement.** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes ([docs/github-app.md](docs/github-app.md)).
+- **Merge check (advisory).** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes ([docs/github-app.md](docs/github-app.md)).
 - **Live dashboard.** Leases, holders, ETAs, fencing tokens, which agents are quiet or dark, and the ledger tail, streamed over a WebSocket. Read-only.
 - **One clock, a ledger that can't drift, safe retries.** The service stamps every time. Each state change and its ledger entry commit in one SQLite transaction. Every `claim`, `takeover` and `escalate` carries a nonce, so a retry returns the original answer.
 - **Tokens and untrusted text.** Operator, admin and agent credentials, stored as hashes. Text written by agents is bounded, validated and handed to other agents as quoted data, never as instructions.
@@ -65,7 +67,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"  
 npx wrangler secret put API_TOKEN                                               # paste it at the prompt
 ```
 
-Keep it in a password manager. The Worker is at `https://agent-lock-manager.<subdomain>.workers.dev`, and `GET /health` answers `{"service":"agent-lock-manager","secured":true,...}`; `secured` is false until `API_TOKEN` is set. To host several tenants and not offer the default one, add the dashboard variable `HOSTED_MODE=true` (see [Identity and access](docs/design.md#identity-and-access)). The optional GitHub merge check needs three more secrets; see [docs/github-app.md](docs/github-app.md).
+Keep it in a password manager. The Worker is at `https://agent-lock-manager.<subdomain>.workers.dev`, and `GET /health` answers `{"service":"agent-lock-manager","secured":true,...}`; `secured` is false until `API_TOKEN` is set. To host several tenants and not offer the default one, set `HOSTED_MODE` to `true` with `npx wrangler secret put HOSTED_MODE`; a dashboard variable would be deleted by the next `wrangler deploy` without `--keep-vars` (see [Identity and access](docs/design.md#identity-and-access)). The optional GitHub merge check needs three more secrets; see [docs/github-app.md](docs/github-app.md).
 
 To deploy from a clone instead: `npm ci`, `npx wrangler login`, `npx wrangler deploy`, then set `API_TOKEN` as above.
 
@@ -139,6 +141,8 @@ alm --version
 alm claim migrations --ttl 10m -- npm run migrate
 ```
 
+On Windows, write `-- cmd /c npm run migrate`, and in PowerShell quote the separator as `'--'` ([why](docs/onboarding.md#10-first-claim-and-release)).
+
 ### Local development
 
 ```bash
@@ -169,6 +173,8 @@ Secrets are shown once. Only their hashes are stored. Revoking an agent's last t
 
 ## Documentation
 
+- [docs/quickstart.md](docs/quickstart.md): from nothing to a first claim in Claude Code.
+- [docs/onboarding.md](docs/onboarding.md): the runbook for a new team: enrollment, GitHub App, tokens, CLI, troubleshooting and recovery.
 - [docs/design.md](docs/design.md): the model, invariants, identity, tenants, path resources, fencing, probes, merge check, expiry.
 - [docs/mcp.md](docs/mcp.md): the MCP server and how to connect clients.
 - [docs/client.md](docs/client.md): the typed client and the `alm` CLI.
@@ -181,7 +187,7 @@ This is v0.1. Most of these are tracked on the [roadmap](docs/roadmap.md) and in
 
 - Where no probe is configured for a resource, a takeover still relies on the client's `probeConfirmedFree` (labelled client-asserted). Probes are webhooks you host; there are no built-in checks yet.
 - Conflicts are reported, not queued: callers retry. There is no fair wait queue yet.
-- Tokens do not expire; revoke them. MCP clients authenticate with workspace bearer tokens, with no OAuth or Cloudflare Access in front yet.
+- Agent tokens expire after 90 days by default, admin tokens only if asked; revoke any token at any time. MCP clients authenticate with workspace bearer tokens, with no OAuth or Cloudflare Access in front yet.
 - Agent tokens can read the whole workspace's state and ledger, including other agents' purposes. On a public repository, the merge check's output is as visible as the repository, so keep secrets out of lease purposes.
 - The merge check does not handle merge queues and can lag lease changes by seconds. Without `meta.github` bindings, the agent a pull request names is asserted, not authenticated.
 - Path keys are normalized to NFC and case-sensitive by default. Teams on case-insensitive file systems (Windows, macOS) can set the workspace to `insensitive`, which folds case one code point for one: no `ß` to `ss`, no locale rules.
@@ -201,8 +207,8 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `revoke` | `{ tokenId }` or `{ agentId }` | admin, operator |
 | POST | `resources` | `{ key, rank, modes? }` | admin, operator |
 | POST | `agents` | `{ name, meta?, label? }` | admin, operator |
-| POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? } }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
-| GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability }` | any |
+| POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? }, requireGithubBinding: true \| false }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
+| GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding }` | any |
 | POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce }` | agent |
 | POST | `claim/batch` | `{ keys, mode?, ttlMs?, etaAt?, purpose?, nonce }`: up to 100 keys in any order. The service sorts them and grants all or none: `granted` with `leases`, or the first refused key's claim result plus `failedKey` and `order`, with nothing new held | agent |
 | POST | `sort` | `{ keys }`: returns `{ order, invalid }`, the keys in acquisition order and those that cannot be claimed. Claims nothing | any |
@@ -233,7 +239,7 @@ A claim returns `granted`, `conflict` (with the current holders and their ETAs),
 
 **Demo.** Three agents on two machines, from Windows PowerShell: ranked claims, path conflicts, fencing, crash recovery, takeover and the merge check, step by step in [docs/demo.md](docs/demo.md) (harness in `examples/demo/`).
 
-**Merge check.** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes, and it updates itself when that lease is released or expires. Make it a required check to enforce coordination at merge. Setup, permissions and secrets are in [docs/github-app.md](docs/github-app.md).
+**Merge check.** A GitHub App posts a check run named **Agent Lock Manager** on every pull request. It fails while another agent holds a live lease on a file the pull request changes, and it updates itself when that lease is released or expires. A repository can make it a required check. It is advisory: it can lag lease changes by seconds, and the lease stays the safety property. Setup, permissions and secrets are in [docs/github-app.md](docs/github-app.md).
 
 ## Layout
 
@@ -251,7 +257,7 @@ docs/          design, roadmap, prior art, planned issues
 
 ## Prior art
 
-This space is active, and several good projects came first. We credit them in [docs/prior-art.md](docs/prior-art.md). Our focus is narrower: hosted and cross-machine coordination, ranked deadlock-free acquisition, resources beyond files, a transactional ledger, and enforcement at merge time.
+This space is active, and several good projects came first. We credit them in [docs/prior-art.md](docs/prior-art.md). Our focus is narrower: hosted and cross-machine coordination, ranked deadlock-free acquisition, resources beyond files, a transactional ledger, and an advisory check at merge time.
 
 The core techniques (resource ordering, leases, fencing) are decades old; see Foundations in the prior-art doc. The design also draws on lessons from a multi-agent coordination protocol the author ran in production. Those are concepts only: no code from that system is used here.
 

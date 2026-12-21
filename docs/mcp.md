@@ -87,7 +87,7 @@ Or in a project's `.mcp.json`, which expands environment variables:
 
 ### Cursor
 
-Advisory only: Claude Code is the only editor where edits are enforced (by the hook above). Nothing stops a Cursor agent from editing a file it has not claimed, so rely on the merge check ([github-app.md](github-app.md)) at the repository.
+Advisory only: Claude Code is the only editor where edits are enforced (by the hook above). Nothing stops a Cursor agent from editing a file it has not claimed. The merge check ([github-app.md](github-app.md)) is a further guard at the repository; it is advisory too.
 
 In `~/.cursor/mcp.json` or the project's `.cursor/mcp.json`:
 
