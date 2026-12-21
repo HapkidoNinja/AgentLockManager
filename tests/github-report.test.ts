@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ChangeCheckResult } from "../src/core/types";
 import type { PullFacts } from "../src/github/mapping";
-import { CHECK_DATA_RULE, code, renderCheck, type CheckInput } from "../src/github/report";
+import { CHECK_DATA_RULE, code, renderCheck, renderUnverified, type CheckInput } from "../src/github/report";
 
 // Check run text for the merge check (docs/issues/007): what it says, and that text from
 // agents and authors stays quoted data.
@@ -140,5 +140,71 @@ describe("renderCheck", () => {
     expect(b.summary).not.toEqual(a.summary);
     const released = render(result());
     expect(released.decision).not.toEqual(a.decision);
+  });
+});
+
+describe("renderCheck: gate (docs/issues/018)", () => {
+  const SHA = "1".repeat(40);
+  const gate = (over: Partial<NonNullable<ChangeCheckResult["gate"]>> = {}): NonNullable<ChangeCheckResult["gate"]> => ({
+    sha: SHA, required: true, status: "passed", results: [{ agentId: "agent-a", agentName: "Agent A", status: "passed", recordedAt: T, ci: false }], ...over,
+  });
+
+  it("passes with a passed gate and says so", () => {
+    const r = render(result({ gate: gate() }));
+    expect(r.conclusion).toBe("success");
+    expect(r.title).toBe("No conflicting leases, gate passed");
+    expect(r.summary).toContain("### Gate");
+    expect(r.summary).toContain("**Passed** for `111111111111`. This workspace requires a passed gate for the exact head commit.");
+    expect(r.summary).toContain("- passed from `Agent A` (`agent-a`) at 2026-12-19T10:00:00Z");
+  });
+
+  it("fails on a failing, pending, missing or stale gate, each with its own title", () => {
+    const cases: [NonNullable<ChangeCheckResult["gate"]>, string, string][] = [
+      [gate({ status: "failed", results: [{ agentId: "ci", agentName: "CI", status: "failed", recordedAt: T, ci: true, detail: "lint: 3 errors" }] }), "Gate failed", "- failed from `CI` (`ci`), CI at 2026-12-19T10:00:00Z: `lint: 3 errors`"],
+      [gate({ status: "pending", results: [{ agentId: "agent-a", status: "pending", recordedAt: T, ci: false }] }), "Waiting for the gate", "the gate is still running"],
+      [gate({ status: "missing", results: [] }), "No gate result for this commit", "records one with `POST gates`"],
+      [gate({ status: "stale", results: [], latestSha: "2".repeat(40) }), "Gate result is for another commit", "is for `222222222222`, not the head commit `111111111111`"],
+    ];
+    for (const [g, title, text] of cases) {
+      const r = render(result({ ok: false, gate: g }));
+      expect(r.conclusion, title).toBe("failure");
+      expect(r.title).toBe(title);
+      expect(r.summary).toContain(text);
+    }
+  });
+
+  it("keeps the lease title first and adds the gate", () => {
+    const r = render(result({ ok: false, blocking: [holder("x")], gate: gate({ status: "failed" }) }));
+    expect(r.title).toBe("Blocked: 1 lease held by other agents; gate failed");
+  });
+
+  it("hides the gate in a workspace that does not require one until a result exists", () => {
+    const off = render(result({ gate: gate({ required: false, status: "missing", results: [] }) }));
+    expect(off.title).toBe("No conflicting leases");
+    expect(off.summary).not.toContain("### Gate");
+    expect(off.decision).toEqual(render(result()).decision);
+    const shown = render(result({ gate: gate({ required: false, status: "failed", results: [{ agentId: "agent-a", status: "failed", recordedAt: T, ci: false }] }) }));
+    expect(shown.conclusion).toBe("success");
+    expect(shown.summary).toContain("Not required in this workspace");
+  });
+
+  it("quotes the gate note as data", () => {
+    const r = render(result({ gate: gate({ results: [{ agentId: "a", status: "passed", recordedAt: T, ci: false, detail: "[click](https://evil.test) @owner" }] }) }));
+    expect(r.summary).toContain("`[click](https://evil.test) @owner`");
+  });
+
+  it("posts again when the gate's status changes, not when a result is only repeated later", () => {
+    const base = render(result({ gate: gate() })).decision;
+    expect(render(result({ gate: gate({ results: [{ agentId: "agent-a", agentName: "Agent A", status: "passed", recordedAt: T + 999, ci: false }] }) })).decision).toEqual(base);
+    expect(render(result({ ok: false, gate: gate({ status: "pending", results: [{ agentId: "agent-a", status: "pending", recordedAt: T, ci: false }] }) })).decision).not.toEqual(base);
+  });
+});
+
+describe("renderUnverified (docs/issues/057)", () => {
+  it("fails, and says the earlier pass may no longer hold", () => {
+    const r = renderUnverified("ws", 8);
+    expect(r.conclusion).toBe("failure");
+    expect(r.title).toBe("Could not re-check leases");
+    expect(r.summary).toContain("after 8 attempts in a row, so its earlier pass may no longer hold");
   });
 });

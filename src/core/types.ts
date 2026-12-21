@@ -88,6 +88,7 @@ export const LEDGER_EVENTS = [
   "probe_defined",
   "probe_removed",
   "probe_secret_issued",
+  "gate_result",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -150,6 +151,8 @@ export interface ChangeCheckRequest {
   paths: string[];
   /** Fencing tokens the change says it was made under: the key of each lease and its token. */
   fences?: { key: string; fencingToken: number }[];
+  /** The exact commit the change would merge, for the gate (issue 018). */
+  headSha?: string;
 }
 
 /**
@@ -216,7 +219,10 @@ export interface FenceValidation {
 }
 
 export interface ChangeCheckResult {
-  /** True when no other agent's live lease covers a changed path and every declared fence is valid. */
+  /**
+   * True when no other agent's live lease covers a changed path, every declared fence is valid,
+   * and, if the workspace's `mergeGate` is `required`, the gate for `headSha` passed.
+   */
   ok: boolean;
   /** Service time of the check. */
   checkedAt: number;
@@ -228,6 +234,50 @@ export interface ChangeCheckResult {
   /** Changed paths no live lease covers. */
   unleasedPaths: number;
   fences: FenceCheck[];
+  /** The green gate for `headSha` (issue 018). Absent when the request gave no `headSha`. */
+  gate?: GateCheck;
+}
+
+/** What a gate run reported for a commit: tests and lint still running, all passed, or something failed. */
+export const GATE_STATUSES = ["pending", "passed", "failed"] as const;
+export type GateStatus = (typeof GATE_STATUSES)[number];
+
+/** A gate result recorded for one commit by one agent (issue 018). One per (sha, agentId): a new one replaces it. */
+export interface GateRecord {
+  /** The full commit SHA, lowercase hex. */
+  sha: string;
+  /** The agent that recorded it, from its token. */
+  agentId: string;
+  status: GateStatus;
+  /** Service time. */
+  recordedAt: number;
+  /** Optional one-line note, such as a CI run link (text written by an agent: data). */
+  detail?: string;
+}
+
+/** Whether the merge check requires a passed gate for the exact head SHA. */
+export const MERGE_GATE_MODES = ["off", "required"] as const;
+export type MergeGateMode = (typeof MERGE_GATE_MODES)[number];
+
+/**
+ * The gate for a change's head SHA, as checkChange found it.
+ *  - passed: at least one counted result, and every counted result passed.
+ *  - failed: a counted result failed.
+ *  - pending: a counted result is still running, and none failed.
+ *  - missing: no counted result for this SHA.
+ *  - stale: none for this SHA, but the change's agent recorded one for another commit (`latestSha`).
+ * A result counts when the change's recognised agent recorded it, or an active agent whose
+ * `meta.gate` is `ci` (set by an admin at registration).
+ */
+export interface GateCheck {
+  sha: string;
+  /** The workspace's `mergeGate` setting: when `required`, only `passed` lets the change merge. */
+  required: boolean;
+  status: GateStatus | "missing" | "stale";
+  /** The counted results for this SHA, oldest first. */
+  results: (Omit<GateRecord, "sha"> & { agentName?: string; ci: boolean })[];
+  /** For `stale`: the commit the change's agent last recorded a gate for. */
+  latestSha?: string;
 }
 
 /** The reply to a settings change (POST settings). */
@@ -235,6 +285,9 @@ export type SettingsResult =
   | { status: "updated" | "unchanged"; pathCase: "sensitive" | "insensitive" }
   /** Nothing changed. `keys` are the live leases or definitions the change would merge. */
   | { status: "refused"; reason: "lease_conflict" | "definition_conflict"; pathCase: "sensitive" | "insensitive"; keys: string[] };
+
+/** The reply to a `mergeGate` change (POST settings). */
+export type MergeGateResult = { status: "updated" | "unchanged"; mergeGate: MergeGateMode };
 
 export interface EngineConfig {
   /** Expected heartbeat interval. Takeover needs a heartbeat older than staleFactor x this. */

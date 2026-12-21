@@ -4,6 +4,7 @@ import worker from "../../src/index";
 import { SqlStore } from "../../src/do/sql-store";
 import { signWebhookBody } from "../../src/github/signature";
 import { CHECK_NAME } from "../../src/github/mapping";
+import { MAX_FAILURES } from "../../src/github/watcher";
 import { FakeGitHub } from "../github-fake";
 import { eventOf, fixture, HEAD_SHA, REPO, type FixtureName } from "../github-fixtures";
 
@@ -244,7 +245,10 @@ describe("GitHub merge check, end to end", () => {
       expect(fake.latest()!.body.conclusion).toBe("failure");
       expect(fake.latest()!.body.output.summary).toContain("`path:src/api/`");
     } finally {
-      // The fixtures' workspace is shared by every test here.
+      // The fixtures' workspace is shared by every test here. Stop watching first: a settings
+      // change makes every watch due, and an alarm the runtime fires by itself must not post
+      // into the next test.
+      await stub.githubForget(REPO.id, 7);
       await rest("settings", admin, { pathCase: "sensitive" });
     }
   });
@@ -381,6 +385,156 @@ describe("GitHub merge check, end to end", () => {
     await send("pull_request.opened", a.id, (p) => (p.action = "synchronize"));
     await settle(stub);
     expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success"]);
+  });
+
+  it("requires a green gate for the exact head SHA when the workspace asks for one (docs/issues/018)", async () => {
+    const { admin, a, b, stub } = await setup();
+    await useFutureClock(stub); // issue 48: see useFutureClock
+    const NEW_SHA = "2".repeat(40);
+    const gate = (token: string, sha: string, status: string, detail?: string) => rest("gates", token, { sha, status, detail });
+    const titles = () => fake.checkRuns.map((r) => `${r.body.head_sha.slice(0, 1)} ${r.body.conclusion}: ${r.body.output.title}`);
+    let ci: any;
+    try {
+      // Only agents record gates: an admin token is refused.
+      const refused = await workerFetch(`${ORIGIN}/v1/workspaces/${WORKSPACE}/gates`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${admin}`, "content-type": "application/json" },
+        body: JSON.stringify({ sha: HEAD_SHA, status: "passed" }),
+      });
+      expect(refused.status).toBe(403);
+
+      expect(await rest("settings", admin, { mergeGate: "required" })).toEqual({ status: "updated", mergeGate: "required" });
+      await send("pull_request.opened", a.id);
+      await settle(stub);
+      expect(titles()).toEqual(["1 failure: No gate result for this commit"]);
+
+      // Each result the pull request's agent records re-runs the check by itself.
+      expect(await gate(a.token, HEAD_SHA, "pending", "ci run 1")).toMatchObject({ sha: HEAD_SHA, agentId: a.id, status: "pending" });
+      await settle(stub);
+      await gate(a.token, HEAD_SHA, "failed", "lint: 3 errors");
+      await settle(stub);
+      await gate(a.token, HEAD_SHA, "passed");
+      await settle(stub);
+      expect(titles()).toEqual([
+        "1 failure: No gate result for this commit",
+        "1 failure: Waiting for the gate",
+        "1 failure: Gate failed",
+        "1 success: No conflicting leases, gate passed",
+      ]);
+      expect(fake.latest()!.body.output.summary).toContain(`- passed from \`agent-a\` (\`${a.id}\`)`);
+      // The same result again changes nothing on GitHub.
+      await gate(a.token, HEAD_SHA, "passed");
+      await settle(stub);
+      expect(fake.checkRuns).toHaveLength(4);
+
+      // A new push: the pass was for the older commit, so the new head fails as stale.
+      await send("pull_request.opened", a.id, (p) => {
+        p.action = "synchronize";
+        p.pull_request.head.sha = NEW_SHA;
+      });
+      await settle(stub);
+      expect(fake.latest()!.body).toMatchObject({ head_sha: NEW_SHA, conclusion: "failure", output: { title: "Gate result is for another commit" } });
+      expect(fake.latest()!.body.output.summary).toContain("not the head commit `222222222222`");
+
+      // Another agent's pass cannot vouch for this change; an agent an admin registered as CI can.
+      await gate(b.token, NEW_SHA, "passed");
+      await settle(stub);
+      expect(fake.runsFor(NEW_SHA)).toHaveLength(1);
+      ci = await rest("agents", admin, { name: "ci-runner", meta: { gate: "ci" } });
+      await gate(ci.token, NEW_SHA, "passed", "build 77");
+      await settle(stub);
+      expect(fake.latest()!.body).toMatchObject({ head_sha: NEW_SHA, conclusion: "success", output: { title: "No conflicting leases, gate passed" } });
+      expect(fake.latest()!.body.output.summary).toContain("`ci-runner`");
+
+      // Leases still decide: a passed gate does not let a change past another agent's lease.
+      await rest("claim", b.token, { key: "path:src/", nonce: "b-1" });
+      await settle(stub);
+      expect(fake.latest()!.body.output.title).toBe("Blocked: 1 lease held by other agents");
+
+      const ledger = await rest("ledger", OPERATOR);
+      expect(ledger.filter((e: any) => e.event === "gate_result").map((e: any) => e.detail)).toEqual([
+        `${HEAD_SHA} pending ci run 1`,
+        `${HEAD_SHA} failed lint: 3 errors`,
+        `${HEAD_SHA} passed`,
+        `${HEAD_SHA} passed`,
+        `${NEW_SHA} passed`,
+        `${NEW_SHA} passed build 77`,
+      ]);
+    } finally {
+      // The fixtures' workspace is shared by every test here. Stop watching first (see the NFC test).
+      await stub.githubForget(REPO.id, 7);
+      await rest("settings", admin, { mergeGate: "off" });
+      if (ci) await rest("revoke", admin, { agentId: ci.id });
+    }
+  });
+
+  it("turning the gate requirement on or off re-checks every watched pull request (docs/issues/018)", async () => {
+    const { admin, a, stub } = await setup();
+    await useFutureClock(stub);
+    try {
+      await send("pull_request.opened", a.id);
+      await settle(stub);
+      expect(fake.latest()!.body.conclusion).toBe("success");
+      await rest("settings", admin, { mergeGate: "required" });
+      await settle(stub);
+      expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "No gate result for this commit" } });
+      await rest("settings", admin, { mergeGate: "off" });
+      await settle(stub);
+      expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success", "failure", "success"]);
+    } finally {
+      await stub.githubForget(REPO.id, 7);
+      await rest("settings", admin, { mergeGate: "off" });
+    }
+  });
+
+  it("does not leave a stale pass standing when posting keeps failing, and never stops retrying (docs/issues/057)", async () => {
+    const { a, b, stub } = await setup();
+    const clock = await useFutureClock(stub);
+    const watch = () =>
+      runInDurableObject(stub, (_i, state) => {
+        const r = state.storage.sql.exec("SELECT due_at, watch FROM github_pulls").one();
+        return { dueAt: r.due_at === null ? null : Number(r.due_at), watch: JSON.parse(String(r.watch)) };
+      });
+    const makeDue = () => runInDurableObject(stub, (_i, state) => void state.storage.sql.exec("UPDATE github_pulls SET due_at = ?", clock.now));
+
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success"]);
+    expect((await watch()).watch.posted.conclusion).toBe("success");
+
+    // GitHub has already failed the watch MAX_FAILURES - 1 times in a row. Then b claims a changed
+    // file, so the pass no longer holds, and posting the new outcome fails once more.
+    await runInDurableObject(stub, (_i, state) => void state.storage.sql.exec("UPDATE github_pulls SET watch = json_set(watch, '$.failures', ?)", MAX_FAILURES - 1));
+    fake.failNext("POST", /check-runs$/, 502);
+    await rest("claim", b.token, { key: "path:src/", nonce: "b-1" });
+    await settle(stub);
+    // The pass is replaced by a failing run, on the commit it was for.
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success", "failure"]);
+    expect(fake.latest()!.body).toMatchObject({ head_sha: HEAD_SHA, conclusion: "failure", output: { title: "Could not re-check leases" } });
+    let w = await watch();
+    expect(w.watch.failures).toBe(MAX_FAILURES);
+    expect(w.dueAt).toBe(clock.now + 15 * 60_000); // still retrying, at the longest backoff
+
+    // GitHub stays down (the token exchange fails): retries go on, and nothing more is posted.
+    fake.failNext("POST", /access_tokens$/, 500, 3);
+    for (let i = 1; i <= 3; i++) {
+      await makeDue();
+      await settle(stub);
+      w = await watch();
+      expect(w.watch.failures).toBe(MAX_FAILURES + i);
+      expect(w.dueAt).toBe(clock.now + 15 * 60_000);
+    }
+    expect(fake.checkRuns).toHaveLength(2);
+
+    // GitHub recovers: the next retry posts the real outcome, and later changes follow as usual.
+    await makeDue();
+    await settle(stub);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "Blocked: 1 lease held by other agents" } });
+    expect((await watch()).watch.failures).toBe(0);
+    const held = (await rest("state", b.token)).leases.find((l: any) => l.agentId === b.id);
+    await rest("release", b.token, { leaseId: held.id });
+    await settle(stub);
+    expect(fake.checkRuns.map((r) => r.body.conclusion)).toEqual(["success", "failure", "failure", "success"]);
   });
 
   it("refuses a delivery signed with the wrong secret and records nothing", async () => {

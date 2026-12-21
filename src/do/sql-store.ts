@@ -1,5 +1,5 @@
 import type { Store } from "../core/store";
-import type { Agent, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "../core/types";
+import type { Agent, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "../core/types";
 
 // Store backed by a Durable Object's SQLite storage. transaction() uses
 // transactionSync, so the engine's state change and its ledger line commit together.
@@ -22,6 +22,8 @@ CREATE INDEX IF NOT EXISTS leases_agent ON leases(agent_id);
 CREATE TABLE IF NOT EXISTS nonces (agent_id TEXT NOT NULL, nonce TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY (agent_id, nonce));
 CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS gates (seq INTEGER PRIMARY KEY AUTOINCREMENT, sha TEXT NOT NULL, agent_id TEXT NOT NULL, gate TEXT NOT NULL, UNIQUE (sha, agent_id));
+CREATE INDEX IF NOT EXISTS gates_agent ON gates(agent_id, seq);
 CREATE TABLE IF NOT EXISTS ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS probes (prefix TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -102,6 +104,22 @@ export class SqlStore implements Store {
   }
   putSetting(name: string, value: string) {
     this.storage.sql.exec("INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)", name, value);
+  }
+
+  // seq orders results by when they were last written: a replaced result moves to the end.
+  putGate(gate: GateRecord) {
+    this.storage.sql.exec("DELETE FROM gates WHERE sha = ? AND agent_id = ?", gate.sha, gate.agentId);
+    this.storage.sql.exec("INSERT INTO gates (sha, agent_id, gate) VALUES (?, ?, ?)", gate.sha, gate.agentId, JSON.stringify(gate));
+  }
+  gatesForSha(sha: string) {
+    return this.rows<{ gate: string }>("SELECT gate FROM gates WHERE sha = ? ORDER BY seq", sha).map((r) => JSON.parse(r.gate) as GateRecord);
+  }
+  latestGateBy(agentId: string) {
+    const r = this.rows<{ gate: string }>("SELECT gate FROM gates WHERE agent_id = ? ORDER BY seq DESC LIMIT 1", agentId)[0];
+    return r ? (JSON.parse(r.gate) as GateRecord) : undefined;
+  }
+  pruneGates(keep: number) {
+    this.storage.sql.exec("DELETE FROM gates WHERE seq NOT IN (SELECT seq FROM gates ORDER BY seq DESC LIMIT ?)", keep);
   }
 
   getNonceResult(agentId: string, nonce: string) {

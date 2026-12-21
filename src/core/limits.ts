@@ -106,6 +106,15 @@ export const checkPurpose = (v: unknown) => optionalText("purpose", v, LIMITS.pu
 export const checkDescription = (v: unknown) => optionalText("description", v, LIMITS.description);
 export const checkLabel = (v: unknown) => optionalText("label", v, LIMITS.label);
 export const checkNonce = (v: unknown): string => checkString("nonce", v, { max: LIMITS.nonce });
+/** A gate result's note (issue 018), such as a CI run link. One line, like a description. */
+export const checkGateDetail = (v: unknown) => optionalText("detail", v, LIMITS.description);
+/** A full git commit SHA: 40 hex digits (SHA-1) or 64 (SHA-256). Returned lowercase. */
+export function checkSha(v: unknown): string {
+  if (typeof v !== "string" || !/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(v)) {
+    throw new InputError("sha", "sha must be a full commit SHA (40 or 64 hex digits).");
+  }
+  return v.toLowerCase();
+}
 /** An id the service issued (agent, token or lease). */
 export const checkId = (field: string, v: unknown): string => checkString(field, v, { max: LIMITS.id, trimmed: true });
 

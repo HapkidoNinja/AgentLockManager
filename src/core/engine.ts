@@ -2,6 +2,7 @@ import type { Store } from "./store";
 import {
   checkDescription,
   checkEta,
+  checkGateDetail,
   checkId,
   checkKey,
   checkLabel,
@@ -12,6 +13,7 @@ import {
   checkNonce,
   checkPurpose,
   checkRank,
+  checkSha,
   checkTtl,
   clampDetail,
   InputError,
@@ -51,7 +53,9 @@ import {
 } from "./probes";
 import {
   DEFAULT_CONFIG,
+  GATE_STATUSES,
   LEDGER_EVENTS,
+  MERGE_GATE_MODES,
   type Agent,
   type ChangeActorStatus,
   type ChangeCheckRequest,
@@ -61,9 +65,14 @@ import {
   type FenceCheck,
   type FenceValidation,
   type EngineConfig,
+  type GateCheck,
+  type GateRecord,
+  type GateStatus,
   type Lease,
   type LeaseMode,
   type LedgerEvent,
+  type MergeGateMode,
+  type MergeGateResult,
   type ResourceSpec,
   type SettingsResult,
   type TakeoverResult,
@@ -136,9 +145,10 @@ export type Operation =
   | "heartbeat"
   | "release"
   | "takeover"
-  | "manage_probes";
+  | "manage_probes"
+  | "record_gate";
 
-const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover"]);
+const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate"]);
 
 /** A bearer credential, reduced to what can be checked synchronously inside a transaction. */
 export type Credential =
@@ -273,6 +283,10 @@ export type AlarmPlan = { action: "set"; at: number } | { action: "delete" } | {
 export const MAX_CHANGE_PATHS = 10_000;
 const MAX_PATH_LENGTH = 4096;
 const MAX_FENCES = 100;
+/** Gate results kept per workspace (issue 018). The oldest is dropped first. */
+export const MAX_GATES = 1000;
+/** An agent whose `meta.gate` is this was registered by an admin to record gates for any change (CI). */
+export const CI_GATE_META = "ci";
 
 /**
  * Changed file paths, as the repository records them. Unlike agent text they may hold any
@@ -1027,6 +1041,7 @@ export class CoordinationEngine {
     const fences = validateFences(req.fences);
     const agentId = req.agentId === undefined ? undefined : checkId("agentId", req.agentId);
     const identity = req.identity === undefined ? undefined : { provider: checkId("identity.provider", req.identity?.provider), login: checkId("identity.login", req.identity?.login) };
+    const headSha = req.headSha === undefined ? undefined : checkSha(req.headSha);
     const actor = this.resolveActor(agentId, identity);
     const own = actor.status === "recognised" ? actor.agentId : undefined;
 
@@ -1057,15 +1072,65 @@ export class CoordinationEngine {
     }
 
     const fenceChecks = fences.map((f) => this.checkFence(f, own));
+    const gate = headSha === undefined ? undefined : this.checkGate(headSha, own);
+    const gateOk = this.mergeGate !== "required" || gate?.status === "passed";
     return {
-      ok: blocking.length === 0 && fenceChecks.every((f) => f.valid),
+      ok: blocking.length === 0 && fenceChecks.every((f) => f.valid) && gateOk,
       checkedAt: this.now(),
       actor,
       blocking,
       ownPaths: coveredByOwn.size,
       unleasedPaths: paths.length - coveredByAny.size,
       fences: fenceChecks,
+      ...(gate ? { gate } : {}),
     };
+  }
+
+  /**
+   * The gate for one commit (issue 018). Only results recorded by the change's own recognised
+   * agent, or by an active agent an admin marked as CI (`meta.gate`), count. Any other agent's
+   * result for the SHA is ignored: an agent cannot vouch for someone else's change.
+   */
+  private checkGate(sha: string, own: string | undefined): GateCheck {
+    const required = this.mergeGate === "required";
+    const results: GateCheck["results"] = [];
+    for (const g of this.store.gatesForSha(sha)) {
+      const agent = this.store.getAgent(g.agentId);
+      if (!agent || agent.revokedAt !== undefined) continue;
+      const ci = agent.meta?.gate === CI_GATE_META;
+      if (g.agentId !== own && !ci) continue;
+      results.push({ agentId: g.agentId, agentName: agent.name, status: g.status, recordedAt: g.recordedAt, ...(g.detail !== undefined ? { detail: g.detail } : {}), ci });
+    }
+    if (results.length === 0) {
+      const latest = own === undefined ? undefined : this.store.latestGateBy(own);
+      return latest && latest.sha !== sha ? { sha, required, status: "stale", results, latestSha: latest.sha } : { sha, required, status: "missing", results };
+    }
+    const status: GateStatus = results.some((r) => r.status === "failed") ? "failed" : results.some((r) => r.status === "pending") ? "pending" : "passed";
+    return { sha, required, status, results };
+  }
+
+  /**
+   * Records what a gate run (tests and lint) reported for one commit (issue 018), as the agent
+   * the token belongs to. Replaces that agent's earlier result for the same commit. The state
+   * change and its `gate_result` ledger row commit together. Times are the service's.
+   */
+  recordGate(agentId: string, input: { sha?: unknown; status?: unknown; detail?: unknown }): GateRecord {
+    agentId = checkId("agentId", agentId);
+    const sha = checkSha(input.sha);
+    if (typeof input.status !== "string" || !(GATE_STATUSES as readonly string[]).includes(input.status)) {
+      throw new InputError("status", `status must be one of: ${GATE_STATUSES.join(", ")}.`);
+    }
+    const status = input.status as GateStatus;
+    const detail = checkGateDetail(input.detail);
+    return this.store.transaction(() => {
+      if (!this.isActiveAgent(agentId)) throw new Error(`Unknown or revoked agent '${agentId}'.`);
+      const gate: GateRecord = { sha, agentId, status, recordedAt: this.now(), ...(detail !== undefined ? { detail } : {}) };
+      this.store.putGate(gate);
+      this.store.pruneGates(MAX_GATES);
+      // The SHA leads the detail, so readers (the merge check watcher) can find it without parsing the note.
+      this.log({ event: "gate_result", agentId, detail: `${sha} ${status}${detail !== undefined ? ` ${detail}` : ""}` });
+      return gate;
+    });
   }
 
   private resolveActor(agentId: string | undefined, identity: ChangeCheckRequest["identity"]): ChangeCheckResult["actor"] {
@@ -1093,8 +1158,28 @@ export class CoordinationEngine {
   }
 
   /** The workspace's settings (docs/design.md, Path resources). */
-  settings(): { pathCase: PathCase } {
-    return { pathCase: this.pathCase };
+  settings(): { pathCase: PathCase; mergeGate: MergeGateMode } {
+    return { pathCase: this.pathCase, mergeGate: this.mergeGate };
+  }
+
+  /** Whether the merge check requires a passed gate for the exact head SHA (issue 018). `off` unless an admin set it. */
+  get mergeGate(): MergeGateMode {
+    return this.store.getSetting("mergeGate") === "required" ? "required" : "off";
+  }
+
+  /** Turns the merge check's gate requirement on (`required`) or off. An admin operation. */
+  setMergeGate(input: unknown): MergeGateResult {
+    if (typeof input !== "string" || !(MERGE_GATE_MODES as readonly string[]).includes(input)) {
+      throw new InputError("mergeGate", `mergeGate must be one of: ${MERGE_GATE_MODES.join(", ")}.`);
+    }
+    const next = input as MergeGateMode;
+    return this.store.transaction((): MergeGateResult => {
+      const current = this.mergeGate;
+      if (next === current) return { status: "unchanged", mergeGate: current };
+      this.store.putSetting("mergeGate", next);
+      this.log({ event: "settings_changed", detail: `mergeGate: ${current} -> ${next}` });
+      return { status: "updated", mergeGate: next };
+    });
   }
 
   /** How this workspace compares the case of path names: `sensitive` (default) or `insensitive`. */

@@ -43,7 +43,7 @@ const ROUTES: Record<string, Operation> = {
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
   "GET settings": "read",
-  "POST settings": "configure", // path case (docs/issues/037): admin only
+  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018): admin only
   "POST resources": "define_resource",
   "POST agents": "register_agent",
   "POST claim": "claim",
@@ -55,6 +55,7 @@ const ROUTES: Record<string, Operation> = {
   "POST probes": "manage_probes",
   "POST probes/remove": "manage_probes",
   "POST probes/secret": "manage_probes",
+  "POST gates": "record_gate", // a gate result for a commit (docs/issues/018): agent token
 };
 
 /**
@@ -117,7 +118,8 @@ export class Coordinator extends DurableObject<Env> {
         case "GET settings":
           return reply(this.engine.settings());
         case "POST settings":
-          result = this.engine.setPathCase(body.pathCase);
+          if (body.mergeGate !== undefined && body.pathCase !== undefined) throw new Error("Change one setting per request: pathCase or mergeGate.");
+          result = body.mergeGate !== undefined ? this.engine.setMergeGate(body.mergeGate) : this.engine.setPathCase(body.pathCase);
           break;
         case "GET tokens":
           return reply(this.engine.listTokens());
@@ -178,6 +180,10 @@ export class Coordinator extends DurableObject<Env> {
           break;
         case "POST probes/secret":
           result = this.engine.rotateProbeSecret();
+          break;
+        case "POST gates":
+          requireFields({ ...body, agentId }, ["agentId", "sha", "status"]);
+          result = this.engine.recordGate(agentId!, body);
           break;
       }
       await this.afterCommit(operatorHash);

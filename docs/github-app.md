@@ -11,7 +11,8 @@ This page is the hand-off for creating and installing the App. The code is in `s
   - another agent's live lease covers a changed file, in either mode (merging is a write, so a shared lease blocks it too);
   - a fencing token the pull request declares is stale;
   - GitHub cannot list every changed file (it lists at most 3,000);
-  - the check cannot run at all (the output says why).
+  - the workspace requires a green gate and there is no passed gate result for the pull request's exact head commit (see **Green gate** below);
+  - the check cannot run at all (the output says why), or has failed to update 8 times in a row after an earlier pass ("Could not re-check leases").
 - **The pull request's own agent is never blocked by its own leases.** The agent is named by either:
   - a branch called `alm/<agent id>/<anything>` (or just `alm/<agent id>`), or
   - a line `ALM-Agent: <agent id>` in the pull request description.
@@ -19,10 +20,17 @@ This page is the hand-off for creating and installing the App. The code is in `s
   If the two name different agents, neither is used.
 - **Identity binding.** Register agents with `meta.github` set to the GitHub login that opens their pull requests (a bot account's login looks like `my-bot[bot]`). Then the agent is recognised only on pull requests that login authored. Without a binding, anyone who can open a pull request can name any agent and so get past that agent's leases. Set it for every agent that opens pull requests.
 - **Fencing.** A line `ALM-Fence: <lease key> <fencing token>` in the description declares that the work was done under that lease, for example `ALM-Fence: path:src/api/ 42`. The check fails unless a live lease on exactly that key still has that token and belongs to the pull request's agent. A takeover, a release, an expiry, or claiming the key again (which issues a new token) makes it stale. Declare fences only when you want that guarantee.
+- **Green gate (issue 018).** A workspace can require that the pull request's exact head commit passed its gate (tests and lint) before it merges. Turn it on with an admin token: `POST /v1/workspaces/<workspace>/settings {"mergeGate": "required"}` (`"off"` turns it off; off is the default). Then:
+  - The pull request's agent records its result for the commit it pushed, with its own agent token: `POST /v1/workspaces/<workspace>/gates {"sha": "<full head SHA>", "status": "pending" | "passed" | "failed", "detail": "optional note"}`, the MCP tool `record_gate`, or `client.recordGate(sha, status, detail)`. Record `pending` when the gate starts and `passed` or `failed` when it ends.
+  - Or CI records it: register an agent for CI with `meta.gate` set to `ci` (`POST agents {"name": "ci", "meta": {"gate": "ci"}}`, admin only) and give CI that agent's token. Its results count for every pull request. Give it no `meta.github` binding unless it also opens pull requests.
+  - The check passes only when every counted result for the head SHA passed. A failed result fails it, a pending one keeps it failing ("Waiting for the gate"), no result fails it ("No gate result for this commit"), and a result only for an older commit fails it as stale ("Gate result is for another commit"). Results from any other agent are ignored.
+  - Every push changes the head SHA, so record again after every push. The check re-runs by itself when a result for its head commit is recorded.
+  - With the setting off, the check run still shows gate results once any are recorded, for information.
 - **It keeps itself current.** It re-runs:
   - when the pull request is opened, reopened, pushed to (`synchronize`), edited or marked ready for review;
   - when someone clicks **Re-run**;
-  - when a lease on a path key overlapping one of its files is granted, released, expires or is taken over.
+  - when a lease on a path key overlapping one of its files is granted, released, expires or is taken over;
+  - when a gate result for its head commit is recorded, or a workspace setting changes.
 
   A lease change posts a new check run only if the outcome changed.
 - **The output names each blocking holder:** its agent name and id, the lease key and mode, the fencing token, its purpose, when it was granted, its last heartbeat and its ETA, and the changed files under it. Text written by agents and authors is quoted in code spans and never acted on.
@@ -53,7 +61,7 @@ On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App*
 | Subscribe to events | **Check run**, **Check suite**, **Pull request** |
 | Where can this GitHub App be installed? | **Only on this account** |
 
-Contents permission is not needed: the check reads the file list from the pull request API, never file contents.
+Contents permission is not needed: the check reads the file list from the pull request API, never file contents. The green gate (issue 018) needs no further permission or event: gate results are recorded with the Agent Lock Manager API, not read from GitHub's commit statuses or check runs.
 
 After **Create GitHub App**:
 
@@ -116,6 +124,8 @@ Troubleshooting:
 | Deliveries get 401 | The webhook secret in the App differs from `GITHUB_WEBHOOK_SECRET`. |
 | Deliveries get 500 `bad_config` | `GITHUB_WORKSPACES` is not a valid JSON object of valid workspace names. |
 | Deliveries get 202, but no check appears | `npx wrangler tail` shows `github:` lines. Usually a wrong App ID or key (the token exchange fails with 401), the App not installed on the repository, or a missing permission. |
+| Check says "No gate result for this commit" or "Gate result is for another commit" | The workspace's `mergeGate` is `required`, and nobody counted recorded a gate for the head SHA. Record one with the pull request agent's token or a CI agent's (`meta.gate` `ci`), using the full 40-character SHA of the head commit. |
+| Check says "Could not re-check leases" | GitHub failed 8 times in a row while the check tried to update. `npx wrangler tail` shows the `github:` errors. It keeps retrying every 15 minutes; push, edit or **Re-run** to retry at once. |
 | Check says "Agent: none" | The branch is not `alm/<id>/...` and the description has no `ALM-Agent:` line, or the id is not an active agent in the mapped workspace. |
 
 ## How it works
@@ -128,9 +138,10 @@ GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordina
 
 - **Signature first.** The Worker computes the HMAC-SHA256 of the raw body with the webhook secret and compares it with `X-Hub-Signature-256` in constant time before it parses anything. Bodies over 1 MiB are refused with 413, using the same bounded reader as the API (whose own cap is 64 KiB; a pull request event can carry a 65,536-character description).
 - **RPC, not HTTP.** The Worker hands each pull request to its workspace's Coordinator through Durable Object RPC (`githubTrack`, `githubForget`). Those methods are not HTTP routes, so no API client can reach them; GitHub is authenticated by the signature alone.
-- **Posting from the alarm.** The Coordinator stores the pull request (its head SHA, agent claim, fences and changed files) in its own tables beside the engine's, and makes it due. Its alarm then does the GitHub I/O: an installation token limited to the one repository and the two permissions, the pull request and its files when needed, the engine's `checkChange`, and a new check run if the outcome changed. A failure is retried with backoff (30 seconds, doubling, up to 15 minutes, 8 tries); after that the next delivery for the pull request retries it. Nothing on the agents' request path waits for GitHub.
+- **Posting from the alarm.** The Coordinator stores the pull request (its head SHA, agent claim, fences and changed files) in its own tables beside the engine's, and makes it due. Its alarm then does the GitHub I/O: an installation token limited to the one repository and the two permissions, the pull request and its files when needed, the engine's `checkChange`, and a new check run if the outcome changed. A failure is retried with backoff (30 seconds, doubling, up to 15 minutes) for as long as the pull request is watched, and the next delivery for the pull request retries it at once. After 8 failures in a row, if the last run posted passed, the Coordinator posts a failing "Could not re-check leases" run over it when GitHub accepts that, so a pass that may be stale cannot be used to merge (issue 057). Nothing on the agents' request path waits for GitHub.
 - **Lease changes.** After every commit the Coordinator reads the new ledger events. A grant, release, expiry or takeover on a path key makes due every watched pull request with a changed file under that key.
-- **What is stored.** Per open pull request: repository id and name, number, installation id, head SHA and branch, author login, the agent and fences parsed from the description, the changed file paths, and the digest of the last outcome posted. Not stored: the description itself, tokens, or the App's key. A closed pull request is forgotten. A workspace watches at most 500 pull requests; the least recently updated is dropped first.
+- **Gate results.** The merge check passes the head SHA to `checkChange`, which looks up the gate results recorded for exactly that commit. A `gate_result` ledger row makes due every watched pull request whose head is that commit.
+- **What is stored.** Per open pull request: repository id and name, number, installation id, head SHA and branch, author login, the agent and fences parsed from the description, the changed file paths, and the digest and conclusion of the last outcome posted. Not stored: the description itself, tokens, or the App's key. A closed pull request is forgotten. A workspace watches at most 500 pull requests; the least recently updated is dropped first.
 
 ## Security notes
 

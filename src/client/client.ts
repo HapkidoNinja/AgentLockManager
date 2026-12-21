@@ -12,7 +12,7 @@
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
 // Types come from src/core/types.ts as type-only imports (erased at runtime).
 
-import type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult } from "../core/types";
+import type { ClaimResult, FenceValidation, GateRecord, GateStatus, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult } from "../core/types";
 
 export type { ClaimResult, FenceValidation, LedgerEvent, Lease, LeaseMode, ProbeEvidence, ProbeInfo, ResourceSpec, TakeoverResult };
 
@@ -249,6 +249,16 @@ export class AlmClient {
    */
   fence(key: string, fencingToken: number, signal?: AbortSignal): Promise<FenceValidation> {
     return this.request<FenceValidation>("POST", "fence", { key, fencingToken }, signal);
+  }
+
+  /**
+   * Records what a gate run (tests and lint) reported for one exact commit (`POST gates`,
+   * docs/design.md "Merge check"). Replaces this agent's earlier result for that commit. A
+   * workspace with `mergeGate` set to `required` passes the merge check only on a `passed`
+   * result for the pull request's head commit. Recording the same result again is harmless.
+   */
+  recordGate(sha: string, status: GateStatus, detail?: string, signal?: AbortSignal): Promise<GateRecord> {
+    return this.request<GateRecord>("POST", "gates", { sha, status, detail }, signal);
   }
 
   // ----- Admin operations (admin token or operator secret) -----

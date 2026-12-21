@@ -1,4 +1,4 @@
-import type { Agent, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "./types";
+import type { Agent, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "./types";
 
 /**
  * Persistence used by the engine. Every engine operation runs inside transaction(),
@@ -34,6 +34,15 @@ export interface Store {
   getSetting(name: string): string | undefined;
   putSetting(name: string, value: string): void;
 
+  /** Gate results (issue 018): one per (sha, agentId), replaced by a newer one. */
+  putGate(gate: GateRecord): void;
+  /** Every result for one commit, oldest first. */
+  gatesForSha(sha: string): GateRecord[];
+  /** The most recent result an agent recorded, for any commit. */
+  latestGateBy(agentId: string): GateRecord | undefined;
+  /** Deletes the oldest results until at most `keep` are left. */
+  pruneGates(keep: number): void;
+
   /** Idempotency: the stored result for a (agentId, nonce) pair, if any. */
   getNonceResult(agentId: string, nonce: string): string | undefined;
   putNonceResult(agentId: string, nonce: string, result: string): void;
@@ -62,6 +71,7 @@ export class MemoryStore implements Store {
   private settings = new Map<string, string>();
   private probes = new Map<string, ProbeSpec>();
   private probeSecret: string | undefined;
+  private gates = new Map<string, GateRecord>();
 
   transaction<T>(fn: () => T): T {
     const snapshot = this.snapshot();
@@ -85,6 +95,7 @@ export class MemoryStore implements Store {
       settings: new Map(this.settings),
       probes: new Map(this.probes),
       probeSecret: this.probeSecret,
+      gates: new Map(this.gates),
     };
   }
 
@@ -99,6 +110,7 @@ export class MemoryStore implements Store {
     this.settings = s.settings;
     this.probes = s.probes;
     this.probeSecret = s.probeSecret;
+    this.gates = s.gates;
   }
 
   getResource(key: string) { return this.resources.get(key); }
@@ -125,6 +137,20 @@ export class MemoryStore implements Store {
 
   getSetting(name: string) { return this.settings.get(name); }
   putSetting(name: string, value: string) { this.settings.set(name, value); }
+
+  putGate(gate: GateRecord) {
+    const id = `${gate.sha}\u0000${gate.agentId}`;
+    this.gates.delete(id); // re-insert, so Map order stays oldest first
+    this.gates.set(id, { ...gate });
+  }
+  gatesForSha(sha: string) { return [...this.gates.values()].filter((g) => g.sha === sha).map((g) => ({ ...g })); }
+  latestGateBy(agentId: string) {
+    const mine = [...this.gates.values()].filter((g) => g.agentId === agentId);
+    return mine.length ? { ...mine[mine.length - 1] } : undefined;
+  }
+  pruneGates(keep: number) {
+    for (const id of [...this.gates.keys()].slice(0, Math.max(0, this.gates.size - keep))) this.gates.delete(id);
+  }
 
   getNonceResult(agentId: string, nonce: string) { return this.nonces.get(`${agentId}\u0000${nonce}`); }
   putNonceResult(agentId: string, nonce: string, result: string) { this.nonces.set(`${agentId}\u0000${nonce}`, result); }

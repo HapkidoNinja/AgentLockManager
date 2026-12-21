@@ -244,6 +244,23 @@ export const TOOLS = [
   }),
 
   tool({
+    name: "record_gate",
+    title: "Record a gate result",
+    description:
+      "Records what your gate run (tests and lint) reported for one exact commit: `pending` when it starts, then `passed` or `failed`. " +
+      "Run the gate on the commit you will push, while you still hold the leases for the files it changes, and pass that commit's full SHA. " +
+      "When the workspace requires a gate, the GitHub merge check passes only on a `passed` result for the pull request's head commit; " +
+      "a result for an older commit does not count, so record again after every push. A new result for the same commit replaces yours.",
+    inputSchema: z.object({
+      sha: z.string().regex(/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/).describe("The full commit SHA the gate ran on (40 or 64 hex digits)."),
+      status: z.enum(["pending", "passed", "failed"]).describe("What the gate reported."),
+      detail: z.string().max(LIMITS.description).optional().describe("Optional one-line note, such as a CI run link or the failing step."),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    toCall: ({ sha, status, detail }) => ({ method: "POST", path: "gates", body: { sha, status, detail } }),
+  }),
+
+  tool({
     name: "ledger",
     title: "Read the ledger",
     description:

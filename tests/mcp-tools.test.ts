@@ -23,7 +23,7 @@ function translate(name: string, args: unknown): CoordinatorCall {
 describe("MCP tool definitions", () => {
   it("exposes the coordination tools from issue 003, plus ledger", () => {
     expect(TOOLS.map((t) => t.name).sort()).toEqual(
-      ["claim", "define_resource", "heartbeat", "ledger", "register", "release", "state", "takeover", "validate_fence", "who_holds"].sort(),
+      ["claim", "define_resource", "heartbeat", "ledger", "record_gate", "register", "release", "state", "takeover", "validate_fence", "who_holds"].sort(),
     );
   });
 
@@ -123,6 +123,10 @@ describe("tool -> Coordinator call", () => {
     expect(translate("state", {})).toEqual({ method: "GET", path: "state" });
     expect(translate("ledger", {})).toEqual({ method: "GET", path: "ledger?since=0" });
     expect(translate("ledger", { sinceSeq: 42 })).toEqual({ method: "GET", path: "ledger?since=42" });
+    const sha = "ab".repeat(20);
+    expect(translate("record_gate", { sha, status: "passed", detail: "ci run 9" })).toEqual({ method: "POST", path: "gates", body: { sha, status: "passed", detail: "ci run 9" } });
+    expect(() => translate("record_gate", { sha: "abc123", status: "passed" })).toThrow(); // a full SHA only
+    expect(() => translate("record_gate", { sha, status: "green" })).toThrow();
     expect(translate("register", { name: "bot", label: "laptop" })).toEqual({
       method: "POST",
       path: "agents",

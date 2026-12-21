@@ -38,7 +38,7 @@ export function pathNormalizationSuite(
   };
 
   it("defaults to case-sensitive", () => {
-    expect(engine.settings()).toEqual({ pathCase: "sensitive" });
+    expect(engine.settings()).toEqual({ pathCase: "sensitive", mergeGate: "off" });
     expect(engine.pathCase).toBe("sensitive");
   });
 

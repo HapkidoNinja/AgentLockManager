@@ -7,10 +7,15 @@
 //
 //  - track(): a webhook asked for a check. The watch becomes due now.
 //  - noteCommits(): after every engine commit, a lease change (grant, release, expiry,
-//    takeover) on a path key makes every watch with a changed file under that key due.
+//    takeover) on a path key makes every watch with a changed file under that key due, a
+//    gate result (issue 018) makes due the watches on that commit, and a settings change
+//    makes every watch due.
 //  - flush(): run from the object's alarm. For each due watch it fetches what it needs from
 //    GitHub, asks the engine (checkChange) and posts a new check run if the answer changed.
 //    A failure is retried with backoff, and GitHub I/O never runs inside a client's request.
+//    A watch that keeps failing is never dropped (issue 057): it is retried every 15 minutes,
+//    and a passing check run it can no longer keep current is replaced by a failing one if
+//    GitHub accepts it, so a stale pass cannot merge.
 //
 // The rules are the engine's. This module only stores, schedules and posts. GitHub
 // credentials are read from the environment for each flush and are never stored.
@@ -21,7 +26,7 @@ import type { LedgerEvent } from "../core/types";
 import { ledgerTail } from "../dashboard/live";
 import { GitHubClient, MAX_LISTED_FILES, type FetchLike } from "./api";
 import { CHECK_NAME, changedPaths, pullFacts, type PullFacts, type PullRef } from "./mapping";
-import { renderCheck } from "./report";
+import { renderCheck, renderUnverified } from "./report";
 
 /** The GitHub App settings the Coordinator reads (docs/github-app.md). */
 export interface GitHubEnv {
@@ -45,8 +50,8 @@ interface Watch {
   /** The changed files listed for a head SHA. The paths themselves are in github_pull_files. */
   files?: { sha: string; count: number; complete: boolean };
   detailsUrl?: string;
-  /** The last check run posted: for which SHA, with which decision. */
-  posted?: { sha: string; digest: string; checkRunId: number };
+  /** The last check run posted: for which SHA, with which decision. `conclusion` is absent on watches stored before issue 057. */
+  posted?: { sha: string; digest: string; checkRunId: number; conclusion?: "success" | "failure" };
   /** Post even if the decision is unchanged (a webhook asked for a fresh run). */
   force: boolean;
   failures: number;
@@ -62,11 +67,16 @@ interface Row {
 export const MAX_WATCHES = 500;
 /** Watches synced per alarm run. The rest stay due, and the alarm fires again at once. */
 const BATCH = 10;
-const MAX_FAILURES = 8;
+/** After this many failed attempts in a row, a passing check run is replaced by a failing one (issue 057). Retries go on. */
+export const MAX_FAILURES = 8;
 const BASE_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
 const READ_BATCH = 500;
 const LEASE_EVENTS: ReadonlySet<string> = new Set(["claim_granted", "release", "expire", "takeover"]);
+/** The commit a `gate_result` ledger row is for: the engine writes the SHA first in its detail. */
+const GATE_SHA = /^([0-9a-f]{40}|[0-9a-f]{64})(?: |$)/;
+/** The digest of the failing run posted when a watch keeps failing. It never equals a real decision's. */
+const UNVERIFIED = "unverified";
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS github_pulls (
@@ -176,6 +186,24 @@ export class GitHubWatcher {
     if (events.length === 0) return;
     this.setCursor(events[events.length - 1].seq ?? this.cursor());
 
+    // A settings change (path case, merge gate) can change every answer.
+    if (events.some((e) => e.event === "settings_changed")) {
+      this.sql.exec("UPDATE github_pulls SET mark = mark + 1, due_at = COALESCE(due_at, ?)", this.now());
+      return;
+    }
+    const shas = new Set<string>();
+    for (const e of events) {
+      const m = e.event === "gate_result" ? e.detail?.match(GATE_SHA) : null;
+      if (m) shas.add(m[1]);
+    }
+    for (const sha of shas) {
+      // Watches without facts have none to compare; they are due already (a re-run request).
+      this.sql.exec(
+        "UPDATE github_pulls SET mark = mark + 1, due_at = COALESCE(due_at, ?) WHERE json_extract(watch, '$.facts.headSha') = ?",
+        this.now(), sha,
+      );
+    }
+
     const keys = new Set(events.filter((e) => LEASE_EVENTS.has(e.event) && e.key && isPathKey(e.key)).map((e) => e.key!));
     if (keys.size === 0) return;
     const affected = new Map<string, [number, number]>();
@@ -255,13 +283,7 @@ export class GitHubWatcher {
     const w = row.watch;
     const { ref } = w;
     try {
-      const tokenKey = `${ref.installationId}:${ref.repoId}`;
-      let token = tokens.get(tokenKey);
-      if (!token) {
-        token = client.installationToken(ref.installationId, ref.repoId);
-        tokens.set(tokenKey, token);
-      }
-      const auth = await token;
+      const auth = await this.tokenFor(ref, client, tokens);
 
       const facts = w.facts ?? pullFacts(await client.getPull(auth, ref.repo, ref.number));
       if (facts.state !== "open") {
@@ -290,6 +312,7 @@ export class GitHubWatcher {
             identity: facts.author ? { provider: "github", login: facts.author } : undefined,
             paths,
             fences: facts.fences,
+            headSha: facts.headSha,
           }),
         };
       } catch (err) {
@@ -309,7 +332,7 @@ export class GitHubWatcher {
           external_id: ref.workspace,
           output: { title: rendered.title, summary: rendered.summary },
         });
-        posted = { sha: facts.headSha, digest, checkRunId: run.id };
+        posted = { sha: facts.headSha, digest, checkRunId: run.id, conclusion: rendered.conclusion };
       }
 
       this.storage.transactionSync(() => {
@@ -325,15 +348,55 @@ export class GitHubWatcher {
       });
     } catch (err) {
       console.error(`github: merge check for ${ref.repo}#${ref.number} failed: ${(err as Error).message}`);
+      const failures = w.failures + 1;
+      // Issue 057: a watch is never given up, so the check catches up once GitHub answers again.
+      // Until then a passing run may no longer be true, so replace it with a failing one if GitHub
+      // takes that (the failure may have been elsewhere, such as listing files). Best effort.
+      let unverified: Watch["posted"];
+      if (failures >= MAX_FAILURES) {
+        console.error(`github: ${ref.repo}#${ref.number} failed ${failures} times in a row; retrying every ${MAX_BACKOFF_MS / 60_000} minutes.`);
+        if (w.posted && w.posted.conclusion !== "failure") unverified = await this.postUnverified(w, client, tokens, failures);
+      }
       this.storage.transactionSync(() => {
         const current = this.read(ref.repoId, ref.number);
         if (!current) return;
-        const failures = current.watch.failures + 1;
-        const giveUp = failures >= MAX_FAILURES;
-        if (giveUp) console.error(`github: giving up on ${ref.repo}#${ref.number} after ${failures} attempts; a new webhook retries it.`);
-        const retryAt = giveUp ? null : this.now() + Math.min(BASE_BACKOFF_MS * 2 ** (failures - 1), MAX_BACKOFF_MS);
-        this.write(ref.repoId, ref.number, { ...current.watch, failures }, retryAt);
+        const n = current.watch.failures + 1;
+        const retryAt = this.now() + Math.min(BASE_BACKOFF_MS * 2 ** (n - 1), MAX_BACKOFF_MS);
+        this.write(ref.repoId, ref.number, { ...current.watch, failures: n, posted: unverified ?? current.watch.posted }, retryAt);
       });
+    }
+  }
+
+  /** One installation token per installation and repository for each flush. */
+  private tokenFor(ref: PullRef, client: GitHubClient, tokens: Map<string, Promise<string>>): Promise<string> {
+    const key = `${ref.installationId}:${ref.repoId}`;
+    let token = tokens.get(key);
+    if (!token) {
+      token = client.installationToken(ref.installationId, ref.repoId);
+      tokens.set(key, token);
+    }
+    return token;
+  }
+
+  /** Posts a failing run over a passing one the watch could not keep current (issue 057). Undefined if GitHub refused it too. */
+  private async postUnverified(w: Watch, client: GitHubClient, tokens: Map<string, Promise<string>>, failures: number): Promise<Watch["posted"]> {
+    const { ref, posted } = w;
+    if (!posted) return undefined;
+    try {
+      const rendered = renderUnverified(ref.workspace, failures);
+      const run = await client.createCheckRun(await this.tokenFor(ref, client, tokens), ref.repo, {
+        name: CHECK_NAME,
+        head_sha: posted.sha,
+        status: "completed",
+        conclusion: rendered.conclusion,
+        details_url: w.detailsUrl,
+        external_id: ref.workspace,
+        output: { title: rendered.title, summary: rendered.summary },
+      });
+      return { sha: posted.sha, digest: UNVERIFIED, checkRunId: run.id, conclusion: rendered.conclusion };
+    } catch (err) {
+      console.error(`github: could not mark ${ref.repo}#${ref.number} unverified: ${(err as Error).message}`);
+      return undefined;
     }
   }
 

@@ -226,13 +226,13 @@ describe("revocation", () => {
 describe("workspace settings (docs/issues/037)", () => {
   it("any credential may read them; only an admin or the operator may change them", async () => {
     const { w, adminToken, a } = await setup();
-    expect((await w.get("settings", a.token)).body).toEqual({ pathCase: "sensitive" });
+    expect((await w.get("settings", a.token)).body).toEqual({ pathCase: "sensitive", mergeGate: "off" });
     const denied = await w.post("settings", a.token, { pathCase: "insensitive" });
     expect(denied.status).toBe(403);
     expect(denied.body.error).toBe("forbidden");
     expect((await w.post("settings", undefined, { pathCase: "insensitive" })).status).toBe(401);
     expect((await w.post("settings", adminToken, { pathCase: "insensitive" })).body).toEqual({ status: "updated", pathCase: "insensitive" });
     expect((await w.post("settings", OPERATOR, { pathCase: "sensitive" })).body).toEqual({ status: "updated", pathCase: "sensitive" });
-    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "sensitive" });
+    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "sensitive", mergeGate: "off" });
   });
 });

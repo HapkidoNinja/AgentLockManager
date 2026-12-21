@@ -52,7 +52,7 @@ describe("path normalization through the Worker", () => {
 
   it("case is sensitive by default and folded once the workspace is set to insensitive", async () => {
     const { ws, a, b } = await setup();
-    expect((await call(ws, "GET", "settings")).body).toEqual({ pathCase: "sensitive" });
+    expect((await call(ws, "GET", "settings")).body).toEqual({ pathCase: "sensitive", mergeGate: "off" });
     const upper = await call(ws, "POST", "claim", { agentId: a.id, key: "path:src/Api.ts", nonce: "1" });
     expect(upper.body.status).toBe("granted");
     const lower = await call(ws, "POST", "claim", { agentId: b.id, key: "path:src/api.ts", nonce: "2" });
@@ -66,7 +66,7 @@ describe("path normalization through the Worker", () => {
 
     await call(ws, "POST", "release", { agentId: b.id, leaseId: lower.body.lease.id });
     expect((await call(ws, "POST", "settings", { pathCase: "insensitive" })).body).toEqual({ status: "updated", pathCase: "insensitive" });
-    expect((await call(ws, "GET", "settings")).body).toEqual({ pathCase: "insensitive" });
+    expect((await call(ws, "GET", "settings")).body).toEqual({ pathCase: "insensitive", mergeGate: "off" });
     expect((await call(ws, "POST", "claim", { agentId: b.id, key: "path:SRC/api.TS", nonce: "3" })).body.status).toBe("conflict");
     expect((await call(ws, "POST", "claim", { agentId: b.id, key: "path:src/*.ts", nonce: "4" })).body.status).toBe("conflict");
     const fence = await call(ws, "POST", "fence", { key: "path:SRC/API.TS", fencingToken: upper.body.lease.fencingToken });
