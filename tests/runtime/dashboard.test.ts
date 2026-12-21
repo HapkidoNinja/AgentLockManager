@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
 import { MemoryStore } from "../../src/core/store";
 import { ledgerTail } from "../../src/dashboard/live";
+import { renderDashboardPage } from "../../src/dashboard/page";
 import worker from "../../src/index";
 import { frames } from "./live-frames";
 
@@ -145,6 +146,14 @@ describe("live dashboard: page", () => {
     expect(html).toContain('"server probe: " + verdict');
     expect(html).toContain("probe: client-asserted");
     expect(html).not.toMatch(/innerHTML|insertAdjacentHTML|outerHTML/);
+  });
+
+  it("serves exactly the page tests/dashboard-page.test.ts parses in Node, nonce aside", async () => {
+    // workerd cannot compile code at runtime, so the script's syntax is checked in the unit
+    // project. This ties that check to what the deployed Worker sends.
+    const nonceless = (html: string) => html.replace(/nonce="[A-Za-z0-9]+"/g, 'nonce=""');
+    const served = await (await worker.fetch(new Request(`${ORIGIN}/dashboard/demo`), env)).text();
+    expect(nonceless(served)).toBe(nonceless(await renderDashboardPage().text()));
   });
 });
 

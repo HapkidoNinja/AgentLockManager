@@ -333,7 +333,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     var title = checks.map(function (c) {
       return String(c.prefix) + " @ " + String(c.host) + ": " + String(c.verdict) + (c.error ? " (" + String(c.error) + (c.status ? " " + c.status : "") + ")" : "") +
         ", " + String(c.latencyMs) + " ms, " + String(c.attempts) + " attempt(s)" + (c.note ? " · note: " + String(c.note) : "");
-    }).join("\n");
+    }).join("\\n"); // doubled: this script lives in a template literal (tests/dashboard-page.test.ts)
     var verdict = p.verdict === "free" || p.verdict === "busy" ? p.verdict : "error";
     return el("span", "probe server-" + verdict, ["server probe: " + verdict + " · " + String(p.latencyMs) + " ms"], title);
   }
