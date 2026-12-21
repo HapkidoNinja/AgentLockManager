@@ -90,19 +90,26 @@ Path resources (`path:src/api/`) need no definition. On Windows PowerShell, use 
 
 #### Hosting more than one team: tenants
 
-To host several teams or customers on one deployment, give each its own **tenant**. A tenant owns its workspaces, has its own administrator credential, and its credentials can never read or change another tenant's workspaces. The operator secret only creates, suspends and rotates tenants. It does not open a tenant's workspaces, so day-to-day administration does not need it.
+To host several teams or customers on one deployment, give each its own **tenant**. A tenant owns its workspaces, has its own administrator credential, and its credentials can never read or change another tenant's workspaces. The operator secret only creates and suspends tenants. It never receives, rotates or resets a tenant's credential, and it does not open a tenant's workspaces, so day-to-day administration does not need it.
 
 ```bash
-# The operator creates the tenant and hands its administrator the credential (shown once).
+# The operator creates the tenant and hands its administrator the one-time enrollment code (valid 24 hours).
 curl -X POST $ALM_URL/v1/tenants -H "authorization: Bearer $API_TOKEN" -d '{"id":"acme","label":"Acme"}'
-# -> {"tenant":{...},"credential":"almt_..."}
+# -> {"tenant":{...},"enrollment":{"id":"...","code":"almenroll_...","expiresAt":...}}
+
+# The tenant's administrator redeems it, once, for its credential and a recovery code. Keep both safe:
+# they are shown only in this reply, and the operator cannot reset them.
+T=$ALM_URL/v1/tenants/acme
+curl -X POST $T/enroll -d '{"code":"almenroll_..."}'
+# -> {"tenant":{...},"credential":"almt_...","recoveryCode":"almrecover_..."}
 
 # From here the tenant's administrator works alone.
-T=$ALM_URL/v1/tenants/acme
 curl -X POST $T/workspaces -H "authorization: Bearer $ACME_CRED" -d '{"name":"my-repo"}'
 curl -X POST $T/workspaces/my-repo/tokens -H "authorization: Bearer $ACME_CRED" -d '{"role":"admin"}'
 # then define resources and register agents under $T/workspaces/my-repo/ exactly as above
 ```
+
+The tenant rotates its own credential with `POST $T/rotate` (the old one keeps working for 24 hours). If the credential is lost or stolen, `POST $T/recover {"recoveryCode":"almrecover_..."}` replaces it and the recovery code at once. Losing both means deleting the tenant and onboarding again. **A tenant created before enrollment existed** keeps its credential; it gets its first recovery code with `POST $T/recovery-code` and its current credential, once. See [Enrollment and recovery](docs/design.md#tenants).
 
 Agents of a tenant use `/mcp/acme/my-repo`, the dashboard at `/dashboard/acme/my-repo`, and `ALM_TENANT=acme` (or `--tenant`) in the CLI. **Existing workspaces and deployments need no change:** workspaces without a tenant belong to the built-in `default` tenant, at the same URLs, administered with the operator secret as before. See [Tenants](docs/design.md#tenants), including what the operator secret can still do.
 
@@ -153,8 +160,8 @@ Secrets for local development go in `.dev.vars` (never committed). `.dev.vars.ex
 
 ### Tokens
 
-- **Operator**: the `API_TOKEN` secret. It creates, suspends and rotates tenants, and mints the first admin token of a workspace in the default tenant (`POST tokens {"role":"admin"}`). It does not open another tenant's workspaces.
-- **Tenant administrator**: a tenant's own credential (`almt_...`). It creates the tenant's workspaces and mints their admin tokens.
+- **Operator**: the `API_TOKEN` secret. It creates and suspends tenants (it never holds their credentials), and mints the first admin token of a workspace in the default tenant (`POST tokens {"role":"admin"}`). It does not open another tenant's workspaces.
+- **Tenant administrator**: a tenant's own credential (`almt_...`), from redeeming its enrollment code. It creates the tenant's workspaces and mints their admin tokens, rotates its own credential, and recovers with its recovery code.
 - **Admin token**: defines resources, registers agents (each registration returns that agent's token), issues and revokes tokens.
 - **Agent token**: acts as one agent. The server takes the agent from the token; an `agentId` in the body must match it.
 

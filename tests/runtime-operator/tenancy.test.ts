@@ -62,7 +62,10 @@ async function makeTenant(): Promise<Tenant> {
   const id = `t${++counter}x${Math.random().toString(36).slice(2, 6)}`;
   const created = await post("/v1/tenants", OPERATOR, { id, label: `tenant ${id}` });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
-  const cred = created.body.credential as string;
+  expect(created.body.credential).toBeUndefined();
+  const enrolled = await post(`/v1/tenants/${id}/enroll`, undefined, { code: created.body.enrollment.code });
+  expect(enrolled.status, JSON.stringify(enrolled.body)).toBe(200);
+  const cred = enrolled.body.credential as string;
   const ws = await post(`/v1/tenants/${id}/workspaces`, cred, { name: "main" });
   expect(ws.status, JSON.stringify(ws.body)).toBe(201);
   const base = `/v1/tenants/${id}/workspaces/main`;
@@ -132,12 +135,12 @@ describe("tenant lifecycle", () => {
     expect(list.some((x) => String(x.id).startsWith("evil-"))).toBe(false);
   });
 
-  it("returns the tenant's credential once, and never a hash or a secret in a listing", async () => {
+  it("gives the operator an enrollment code, never the tenant's credential, and never a hash or a secret in a listing", async () => {
     const t = await makeTenant();
     expect(t.cred).toMatch(/^almt_/);
     const listing = JSON.stringify((await get("/v1/tenants", OPERATOR)).body) + JSON.stringify((await get(`/v1/tenants/${t.id}`, OPERATOR)).body);
     expect(listing).not.toContain(t.cred);
-    expect(listing).not.toMatch(/credentialHash|"hash"|almt_/);
+    expect(listing).not.toMatch(/credentialHash|recoveryHash|"hash"|almt_|almenroll_|almrecover_/);
     expect((await post("/v1/tenants", OPERATOR, { id: t.id })).status).toBe(409);
   });
 
@@ -181,24 +184,28 @@ describe("tenant lifecycle", () => {
     }
   });
 
-  it("rotates the credential: the old one stops working at once, and an operator rotation shows in the tenant's own events", async () => {
+  it("refuses operator rotation (403); the tenant rotates its own credential, and the old one works through its grace period", async () => {
     const t = await makeTenant();
-    const rotated = await post(`/v1/tenants/${t.id}/rotate`, OPERATOR);
+    const byOperator = await post(`/v1/tenants/${t.id}/rotate`, OPERATOR);
+    expect(byOperator.status).toBe(403);
+    expect(byOperator.body.credential).toBeUndefined();
+    expect((await post(`/v1/tenants/${t.id}/rotate`, t.agent.token)).status).toBe(401);
+    const rotated = await post(`/v1/tenants/${t.id}/rotate`, t.cred);
     expect(rotated.status).toBe(200);
     const fresh = rotated.body.credential as string;
+    expect(fresh).toMatch(/^almt_/);
     expect(fresh).not.toBe(t.cred);
-    for (const r of [await get(`${t.base}/state`, t.cred), await post(`/v1/tenants/${t.id}/workspaces`, t.cred, { name: "again" }), await get(`/v1/tenants/${t.id}/events`, t.cred)]) {
-      expect(r.status).toBe(401);
-    }
-    expect((await get(`${t.base}/state`, fresh)).status).toBe(200);
-    // The tenant sees who rotated it.
+    expect(rotated.body.tenant.previousCredentialExpiresAt).toBeGreaterThan(Date.now() + 23 * 3600_000);
+    for (const cred of [t.cred, fresh]) expect((await get(`${t.base}/state`, cred)).status).toBe(200);
+    // The replaced credential cannot rotate again; the new one can, which ends the first one's grace.
+    expect((await post(`/v1/tenants/${t.id}/rotate`, t.cred)).status).toBe(401);
     const events = (await get(`/v1/tenants/${t.id}/events`, fresh)).body as any[];
-    expect(events.map((e) => [e.event, e.actor.role])).toEqual([["tenant_created", "operator"], ["workspace_created", "tenant_admin"], ["tenant_credential_rotated", "operator"]]);
-    // Its own administrator may rotate too, and an agent may not.
-    expect((await post(`/v1/tenants/${t.id}/rotate`, t.agent.token)).status).toBe(401);
-    const again = await post(`/v1/tenants/${t.id}/rotate`, fresh);
-    expect(again.status).toBe(200);
-    expect((await get(`${t.base}/state`, fresh)).status).toBe(401);
+    expect(events.map((e) => [e.event, e.actor.role])).toEqual([
+      ["tenant_created", "operator"],
+      ["tenant_enrolled", "enrollment_code"],
+      ["workspace_created", "tenant_admin"],
+      ["tenant_credential_rotated", "tenant_admin"],
+    ]);
     // Workspace tokens are untouched by a rotation.
     expect((await get(`${t.base}/state`, t.agent.token)).status).toBe(200);
   });
@@ -524,7 +531,8 @@ describe("suspension", () => {
 
   it("refuses a tenant that does not exist", async () => {
     expect((await post("/v1/tenants/never-created/suspend", OPERATOR)).status).toBe(404);
-    expect((await post("/v1/tenants/never-created/rotate", OPERATOR)).status).toBe(404);
+    expect((await post("/v1/tenants/never-created/rotate", OPERATOR)).status).toBe(403); // the operator may never rotate
+    expect((await post("/v1/tenants/never-created/enrollment", OPERATOR)).status).toBe(404);
   });
 });
 

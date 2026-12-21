@@ -117,7 +117,20 @@ export function forward(routed: Routed, request: Request, path: string, search =
 
 const TENANT_SEGMENT = "[a-z0-9-]{1,40}";
 export const TENANT_WORKSPACE_ROUTE = new RegExp(`^/v1/tenants/(${TENANT_SEGMENT})/workspaces/([A-Za-z0-9._-]{1,128})/(.+)$`);
-const TENANT_ROUTE = new RegExp(`^/v1/tenants(?:/(${TENANT_SEGMENT})(?:/([a-z]+)(?:/([a-z]+))?)?)?/?$`);
+const ACTION = "[a-z]+(?:-[a-z]+)*";
+const TENANT_ROUTE = new RegExp(`^/v1/tenants(?:/(${TENANT_SEGMENT})(?:/(${ACTION})(?:/(${ACTION}))?)?)?/?$`);
+
+/** Routes authorized by a one-time code in the body, not a bearer credential (docs/issues/070). */
+const CODE_ROUTES: Record<string, string> = { "POST :tenant/enroll": "code", "POST :tenant/recover": "recoveryCode" };
+
+/** The hash of the code in the body, or a 400 for a body without one. The code itself goes no further than here. */
+async function codeHash(body: Record<string, unknown>, field: string): Promise<string | Response> {
+  const code = body[field];
+  if (typeof code !== "string" || code.length === 0 || code.length > 256) {
+    return json({ error: "invalid_input", field, message: `The body must carry "${field}", the code you were given.` }, 400);
+  }
+  return hashToken(code.trim());
+}
 
 async function readJson(request: Request): Promise<Record<string, unknown>> {
   if (request.method !== "POST") return {};
@@ -150,15 +163,29 @@ export async function handleTenantRoute(request: Request, env: Env): Promise<Res
   const [, tenantId, a, b] = m;
   const route = [a, b].filter(Boolean).join("/");
   const key = `${request.method} ${tenantId === undefined ? "" : ":tenant"}${route ? `/${route}` : ""}`;
-  const by = await callerOf(env, request, tenantId);
-  if (by instanceof Response) return by;
-  const registryStub = registry(env);
 
   try {
+    // Enrollment and recovery (docs/issues/070): the code in the body is the authority, and a bearer header,
+    // if any, is ignored. Each refusal is the registry's 401, the same for an unknown tenant.
+    const codeField = CODE_ROUTES[key];
+    if (codeField !== undefined) {
+      const hash = await codeHash(await readJson(request), codeField);
+      if (hash instanceof Response) return hash;
+      const registryStub = registry(env);
+      return reply(key === "POST :tenant/enroll" ? await registryStub.redeemEnrollment(tenantId, hash) : await registryStub.recoverCredential(tenantId, hash));
+    }
+
+    const by = await callerOf(env, request, tenantId);
+    if (by instanceof Response) return by;
+    const registryStub = registry(env);
     const body = await readJson(request);
     switch (key) {
       case "POST ":
         return reply(await registryStub.createTenant({ id: body.id, label: body.label }, by), 201);
+      case "POST :tenant/enrollment":
+        return reply(await registryStub.reissueEnrollment(tenantId, by), 201);
+      case "POST :tenant/recovery-code":
+        return reply(await registryStub.issueRecoveryCode(tenantId, by), 201);
       case "GET ":
         return reply(await registryStub.listTenants(by));
       case "GET :tenant":

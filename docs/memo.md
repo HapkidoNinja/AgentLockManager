@@ -204,9 +204,9 @@ Ordered by what blocks the next step (issues in [Appendix C](#appendix-c-gaps-an
 1. **Before design-partner pilots:**
    - the demo video (the demo itself is built);
    - measurement of the validation metrics;
-   - a tenant per partner on the existing deployment (built, issue 49: each partner administers its own workspaces and the operator secret is not shared with them; the operator can still rotate into any tenant, so that remains deployment-wide).
+   - a tenant per partner on the existing deployment (built, issue 49: each partner administers its own workspaces and the operator secret is not shared with them; since issue 70 the operator never holds a tenant's credential: it hands over a one-time enrollment code, and cannot rotate or reset the credential).
 2. **Before charging anyone:**
-   - **Multi-tenancy and per-tenant isolation.** The isolation boundary is built (issue 49): tenants, per-tenant administrators, workspaces owned by a tenant, GitHub installations bound to a tenant, suspension and credential rotation, with the tenant in every ledger actor. Still open before charging: per-tenant quotas and rate limits, billing, data export and deletion, a per-tenant GitHub repository mapping, and a way for a tenant to keep a credential the operator cannot rotate.
+   - **Multi-tenancy and per-tenant isolation.** The isolation boundary is built (issue 49): tenants, per-tenant administrators, workspaces owned by a tenant, GitHub installations bound to a tenant, suspension and credential rotation, with the tenant in every ledger actor. Still open before charging: per-tenant quotas and rate limits, billing, data export and deletion, a per-tenant GitHub repository mapping, (a credential the operator cannot rotate is built: issue 70).
    - **SSO for operators and OAuth for agents**, plus expiring tokens.
    - **Merge queue support.** Large teams use merge queues, and the check cannot be required in one yet.
    - **Data retention.** Built: the ledger and nonce table are bounded per workspace (issue 20). Archiving old ledger rows is not.
@@ -217,7 +217,7 @@ Ordered by what blocks the next step (issues in [Appendix C](#appendix-c-gaps-an
 
 ### Security and reliability risks
 
-Core product risks, not all solved before the pilots, which run on the project's own single-operator deployment. With the first slice of tenants built (issue 49), a pilot partner can be a tenant that administers its own workspaces without ever holding the operator secret. The operator still can reach any tenant's data, by rotating that tenant's credential, so pilot agreements should say so (see the last item below).
+Core product risks, not all solved before the pilots, which run on the project's own single-operator deployment. With the first slice of tenants built (issue 49), a pilot partner can be a tenant that administers its own workspaces without ever holding the operator secret. Since issue 70 the operator can no longer rotate a tenant's credential, so it cannot reach an enrolled tenant's data (see the last item below).
 
 - **Outage behaviour today** [Fact]:
   - The CLI and client fail closed. Without a grant the command does not start, and if heartbeats fail for longer than the lease's TTL, the CLI stops the command.
@@ -233,11 +233,11 @@ Core product risks, not all solved before the pilots, which run on the project's
   - Workspaces that existed before tenants form the `default` tenant, which the operator secret still administers.
 - **Auditability of overrides.** Admin and operator actions are now attributed in the ledger (the admin token's id, or `operator`), though a row names a credential, not a person.
 - **A compromised operator credential** [Fact], what remains after issue 49:
-  - It can **create a tenant, and rotate any tenant's credential, so it can obtain a working administrator credential for any tenant** and from it mint admin tokens in that tenant, read its state and ledger, and change it. The operator secret is therefore still a deployment-wide secret.
-  - What changed: it no longer opens a tenant's workspaces directly, so day-to-day work does not need it and it need not be shared with customers. Taking over a tenant this way locks the tenant's administrator out at once, because the old credential stops working, and writes a `tenant_credential_rotated` event naming `operator` that the tenant can read. It cannot be done silently, but it can be done.
+  - It can **create a tenant**, which yields a one-time enrollment code, not a credential. Since issue 70 it cannot rotate or reset a tenant's credential (403), and cannot issue a new code once the tenant has enrolled. An operator that redeemed a code before the tenant would become that tenant's administrator, but the tenant's own redemption then fails and both see `tenant_enrolled` and `tenant_enrollment_refused`, so the tenant does not start on a tenant someone else holds. It can still suspend any tenant and administers the default tenant, so the operator secret is still a deployment-wide secret.
+  - What changed: it no longer opens a tenant's workspaces directly, so day-to-day work does not need it and it need not be shared with customers, and it has no way into an enrolled tenant's workspaces.
   - It can suspend any tenant, bind a GitHub installation to a tenant, and in the default tenant do everything it could before: mint admin tokens, issue tokens for existing agents and act as them, revoke agents (releasing their leases), and read all state.
   - Rotating the secret closes dashboard sockets opened with it in the default tenant, but tokens minted with it stay valid until they are revoked.
-  - Not built: a credential the operator cannot rotate (customer-held keys), tenant approval of an operator rotation, and an alert to the tenant when it happens. Until then, treat the operator secret like a root key: hold it in one place, and say in a pilot agreement that the operator can reach tenant data.
+  - Not built: customer-held keys and tenant approval of operator actions. Treat the operator secret like a root key: hold it in one place. A tenant that loses both its credential and its recovery code is deleted and onboarded again (issue 68's recovery policy).
 
 ## 10. Roadmap: validation before features
 
