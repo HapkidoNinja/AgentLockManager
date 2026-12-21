@@ -31,9 +31,9 @@ Three levels of maturity, kept distinct throughout:
 | How often, how expensive? | Unknown in numbers. Practitioners report overwrites, merge conflicts and shared-resource collisions as routine with parallel agents. A concurrent migration or deploy costs an incident, not a merge conflict. | [Evidence] for frequency, qualitatively; [Hypothesis] for cost |
 | Why do current alternatives fall short? | Worktrees isolate files but not databases, deploys or environments, and they move collisions to merge time. Most coordination tools are local or advisory and cover only files and code. Vendor features coordinate only that vendor's agents. | [Evidence] |
 | Why buy rather than build? | A lock is easy. Maintained coordination infrastructure is not: cross-machine authority, crash recovery, fencing, GitHub enforcement, identity, and someone on call. | [Hypothesis], argued in [Build vs. buy](#5-build-vs-buy) |
-| Why does the advantage hold as vendors evolve? | Teams are likely to mix vendors and humans, and coordination must be neutral to cover all of them. Non-file resources, and enforcement by the systems that perform operations, sit outside any one vendor's product. | [Hypothesis], the main thing to validate |
+| Why does the advantage hold as vendors evolve? | Teams are likely to mix vendors and humans, and coordination must be neutral to cover all of them. Non-file resources and fencing sit outside any one vendor's product. | [Hypothesis], the main thing to validate |
 
-**Recommendation.** Validate before building more: three design-partner teams, eight to twelve weeks, explicit proof and kill criteria ([Validation plan](#8-validation-plan)). Build the hosted product only if pilots confirm valuable prevented conflicts and at least one team will pay.
+**Recommendation.** Validate before building more: three design-partner teams, eight to twelve weeks, explicit proof and kill criteria ([Validation plan](#8-validation-plan)). Build the hosted product only if pilots confirm valuable prevented conflicts and at least one team makes a concrete paid commitment.
 
 > **Placeholder: demo video.** `[[DEMO VIDEO LINK: three agents on two machines]]`
 
@@ -50,6 +50,8 @@ Three levels of maturity, kept distinct throughout:
 
 **Why it matters more over time** [Hypothesis]. Destructive cases grow with agent autonomy: deploys, migrations, pipelines, secret rotations, releases. A merge conflict costs minutes. A concurrent migration costs an incident.
 
+**Illustrative economics, not measured customer data.** Two agents independently modifying a file may create a merge conflict that costs an engineer several minutes to resolve. Two agents independently running a staging migration or resetting a shared environment can invalidate hours of work or disrupt an entire team's testing. The economic case depends on how often the latter events occur, not merely how many file conflicts the service prevents.
+
 **What is not known:** how often meaningful collisions happen, and what they cost. The validation plan measures this.
 
 ## 2. What exists today
@@ -59,14 +61,15 @@ All of the following is built, tested and merged **[Fact]**:
 - **A coordination service** on Cloudflare Workers and Durable Objects, deployed to the owner's Cloudflare account. It enforces coordination on this repository, where the **Agent Lock Manager** merge check is a required status check on `main`.
 - **Leases on any resource**: files and directories, or named resources such as `migrations` or `deploy:staging`. Every lease has a heartbeat and an expiry, so a crashed agent's hold lapses without human help.
 - **Deadlock-free acquisition** by a fixed resource order, so agents holding several resources cannot wait on each other in a cycle.
-- **Takeover and fencing.** A lease can be taken over only when its heartbeat is stale *and* the taker reports a probe found the resource free; the taker asserts that result itself today. Every grant carries an increasing token, which stops late writes only where the downstream system checks it.
+- **Takeover and fencing.** A lease can be taken over only when its heartbeat is stale and the taker asserts that a probe found the resource free. The service does not independently verify that probe today; server-side probes are future work. Every grant carries an increasing token, and the service answers whether a write under a token may go ahead. That stops late writes only where the downstream system checks the token when it writes.
 - **A ledger** of every change, committed together with the change, and safe retries of every write.
-- **Agent access** through MCP (any MCP client), a CLI that wraps commands, a typed client and an HTTP API, plus a live dashboard.
+- **Agent access** through MCP (any MCP client, such as Claude Code or Cursor), a CLI that wraps commands (`alm claim migrations -- npm run migrate`), a typed client and an HTTP API.
+- **A live dashboard** showing who holds what, and why.
 - **GitHub enforcement.** A pull request cannot merge while another agent holds a lease on a file it changes. The check updates itself when leases change.
 - **Self-hosting** through a Deploy to Cloudflare button, designed for the free plan. It has not yet been verified end to end with a fresh account.
-- **Scale of the build.** About 5,300 lines of TypeScript and 692 automated tests ([Appendix A](#appendix-a-what-is-built)).
+- **Scale of the build.** About 5,300 lines of TypeScript and 692 automated tests, including runtime tests against real Durable Object storage and a fake GitHub API (counting method in [Appendix A](#appendix-a-what-is-built)).
 
-It is **not** yet a multi-tenant hosted service with SSO, billing and support. The techniques are decades old ([prior-art.md](prior-art.md)). Details are in [Appendix A](#appendix-a-what-is-built) and [Appendix B](#appendix-b-why-cloudflare-durable-objects).
+It is **not** yet a multi-tenant hosted service with SSO, billing and support. The techniques are decades old and credited in [prior-art.md](prior-art.md). For the design invariants see [Appendix A](#appendix-a-what-is-built), and for why Durable Objects fit see [Appendix B](#appendix-b-why-cloudflare-durable-objects).
 
 ## 3. Who buys, and how
 
@@ -86,34 +89,28 @@ A small team running a dozen agents against one production database beats a larg
 | **Engineering manager or tech lead** running several agents | Sees agents redo or undo each other's work. Wants it to stop without changing vendors. | Bottom-up: installs the GitHub App, adds an MCP line, and pays with a team card when the free tier is outgrown. | [Hypothesis] |
 | **Builders of agent orchestrators** (secondary) | Need a lease and fencing primitive without running one. | API usage, possibly embedded. Partnership rather than seats. | [Hypothesis] |
 
-The likely motion is **bottom-up adoption by a team, then expansion by the platform team** [Hypothesis]. Each step is useful by itself, and none needs a change of agent vendor. But the later steps need real integration work in the systems being protected. There is no smooth slide from watching to full enforcement. Rough effort per step [Hypothesis]:
+The likely motion is **bottom-up adoption by a team, then expansion by the platform team** [Hypothesis]. The adoption path has four steps, each useful by itself, and none needs a change of agent vendor [Fact for the capabilities]:
 
-1. **Watch.** Hours. Install the GitHub App, add an MCP line per agent, register agents.
-2. **Require the merge check.** About a day. Set up the ruleset, bind agents to GitHub logins, agree a branch convention.
-3. **Wrap migrations and deploys.** Days per system. Define resources and their order, change scripts or pipelines to run under a lease, and decide TTLs and what a conflict does.
-4. **Fence downstream writes.** Weeks per system. The migration runner or deploy API must check the token when it writes. That is code in the protected system, not configuration.
+1. Watch on the dashboard.
+2. Wrap migrations and deploys in leases.
+3. Require the merge check.
+4. Have downstream systems check fencing tokens.
 
 ## 4. Competition and the moat
-
-**Coordination versus enforcement.** *Coordination* means agents agree to respect a shared lock, so it is only as good as their behaviour. *Enforcement* means the system that performs the operation independently checks authority before acting.
-- Most alternatives below, and this project's leases on their own, are coordination.
-- Enforcement exists here today at one point: the required merge check, which GitHub applies whatever an agent did [Fact].
-- Fencing becomes enforcement only where a downstream system checks the token itself [Fact for the API; Plan for integrations].
-
-The differentiation is the move from coordination toward enforcement, first at merge, then at deploy and migration systems.
 
 | Alternative | What it does well | Where it falls short for this problem | Standing |
 |---|---|---|---|
 | **Worktrees plus merge-time resolution** (status quo) | Free, built into git, no new service | Isolates files only. Migrations, deploys and environments still collide. Overlaps are found late. | [Evidence] |
-| **A shared claims service**: [coord](https://github.com/amittell/coord) | The closest alternative: one service many machines reach, with file, module and symbol claims, a wait queue, a pre-push hook and optional pull request comments. | Code claims only. No fencing tokens and no required merge check described. | [Evidence], as of December 2026 |
+| **A shared claims service**: [coord](https://github.com/amittell/coord) | The closest alternative: one service that several machines reach, with file, module and symbol claims, a wait queue, a pre-push hook, and optional pull request comments. Supports several agent tools. | Code claims only. No fencing tokens and no required merge check described. | [Evidence], as of December 2026 |
 | **Local or advisory tools**: [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust), [CoordinationHub](https://pypi.org/project/coordinationhub/), [mcp-lock-manager](https://glama.ai/mcp/servers/maxwellplanck/mcp-lock-manager) and others ([prior-art.md](prior-art.md)) | Free and quick to try. Messaging, dashboards, commit-time guards. | By their own descriptions: advisory or cooperative, mostly local by default, mostly about files, no fencing. One framework, [Helix Agents](https://agents-abf5c3.gitlab.io/guide/distributed-coordination.html), does issue fencing tokens, as a library. | [Evidence], as of December 2026 |
-| **Agent vendors' built-in coordination** (for example Claude Code agent teams' task claiming; per-task isolation in Copilot, Codex and Cursor) | Zero setup inside one product | Covers that vendor's agents only. | [Evidence] today; [Hypothesis] that it stays so |
+| **Agent vendors' built-in coordination** (for example Claude Code agent teams' task claiming; Copilot, Codex and Cursor's per-task isolation) | Zero setup inside one product | Covers that vendor's agents only. No coordination with other vendors, people or CI. | [Evidence] today; [Hypothesis] that it stays so |
 | **GitHub building it in** (for example file reservations for Copilot agents) | Owns the merge point and wide agent distribution | Would cover GitHub's surface. It may not cover deploys, migrations, other runners, or downstream fencing. | [Hypothesis]: the most serious threat |
+| **General lock services** (etcd, ZooKeeper, Kubernetes Leases, Redis) | Mature primitives | Self-operated, and they know nothing of agents, paths, MCP or pull requests. | [Evidence] |
 | **Build in-house** | Fits exactly | See [Build vs. buy](#5-build-vs-buy) | [Hypothesis] |
 
 **The moat is a hypothesis to validate, not a claim.** It rests on three properties, each of which a vendor could copy, but none of which a single vendor is motivated to provide for its competitors:
 
-1. **Cross-vendor, cross-machine authority.** One place where every agent, person and CI job claims. A shared service alone is not unique (coord is one); the bet is the combination with the next two, and it holds only if teams mix vendors. *Validate:* count vendors per design-partner team.
+1. **Cross-vendor, cross-machine authority.** One place where every agent, person and CI job claims, whoever built the agent. A shared service alone is not unique (coord is one). The combination with the next two is the bet, and it holds only if teams really mix vendors. *Validate:* count vendors per design-partner team.
 2. **Non-file resources.** Deploys, migrations, environments and pipelines are outside the repository host's merge point. *Validate:* the share of leases on non-file resources.
 3. **Fencing** that downstream systems check, so safety does not rest on agents behaving. It protects only systems that are wired to check. *Validate:* whether any partner wires a deploy or migration system to check tokens.
 
@@ -132,7 +129,7 @@ The pitch is **maintained coordination infrastructure**, not a locking algorithm
 | Fencing | Tokens, plus a validation API for downstream systems | Built **[Fact]**; downstream systems must call it |
 | GitHub integration | An App, webhook security, check runs, re-checks when leases change | Built **[Fact]** |
 | Security and identity | Tokens, revocation, rate limits, prompt-injection hygiene, and later SSO | Tokens and hygiene built **[Fact]**, SSO planned **[Plan]** |
-| Reliability and ownership | On-call, upgrades, incident response, audits | The vendor's job **[Plan]** |
+| Reliability and ownership | On-call, upgrades, incident response, audits | The vendor operates the service, handles upgrades and incident response, and provides the agreed reliability commitments **[Plan]** |
 
 **The evidence on scope** [Fact]: a first version of the core alone is about 5,300 lines and 692 tests. [Hypothesis]: the larger cost is years of upkeep, on-call and security review for a tool that is not the team's product. The pilots must test whether buyers accept this.
 
@@ -146,7 +143,14 @@ The pitch is **maintained coordination infrastructure**, not a locking algorithm
 - **Enterprise on request** [Hypothesis]: SSO, audit export, retention and an SLA.
 - **Not billed:** lease-hours, which are hard to predict and penalise careful long holds.
 
-**Operating costs: platform costs are not the business's costs.** The Cloudflare bill is likely small ([Appendix D](#appendix-d-platform-cost-notes)). The real costs of a SaaS are elsewhere [Hypothesis, to be estimated before launch]: support and onboarding; security (vulnerability management, penetration tests, buyers' security reviews); on-call incident response; billing, tax and invoicing; compliance such as SOC 2 and data processing agreements, which enterprise buyers are likely to expect; legal and insurance.
+**Operating costs: platform costs are not the business's costs.** The Cloudflare bill is likely small ([Appendix D](#appendix-d-platform-cost-notes)). The real costs of a SaaS are elsewhere [Hypothesis, to be estimated before launch]:
+
+- **Support and customer success**, including onboarding each team's agents.
+- **Security:** vulnerability management, penetration tests, security questionnaires and reviews from buyers' teams.
+- **Incident response:** on-call for a service that sits in front of merges and deploys.
+- **Billing:** payment processing, tax and invoicing.
+- **Compliance:** SOC 2 or a similar attestation, a data processing agreement, data residency questions. Enterprise buyers are likely to expect these.
+- **Legal and insurance.**
 
 So the hosted product needs paying teams, not just free installs.
 
@@ -170,23 +174,13 @@ This describes the license as written. It is not legal advice.
 
 **Contention is not prevention.** A *denied claim* or a blocked merge is evidence of contention. A *confirmed prevented conflict* is one the team reviews and agrees would have collided. Only the second counts as value.
 
-**End-of-pilot assessment.** Each partner's lead and budget owner answer six questions:
-1. How many engineering hours were saved or avoided, and how was that estimated?
-2. What was the severity and estimated cost of each collision prevented?
-3. How often did agents or people bypass the service?
-4. Would you keep using it if it were paid?
-5. Who would authorise the purchase, and from which budget?
-6. Would you sign a paid pilot at a stated price (set before the interview)?
-
 **Installation and usage are not product-market fit.** They show interest, not need or willingness to pay.
 
 | Dimension | What is assessed | What would count as proof |
 |---|---|---|
 | **Technical** | Correctness: no two conflicting holders ever, checked from the ledger. Reliability: uptime and claim latency from each partner's machines. Coverage: machines and vendors per team. | Zero safety violations. Latency low enough that agents don't route around it. Cross-machine use at every partner, and cross-vendor use at one or more. |
-| **Operational** | Value of confirmed prevented conflicts, judged on frequency, severity of the potential consequence, engineering time saved, and operational or financial exposure avoided. Crash recoveries. Friction: waits, refused orders, false blocks, opt-outs. | Assessment answers 1–3 show prevented collisions worth more than the friction and bypasses, and most partners keep enforcement on. No single numeric threshold: a rare prevented incident can outweigh many small merge conflicts. |
-| **Commercial** | Whether the customer would budget for that value: willingness-to-pay interviews with the budget owner, the budget line, purchasing intent. | Answers 4–6: a named budget owner at each partner, and **at least one yes to a paid pilot at the stated price**, or a signed purchase intent. |
-
-**The pilot succeeds only if a partner with meaningful non-file contention meets the operational and commercial criteria.** File-only success would validate a merge tool, not the infrastructure thesis.
+| **Operational** | Value of confirmed prevented conflicts, judged on frequency, severity of the potential consequence, engineering time saved, and operational or financial exposure avoided. Crash recoveries. Friction: waits, refused orders, false blocks, opt-outs. | Each partner judges the value clearly above the friction, and most keep enforcement on after the pilot. No single numeric threshold: a rare prevented production incident can outweigh many small merge conflicts. |
+| **Commercial** | Whether the customer would budget for that value: willingness-to-pay interviews with the budget owner, the budget line, purchasing intent. | At least one partner makes a concrete paid commitment: ideally a signed paid pilot; alternatively, written purchase intent naming the budget owner, price, and expected purchasing date. Verbal willingness to pay is useful interview evidence, but does not count as commercial proof. |
 
 ### Validation criteria and kill signals
 
@@ -209,6 +203,7 @@ Ordered by what blocks the next step (issues in [Appendix C](#appendix-c-gaps-an
 1. **Before design-partner pilots:**
    - the demo;
    - measurement of the validation metrics;
+   - a reliable CI gate (one flaky test);
    - a workspace per partner on the existing deployment.
 2. **Before charging anyone:**
    - **Multi-tenancy and per-tenant isolation.** Today one deployment has one operator and a flat namespace of workspaces.
@@ -232,23 +227,16 @@ Core product risks, not all solved before the pilots, which run on the project's
   - An agent using MCP gets a tool error, and whether it stops is up to the agent, which in practice may mean it carries on.
   - The merge check fails closed on a new push: if the Worker misses the webhook, GitHub does not redeliver it automatically [Evidence: [GitHub](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries)], so a required check stays pending.
   - The merge check can fail open after a lease change: if posting to GitHub fails eight times, the last result posted stays, even a pass, until a later event retries it.
-- **Recovery.** Each change commits with its ledger row, but there is no export, restore, or reconciliation against git yet.
+- **Recovery from inconsistent state.** Each change commits with its ledger row, and a malformed lease counts as lapsed. But there is no export, restore, or reconciliation against git yet.
 - **Tenant boundaries.** Each workspace keeps its own tokens, but one operator secret spans every workspace. Multi-tenant isolation is not built.
 - **Auditability of overrides.** Token issues and revocations are in the ledger, but the rows do not record which admin or operator acted.
-- **The single operator secret is an architectural risk today.** One compromised secret controls every workspace: it can mint admin tokens, issue tokens for existing agents and act as them, revoke agents (releasing their leases), and read all state. Rotating the secret closes dashboard sockets opened with it, but tokens minted with it stay valid until they are revoked.
-
-**Pilot scope.** The pilot deployment may protect only:
-- development repositories;
-- staging and test environments;
-- non-production migrations and deploys.
-
-Workspace data is limited to agent names, lease keys and purposes, and no secrets go in purposes. It is **not suitable for production-critical migrations or deploys** until per-tenant administrators and attributed admin actions replace the single secret.
+- **A compromised operator credential** controls every workspace. It can mint admin tokens, issue tokens for existing agents and act as them, revoke agents (releasing their leases), and read all state. Rotating the secret closes dashboard sockets opened with it, but tokens minted with it stay valid until they are revoked.
 
 ## 10. Roadmap: validation before features
 
 | Phase | Gate to pass | Work |
 |---|---|---|
-| **0. Prepare** (now to 2027-02-22) [Plan] | Demo recorded; three partners committed | Demo video; validation metrics; recruit partners |
+| **0. Prepare** (now to 2027-02-22) [Plan] | Demo recorded; three partners committed | Demo video; validation metrics; fix the flaky test; recruit partners |
 | **1. Validate** (8–12 weeks) [Plan] | The proof criteria in section 8 are met and no more than one kill signal appears | History, watch-only, then enforcement; review of prevented conflicts; willingness-to-pay interviews; aim for one paid pilot |
 | **2. Foundations** (only if phase 1 passes) [Plan] | Partners can be charged safely | Multi-tenancy, SSO and OAuth, merge queues, retention, billing |
 | **3. Hosted beta** [Plan] | Paying teams beyond the partners | Free and paid tiers, status page, support process |
@@ -260,7 +248,13 @@ If phase 1 fails, the fallback is to keep the self-hosted project as a tool, not
 
 *Everything in this section is a possible future direction. None of it exists, and none is planned until validation succeeds.*
 
-If coordination proves valuable, it could grow into a **control plane for how agents interact with shared engineering infrastructure**: policies on which agents may touch which resources, human approval for destructive operations, one audit trail across vendors, blackout windows, and deploy and release systems that check leases themselves.
+If coordination proves valuable, it could grow into a **control plane for how agents interact with shared engineering infrastructure**:
+
+- policies on which agents may touch which resources, and when;
+- human approval for destructive operations;
+- a single audit trail across vendors;
+- blackout windows;
+- integrations that make deploy, migration and release systems check leases and tokens themselves.
 
 Whether anyone wants this is unknown.
 
@@ -322,7 +316,7 @@ One object per unit of coordination matches Cloudflare's own guidance, and a sin
 | Gap | Issue | Priority (section 9) |
 |---|---|---|
 | Demo: three agents on two machines | #8 | Before pilots |
-| Flaky merge check alarm test | #48 | Done (fixed in #52) |
+| Flaky merge check alarm test | #48 | Before pilots |
 | Multi-tenancy and per-tenant isolation | #49 | Before charging |
 | OAuth and SSO; token expiry | #50 | Before charging |
 | Merge queues (`merge_group`) | #51 | Before charging |
