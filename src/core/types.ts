@@ -83,6 +83,7 @@ export const LEDGER_EVENTS = [
   "token_issued",
   "token_revoked",
   "agent_revoked",
+  "settings_changed",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -214,6 +215,12 @@ export interface ChangeCheckResult {
   unleasedPaths: number;
   fences: FenceCheck[];
 }
+
+/** The reply to a settings change (POST settings). */
+export type SettingsResult =
+  | { status: "updated" | "unchanged"; pathCase: "sensitive" | "insensitive" }
+  /** Nothing changed. `keys` are the live leases or definitions the change would merge. */
+  | { status: "refused"; reason: "lease_conflict" | "definition_conflict"; pathCase: "sensitive" | "insensitive"; keys: string[] };
 
 export interface EngineConfig {
   /** Expected heartbeat interval. Takeover needs a heartbeat older than staleFactor x this. */

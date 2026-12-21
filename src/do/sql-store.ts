@@ -21,6 +21,7 @@ CREATE INDEX IF NOT EXISTS leases_key ON leases(key);
 CREATE INDEX IF NOT EXISTS leases_agent ON leases(agent_id);
 CREATE TABLE IF NOT EXISTS nonces (agent_id TEXT NOT NULL, nonce TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY (agent_id, nonce));
 CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
 `;
 
@@ -92,6 +93,13 @@ export class SqlStore implements Store {
       "INSERT INTO counters (name, value) VALUES ('fence', 1) ON CONFLICT(name) DO UPDATE SET value = value + 1",
     );
     return Number(this.rows<{ value: number }>("SELECT value FROM counters WHERE name = 'fence'")[0].value);
+  }
+
+  getSetting(name: string) {
+    return this.rows<{ value: string }>("SELECT value FROM settings WHERE name = ?", name)[0]?.value;
+  }
+  putSetting(name: string, value: string) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)", name, value);
   }
 
   getNonceResult(agentId: string, nonce: string) {

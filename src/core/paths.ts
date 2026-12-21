@@ -10,7 +10,10 @@
 //  - Any other key covers exactly the paths it matches. `path:src/api/user.ts` is one path,
 //    and `path:src/api` is the entry `src/api` only, not its contents. A trailing `/` is
 //    what makes a lock cover a directory's contents.
-//  - Paths are relative and `/`-separated. They are case-sensitive and not Unicode-normalized.
+//  - Paths are relative and `/`-separated. Every key and file path is normalized to NFC before
+//    it is compared (issue 037), here and only here, so claims, fences and the merge check agree.
+//    Case is a workspace setting: `sensitive` (the default, as git compares) or `insensitive`,
+//    which compares segments after a locale-independent, one-code-point-for-one case fold.
 //    Empty, `.` and `..` segments are rejected, so a path has only one spelling.
 //  - Globs: `*` matches any run of characters within one segment, `?` matches one
 //    character within a segment, and `**` (a whole segment) matches zero or more segments.
@@ -19,9 +22,48 @@
 
 export const PATH_PREFIX = "path:";
 
+/** How a workspace compares the case of path names. */
+export type PathCase = "sensitive" | "insensitive";
+export const PATH_CASES: readonly PathCase[] = ["sensitive", "insensitive"];
+
+export interface PathOptions {
+  /** Default `sensitive`. */
+  case?: PathCase;
+}
+
+/**
+ * Folds case one code point at a time, without regard to locale or context, and only where the
+ * fold is a single code point (so `?` still matches one character on both sides). Upper then
+ * lower makes `ς`, `σ` and `Σ` one letter, and `K` (Kelvin) and `k` one.
+ */
+function foldCase(s: string): string {
+  let out = "";
+  for (const c of s) {
+    const u = c.toUpperCase();
+    const v = Array.from(u).length === 1 ? u : c;
+    const l = v.toLowerCase();
+    out += Array.from(l).length === 1 ? l : v;
+  }
+  return out;
+}
+
+/** The form every path comparison uses: NFC, then case-folded in an insensitive workspace. */
+export function canonicalPath(text: string, opts: PathOptions = {}): string {
+  const nfc = text.normalize("NFC");
+  return opts.case === "insensitive" ? foldCase(nfc).normalize("NFC") : nfc;
+}
+
+/** True if two `path:` keys are the same key once normalized (not merely overlapping). */
+export function samePathKey(a: string, b: string, opts: PathOptions = {}): boolean {
+  return a === b || canonicalPath(a, opts) === canonicalPath(b, opts);
+}
+
 /** A parsed path key. */
 export interface PathPattern {
+  /** The key as written. Kept for display and the ledger. */
   key: string;
+  /** The normalized key (canonicalPath), for exact-key comparisons. */
+  canonical: string;
   /**
    * The segments a covered path must match, in full. `**` matches zero or more segments.
    * A directory key (trailing `/`) ends in `**`, so it also matches everything beneath.
@@ -34,6 +76,7 @@ export interface PathPattern {
 export type ParsedPathKey = { ok: true; pattern: PathPattern } | { ok: false; reason: string };
 
 const GLOBSTAR = "**";
+const UNPAIRED_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 export function isPathKey(key: string): boolean {
   return key.startsWith(PATH_PREFIX);
@@ -44,9 +87,12 @@ function hasWildcard(segment: string): boolean {
 }
 
 /** Parses and validates a `path:` key. Never throws. */
-export function parsePathKey(key: string): ParsedPathKey {
+export function parsePathKey(key: string, opts: PathOptions = {}): ParsedPathKey {
   if (!isPathKey(key)) return { ok: false, reason: `path keys start with '${PATH_PREFIX}'` };
-  let body = key.slice(PATH_PREFIX.length);
+  if (UNPAIRED_SURROGATE.test(key)) return { ok: false, reason: "unpaired surrogate" };
+  // Validated after normalizing, so the checks see the form that is compared.
+  const canonical = canonicalPath(key, opts);
+  let body = canonical.slice(PATH_PREFIX.length);
   if (body === "") return { ok: false, reason: "empty path" };
   if (body.startsWith("/")) return { ok: false, reason: "path must be relative" };
   if (/[\u0000-\u001f\u007f]/.test(body)) return { ok: false, reason: "control characters are not allowed" };
@@ -65,11 +111,11 @@ export function parsePathKey(key: string): ParsedPathKey {
 
   const firstWild = segments.findIndex(hasWildcard);
   const literalPrefix = firstWild === -1 ? segments : segments.slice(0, firstWild);
-  return { ok: true, pattern: { key, segments, literalPrefix } };
+  return { ok: true, pattern: { key, canonical, segments, literalPrefix } };
 }
 
 /** The pattern that covers every path. Used for a stored key that no longer parses. */
-export const ALL_PATHS: PathPattern = { key: `${PATH_PREFIX}**`, segments: [GLOBSTAR], literalPrefix: [] };
+export const ALL_PATHS: PathPattern = { key: `${PATH_PREFIX}**`, canonical: `${PATH_PREFIX}**`, segments: [GLOBSTAR], literalPrefix: [] };
 
 /**
  * True if some path is covered by both keys. Exact for every key parsePathKey accepts:
@@ -133,8 +179,9 @@ export function segmentsOverlap(g: string, h: string): boolean {
  * Refuses only what no repository path can be: empty, absolute, or with empty, `.` or `..`
  * segments. Never throws.
  */
-export function parseFilePath(path: string): { ok: true; segments: string[] } | { ok: false; reason: string } {
+export function parseFilePath(path: string, opts: PathOptions = {}): { ok: true; segments: string[] } | { ok: false; reason: string } {
   if (path === "") return { ok: false, reason: "empty path" };
+  path = canonicalPath(path, opts);
   if (path.startsWith("/")) return { ok: false, reason: "path must be relative" };
   const segments = path.split("/");
   for (const s of segments) {
@@ -251,9 +298,9 @@ export function subtreeBefore(a: string[], b: string[]): boolean {
 }
 
 /** Orders two `path:` keys segment by segment (a directory sorts before its contents). */
-export function comparePathKeys(a: string, b: string): number {
-  const x = pathSegments(a);
-  const y = pathSegments(b);
+export function comparePathKeys(a: string, b: string, opts: PathOptions = {}): number {
+  const x = pathSegments(canonicalPath(a, opts));
+  const y = pathSegments(canonicalPath(b, opts));
   const n = Math.min(x.length, y.length);
   for (let i = 0; i < n; i++) {
     if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;

@@ -16,7 +16,7 @@
 // credentials are read from the environment for each flush and are never stored.
 
 import type { CoordinationEngine } from "../core/engine";
-import { ALL_PATHS, coversPath, isPathKey, parsePathKey } from "../core/paths";
+import { ALL_PATHS, canonicalPath, coversPath, isPathKey, parseFilePath, parsePathKey, type PathPattern } from "../core/paths";
 import type { LedgerEvent } from "../core/types";
 import { ledgerTail } from "../dashboard/live";
 import { GitHubClient, MAX_LISTED_FILES, type FetchLike } from "./api";
@@ -103,6 +103,26 @@ export class GitHubWatcher {
     this.sql = storage.sql;
     this.now = deps.now ?? Date.now;
     for (const stmt of SCHEMA) this.sql.exec(stmt);
+    this.normalizeStoredPaths();
+  }
+
+  /**
+   * Changed files are stored in NFC (issue 037), so a case-sensitive workspace can find the files
+   * under a key's literal prefix with an exact range scan. Rows stored before that are rewritten
+   * once, guarded by a flag in github_meta.
+   */
+  private normalizeStoredPaths(): void {
+    if (this.sql.exec("SELECT 1 FROM github_meta WHERE name = 'paths_nfc'").toArray().length > 0) return;
+    this.storage.transactionSync(() => {
+      const rows = this.sql.exec("SELECT repo_id, number, path FROM github_pull_files").toArray() as { repo_id: number; number: number; path: string }[];
+      for (const r of rows) {
+        const nfc = r.path.normalize("NFC");
+        if (nfc === r.path) continue;
+        this.sql.exec("DELETE FROM github_pull_files WHERE repo_id = ? AND number = ? AND path = ?", r.repo_id, r.number, r.path);
+        this.sql.exec("INSERT OR IGNORE INTO github_pull_files (repo_id, number, path) VALUES (?, ?, ?)", r.repo_id, r.number, nfc);
+      }
+      this.sql.exec("INSERT OR REPLACE INTO github_meta (name, value) VALUES ('paths_nfc', 1)");
+    });
   }
 
   private get configured(): boolean {
@@ -159,22 +179,29 @@ export class GitHubWatcher {
     const keys = new Set(events.filter((e) => LEASE_EVENTS.has(e.event) && e.key && isPathKey(e.key)).map((e) => e.key!));
     if (keys.size === 0) return;
     const affected = new Map<string, [number, number]>();
+    // The same normalization the engine uses (issue 037), so a lease change finds every file it covers.
+    const opts = this.engine.pathOptions();
+    const insensitive = opts.case === "insensitive";
+    type FileRow = { repo_id: number; number: number; path: string };
+    let all: FileRow[] | undefined;
+    const allRows = () => (all ??= this.sql.exec("SELECT repo_id, number, path FROM github_pull_files").toArray() as FileRow[]);
     for (const key of keys) {
-      const parsed = parsePathKey(key);
-      const pattern = parsed.ok ? parsed.pattern : ALL_PATHS;
+      const parsed = parsePathKey(key, opts);
+      const pattern: PathPattern = parsed.ok ? parsed.pattern : ALL_PATHS;
       const prefix = pattern.literalPrefix.join("/");
-      // Only files under the key's literal prefix can be covered: '/' + 1 is '0'.
-      const rows = (
-        prefix === ""
-          ? this.sql.exec("SELECT repo_id, number, path FROM github_pull_files")
-          : this.sql.exec(
-              "SELECT repo_id, number, path FROM github_pull_files WHERE path = ? OR (path >= ? AND path < ?)",
-              prefix, `${prefix}/`, `${prefix}0`,
-            )
-      ).toArray() as { repo_id: number; number: number; path: string }[];
+      // Stored paths are NFC, so in a case-sensitive workspace only files under the key's literal
+      // prefix can be covered ('/' + 1 is '0'). Case-folded names need every row.
+      const rows =
+        prefix === "" || insensitive
+          ? allRows()
+          : (this.sql
+              .exec("SELECT repo_id, number, path FROM github_pull_files WHERE path = ? OR (path >= ? AND path < ?)", prefix, `${prefix}/`, `${prefix}0`)
+              .toArray() as FileRow[]);
       for (const r of rows) {
         const id = `${r.repo_id}#${r.number}`;
-        if (!affected.has(id) && coversPath(pattern, r.path.split("/"))) affected.set(id, [r.repo_id, r.number]);
+        if (affected.has(id)) continue;
+        const file = parseFilePath(r.path, opts);
+        if (file.ok && coversPath(pattern, file.segments)) affected.set(id, [r.repo_id, r.number]);
       }
     }
     for (const [repoId, number] of affected.values()) {
@@ -335,7 +362,8 @@ export class GitHubWatcher {
 
   private replacePaths(repoId: number, number: number, paths: string[]): void {
     this.sql.exec("DELETE FROM github_pull_files WHERE repo_id = ? AND number = ?", repoId, number);
-    for (const p of paths) this.sql.exec("INSERT OR IGNORE INTO github_pull_files (repo_id, number, path) VALUES (?, ?, ?)", repoId, number, p);
+    // NFC, so lease changes can find them by prefix (see normalizeStoredPaths). Case is kept.
+    for (const p of paths) this.sql.exec("INSERT OR IGNORE INTO github_pull_files (repo_id, number, path) VALUES (?, ?, ?)", repoId, number, canonicalPath(p));
   }
 
   private anyWatch(): boolean {

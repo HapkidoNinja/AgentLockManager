@@ -148,8 +148,8 @@ function currentView(engine: CoordinationEngine): View {
   const { resources, leases } = engine.state();
   return {
     serverTime: Date.now(),
-    resources: [...resources].sort(compareOrder),
-    leases: [...leases].sort((a, b) => compareOrder(a, b) || a.fencingToken - b.fencingToken),
+    resources: [...resources].sort((a, b) => compareOrder(a, b, engine.pathOptions())),
+    leases: [...leases].sort((a, b) => compareOrder(a, b, engine.pathOptions()) || a.fencingToken - b.fencingToken),
   };
 }
 
