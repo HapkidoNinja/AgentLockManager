@@ -251,10 +251,13 @@ export interface ChangeCheckRequest {
  *  - none: the change names no agent.
  *  - recognised: an active agent, matching the identity if its meta names one.
  *  - unknown_agent: no active agent has that id.
- *  - identity_mismatch: the agent is bound to a different login for that provider.
+ *  - identity_mismatch: the agent is bound to a different login for that provider (or, when the
+ *    workspace requires a GitHub binding, the change has no GitHub author to check it against).
+ *  - unbound: the workspace requires a GitHub binding (`requireGithubBinding`, issue 077) and the
+ *    agent has no `meta.github`.
  * Only a recognised agent's own leases are exempt.
  */
-export type ChangeActorStatus = "none" | "recognised" | "unknown_agent" | "identity_mismatch";
+export type ChangeActorStatus = "none" | "recognised" | "unknown_agent" | "identity_mismatch" | "unbound";
 
 /** A live lease held by another agent that covers some of the changed paths. */
 export interface ChangeHolder {
@@ -469,7 +472,7 @@ export interface ReachabilityView {
 /** The reply to a settings change (POST settings). */
 export type SettingsResult =
   /** Each setting is present when the request carried it, with the value now in force (`retention`: docs/issues/020, `reachability`: docs/issues/019). */
-  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy }
+  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy; requireGithubBinding?: boolean }
   /** Nothing changed. `keys` are the live leases or definitions the change would merge. */
   | { status: "refused"; reason: "lease_conflict" | "definition_conflict"; pathCase: "sensitive" | "insensitive"; keys: string[] };
 

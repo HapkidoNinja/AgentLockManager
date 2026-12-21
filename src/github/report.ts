@@ -83,7 +83,12 @@ function agentLine(facts: PullFacts, result: ChangeCheckResult | undefined): str
     case "unknown_agent":
       return `**Agent:** none. The pull request names ${code(claim.agentId)}${from}, which is not an active agent in this workspace, so every lease on a changed file blocks it.`;
     case "identity_mismatch":
+      if (!facts.author) {
+        return `**Agent:** none. The pull request names ${who}${from}, but its author is not known, so it cannot be matched to that agent's GitHub account (its \`meta.github\`). It is not treated as that agent, so every lease on a changed file blocks it.`;
+      }
       return `**Agent:** none. The pull request names ${who}${from}, but that agent is bound to another GitHub account (its \`meta.github\`) than the author ${code(facts.author)}. It is not treated as that agent, so every lease on a changed file blocks it.`;
+    case "unbound":
+      return `**Agent:** none. The pull request names ${who}${from}, but this workspace requires agents to be bound to a GitHub account (\`requireGithubBinding\`) and that agent has no \`meta.github\`. It is not treated as that agent, so every lease on a changed file blocks it, its own included.`;
   }
 }
 

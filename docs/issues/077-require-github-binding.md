@@ -6,7 +6,7 @@ milestone: "M4: Design-partner readiness"
 The merge check matches a PR author to an agent by name. A tenant should be able to require a verified GitHub identity.
 
 **Do**
-- A `requireGithubBinding` workspace setting. An agent without `meta.github` is never recognised.
+- A `requireGithubBinding` workspace setting (default `false`, through `GET`/`POST settings` with a `settings_changed` row). When on, an agent without `meta.github` is never recognised (`unbound`), and a bound agent only when the author matches.
 - This is an engine change: take the engine lock after #73.
 
 **Acceptance**
@@ -14,7 +14,7 @@ With the setting on, a PR naming an unbound agent is blocked by that agent's lea
 
 **Gate:** A - required before design partners.
 
-**Depends on:** #73. Effort: 1 day.
+**Depends on:** #73 (merged). Effort: 1 day.
 
 **Related:** #49, #18.
 

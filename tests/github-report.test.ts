@@ -103,6 +103,15 @@ describe("renderCheck", () => {
     expect(ambiguous.summary).toContain("names more than one agent (`a`, `b`)");
   });
 
+  it("explains an agent refused for having no GitHub binding when the workspace requires one (docs/issues/077)", () => {
+    const unbound = render(result({ ok: false, actor: { status: "unbound", agentId: "agent-b", agentName: "Agent B" } }));
+    expect(unbound.summary).toContain("**Agent:** none. The pull request names `Agent B` (`agent-b`)");
+    expect(unbound.summary).toContain("requires agents to be bound to a GitHub account (`requireGithubBinding`) and that agent has no `meta.github`");
+    expect(unbound.summary).toContain("its own included");
+    const noAuthor = render(result({ actor: { status: "identity_mismatch", agentId: "agent-a", agentName: "Agent A" } }), { facts: facts({ author: undefined }) });
+    expect(noAuthor.summary).toContain("its author is not known");
+  });
+
   it("fails on a stale fence and says why", () => {
     const r = render(result({ ok: false, fences: [{ key: "path:src/", fencingToken: 4, valid: false, problem: "superseded", currentToken: 8 }, { key: "migrations", fencingToken: 2, valid: true }] }));
     expect(r.conclusion).toBe("failure");

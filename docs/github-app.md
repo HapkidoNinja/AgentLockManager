@@ -20,6 +20,7 @@ This page is the hand-off for creating and installing the App. The code is in `s
 
   If the two name different agents, neither is used.
 - **Identity binding.** Register agents with `meta.github` set to the GitHub login that opens their pull requests (a bot account's login looks like `my-bot[bot]`). Then the agent is recognised only on pull requests that login authored. Without a binding, anyone who can open a pull request can name any agent and so get past that agent's leases. Set it for every agent that opens pull requests.
+- **Requiring bindings (issue 077).** To make bindings mandatory, turn on the workspace setting with an admin token: `POST /v1/workspaces/<workspace>/settings {"requireGithubBinding": true}` (`false` turns it off; off is the default). Then a pull request counts as an agent's only if that agent has `meta.github` and the pull request's author is that login. A pull request naming an agent with no binding is treated as naming no agent: every lease on a changed file blocks it, that agent's own included, and the check says the agent has no `meta.github`. Bind every agent that opens pull requests before turning it on.
 - **Fencing.** A line `ALM-Fence: <lease key> <fencing token>` in the description declares that the work was done under that lease, for example `ALM-Fence: path:src/api/ 42`. The check fails unless a live lease on exactly that key still has that token and belongs to the pull request's agent. A takeover, a release, an expiry, or claiming the key again (which issues a new token) makes it stale. Declare fences only when you want that guarantee.
 - **Green gate (issue 018).** A workspace can require that the pull request's exact head commit passed its gate (tests and lint) before it merges. Turn it on with an admin token: `POST /v1/workspaces/<workspace>/settings {"mergeGate": "required"}` (`"off"` turns it off; off is the default). Then:
   - The pull request's agent records its result for the commit it pushed, with its own agent token: `POST /v1/workspaces/<workspace>/gates {"sha": "<full head SHA>", "status": "pending" | "passed" | "failed", "detail": "optional note"}`, the MCP tool `record_gate`, or `client.recordGate(sha, status, detail)`. Record `pending` when the gate starts and `passed` or `failed` when it ends.
@@ -128,7 +129,7 @@ Troubleshooting:
 | Deliveries get 202, but no check appears | `npx wrangler tail` shows `github:` lines. Usually a wrong App ID or key (the token exchange fails with 401), the App not installed on the repository, or a missing permission. |
 | Check says "No gate result for this commit" or "Gate result is for another commit" | The workspace's `mergeGate` is `required`, and nobody counted recorded a gate for the head SHA. Record one with the pull request agent's token or a CI agent's (`meta.gate` `ci`), using the full 40-character SHA of the head commit. |
 | Check says "Could not re-check leases" | GitHub failed 8 times in a row while the check tried to update. `npx wrangler tail` shows the `github:` errors. It keeps retrying every 15 minutes; push, edit or **Re-run** to retry at once. |
-| Check says "Agent: none" | The branch is not `alm/<id>/...` and the description has no `ALM-Agent:` line, or the id is not an active agent in the mapped workspace. |
+| Check says "Agent: none" | The branch is not `alm/<id>/...` and the description has no `ALM-Agent:` line, or the id is not an active agent in the mapped workspace, or the agent's `meta.github` is another account than the author, or `requireGithubBinding` is on and the agent has no `meta.github`. |
 
 ## How it works
 
@@ -150,7 +151,7 @@ GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordina
 - The App's private key and webhook secret live only in Worker secrets. Installation tokens are fetched for each sync, scoped to one repository and the Checks and Pull requests permissions, and never stored.
 - **Check output is visible to anyone who can see the repository.** On a public repository that means agent names and ids, lease keys, purposes and ETAs are public. Keep secrets out of lease purposes.
 - Pull request text is data (design rule 9). Only the branch name and the exact `ALM-Agent:` and `ALM-Fence:` lines are read, as an id, a key and a number. Agent names, purposes, keys and file names appear in the output only inside code spans, where Markdown, HTML, links and @mentions do nothing.
-- Without `meta.github` bindings the pull request's agent is asserted, not authenticated. The check then protects cooperating agents from collisions, but it is not an access control.
+- Without `meta.github` bindings the pull request's agent is asserted, not authenticated. The check then protects cooperating agents from collisions, but it is not an access control. Turn on `requireGithubBinding` to refuse unbound agents.
 
 ## Tenants
 

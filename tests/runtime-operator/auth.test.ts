@@ -229,14 +229,14 @@ describe("revocation", () => {
 describe("workspace settings (docs/issues/037)", () => {
   it("any credential may read them; only an admin or the operator may change them", async () => {
     const { w, adminToken, a } = await setup();
-    expect((await w.get("settings", a.token)).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION, reachability: DEFAULT_REACHABILITY });
+    expect((await w.get("settings", a.token)).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false });
     const denied = await w.post("settings", a.token, { pathCase: "insensitive" });
     expect(denied.status).toBe(403);
     expect(denied.body.error).toBe("forbidden");
     expect((await w.post("settings", undefined, { pathCase: "insensitive" })).status).toBe(401);
     expect((await w.post("settings", adminToken, { pathCase: "insensitive" })).body).toEqual({ status: "updated", pathCase: "insensitive" });
     expect((await w.post("settings", OPERATOR, { pathCase: "sensitive" })).body).toEqual({ status: "updated", pathCase: "sensitive" });
-    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION, reachability: DEFAULT_REACHABILITY });
+    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false });
   });
 
   it("keep the retention policy (docs/issues/020) under the same rule", async () => {
@@ -253,7 +253,7 @@ describe("workspace settings (docs/issues/037)", () => {
     const { w, adminToken } = await setup();
     const all = await w.post("settings", adminToken, { pathCase: "insensitive", mergeGate: "required", retention: { nonceWindowMs: 60_000 } });
     expect(all.body).toEqual({ status: "updated", pathCase: "insensitive", mergeGate: "required", retention: { ...DEFAULT_RETENTION, nonceWindowMs: 60_000 } });
-    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "insensitive", mergeGate: "required", retention: all.body.retention, reachability: DEFAULT_REACHABILITY });
+    expect((await w.get("settings", adminToken)).body).toEqual({ pathCase: "insensitive", mergeGate: "required", retention: all.body.retention, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false });
     const bad = await w.post("settings", adminToken, { pathCase: "sensitive", mergeGate: "off", retention: { nonceWindowMs: 1 } });
     expect(bad.status).toBe(400);
     expect((await w.get("settings", adminToken)).body).toMatchObject({ pathCase: "insensitive", mergeGate: "required" }); // nothing applied
