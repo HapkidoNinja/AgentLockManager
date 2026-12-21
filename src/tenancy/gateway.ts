@@ -1,0 +1,187 @@
+// Tenant routing at the Worker (docs/issues/049, docs/design.md "Tenants").
+//
+// Every way into a workspace goes through routeToWorkspace: the REST routes, the dashboard's
+// WebSocket, the MCP endpoint and the GitHub webhook. It is the Worker's half of tenant
+// isolation. It asks the registry whether the tenant is active, whether the workspace belongs to
+// it and whether the caller is its administrator, derives the workspace's Durable Object name
+// from the tenant and the workspace, and stamps the request. The Coordinator checks the stamp
+// itself (src/do/coordinator.ts, checkTenant), so a mistake here alone cannot cross a tenant.
+//
+// This file also serves the tenant lifecycle routes (/v1/tenants/...).
+
+import { hashToken } from "../core/engine";
+import { InputError, readBoundedText } from "../core/limits";
+import { DEFAULT_TENANT, doNameFor, equalHashes, TENANT_ADMIN_HEADER, TENANT_HEADER, TENANT_ID, type TenantCaller } from "../core/tenancy";
+import type { Coordinator, Env } from "../do/coordinator";
+import type { RegistryReply } from "../do/registry";
+
+/** A workspace the caller may reach, and how to talk to it. */
+export interface Routed {
+  stub: DurableObjectStub<Coordinator>;
+  tenant: string;
+  /** The tenant whose administrator the registry authenticated, if the caller is one. */
+  adminOf?: string;
+  /** The caller's credential to pass on. Absent for a tenant administrator: its credential stays in the Worker. */
+  authorization: string | null;
+}
+
+export type RouteResult = { ok: true; routed: Routed } | { ok: false; response: Response };
+
+const REGISTRY_NAME = "registry";
+
+function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...headers } });
+}
+
+export function registry(env: Env) {
+  return env.TENANTS.get(env.TENANTS.idFromName(REGISTRY_NAME));
+}
+
+/** The same refusal for a tenant or workspace that does not exist and for one the caller may not know exists. */
+function unauthorized(message = "Invalid or revoked token."): Response {
+  // The same body and headers the Coordinator gives a bad token, so the two cannot be told apart.
+  return json({ error: "unauthorized", message }, 401);
+}
+
+function bearerHash(authorization: string | null): Promise<string> {
+  const token = authorization?.match(/^Bearer\s+(\S+)\s*$/i)?.[1];
+  return token ? hashToken(token) : Promise.resolve("");
+}
+
+async function isOperator(env: Env, hash: string): Promise<boolean> {
+  return Boolean(env.API_TOKEN) && hash !== "" && equalHashes(hash, await hashToken(env.API_TOKEN!));
+}
+
+/**
+ * Finds the Coordinator for (tenant, workspace) and decides whether this caller may reach it at all.
+ * The default tenant is the workspaces that existed before tenants: same names, same Durable Objects,
+ * administered by the operator secret as before. Any other tenant:
+ *   - the operator secret is refused (403): it manages tenants, not their workspaces;
+ *   - an unknown tenant, or a workspace the caller cannot see, is a 401 identical to a bad token;
+ *   - a suspended tenant is a 403;
+ *   - the tenant's administrator gets a 404 for a workspace that does not exist.
+ * A workspace token (agent or admin) is passed on for the Coordinator to check; it only matches a token
+ * table in its own workspace, so another tenant's token never works here.
+ */
+export async function routeToWorkspace(env: Env, tenant: string, workspace: string, authorization: string | null): Promise<RouteResult> {
+  if (tenant === DEFAULT_TENANT) {
+    return { ok: true, routed: { stub: env.COORDINATOR.get(env.COORDINATOR.idFromName(doNameFor(DEFAULT_TENANT, workspace))), tenant, authorization } };
+  }
+  // Anonymous callers never wake the registry or a workspace.
+  if (env.API_TOKEN && !authorization) return { ok: false, response: unauthorized("A bearer token is required.") };
+  if (!TENANT_ID.test(tenant)) return { ok: false, response: unauthorized() };
+
+  const hash = await bearerHash(authorization);
+  if (await isOperator(env, hash)) {
+    return { ok: false, response: json({ error: "forbidden", message: "The operator secret has no access to a tenant's workspaces." }, 403) };
+  }
+  const resolved = await registry(env).resolve(tenant, workspace, hash);
+  if (resolved.tenant === "unknown") return { ok: false, response: unauthorized() };
+  if (resolved.tenant === "suspended") return { ok: false, response: json({ error: "tenant_suspended", message: "This tenant is suspended." }, 403) };
+  if (!resolved.workspace) {
+    return { ok: false, response: resolved.admin ? json({ error: "not_found" }, 404) : unauthorized() };
+  }
+  const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(doNameFor(tenant, workspace)));
+  return resolved.admin
+    ? { ok: true, routed: { stub, tenant, adminOf: tenant, authorization: null } }
+    : { ok: true, routed: { stub, tenant, authorization } };
+}
+
+/**
+ * Headers for the request sent on to the Coordinator. Anything a client sent under our own prefix is
+ * dropped first, so a client cannot claim a tenant or an administrator; then the stamp is set from what
+ * routeToWorkspace found.
+ */
+export function stampHeaders(routed: Routed, from: Headers | Record<string, string> = {}): Headers {
+  const headers = new Headers();
+  new Headers(from).forEach((value, name) => {
+    if (!name.toLowerCase().startsWith("x-alm-") && name.toLowerCase() !== "authorization") headers.set(name, value);
+  });
+  if (routed.authorization) headers.set("authorization", routed.authorization);
+  headers.set(TENANT_HEADER, routed.tenant);
+  if (routed.adminOf !== undefined) headers.set(TENANT_ADMIN_HEADER, routed.adminOf);
+  return headers;
+}
+
+/** Sends a request on to a routed workspace. */
+export function forward(routed: Routed, request: Request, path: string, search = ""): Promise<Response> {
+  return routed.stub.fetch(new Request(`https://coordinator/${path}${search}`, { method: request.method, headers: stampHeaders(routed, request.headers), body: request.body, redirect: "manual" }));
+}
+
+// ---------------------------------------------------------------------------
+// Tenant lifecycle: /v1/tenants/...
+// ---------------------------------------------------------------------------
+
+const TENANT_SEGMENT = "[a-z0-9-]{1,40}";
+export const TENANT_WORKSPACE_ROUTE = new RegExp(`^/v1/tenants/(${TENANT_SEGMENT})/workspaces/([A-Za-z0-9._-]{1,128})/(.+)$`);
+const TENANT_ROUTE = new RegExp(`^/v1/tenants(?:/(${TENANT_SEGMENT})(?:/([a-z]+)(?:/([a-z]+))?)?)?/?$`);
+
+async function readJson(request: Request): Promise<Record<string, unknown>> {
+  if (request.method !== "POST") return {};
+  const text = await readBoundedText(request);
+  if (!text) return {};
+  const body = JSON.parse(text) as unknown;
+  if (body === null || typeof body !== "object" || Array.isArray(body)) throw new InputError("body", "The body must be a JSON object.");
+  return body as Record<string, unknown>;
+}
+
+function reply<T>(r: RegistryReply<T>, status = 200): Response {
+  return r.ok ? json(r.value, status, { "cache-control": "no-store" }) : json({ error: r.error, message: r.message }, r.status);
+}
+
+/** Who is calling a tenant route: the operator, a candidate tenant administrator (the registry checks the credential), or open mode. */
+async function callerOf(env: Env, request: Request, tenantId?: string): Promise<TenantCaller | Response> {
+  const authorization = request.headers.get("authorization");
+  if (!authorization) return env.API_TOKEN ? unauthorized("A bearer token is required.") : { role: "open" };
+  const hash = await bearerHash(authorization);
+  if (await isOperator(env, hash)) return { role: "operator" };
+  if (tenantId === undefined || hash === "") return unauthorized();
+  return { role: "tenant_admin", tenantId, credentialHash: hash };
+}
+
+/** Serves /v1/tenants and /v1/tenants/<tenant>/... other than a tenant's workspace routes. Undefined: not a tenant route. */
+export async function handleTenantRoute(request: Request, env: Env): Promise<Response | undefined> {
+  const url = new URL(request.url);
+  const m = url.pathname.match(TENANT_ROUTE);
+  if (!m) return undefined;
+  const [, tenantId, a, b] = m;
+  const route = [a, b].filter(Boolean).join("/");
+  const key = `${request.method} ${tenantId === undefined ? "" : ":tenant"}${route ? `/${route}` : ""}`;
+  const by = await callerOf(env, request, tenantId);
+  if (by instanceof Response) return by;
+  const registryStub = registry(env);
+
+  try {
+    const body = await readJson(request);
+    switch (key) {
+      case "POST ":
+        return reply(await registryStub.createTenant({ id: body.id, label: body.label }, by), 201);
+      case "GET ":
+        return reply(await registryStub.listTenants(by));
+      case "GET :tenant":
+        return reply(await registryStub.getTenant(tenantId, by));
+      case "POST :tenant/suspend":
+        return reply(await registryStub.setStatus(tenantId, "suspended", by));
+      case "POST :tenant/resume":
+        return reply(await registryStub.setStatus(tenantId, "active", by));
+      case "POST :tenant/rotate":
+        return reply(await registryStub.rotateCredential(tenantId, by));
+      case "POST :tenant/installations":
+        return reply(await registryStub.bindInstallation(tenantId, body.installationId, by));
+      case "POST :tenant/installations/remove":
+        return reply(await registryStub.unbindInstallation(tenantId, body.installationId, by));
+      case "GET :tenant/workspaces":
+        return reply(await registryStub.listWorkspaces(tenantId, by));
+      case "POST :tenant/workspaces":
+        return reply(await registryStub.createWorkspace(tenantId, body.name, by), 201);
+      case "GET :tenant/events":
+        return reply(await registryStub.events(tenantId, Number(url.searchParams.get("since") ?? 0), by));
+      default:
+        return json({ error: "not_found" }, 404);
+    }
+  } catch (err) {
+    if (err instanceof InputError) return json({ error: err.code, field: err.field, message: err.message }, err.code === "payload_too_large" ? 413 : 400);
+    return json({ error: "bad_request", message: (err as Error).message }, 400);
+  }
+}
+

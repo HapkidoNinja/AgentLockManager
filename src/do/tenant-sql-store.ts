@@ -1,0 +1,76 @@
+import type { TenantEvent, TenantRecord, TenantStore, WorkspaceRecord } from "../core/tenancy";
+
+// TenantStore backed by the registry Durable Object's SQLite storage (docs/issues/049).
+// transaction() uses transactionSync, so a tenant change and its event commit together.
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workspaces (tenant_id TEXT NOT NULL, name TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (tenant_id, name));
+CREATE TABLE IF NOT EXISTS installations (installation_id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS installations_tenant ON installations(tenant_id);
+CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_tenant ON events(tenant_id, seq);
+`;
+
+export class TenantSqlStore implements TenantStore {
+  constructor(private readonly storage: DurableObjectStorage) {
+    for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) this.storage.sql.exec(stmt);
+  }
+
+  private rows<T = Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]): T[] {
+    return this.storage.sql.exec(query, ...bindings).toArray() as T[];
+  }
+
+  transaction<T>(fn: () => T): T {
+    return this.storage.transactionSync(fn);
+  }
+
+  getTenant(id: string) {
+    const r = this.rows<{ record: string }>("SELECT record FROM tenants WHERE id = ?", id)[0];
+    return r ? (JSON.parse(r.record) as TenantRecord) : undefined;
+  }
+  putTenant(record: TenantRecord) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO tenants (id, record) VALUES (?, ?)", record.id, JSON.stringify(record));
+  }
+  listTenants() {
+    return this.rows<{ record: string }>("SELECT record FROM tenants ORDER BY id").map((r) => JSON.parse(r.record) as TenantRecord);
+  }
+
+  getWorkspace(tenantId: string, name: string) {
+    const r = this.rows<{ record: string }>("SELECT record FROM workspaces WHERE tenant_id = ? AND name = ?", tenantId, name)[0];
+    return r ? (JSON.parse(r.record) as WorkspaceRecord) : undefined;
+  }
+  putWorkspace(record: WorkspaceRecord) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO workspaces (tenant_id, name, record) VALUES (?, ?, ?)", record.tenantId, record.name, JSON.stringify(record));
+  }
+  listWorkspaces(tenantId: string) {
+    return this.rows<{ record: string }>("SELECT record FROM workspaces WHERE tenant_id = ? ORDER BY name", tenantId).map((r) => JSON.parse(r.record) as WorkspaceRecord);
+  }
+  countWorkspaces(tenantId: string) {
+    return Number(this.rows<{ n: number }>("SELECT COUNT(*) AS n FROM workspaces WHERE tenant_id = ?", tenantId)[0]?.n ?? 0);
+  }
+
+  getInstallation(installationId: number) {
+    return this.rows<{ tenant_id: string }>("SELECT tenant_id FROM installations WHERE installation_id = ?", installationId)[0]?.tenant_id;
+  }
+  putInstallation(installationId: number, tenantId: string) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO installations (installation_id, tenant_id) VALUES (?, ?)", installationId, tenantId);
+  }
+  deleteInstallation(installationId: number) {
+    this.storage.sql.exec("DELETE FROM installations WHERE installation_id = ?", installationId);
+  }
+  installationsOf(tenantId: string) {
+    return this.rows<{ installation_id: number }>("SELECT installation_id FROM installations WHERE tenant_id = ? ORDER BY installation_id", tenantId).map((r) => Number(r.installation_id));
+  }
+
+  appendEvent(event: TenantEvent) {
+    this.storage.sql.exec("INSERT INTO events (tenant_id, event, body) VALUES (?, ?, ?)", event.tenantId, event.event, JSON.stringify(event));
+  }
+  readEvents(tenantId: string | undefined, sinceSeq: number, limit: number) {
+    const rows =
+      tenantId === undefined
+        ? this.rows<{ seq: number; body: string }>("SELECT seq, body FROM events WHERE seq > ? ORDER BY seq LIMIT ?", sinceSeq, limit)
+        : this.rows<{ seq: number; body: string }>("SELECT seq, body FROM events WHERE tenant_id = ? AND seq > ? ORDER BY seq LIMIT ?", tenantId, sinceSeq, limit);
+    return rows.map((r) => ({ ...(JSON.parse(r.body) as TenantEvent), seq: Number(r.seq) }));
+  }
+}

@@ -105,7 +105,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
 <header>
   <h1>Agent Lock Manager</h1>
   <form id="connect">
-    <label>Workspace <input id="workspace" name="workspace" required pattern="[A-Za-z0-9._\\-]{1,128}" autocomplete="off" spellcheck="false"></label>
+    <label>Workspace <input id="workspace" name="workspace" required pattern="(?:[a-z0-9\\-]{1,40}/)?[A-Za-z0-9._\\-]{1,128}" placeholder="workspace or tenant/workspace" autocomplete="off" spellcheck="false"></label>
     <label>Token <input id="token" name="token" type="password" autocomplete="off" placeholder="if required"></label>
     <button type="submit">Connect</button>
   </form>
@@ -154,7 +154,9 @@ const PAGE = /* html */ `<!DOCTYPE html>
 (function () {
   var MAX_EVENTS = 500;
   var CONTENDER_WINDOW_MS = 10 * 60 * 1000;
-  var WORKSPACE_RE = /^[A-Za-z0-9._-]{1,128}$/;
+  // "workspace" (the default tenant) or "tenant/workspace" (docs/issues/049).
+  var WORKSPACE_RE = /^(?:[a-z0-9-]{1,40}\\/)?[A-Za-z0-9._-]{1,128}$/;
+  function pathOf(target) { return target.split("/").map(encodeURIComponent).join("/"); }
 
   var socket = null, retryTimer = null, retries = 0, everOpened = false;
   var view = null, events = [], names = new Map(), skew = 0;
@@ -217,16 +219,16 @@ const PAGE = /* html */ `<!DOCTYPE html>
   function setStatus(text, cls) { var s = $("status"); s.textContent = text; s.className = "status " + (cls || ""); }
 
   function workspaceFromPath() {
-    var m = location.pathname.match(/^\\/dashboard\\/([^/]+)\\/?$/);
+    var m = location.pathname.match(/^\\/dashboard\\/([^/]+(?:\\/[^/]+)?)\\/?$/);
     if (!m) return "";
-    try { var ws = decodeURIComponent(m[1]); return WORKSPACE_RE.test(ws) ? ws : ""; } catch (e) { return ""; }
+    try { var ws = m[1].split("/").map(decodeURIComponent).join("/"); return WORKSPACE_RE.test(ws) ? ws : ""; } catch (e) { return ""; }
   }
 
   function connect(workspace, token) {
     if (socket) { socket.onclose = null; socket.close(); socket = null; }
     clearTimeout(retryTimer);
     var url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host +
-      "/v1/workspaces/" + encodeURIComponent(workspace) + "/live";
+      (workspace.indexOf("/") < 0 ? "/v1/workspaces/" + encodeURIComponent(workspace) : "/v1/tenants/" + encodeURIComponent(workspace.split("/")[0]) + "/workspaces/" + encodeURIComponent(workspace.split("/")[1])) + "/live";
     var protocols = ["alm.v1"];
     if (token) protocols.push("bearer." + b64url(token));
     setStatus("connecting…");
@@ -440,12 +442,14 @@ const PAGE = /* html */ `<!DOCTYPE html>
   function actorText(a) {
     if (!a || typeof a !== "object") return "";
     if (a.role === "operator" || a.role === "open") return String(a.role);
+    if (a.role === "tenant_admin") return "tenant admin";
     var id = typeof a.tokenId === "string" ? a.tokenId : "?";
     return String(a.role) + " token " + id.slice(0, 8);
   }
   function actorTitle(a) {
     if (!a || typeof a !== "object") return "";
     var parts = [String(a.role)];
+    if (a.tenantId) parts.push("tenant " + String(a.tenantId));
     if (a.tokenId) parts.push("token " + String(a.tokenId));
     if (a.agentId) parts.push("agent " + String(a.agentId));
     if (a.label) parts.push("label " + String(a.label));
@@ -477,7 +481,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     var workspace = $("workspace").value.trim(), token = $("token").value;
     if (!WORKSPACE_RE.test(workspace)) { setStatus("invalid workspace name", "down"); return; }
     try { sessionStorage.setItem("alm.token." + workspace, token); } catch (e) {}
-    if (workspaceFromPath() !== workspace) history.replaceState(null, "", "/dashboard/" + encodeURIComponent(workspace));
+    if (workspaceFromPath() !== workspace) history.replaceState(null, "", "/dashboard/" + pathOf(workspace));
     retries = 0; everOpened = false; view = null; events = []; names = new Map();
     connect(workspace, token);
   });

@@ -6,12 +6,19 @@
   // The MCP server (src/mcp, via the Agents SDK) uses AsyncLocalStorage from node:async_hooks.
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
-    "bindings": [{ "name": "COORDINATOR", "class_name": "Coordinator" }]
+    "bindings": [
+      { "name": "COORDINATOR", "class_name": "Coordinator" },
+      // Tenants (docs/issues/049): one registry object. Added by migration v2, so an existing deployment upgrades with `wrangler deploy`.
+      { "name": "TENANTS", "class_name": "TenantRegistry" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Coordinator"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Coordinator"] },
+    { "tag": "v2", "new_sqlite_classes": ["TenantRegistry"] }
+  ],
   "observability": { "enabled": true }
-  // Operator secret: set with `npx wrangler secret put API_TOKEN`. It mints workspace admin tokens.
-  // Without it the API is open (local dev only).
+  // Operator secret: set with `npx wrangler secret put API_TOKEN`. It creates, suspends and rotates tenants and
+  // administers the default tenant's workspaces (docs/design.md, "Tenants"). Without it the API is open (local dev only).
   // GitHub App merge check (docs/github-app.md): secrets GITHUB_WEBHOOK_SECRET, GITHUB_APP_ID and
   // GITHUB_APP_PRIVATE_KEY, each set with `npx wrangler secret put`. Without them /github/webhook is off.
   // Takeover probes (docs/design.md, "Probes") need no Worker setting: admins configure them per workspace.

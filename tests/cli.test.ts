@@ -299,6 +299,17 @@ describe("usage", () => {
     expect(h.requests[0].auth).toBeUndefined(); // no token set
   });
 
+  it("names the tenant from ALM_TENANT or --tenant, and uses the default tenant's paths without one (docs/issues/049)", async () => {
+    const urls: string[] = [];
+    const h = harness(granted);
+    h.io.fetch = async (input) => (urls.push(input), reply([]));
+    await runCli(["state"], h.io);
+    h.io.env = { ...h.io.env, ALM_TENANT: "acme" };
+    await runCli(["state"], h.io);
+    await runCli(["state", "--tenant", "beta"], h.io);
+    expect(urls.map((u) => new URL(u).pathname)).toEqual(["/v1/workspaces/ws/state", "/v1/tenants/acme/workspaces/ws/state", "/v1/tenants/beta/workspaces/ws/state"]);
+  });
+
   it("has no flag for the token, so it cannot land in a process list", async () => {
     const h = harness(granted);
     expect(await runCli(["state", "--token", "alm_x"], h.io)).toBe(2);

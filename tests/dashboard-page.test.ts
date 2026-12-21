@@ -82,6 +82,27 @@ describe("dashboard page script", () => {
     expect(banner).toContain("escalator dark: never taken over, the workspace frees when it lapses");
   });
 
+  it("serves the page and the socket for a tenant's workspace, and names a tenant administrator (issue 049)", async () => {
+    expect((await servedPage("/dashboard/acme/main")).html).toContain("<script");
+    // The socket path continues to the Worker's auth and tenant routing, with its token moved into the header.
+    const live = routeDashboard(new Request("https://alm.example.com/v1/tenants/acme/workspaces/main/live", { headers: { upgrade: "websocket", "sec-websocket-protocol": "alm.v1, bearer.YWJj" } }));
+    expect(live).toBeInstanceOf(Request);
+    expect((live as Request).headers.get("authorization")).toBe("Bearer abc");
+    expect(routeDashboard(new Request("https://alm.example.com/dashboard/acme/main/extra"))).toBeUndefined();
+    expect(routeDashboard(new Request("https://alm.example.com/v1/tenants/ACME/workspaces/main/live"))).toBeUndefined();
+
+    // The page's own check accepts "workspace" and "tenant/workspace" and nothing else, and builds the matching socket URL.
+    const body = inlineScripts((await servedPage()).html).map((s) => s.body).join("\n");
+    const re = body.match(/var WORKSPACE_RE = (\/.*\/);/)![1];
+    const ok = new Function(`return ${re};`)() as RegExp;
+    for (const good of ["main", "acme/main", "a/b.c_d-e"]) expect(ok.test(good), good).toBe(true);
+    for (const bad of ["", "Acme/main", "a/b/c", "/main", "acme/", "a b", "acme:main"]) expect(ok.test(bad), bad).toBe(false);
+    expect(body).toContain('"/v1/tenants/" + encodeURIComponent(workspace.split("/")[0]) + "/workspaces/"');
+
+    const text = new Function(`${body.match(/function actorText\(a\) \{[\s\S]*?\n  \}/)![0]}; return actorText;`)() as (a: unknown) => string;
+    expect(text({ role: "tenant_admin", tenantId: "acme" })).toBe("tenant admin");
+  });
+
   it("catches a broken string literal (the check itself works)", () => {
     expect(() => new Function('var s = ["a", "b"].join("\n");')).toThrow(SyntaxError);
   });
