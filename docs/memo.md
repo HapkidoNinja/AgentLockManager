@@ -13,7 +13,7 @@ There are no customers, usage figures or quotes yet, and this memo invents none.
 
 ## Summary
 
-Coding agents are moving from suggesting changes to acting on shared systems: they edit the same repository, run migrations, deploy, and recreate test environments. When several agents act at once, from different vendors and machines, nothing coordinates them. Agent Lock Manager is **vendor-neutral coordination and concurrency control for autonomous agents acting on shared, potentially destructive resources**. Its first wedge is the most visible collision: files, with enforcement at merge time.
+Coding agents are moving from suggesting changes to acting on shared systems: they edit the same repository, run migrations, deploy, and recreate test environments. When several agents act at once, from different vendors and machines, nothing coordinates them. Agent Lock Manager is **vendor-neutral coordination and concurrency control for autonomous agents acting on shared, potentially destructive resources**. Its first wedge is the most visible collision: files, with an advisory check at merge time.
 
 Three levels of maturity, kept distinct throughout:
 
@@ -58,7 +58,7 @@ Three levels of maturity, kept distinct throughout:
 
 All of the following is built, tested and merged **[Fact]**:
 
-- **A coordination service** on Cloudflare Workers and Durable Objects, deployed to the owner's Cloudflare account. It enforces coordination on this repository, where the **Agent Lock Manager** merge check is a required status check on `main`.
+- **A coordination service** on Cloudflare Workers and Durable Objects, deployed to the owner's Cloudflare account. This repository uses it, with the advisory **Agent Lock Manager** merge check as a required status check on `main`.
 - **Leases on any resource**: files and directories (Unicode-normalized, and case-insensitive where a workspace chooses), or named resources such as `migrations` or `deploy:staging`. Every lease has a heartbeat and an expiry, so a crashed agent's hold lapses without human help.
 - **Deadlock-free acquisition** by a fixed resource order, so agents holding several resources cannot wait on each other in a cycle.
 - **Takeover and fencing.** A lease can be taken over only when its heartbeat is stale and a probe confirms the resource is free. Where a probe is configured, the service calls it and only its signed answer counts; elsewhere the taker's assertion counts, labelled client-asserted. Every grant carries an increasing token, and the service answers whether a write under a token may go ahead. That stops late writes only where the downstream system checks the token when it writes.
@@ -66,7 +66,7 @@ All of the following is built, tested and merged **[Fact]**:
 - **A ledger** of every change, committed together with the change, and safe retries of every write. Administrative actions name the credential that made them, and per-workspace retention bounds its size.
 - **Agent access** through MCP (any MCP client, such as Claude Code or Cursor), a CLI that wraps commands (`alm claim migrations -- npm run migrate`), a typed client and an HTTP API.
 - **A live dashboard** showing who holds what, and why.
-- **GitHub enforcement.** A pull request cannot merge while another agent holds a lease on a file it changes, or, where the workspace requires it, before a passing gate result (tests and lint) is recorded for its exact head commit. The check updates itself when leases change.
+- **GitHub merge check (advisory).** Where a repository makes the check required, a pull request does not merge while it reports that another agent holds a lease on a file the pull request changes, or, where the workspace requires it, that no passing gate result (tests and lint) is recorded for its exact head commit. The check updates itself when leases change. It can lag them, so it is a guard and not a guarantee.
 - **Self-hosting** through a Deploy to Cloudflare button, designed for the free plan. It has not yet been verified end to end with a fresh account.
 - **Scale of the build.** About 7,900 lines of TypeScript and 1,013 automated tests, including runtime tests against real Durable Object storage and a fake GitHub API (counting method in [Appendix A](#appendix-a-what-is-built)).
 

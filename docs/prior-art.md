@@ -33,4 +33,4 @@ Agent coordination is an active area, and these projects shaped our thinking. Wh
 - **Deadlock freedom by construction.** Ranked acquisition rather than timeouts or detection.
 - **Resources beyond files.** Migrations, deploy slots, environments, quotas.
 - **Transactional ledger.** State and history can't disagree.
-- **Enforcement at merge time.** A GitHub check that blocks a PR touching resources leased by another agent (issue 007).
+- **A check at merge time.** An advisory GitHub check that fails a PR touching resources leased by another agent; a repository can make it required (issue 007).

@@ -1,6 +1,6 @@
 # GitHub App: merge check
 
-The merge check enforces coordination where it matters: at merge. A GitHub App sends pull request events to the Worker. The Worker checks every changed file against the workspace's live leases and posts a check run named **Agent Lock Manager**. Make that check required, and a pull request cannot merge while another agent holds a lease on a file it changes.
+The merge check surfaces coordination where it matters: at merge. It is **advisory**: a guard, not a guarantee (the lease is the safety property, and the check can lag it). A GitHub App sends pull request events to the Worker. The Worker checks every changed file against the workspace's live leases and posts a check run named **Agent Lock Manager**. Make that check required, and GitHub does not merge a pull request while the check reports that another agent holds a lease on a file it changes.
 
 This page is the hand-off for creating and installing the App. The code is in `src/github/`, and the rules it applies are in the engine (`checkChange` in `src/core/engine.ts`, see [design.md](design.md#merge-check)).
 
@@ -61,9 +61,9 @@ On GitHub: **Settings → Developer settings → GitHub Apps → New GitHub App*
 | Repository permissions → Metadata | Read-only (mandatory, preselected) |
 | Every other repository, organization and account permission | No access |
 | Subscribe to events | **Check run**, **Check suite**, **Pull request** |
-| Where can this GitHub App be installed? | **Only on this account** |
+| Where can this GitHub App be installed? | **Only on this account** for your own repositories. **Any account** if other organizations will install it, such as tenants of a shared deployment; then also set `HOSTED_MODE` or `GITHUB_REQUIRE_TENANT`, so a delivery from an unbound installation is refused (see [Tenants](#tenants)). |
 
-Contents permission is not needed: the check reads the file list from the pull request API, never file contents. The green gate (issue 018) needs no further permission or event: gate results are recorded with the Agent Lock Manager API, not read from GitHub's commit statuses or check runs.
+Contents permission is not needed: the check reads the file list from the pull request API. Source code is not stored; diff text passes through memory when file names are listed, because GitHub's reply carries each file's diff and the service keeps only the names. The green gate (issue 018) needs no further permission or event: gate results are recorded with the Agent Lock Manager API, not read from GitHub's commit statuses or check runs.
 
 After **Create GitHub App**:
 
