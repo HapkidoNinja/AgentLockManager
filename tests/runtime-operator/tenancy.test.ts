@@ -1,7 +1,9 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CoordinationEngine } from "../../src/core/engine";
 import worker from "../../src/index";
+import { SqlStore } from "../../src/do/sql-store";
 import { ROUTES } from "../../src/do/coordinator";
 import { signWebhookBody } from "../../src/github/signature";
 import { FakeGitHub } from "../github-fake";
@@ -95,12 +97,14 @@ const OPS: [string, string, unknown?][] = [
   ["POST", "probes/secret", {}],
   ["POST", "gates", { sha: "a".repeat(40), status: "passed" }],
   ["POST", "escalate", { reason: "cross-tenant attempt", nonce: "cross-3" }],
+  ["GET", "reachability"],
+  ["GET", "reachability?agentId=someone"],
 ];
 
 describe("the cross-tenant matrix covers every Coordinator route", () => {
   it("lists each route the Coordinator serves", () => {
     const served = Object.keys(ROUTES).sort();
-    const covered = OPS.map(([m, p]) => `${m} ${p.split("?")[0]}`).sort();
+    const covered = [...new Set(OPS.map(([m, p]) => `${m} ${p.split("?")[0]}`))].sort();
     expect(covered).toEqual(served);
   });
 });
@@ -337,6 +341,62 @@ describe("cross-tenant isolation over REST", () => {
     }
     expect(((await get(`${a.base}/probes`, a.admin.token)).body as any[]).length).toBe(1);
     expect(((await get(`${a.base}/holders?key=res:a`, a.agent.token)).body as any[]).length).toBe(1);
+  });
+});
+
+describe("reachability (issue 019) stays inside each tenant's workspace", () => {
+  it("keeps contacts and settings per workspace: a foreign agent's calls are no contact here, and a setting in one tenant does not reach another", async () => {
+    const a = await makeTenant();
+    const b = await makeTenant();
+    const agentsOf = async (t: Tenant) => ((await get(`${t.base}/reachability`, t.admin.token)).body as any).agents.map((x: any) => x.agentId);
+    expect(await agentsOf(a)).toEqual([a.agent.id]);
+    expect(await agentsOf(b)).toEqual([b.agent.id]);
+    // The agent's own call is its contact; refused foreign calls (the matrix above, repeated here for reads) leave A's table as it was.
+    await get(`${a.base}/state`, a.agent.token);
+    const seenBefore = ((await get(`${a.base}/reachability?agentId=${a.agent.id}`, a.admin.token)).body as any).agents[0];
+    for (const token of [b.agent.token, b.admin.token, b.cred, OPERATOR]) {
+      expect(refused(await get(`${a.base}/reachability`, token))).toBe(true);
+      expect(refused(await get(`${a.base}/reachability?agentId=${b.agent.id}`, token))).toBe(true);
+      expect(refused(await post(`${a.base}/settings`, token, { reachability: { quietAfterMs: 1000, darkAfterMs: 2000 } }))).toBe(true);
+    }
+    expect(await agentsOf(a)).toEqual([a.agent.id]);
+    expect(((await get(`${a.base}/reachability?agentId=${a.agent.id}`, a.admin.token)).body as any).agents[0].state).toBe(seenBefore.state);
+    // B's agent id means nothing in A, and A's setting stays A's.
+    expect(((await get(`${a.base}/reachability?agentId=${b.agent.id}`, a.admin.token)).body as any).agents).toEqual([]);
+    const before = (await get(`${b.base}/settings`, b.admin.token)).body.reachability;
+    expect((await post(`${a.base}/settings`, a.cred, { reachability: { quietAfterMs: 60_000, darkAfterMs: 120_000 } })).status).toBe(200);
+    expect((await get(`${a.base}/settings`, a.admin.token)).body.reachability).toEqual({ quietAfterMs: 60_000, darkAfterMs: 120_000 });
+    expect((await get(`${b.base}/settings`, b.admin.token)).body.reachability).toEqual(before);
+  });
+
+  it("names the tenant on the settings row, and writes agent_dark and agent_back without an actor, as in every tenant", async () => {
+    const t = await makeTenant();
+    await post(`${t.base}/settings`, t.cred, { reachability: { quietAfterMs: 60_000, darkAfterMs: 120_000 } });
+    const settings = ((await get(`${t.base}/ledger?since=0`, t.admin.token)).body as any[]).find((r) => r.event === "settings_changed");
+    expect(settings.actor).toEqual({ role: "tenant_admin", tenantId: t.id });
+    // agent_dark is written by the alarm and agent_back by the agent's own contact: neither has a credential
+    // to name, so neither has an actor, here as in every tenant. Both sit in this tenant's own ledger.
+    const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(`${t.id}:main`));
+    const clock = { now: Date.now() };
+    await runInDurableObject(stub, (instance, state) => {
+      const engine = new CoordinationEngine(new SqlStore(state.storage), () => clock.now);
+      engine.bindTenant(t.id);
+      (instance as unknown as { engine: CoordinationEngine }).engine = engine;
+    });
+    expect((await get(`${t.base}/state`, t.agent.token)).status).toBe(200); // contact at clock.now
+    await post(`${t.base}/claim`, t.agent.token, { key: "res:a", nonce: "dark-1" });
+    clock.now += 130_000;
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+    expect((await get(`${t.base}/state`, t.agent.token)).status).toBe(200); // back
+    const rows = (await get(`${t.base}/ledger?since=0`, t.admin.token)).body as any[];
+    const dark = rows.filter((x) => x.event === "agent_dark");
+    const back = rows.filter((x) => x.event === "agent_back");
+    expect(dark).toHaveLength(1);
+    expect(back).toHaveLength(1);
+    for (const r of [...dark, ...back]) expect(r).toMatchObject({ agentId: t.agent.id });
+    for (const r of [...dark, ...back]) expect(r.actor).toBeUndefined();
+    // The rows the engine did attribute in this workspace still name the tenant.
+    expect(settings.actor.tenantId).toBe(t.id);
   });
 });
 
