@@ -1,6 +1,8 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../../src/index";
+import type { Coordinator } from "../../src/do/coordinator";
+import { pullFacts } from "../../src/github/mapping";
 import { signWebhookBody } from "../../src/github/signature";
 import { FakeGitHub } from "../github-fake";
 import { fixture, REPO } from "../github-fixtures";
@@ -18,6 +20,8 @@ const DOCUMENTED_DELAY_MS = 10_000;
 let fake: FakeGitHub;
 /** Runs while GitHub is handling a check run: before the fake answers, after it recorded the run. */
 let whilePosting: (() => Promise<void>) | undefined;
+/** Runs while GitHub is answering the next list of changed files. */
+let whileListing: (() => Promise<void>) | undefined;
 /** Answer the next check run with an error although GitHub recorded it. */
 let loseReply = false;
 let clocked: DurableObjectStub | undefined;
@@ -25,9 +29,15 @@ let clocked: DurableObjectStub | undefined;
 beforeEach(() => {
   fake = new FakeGitHub({ appId: env.GITHUB_APP_ID!, publicKeyPem: env.TEST_GITHUB_APP_PUBLIC_KEY!, apiUrl: env.GITHUB_API_URL });
   whilePosting = undefined;
+  whileListing = undefined;
   loseReply = false;
   vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
     const res = await fake.fetch(input, init);
+    if (/\/pulls\/\d+\/files/.test(input)) {
+      const hook = whileListing;
+      whileListing = undefined;
+      await hook?.();
+    }
     if (init?.method !== "POST" || !input.endsWith("/check-runs")) return res;
     const hook = whilePosting;
     whilePosting = undefined;
@@ -71,7 +81,7 @@ async function setClock(stub: DurableObjectStub, now: () => number): Promise<voi
 async function setup(opts: { frozen: boolean }) {
   const admin = (await rest("tokens", OPERATOR, { role: "admin" })).token as string;
   const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(WORKSPACE));
-  await stub.githubForget(REPO.id, 7);
+  for (const number of [7, 8]) await stub.githubForget(REPO.id, number);
   for (const lease of (await rest("state", admin)).leases) await rest("revoke", admin, { agentId: lease.agentId });
   const b = await rest("agents", admin, { name: "agent-b" });
   if (opts.frozen) {
@@ -200,5 +210,60 @@ describe("a posted merge check follows the leases (docs/issues/107)", () => {
     await sendPull("edited");
     await settle(stub);
     expect(fake.latest()!.body.output.summary).not.toContain("**No live leases:**");
+  });
+});
+
+describe("a pull request refused at the watch limit (docs/issues/072) leaves nothing behind", () => {
+  const LIMIT = 1;
+  const { id: repoId, fullName: repo, installationId } = REPO;
+  const refTo = (number: number) => ({ workspace: WORKSPACE, repoId, repo, number, installationId });
+  const track = (stub: DurableObjectStub<Coordinator>, number: number) => stub.githubTrack({ ref: refTo(number) }, "default", LIMIT);
+
+  /** Pull request 8, which takes the only place. It shares no changed file with 7. */
+  function serveOther(): void {
+    fake.setPull(repo, 8, { ...fixture("pulls.get"), number: 8, changed_files: 1 }, [{ filename: "assets/logo.svg", status: "added" }]);
+  }
+  /** The pull requests with a watch, those with stored files, and when the next re-check is due. */
+  const stored = (stub: DurableObjectStub<Coordinator>) =>
+    runInDurableObject(stub, (i, state) => {
+      const numbers = (table: string) => state.storage.sql.exec(`SELECT DISTINCT number FROM ${table} ORDER BY number`).toArray().map((r) => Number(r.number));
+      return { watches: numbers("github_pulls"), files: numbers("github_pull_files"), due: (i as any).github.nextDueAt() as number | undefined };
+    });
+  const onlyOther = { watches: [8], files: [8], due: undefined };
+
+  it("stores no watch, no files and no re-check, whether a delivery or a resync named it", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    serveOther();
+    expect(await track(stub, 8)).toBe(true);
+    await settle(stub);
+    expect(await stored(stub)).toEqual(onlyOther);
+
+    expect(await track(stub, 7)).toBe("tenant_limit");
+    expect(await stored(stub)).toEqual(onlyOther);
+    const { number: _, ...listed } = refTo(7);
+    expect(await stub.githubResync({ repo: listed, pulls: [pullFacts(fixture("pulls.get"))], complete: false }, "default", LIMIT)).toMatchObject({ tracked: 0, skipped: 1 });
+    expect(await stored(stub)).toEqual(onlyOther);
+
+    await claim(b.token, "path:src/api/client.ts"); // changed by 7 only
+    expect(await stored(stub)).toEqual(onlyOther);
+    expect(fake.checkRuns).toHaveLength(1);
+  });
+
+  it("stores nothing either when a check of it from before it was closed is still running", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    serveOther();
+    let refused: unknown;
+    whileListing = async () => {
+      const own = env.COORDINATOR.get(env.COORDINATOR.idFromName(WORKSPACE)); // a stub works only in the context that made it
+      await own.githubForget(repoId, 7);
+      await track(own, 8);
+      refused = await track(own, 7); // reopened, but its place is taken
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(refused).toBe("tenant_limit");
+    expect(await stored(stub)).toEqual(onlyOther);
+    await claim(b.token, "path:src/api/client.ts");
+    expect(await stored(stub)).toEqual(onlyOther);
   });
 });
