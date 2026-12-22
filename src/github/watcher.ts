@@ -16,6 +16,9 @@
 //    A watch that keeps failing is never dropped (issue 057): it is retried every 15 minutes,
 //    and a passing check run it can no longer keep current is replaced by a failing one if
 //    GitHub accepts it, so a stale pass cannot merge.
+//  - A pull request that is not watched because the workspace is at its limit has no check that follows
+//    the leases, but an earlier pass may still stand on its commit (issue 116). It is kept in a table of its
+//    own until a failing run that says so is known to be on the commit: see "Refused at the watch limit".
 //  - Each time a commit's verdict changes (passed, blocked by leases, failed) the posting also
 //    writes one `merge_check` ledger row, for the pilot metrics (issue 087).
 //
@@ -29,9 +32,9 @@ import type { LedgerEvent } from "../core/types";
 import { ledgerTail } from "../dashboard/live";
 import { sendAlert } from "../ops/canary";
 import { errorFields, opsEvent } from "../ops/events";
-import { GitHubClient, MAX_LISTED_FILES, type FetchLike } from "./api";
+import { GitHubApiError, GitHubClient, MAX_LISTED_FILES, type FetchLike } from "./api";
 import { CHECK_NAME, changedPaths, pullFacts, type PullFacts, type PullRef } from "./mapping";
-import { renderCheck, renderUnverified } from "./report";
+import { renderCheck, renderRefused, renderUnverified } from "./report";
 import type { ResyncRequest, ResyncResult } from "./resync";
 
 /** The GitHub App settings the Coordinator reads (docs/github-app.md). */
@@ -73,6 +76,27 @@ interface Row {
   dueAt: number | null;
 }
 
+/** A pull request left unwatched at the limit (issue 116). */
+interface Refusal {
+  ref: PullRef;
+  detailsUrl?: string;
+  /** The tenant's limit. Absent in the default tenant, which has none of its own. */
+  limit?: number;
+  failures: number;
+}
+
+interface RefusedRow {
+  refusal: Refusal;
+  /** The commit to post on, or the one posted on. Null: GitHub is asked for the head first. */
+  sha: string | null;
+  /** New each time the row becomes due, so a post under way does not settle a later request. */
+  mark: string;
+  /** Null once a failing run is known to be on `sha`. */
+  dueAt: number | null;
+  /** When it was refused. The longest-waiting one is watched first. */
+  since: number;
+}
+
 /** Most pull requests watched per workspace. The least recently requested is dropped first. */
 export const MAX_WATCHES = 500;
 /** Watches synced per alarm run. The rest stay due, and the alarm fires again at once. */
@@ -82,6 +106,11 @@ export const MAX_FAILURES = 8;
 const BASE_BACKOFF_MS = 30_000;
 const MAX_BACKOFF_MS = 15 * 60_000;
 const READ_BATCH = 500;
+/** Most refused pull requests remembered per workspace. One already given its failing run makes room for another. */
+export const MAX_REFUSED = 2000;
+/** Failing runs for refused pull requests: this many at once, then one each REFUSED_SPACING_MS, so a flood leaves GitHub's API budget to the watches. */
+const REFUSED_BURST = 10;
+const REFUSED_SPACING_MS = 6_000;
 /** Pull requests an alert names. The rest are counted. */
 const MAX_NAMED = 10;
 const LEASE_EVENTS: ReadonlySet<string> = new Set(["claim_granted", "release", "expire", "takeover"]);
@@ -101,12 +130,22 @@ const SCHEMA = [
      repo_id INTEGER NOT NULL, number INTEGER NOT NULL, path TEXT NOT NULL,
      PRIMARY KEY (repo_id, number, path))`,
   "CREATE INDEX IF NOT EXISTS github_pull_files_path ON github_pull_files(path)",
+  `CREATE TABLE IF NOT EXISTS github_refused (
+     repo_id INTEGER NOT NULL, number INTEGER NOT NULL, refusal TEXT NOT NULL,
+     sha TEXT, due_at INTEGER, mark TEXT NOT NULL, since INTEGER NOT NULL,
+     PRIMARY KEY (repo_id, number))`,
+  "CREATE INDEX IF NOT EXISTS github_refused_due ON github_refused(due_at)",
   "CREATE TABLE IF NOT EXISTS github_meta (name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
 ];
 
 async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** How long to wait after the nth failure in a row. */
+function backoff(n: number): number {
+  return Math.min(BASE_BACKOFF_MS * 2 ** (n - 1), MAX_BACKOFF_MS);
 }
 
 function agentIdOf(facts: PullFacts): string | undefined {
@@ -166,24 +205,33 @@ export class GitHubWatcher {
 
   /**
    * Records a pull request to check and makes it due now. With `maxWatches` (a tenant's limit, docs/issues/072), a
-   * pull request not watched yet is refused at the limit: false, and nothing changes. Without it, the least recently
-   * requested one makes room.
+   * pull request not watched yet is refused at the limit: false, and it is due a failing run (issue 116). Without it,
+   * the least recently requested one makes room, and is due one instead.
    */
   track(req: TrackRequest, maxWatches?: number): boolean {
     const { repoId, number } = req.ref;
     return this.storage.transactionSync(() => {
       const current = this.read(repoId, number);
+      const refused = current ? undefined : this.readRefused(repoId, number);
       if (!current) {
-        if (maxWatches !== undefined && this.countWatches() >= maxWatches) return false;
+        if (req.facts && req.facts.state !== "open") {
+          this.closeRefused(repoId, number); // a closed one was edited: nothing to check, and no reason to refuse or drop anything
+          return true;
+        }
+        if (maxWatches !== undefined && this.countWatches() >= maxWatches) {
+          this.refuse(req.ref, { headSha: req.facts?.headSha, detailsUrl: req.detailsUrl, limit: maxWatches });
+          return false;
+        }
         if (!this.anyWatch()) this.setCursor(ledgerTail(this.engine, 0).maxSeq);
         this.evictForRoom();
+        this.sql.exec("DELETE FROM github_refused WHERE repo_id = ? AND number = ?", repoId, number);
       }
       const watch: Watch = {
         ref: req.ref,
         facts: req.facts,
         // Listed again on every request: the base branch, and so the diff, may have changed.
         files: undefined,
-        detailsUrl: req.detailsUrl ?? current?.watch.detailsUrl,
+        detailsUrl: req.detailsUrl ?? current?.watch.detailsUrl ?? refused?.refusal.detailsUrl,
         posted: current?.watch.posted,
         force: true,
         failures: 0,
@@ -192,25 +240,38 @@ export class GitHubWatcher {
       this.sql.exec(
         `INSERT INTO github_pulls (repo_id, number, watch, due_at, mark, updated_at) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (repo_id, number) DO UPDATE SET watch = excluded.watch, due_at = excluded.due_at, mark = excluded.mark, updated_at = excluded.updated_at`,
-        repoId, number, JSON.stringify(watch), this.now(), (current?.mark ?? 0) + 1, this.now(),
+        repoId, number, JSON.stringify(watch), this.now(),
+        // After a refusal, a time: far above any mark of the earlier watch, whose sync may still be under way and must not settle this one.
+        (current?.mark ?? refused?.since ?? 0) + 1,
+        this.now(),
       );
       return true;
     });
   }
 
-  /** Stops watching a pull request (it was closed). */
-  forget(repoId: number, number: number): void {
-    this.storage.transactionSync(() => this.remove(repoId, number));
+  /** Stops watching a pull request (it was closed). The refused ones that have waited longest take the room, up to `maxWatches`. */
+  forget(repoId: number, number: number, maxWatches: number = MAX_WATCHES): void {
+    this.storage.transactionSync(() => {
+      this.remove(repoId, number);
+      this.closeRefused(repoId, number);
+      const room = Math.min(maxWatches, MAX_WATCHES) - this.countWatches();
+      if (room <= 0) return;
+      const waiting = this.sql.exec("SELECT refusal FROM github_refused ORDER BY since, rowid LIMIT ?", room).toArray() as { refusal: string }[];
+      for (const { refusal } of waiting) this.track({ ref: (JSON.parse(refusal) as Refusal).ref });
+    });
   }
 
   /** Forgets every watch of an installation, or only those of `repoIds` (docs/issues/076). Returns how many. */
   forgetInstallation(installationId: number, repoIds?: number[]): number {
     return this.storage.transactionSync(() => {
       const only = repoIds && new Set(repoIds);
-      const rows = (
-        this.sql.exec("SELECT repo_id, number FROM github_pulls WHERE json_extract(watch, '$.ref.installationId') = ?", installationId).toArray() as { repo_id: number; number: number }[]
-      ).filter((r) => !only || only.has(r.repo_id));
+      const of = (table: string, column: string) =>
+        (
+          this.sql.exec(`SELECT repo_id, number FROM ${table} WHERE json_extract(${column}, '$.ref.installationId') = ?`, installationId).toArray() as { repo_id: number; number: number }[]
+        ).filter((r) => !only || only.has(r.repo_id));
+      const rows = of("github_pulls", "watch");
       for (const r of rows) this.remove(r.repo_id, r.number);
+      for (const r of of("github_refused", "refusal")) this.sql.exec("DELETE FROM github_refused WHERE repo_id = ? AND number = ?", r.repo_id, r.number);
       return rows.length;
     });
   }
@@ -219,9 +280,11 @@ export class GitHubWatcher {
    * Compares the pull requests GitHub lists as open in one repository with the watches, to recover deliveries
    * that were lost (docs/issues/076): one not watched is tracked, and one that differs, or is no longer listed,
    * is made due to be fetched again. The list itself decides nothing (issue 057): no watch is removed and no check
-   * is posted because of it, and a failing watch keeps its count. Never evicts a watch to make room.
+   * is posted because of it, and a failing watch keeps its count. Never evicts a watch to make room: a pull request
+   * that does not fit is due a failing run (issue 116), on the head GitHub gives when asked for it.
    */
-  resync({ repo, pulls, complete, detailsUrl }: ResyncRequest, maxWatches: number = MAX_WATCHES): ResyncResult {
+  resync({ repo, pulls, complete, detailsUrl }: ResyncRequest, maxWatches?: number): ResyncResult {
+    const limit = Math.min(maxWatches ?? MAX_WATCHES, MAX_WATCHES);
     return this.storage.transactionSync(() => {
       const result: ResyncResult = { tracked: 0, refreshed: 0, skipped: 0 };
       const listed = new Set<number>();
@@ -231,10 +294,12 @@ export class GitHubWatcher {
         const row = this.read(repo.repoId, facts.number);
         if (!row) {
           // At the tenant's limit (docs/issues/072) it is refused, as from a webhook. Nothing makes room for a list.
-          if (this.countWatches() >= MAX_WATCHES || !this.track({ ref, detailsUrl }, maxWatches)) {
+          if (this.countWatches() >= limit) {
+            this.refuse(ref, { headSha: facts.headSha, detailsUrl, limit: maxWatches, listed: true });
             result.skipped++;
             continue;
           }
+          this.track({ ref, detailsUrl });
           result.tracked++;
           continue;
         }
@@ -253,6 +318,10 @@ export class GitHubWatcher {
           if (!row?.watch.facts) continue;
           this.refetch(row, row.watch.ref);
           result.refreshed++;
+        }
+        const refused = this.sql.exec("SELECT number FROM github_refused WHERE repo_id = ?", repo.repoId).toArray() as { number: number }[];
+        for (const { number } of refused) {
+          if (!listed.has(number)) this.recheckRefused("repo_id = ? AND number = ?", repo.repoId, number); // probably closed: GitHub is asked
         }
       }
       return result;
@@ -278,6 +347,118 @@ export class GitHubWatcher {
       this.refetch({ ...row, watch: { ...row.watch, posted, force: true, alerted: undefined } }, row.watch.ref);
     }
     if (this.anyWatch()) this.setCursor(ledgerTail(this.engine, 0).maxSeq);
+    this.recheckRefused("TRUE");
+  }
+
+  // ----- Refused at the watch limit (docs/issues/116) -----
+  //
+  // Nothing re-checks a pull request without a watch, so whatever run its head commit has would stand: a pass from
+  // before it was closed, or from before its watch was dropped. A failing run replaces it, from the alarm, and is
+  // retried until GitHub confirms it. A row holds no files and follows no lease. It stays while the pull request is
+  // refused, so later deliveries and resyncs that name the same commit cost no further call.
+
+  /**
+   * Makes a refused pull request due a failing run, unless one is on `headSha` already. A resync's list is a hint
+   * (issue 057), so for a `listed` one GitHub is asked for the head before anything is posted, and a retry keeps its time.
+   */
+  private refuse(ref: PullRef, req: { headSha?: string; detailsUrl?: string; limit?: number; listed?: boolean }): void {
+    const row = this.readRefused(ref.repoId, ref.number);
+    const sameHead = row !== undefined && req.headSha !== undefined && row.sha === req.headSha;
+    const told = sameHead && row.dueAt === null;
+    if (!row && !this.roomToRefuse()) {
+      // The next resync finds it again. Its last run stands until then.
+      console.error("github: too many refused pull requests wait for a failing check; one was not recorded", { repoId: ref.repoId, pr: ref.number, limit: MAX_REFUSED });
+      return;
+    }
+    const refusal: Refusal = {
+      ref,
+      detailsUrl: req.detailsUrl ?? row?.refusal.detailsUrl,
+      limit: req.limit,
+      failures: req.listed ? (row?.refusal.failures ?? 0) : 0,
+    };
+    const sha = req.listed && !sameHead ? null : (req.headSha ?? null);
+    const dueAt = told ? null : req.listed ? (row?.dueAt ?? this.now()) : this.now();
+    this.sql.exec(
+      `INSERT INTO github_refused (repo_id, number, refusal, sha, due_at, mark, since) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (repo_id, number) DO UPDATE SET refusal = excluded.refusal, sha = excluded.sha, due_at = excluded.due_at, mark = excluded.mark`,
+      ref.repoId, ref.number, JSON.stringify(refusal), sha, dueAt, crypto.randomUUID(), this.now(),
+    );
+  }
+
+  /** At MAX_REFUSED rows, the oldest whose failing run is posted is dropped: that run stays on GitHub. False if all are still waiting. */
+  private roomToRefuse(): boolean {
+    const { n } = this.sql.exec("SELECT COUNT(*) AS n FROM github_refused").one() as { n: number };
+    if (Number(n) < MAX_REFUSED) return true;
+    return this.sql.exec("DELETE FROM github_refused WHERE rowid = (SELECT rowid FROM github_refused WHERE due_at IS NULL ORDER BY since, rowid LIMIT 1) RETURNING number").toArray().length > 0;
+  }
+
+  /** Makes the matching refused pull requests due again, on the head GitHub gives. One waiting out a backoff keeps its time. */
+  private recheckRefused(where: string, ...args: (string | number)[]): void {
+    this.sql.exec(`UPDATE github_refused SET sha = NULL, due_at = COALESCE(due_at, ?), mark = ? WHERE ${where}`, this.now(), crypto.randomUUID(), ...args);
+  }
+
+  /** A refused pull request closed. A watched one on the same commit shows the failing run too, so it posts its own answer again. */
+  private closeRefused(repoId: number, number: number): void {
+    const gone = this.sql.exec("DELETE FROM github_refused WHERE repo_id = ? AND number = ? RETURNING sha", repoId, number).toArray()[0] as { sha: string | null } | undefined;
+    if (!gone?.sha) return;
+    this.sql.exec(
+      "UPDATE github_pulls SET watch = json_set(watch, '$.force', json('true')), mark = mark + 1, due_at = COALESCE(due_at, ?) WHERE json_extract(watch, '$.facts.headSha') = ?",
+      this.now(), gone.sha,
+    );
+  }
+
+  /** The refused pull requests to post for now: those due, as far as the pace allows. */
+  private dueRefused(): { repo_id: number; number: number }[] {
+    const now = this.now();
+    const allowed = Math.floor((now + REFUSED_BURST * REFUSED_SPACING_MS - Math.max(now, this.meta("refused_paced"))) / REFUSED_SPACING_MS);
+    if (allowed <= 0) return [];
+    return this.sql.exec("SELECT repo_id, number FROM github_refused WHERE due_at <= ? ORDER BY due_at, rowid LIMIT ?", now, allowed).toArray() as { repo_id: number; number: number }[];
+  }
+
+  /** Posts the failing run for one refused pull request. False if GitHub failed: the row is due again after a backoff. */
+  private async postRefused(repoId: number, number: number, client: GitHubClient, tokens: Map<string, Promise<string>>): Promise<boolean> {
+    const row = this.readRefused(repoId, number);
+    if (!row) return true;
+    const { ref, detailsUrl, limit, failures } = row.refusal;
+    // Unless it was closed, watched or asked for again meanwhile.
+    const settle = (sha: string | null, n: number, dueAt: number | null) =>
+      this.sql.exec(
+        "UPDATE github_refused SET refusal = ?, sha = ?, due_at = ? WHERE repo_id = ? AND number = ? AND mark = ?",
+        JSON.stringify({ ...row.refusal, failures: n }), sha, dueAt, repoId, number, row.mark,
+      );
+    this.setMeta("refused_paced", Math.max(this.now(), this.meta("refused_paced")) + REFUSED_SPACING_MS);
+    let sha = row.sha;
+    try {
+      const auth = await this.tokenFor(ref, client, tokens);
+      if (sha === null) {
+        const facts = pullFacts(await client.getPull(auth, ref.repo, number));
+        if (facts.state !== "open") {
+          this.storage.transactionSync(() => {
+            if (this.readRefused(repoId, number)?.mark === row.mark) this.closeRefused(repoId, number);
+          });
+          return true;
+        }
+        sha = facts.headSha;
+      }
+      const rendered = renderRefused(ref.workspace, MAX_WATCHES, limit);
+      await client.createCheckRun(auth, ref.repo, {
+        name: CHECK_NAME,
+        head_sha: sha,
+        status: "completed",
+        conclusion: rendered.conclusion,
+        details_url: detailsUrl,
+        external_id: ref.workspace,
+        output: { title: rendered.title, summary: rendered.summary },
+      });
+      settle(sha, 0, null);
+      return true;
+    } catch (err) {
+      console.error("github: posting a failing check on a refused pull request failed", { repoId, pr: number, failures: failures + 1, ...errorFields(err) });
+      // GitHub does not know the commit: ask for the head next time.
+      const unknown = err instanceof GitHubApiError && (err.status === 404 || err.status === 422);
+      settle(unknown ? null : sha, failures + 1, this.now() + backoff(failures + 1));
+      return false;
+    }
   }
 
   // ----- Lease changes -----
@@ -349,15 +530,19 @@ export class GitHubWatcher {
     }
   }
 
-  /** When the next watch is due, for the object's alarm. */
+  /** When the next watch or refused pull request is due, for the object's alarm. */
   nextDueAt(): number | undefined {
-    const row = this.sql.exec("SELECT MIN(due_at) AS due FROM github_pulls WHERE due_at IS NOT NULL").toArray()[0] as { due: number | null } | undefined;
-    return row?.due ?? undefined;
+    const first = (table: string) => (this.sql.exec(`SELECT MIN(due_at) AS due FROM ${table} WHERE due_at IS NOT NULL`).one() as { due: number | null }).due;
+    const watch = first("github_pulls") ?? undefined;
+    const refused = first("github_refused");
+    if (refused === null) return watch;
+    const paced = Math.max(refused, this.meta("refused_paced") - (REFUSED_BURST - 1) * REFUSED_SPACING_MS);
+    return watch === undefined ? paced : Math.min(watch, paced);
   }
 
   // ----- Posting (from the alarm) -----
 
-  /** Syncs the watches that are due. Never throws: failures are retried with backoff. */
+  /** Syncs the watches that are due, then posts for refused pull requests. Never throws: failures are retried with backoff. */
   async flush(): Promise<void> {
     const due = (
       this.sql.exec(
@@ -365,11 +550,13 @@ export class GitHubWatcher {
         this.now(), BATCH,
       ).toArray() as { repo_id: number; number: number }[]
     ).map((r) => [r.repo_id, r.number] as const);
-    if (due.length === 0) return;
+    const refused = this.dueRefused();
+    if (due.length === 0 && refused.length === 0) return;
 
     if (!this.configured) {
       console.error("github: GITHUB_APP_ID or GITHUB_APP_PRIVATE_KEY is not set; dropping pending merge checks.");
       this.sql.exec("UPDATE github_pulls SET due_at = NULL");
+      this.sql.exec("DELETE FROM github_refused WHERE due_at IS NOT NULL"); // a resync finds them again
       return;
     }
     const client = new GitHubClient({
@@ -385,6 +572,10 @@ export class GitHubWatcher {
       if (row) await this.sync(row, client, tokens);
     }
     await this.alertStuck(due);
+    // After the watches, so theirs come first and a pass one of them just posted on a refused commit is replaced.
+    for (const { repo_id, number } of refused) {
+      if (!(await this.postRefused(repo_id, number, client, tokens))) break; // GitHub is failing: the rest wait for the next run
+    }
   }
 
   /**
@@ -481,6 +672,10 @@ export class GitHubWatcher {
       let changed: MergeVerdict | undefined;
       if (w.force || !posted || posted.sha !== facts.headSha || posted.digest !== digest) {
         unrecorded = true;
+        // A check run belongs to the commit, so a pass here would also show on a refused pull request at this commit.
+        if (rendered.conclusion === "success") {
+          this.sql.exec("UPDATE github_refused SET due_at = ?, mark = ? WHERE sha = ? AND due_at IS NULL", this.now(), crypto.randomUUID(), facts.headSha);
+        }
         const run = await client.createCheckRun(auth, ref.repo, {
           name: CHECK_NAME,
           head_sha: facts.headSha,
@@ -531,7 +726,7 @@ export class GitHubWatcher {
         const current = this.read(ref.repoId, ref.number);
         if (!current) return;
         const n = current.watch.failures + 1;
-        const retryAt = this.now() + Math.min(BASE_BACKOFF_MS * 2 ** (n - 1), MAX_BACKOFF_MS);
+        const retryAt = this.now() + backoff(n);
         // `posted` may then not be what GitHub shows, so the retry posts whatever it decides (issue 107). The answer can
         // also arrive and not be stored: a workspace stopped for a restore records no verdict (issue 078).
         const force = current.watch.force || unrecorded;
@@ -582,6 +777,13 @@ export class GitHubWatcher {
     return r ? { watch: JSON.parse(r.watch) as Watch, mark: r.mark, dueAt: r.due_at } : undefined;
   }
 
+  private readRefused(repoId: number, number: number): RefusedRow | undefined {
+    const r = this.sql.exec("SELECT refusal, sha, mark, due_at, since FROM github_refused WHERE repo_id = ? AND number = ?", repoId, number).toArray()[0] as
+      | { refusal: string; sha: string | null; mark: string; due_at: number | null; since: number }
+      | undefined;
+    return r && { refusal: JSON.parse(r.refusal) as Refusal, sha: r.sha, mark: r.mark, dueAt: r.due_at, since: r.since };
+  }
+
   /** Rewrites a watch's data and due time, leaving its mark alone. */
   private write(repoId: number, number: number, watch: Watch, dueAt: number | null): void {
     this.sql.exec("UPDATE github_pulls SET watch = ?, due_at = ? WHERE repo_id = ? AND number = ?", JSON.stringify(watch), dueAt, repoId, number);
@@ -616,7 +818,9 @@ export class GitHubWatcher {
     const oldest = this.sql.exec("SELECT repo_id, number FROM github_pulls ORDER BY updated_at LIMIT ?", count - MAX_WATCHES + 1).toArray() as { repo_id: number; number: number }[];
     for (const r of oldest) {
       console.warn("github: too many pull requests watched; dropping the least recently requested", { repoId: r.repo_id, pr: r.number, limit: MAX_WATCHES });
+      const { watch } = this.read(r.repo_id, r.number)!;
       this.remove(r.repo_id, r.number);
+      this.refuse(watch.ref, { headSha: watch.facts?.headSha, detailsUrl: watch.detailsUrl }); // its check no longer follows the leases (issue 116)
     }
   }
 
@@ -635,12 +839,21 @@ export class GitHubWatcher {
   }
 
   private cursor(): number {
-    const r = this.sql.exec("SELECT value FROM github_meta WHERE name = 'cursor'").toArray()[0] as { value: number } | undefined;
-    return r ? Number(r.value) : 0;
+    return this.meta("cursor");
   }
 
   private setCursor(seq: number): void {
-    this.sql.exec("INSERT INTO github_meta (name, value) VALUES ('cursor', ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value", seq);
+    this.setMeta("cursor", seq);
+  }
+
+  /** A number in github_meta, 0 when unset: `cursor`, or `refused_paced`, the time up to which failing runs for refused pull requests are paid for. */
+  private meta(name: string): number {
+    const r = this.sql.exec("SELECT value FROM github_meta WHERE name = ?", name).toArray()[0] as { value: number } | undefined;
+    return r ? Number(r.value) : 0;
+  }
+
+  private setMeta(name: string, value: number): void {
+    this.sql.exec("INSERT INTO github_meta (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value", name, value);
   }
 
   private readSince(since: number): LedgerEvent[] {

@@ -190,6 +190,30 @@ export function renderUnverified(workspace: string, failures: number): Pick<Rend
   };
 }
 
+/**
+ * The failing run of a pull request that is not watched, because the workspace is at its limit (issue 116). Nothing
+ * follows the leases for it, so no pass may stand on its commit. `limit` is the tenant's; without one it is the
+ * default tenant, where a pull request someone touches takes the place of the least recently updated one.
+ */
+export function renderRefused(workspace: string, most: number, limit?: number): Pick<RenderedCheck, "conclusion" | "title" | "summary"> {
+  const again = "push to it, edit it or re-run this check";
+  const todo =
+    limit === undefined
+      ? `To have this pull request checked, ${again}. It is then watched in the place of the one updated least recently. Closing pull requests that are no longer needed makes room for all.`
+      : `Close open pull requests that are no longer needed${limit < most ? `, or ask the operator to raise the limit (\`watchesPerWorkspace\`, at most ${most})` : ""}. The pull request that has waited longest is checked as soon as a watched one closes, and any other within the hour if there is room. To have this one checked at once when there is room, ${again}.`;
+  return {
+    conclusion: "failure",
+    title: "Not checked: the workspace is at its watch limit",
+    summary: [
+      `Agent Lock Manager is not checking this pull request. Workspace ${code(workspace)} already watches ${plural(limit ?? most, "open pull request")}, the most it may.`,
+      "",
+      "Another agent may hold a lease on a file it changes, so this check fails, and an earlier pass on this commit no longer counts.",
+      "",
+      `**What to do:** ${todo}`,
+    ].join("\n"),
+  };
+}
+
 export function renderCheck(input: CheckInput): RenderedCheck {
   const { facts, files, workspace } = input;
   const lines: string[] = [];

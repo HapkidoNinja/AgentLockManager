@@ -37,7 +37,7 @@ export interface ResyncResult {
   tracked: number;
   /** Watched pull requests that no longer matched GitHub and are fetched again. */
   refreshed: number;
-  /** Open pull requests left unwatched because the workspace watches as many as it may. */
+  /** Open pull requests left unwatched because the workspace watches as many as it may. Each gets a failing check that says so (docs/issues/116). */
   skipped: number;
 }
 

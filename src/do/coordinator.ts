@@ -366,20 +366,21 @@ export class Coordinator extends DurableObject<Env> {
    * Records a pull request to check. The check run is posted from the alarm. `tenantId` is the tenant
    * the Worker resolved for the installation; a workspace of another tenant refuses it (docs/issues/049).
    * `maxWatches` is that tenant's limit: "tenant_limit" when a new pull request does not fit (docs/issues/072).
+   * The alarm then posts a failing check on it, so no earlier pass stands (docs/issues/116).
    */
   async githubTrack(request: TrackRequest, tenantId: string = DEFAULT_TENANT, maxWatches?: number): Promise<boolean | "tenant_limit"> {
     await this.refuseWhileStopped();
     if (!this.acceptsTenant(tenantId)) return false;
-    if (!this.github.track(request, maxWatches)) return "tenant_limit";
+    const tracked = this.github.track(request, maxWatches);
     await this.afterCommit(await this.operatorHash());
-    return true;
+    return tracked || "tenant_limit";
   }
 
-  /** Stops watching a closed pull request. */
-  async githubForget(repoId: number, number: number, tenantId: string = DEFAULT_TENANT): Promise<boolean> {
+  /** Stops watching a closed pull request. One refused at the limit takes its place; `maxWatches` is the tenant's (docs/issues/116). */
+  async githubForget(repoId: number, number: number, tenantId: string = DEFAULT_TENANT, maxWatches?: number): Promise<boolean> {
     await this.refuseWhileStopped();
     if (!this.acceptsTenant(tenantId)) return false;
-    this.github.forget(repoId, number);
+    this.github.forget(repoId, number, maxWatches);
     await this.afterCommit(await this.operatorHash());
     return true;
   }

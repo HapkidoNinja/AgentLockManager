@@ -35,10 +35,11 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | W12 | Each agent's last contact: time, kind of request, when it went silent | To show which agents are reachable | One entry per agent, until it is revoked |
 | W13 | Open pull requests: **repository name**, number, commit, **branch name**, **author's GitHub login**, number of files, agent and fences named, last result posted, retry state and whether we were alerted | To run the merge check | While the pull request is open and the GitHub App can see it. If GitHub's notice that it closed is lost, an hourly comparison with GitHub normally removes it; if we can no longer read the repository, it stays longer |
 | W14 | The **paths of files** changed in those pull requests | To compare them with leases | As W13 |
-| W15 | Merge check bookkeeping: a ledger position and a flag | To avoid re-reading | Until the workspace is deleted |
+| W15 | Merge check bookkeeping: a ledger position, a flag and a time | To avoid re-reading | Until the workspace is deleted |
 | W16 | Which tenant owns the workspace, and whether it is suspended | Isolation between tenants | Until the workspace is deleted |
 | W17 | The next wake-up time; for each open dashboard, its position and a hash of its credential (or your tenant id, for a tenant administrator) | To expire leases and old data, and update dashboards | Until it fires, or the dashboard closes |
 | W18 | The last restore of the workspace: an id, whether it took effect, two counts | To finish a restore safely | Until the next restore |
+| W19 | Open pull requests we could not check because the workspace is at its limit: **repository name**, number, commit, a link to your dashboard, retry state | To put a failing check on them, and check them once there is room | While the pull request is open and left out, at most 2,000 |
 
 ## What we store about your organization's account
 

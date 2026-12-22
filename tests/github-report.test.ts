@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ChangeCheckResult } from "../src/core/types";
 import type { PullFacts } from "../src/github/mapping";
-import { CHECK_DATA_RULE, code, renderCheck, renderUnverified, type CheckInput } from "../src/github/report";
+import { CHECK_DATA_RULE, code, renderCheck, renderRefused, renderUnverified, type CheckInput } from "../src/github/report";
 
 // Check run text for the merge check (docs/issues/007): what it says, and that text from
 // agents and authors stays quoted data.
@@ -223,6 +223,23 @@ describe("renderUnverified (docs/issues/057)", () => {
     expect(r.conclusion).toBe("failure");
     expect(r.title).toBe("Could not re-check leases");
     expect(r.summary).toContain("after 8 attempts in a row, so its earlier pass may no longer hold");
+  });
+});
+
+describe("renderRefused (docs/issues/116)", () => {
+  it("always fails, and says which limit was reached and what to do about it", () => {
+    const raisable = renderRefused("acme.repo", 500, 20);
+    expect(raisable).toMatchObject({ conclusion: "failure", title: "Not checked: the workspace is at its watch limit" });
+    expect(raisable.summary).toContain("Workspace `acme.repo` already watches 20 open pull requests, the most it may.");
+    expect(raisable.summary).toContain("ask the operator to raise the limit (`watchesPerWorkspace`, at most 500)");
+    const most = renderRefused("acme.repo", 500, 500);
+    expect(most.conclusion).toBe("failure");
+    expect(most.summary).toContain("already watches 500 open pull requests");
+    expect(most.summary).not.toContain("raise the limit");
+    const dropped = renderRefused("acme.repo", 500);
+    expect(dropped.conclusion).toBe("failure");
+    expect(dropped.summary).toContain("in the place of the one updated least recently");
+    expect(dropped.summary).not.toContain("operator");
   });
 });
 

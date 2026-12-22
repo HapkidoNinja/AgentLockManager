@@ -73,7 +73,7 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 |---|---|---|
 | GitHub logins of agents' owners | W2 (`meta.github`) | Until the workspace is deleted |
 | GitHub logins of pull request authors | W13 | While the pull request is open, or longer if GitHub's notice of its closing is missed |
-| GitHub account names, alone or in repository and workspace names | W13, R2, R4, R6, R7, L9, X5 | As the inventory says for each row |
+| GitHub account names, alone or in repository and workspace names | W13, W19, R2, R4, R6, R7, L9, X5 | As the inventory says for each row |
 | Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, R1, R4, R7 | As the inventory says for each row |
 | Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12 | W9: 30 days by default. W7: 90 days. W5: 24 hours by default. W12: until revoked |
 | Personal data in branch names and file paths | W4, W5, W7, W9, W13, W14 | As the inventory says for each row |
@@ -106,5 +106,5 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 | Who | What for | Data | Where |
 |---|---|---|---|
 | Cloudflare, Inc. | Hosting, storage, recovery history, logs | All rows | Not restricted by the Service |
-| GitHub, Inc. | Sends pull request notifications and receives check results, if the Partner installs the App | W13, W14, X1 | GitHub's terms. [Counsel: subprocessor, or the Partner's own provider?] |
+| GitHub, Inc. | Sends pull request notifications and receives check results, if the Partner installs the App | W13, W14, W19, X1 | GitHub's terms. [Counsel: subprocessor, or the Partner's own provider?] |
 | [Support channel provider] | Support messages | What the Partner sends | [LOCATION] |
