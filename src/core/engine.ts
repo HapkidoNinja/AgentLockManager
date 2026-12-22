@@ -19,7 +19,7 @@ import {
   clampDetail,
   InputError,
 } from "./limits";
-import { metricsReport, rollUpMetrics, type MergeVerdict } from "./metrics";
+import { expireMetrics, metricsReport, nextMetricsExpiry, rollUpMetrics, type MergeVerdict } from "./metrics";
 import { describeTarget, type RestoreCarry, type RestoreTarget } from "./restore";
 import {
   applyRetention,
@@ -2011,6 +2011,9 @@ export class CoordinationEngine {
    * and any row the pilot metrics have not counted yet (docs/issues/087).
    * They wait until they are no longer needed. A run that deleted ledger rows writes one `ledger_pruned` summary row,
    * unless it only deleted earlier summaries, so an idle workspace settles instead of cycling.
+   *
+   * It also deletes the pilot metrics' day counts past their own age limit (docs/issues/112), whatever the ledger's
+   * limits are. That writes no row: a row would be counted, start a new day and so never let the workspace settle.
    */
   pruneRetention(opts: { unreadFrom?: number; keepGateShas?: ReadonlySet<string> } = {}): PruneResult {
     // The alarm is a wake-up, not evidence: it may fire for a lease or a merge check, or early.
@@ -2022,6 +2025,7 @@ export class CoordinationEngine {
       const nonces = this.store.deleteNoncesBefore(t - policy.nonceWindowMs, PRUNE_BATCH);
       // Count rows for the pilot metrics before any is deleted, in the same transaction (docs/issues/087).
       const counted = rollUpMetrics(this.store);
+      expireMetrics(this.store, t);
       const keepFrom = Math.min(opts.unreadFrom ?? Infinity, counted.through + 1);
 
       const bounds = this.store.ledgerBounds();
@@ -2081,7 +2085,7 @@ export class CoordinationEngine {
 
   /**
    * When retention work next becomes due, or undefined if none can be: nothing is over a limit
-   * and no row or nonce result will age past one. Read-only, a handful of indexed reads. Never
+   * and no row, nonce result or day of pilot metrics will age past one. Read-only, a handful of indexed reads. Never
    * earlier than the pause a previous run set, so a row that cannot be deleted yet (a protected
    * one) does not spin the alarm.
    */
@@ -2100,6 +2104,8 @@ export class CoordinationEngine {
     }
     const oldestNonce = this.store.oldestNonceAt();
     if (oldestNonce !== undefined) soonest(oldestNonce + policy.nonceWindowMs + 1);
+    const metricsExpiry = nextMetricsExpiry(this.store);
+    if (metricsExpiry !== undefined) soonest(metricsExpiry);
     if (due === undefined) return undefined;
     return Math.max(due, this.store.getMeta(PRUNE_NOT_BEFORE) ?? 0);
   }

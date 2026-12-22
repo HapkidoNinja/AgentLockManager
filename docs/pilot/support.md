@@ -71,6 +71,6 @@ Agents are uncoordinated while a guard is off. Put it back afterwards.
 
 - **Reset your credential.** Use your recovery code. If you have lost both, see the [recovery policy](agreement.md#5-credentials-and-recovery).
 - **Read your workspace with the operator credential.** The service refuses it. You may have to send us the output we need.
-- **Promise a restore.** The platform keeps 30 days of recovery history, but the restore procedure is not built or rehearsed yet ([#78](https://github.com/HapkidoNinja/AgentLockManager/issues/78)).
+- **Promise a restore.** The platform keeps 30 days of recovery history, and a restore procedure is built, but it has not been rehearsed on the deployed service yet ([#78](https://github.com/HapkidoNinja/AgentLockManager/issues/78)).
 - **See old logs.** They are kept for at most 7 days, so report problems soon.
 - **Fix GitHub, Cloudflare or your editor.** We help you work out which one it is.

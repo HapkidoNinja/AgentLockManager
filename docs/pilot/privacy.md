@@ -9,8 +9,8 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 ## In short
 
 - The service coordinates software agents. It needs names of resources and agents, not your code. **It does not store source code or diffs.** It does store file paths, branch names, commit SHAs and repository names.
-- **Personal data** it can hold: GitHub logins, names or other personal details your administrators and agents type into text fields, when each agent was last active, and IP addresses in request logs.
-- The activity ledger is kept for **30 days** by default. You can change that.
+- **Personal data** it can hold: GitHub logins and account names, names or other personal details your administrators and agents type into text fields, when each agent was last active and on which days, and IP addresses, in request logs and briefly to limit request rates.
+- The activity ledger is kept for **30 days** by default. You can change that. Daily usage counts, with the ids of the agents active each day, are kept for **90 days**.
 - Request and error **logs are kept for at most 7 days**.
 - Deleted data can be recovered by us for up to **30 days**, and is gone for good after that.
 - We do not sell data, use it for advertising, or use it to train models. [Operator to confirm before signing.]
@@ -26,31 +26,32 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | W3 | Access tokens: id, hash (not the token), role, agent, label, when created, expired and revoked | To authenticate requests | Until the workspace is deleted, even if the token has expired or is revoked |
 | W4 | Leases: id, key (can be a **file path**), agent, mode, rank, fencing token, times, estimated end, purpose or escalation reason | The service's purpose: who holds what | Until the lease is released, expires or is taken over |
 | W5 | Replies to recent claims, takeovers and escalations, including purposes and holders | So that a retried request gets the same answer | 24 hours by default; you can set 1 minute to 30 days |
-| W6 | Counters: the last fencing token, the time of the next clean-up, and how far the usage counts have read the ledger and since when | To issue increasing tokens, schedule clean-up and count usage once | Until the workspace is deleted |
-| W7 | Workspace settings. Daily usage counts for the pilot: claims, conflicts, merge checks and so on, the **ids of agents active each day** and how long leases were held. For leases not yet counted as ended: agent and key (can be a **file path**) | To apply your choices, and to measure the pilot | Settings until changed. A day's counts until a later day reuses their place, 100 days or more later, with **no age limit**, so longer than the ledger. All until the workspace is deleted |
+| W6 | Counters: the last fencing token, the time of the next clean-up, how far the usage counts have read the ledger and since when, and when the oldest day of them is due to be deleted | To issue increasing tokens, schedule clean-up and count usage once | Until the workspace is deleted |
+| W7 | Workspace settings. Daily usage counts for the pilot: claims, conflicts, merge checks and so on, the **ids of agents active each day** and how long leases were held. For leases not yet counted as ended: agent and key (can be a **file path**) | To apply your choices, and to measure the pilot | Settings until changed. A day's counts for **90 days**, then deleted automatically, also if nobody uses the workspace. An open lease's entry until the first clean-up after the lease ends. All go when the workspace is deleted |
 | W8 | Test ("gate") results: **commit SHA**, agent, status, time, note | For the merge check, if you use gates | The newest 1,000, with no age limit |
 | W9 | The ledger: each change, with time, agent, key, lease, token, who acted, probe results, merge check results (commit SHA, verdict, pull request number), and a detail that can repeat names, purposes, reasons, labels and notes | An audit trail you can read | **30 days** and 100,000 rows by default; you can set 1 hour to 10 years, or no limit. Rows still in use are kept longer |
 | W10 | Probes you configure: key prefix, URL, time limits, when defined | To ask your systems whether a resource is free | Until you remove them |
 | W11 | The secret that signs probe requests, stored readable because the service must sign with it | So that your endpoint can trust the request | Until replaced, or the workspace is deleted |
 | W12 | Each agent's last contact: time, kind of request, when it went silent | To show which agents are reachable | One entry per agent, until it is revoked |
-| W13 | Open pull requests: **repository name**, number, commit, **branch name**, **author's GitHub login**, number of files, agent and fences named, last result posted, retry state | To run the merge check | While the pull request is open. If GitHub's notice that it closed never arrives, longer |
+| W13 | Open pull requests: **repository name**, number, commit, **branch name**, **author's GitHub login**, number of files, agent and fences named, last result posted, retry state and whether we were alerted | To run the merge check | While the pull request is open and the GitHub App can see it. If GitHub's notice that it closed is lost, an hourly comparison with GitHub normally removes it; if we can no longer read the repository, it stays longer |
 | W14 | The **paths of files** changed in those pull requests | To compare them with leases | As W13 |
 | W15 | Merge check bookkeeping: a ledger position and a flag | To avoid re-reading | Until the workspace is deleted |
 | W16 | Which tenant owns the workspace, and whether it is suspended | Isolation between tenants | Until the workspace is deleted |
-| W17 | The next wake-up time; for each open dashboard, its position and a hash of its credential | To expire leases and update dashboards | Until it fires, or the dashboard closes |
+| W17 | The next wake-up time; for each open dashboard, its position and a hash of its credential (or your tenant id, for a tenant administrator) | To expire leases and old data, and update dashboards | Until it fires, or the dashboard closes |
 | W18 | The last restore of the workspace: an id, whether it took effect, two counts | To finish a restore safely | Until the next restore |
 
 ## What we store about your organization's account
 
 | Id | What | Why | How long |
 |---|---|---|---|
-| R1 | Tenant id, label, status, dates, and hashes of your credential, the one it replaced, your recovery code and your enrollment code | To administer the account and authenticate you | Until the tenant is deleted |
+| R1 | Tenant id, label, status, dates, any limits we set for you, and hashes of your credential, the one it replaced, your recovery code and your enrollment code | To administer the account and authenticate you | Until the tenant is deleted |
 | R2 | Your workspaces' names (often **owner.repo**) and dates | To route requests | Until the workspace is deleted |
-| R3 | Your GitHub App installation id | To send your pull requests to your tenant only | Until unbound, or the tenant is deleted |
-| R4 | Account events: created, enrolled, suspended, rotated, workspaces created, deleted and restored, and so on, with time and role of who acted | An audit trail you can read | Until the tenant is deleted, with no age limit |
+| R3 | Your GitHub App installation id | To send your pull requests to your tenant only | Until unbound, you uninstall the App, or the tenant is deleted |
+| R4 | Account events: created, enrolled, suspended, rotated, limits changed, GitHub App linked or removed, workspaces created, deleted and restored (with the reason we gave), and so on, with time and role of who acted | An audit trail you can read | Until the tenant is deleted, with no age limit |
 | R5 | One deletion record: tenant id, time, who deleted it (a role), counts | To show that the deletion happened | **Indefinitely** |
-| R6 | GitHub App installations not yet linked to a tenant: id, **GitHub account name**, date | To link an installation to the right tenant | Not used today |
-| R7 | The last restore of each workspace: its name, the moment restored to, the reason we gave, who did it (a role), times and technical markers | To finish or undo a restore safely | Until the next restore, or the workspace is deleted |
+| R6 | GitHub App installations not linked to a tenant: id, **GitHub account name**, date. We record one when the App is installed, and also if you delete your tenant, or we unlink the installation, while the App is still installed | To link an installation to the right tenant | Until it is linked or you uninstall the App, with no age limit |
+| R7 | The last restore of each workspace: its name, the moment restored to, the reason we gave, who did it (a role), times and technical markers; until it finishes, also the ids of revoked tokens and agents | To finish or undo a restore safely | Until the next restore, or the workspace is deleted |
+| R8 | The times of recent GitHub notices whose signature was wrong, for all tenants together, and of our last alert. Nothing about who sent them | To notice a wrong secret or an attack | At most 11 times, until a later one replaces them |
 
 ## Logs
 
@@ -64,7 +65,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | L4 | Workspace errors: error details, retry count | Fixing faults |
 | L5 | Failed probes: lease and probe ids, error | Fixing faults |
 | L6 | Account registry errors and failed rate limit checks: error details, counts | Fixing faults |
-| L7 | Failed merge checks: GitHub's **repository id**, pull request number, error details | Fixing faults |
+| L7 | Failed merge checks: GitHub's installation and **repository ids**, pull request number, error details | Fixing faults |
 | L8 | GitHub deliveries and resyncs: tenant id, GitHub's installation and **repository ids**, counts, error details | Fixing faults |
 | L9 | Cloudflare's record of each request: address requested (with tenant and workspace name), method, status, headers and connection data, which can include your **IP address** and approximate location. Credentials are masked, and query strings are left out. Not the content of requests or replies | Security and fixing faults |
 | L10 | Timing of our own test runs, in staging only; no data about you. Kept three months | Reliability |
@@ -74,11 +75,13 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | Id | What |
 |---|---|
 | M1 | Diffs. GitHub includes them when we ask which files a pull request changes. We keep only the file names |
-| M2 | GitHub's notifications, including pull request descriptions. We read two kinds of line from a description (`ALM-Agent:` and `ALM-Fence:`) and keep only the id, key and number |
+| M2 | GitHub's notifications, and hourly lists of your open pull requests, both including pull request descriptions. We read two kinds of line from a description (`ALM-Agent:` and `ALM-Fence:`) and keep only the id, key and number |
 | M3 | Your tokens, credentials and codes as you send them, and once when we issue them. We store only hashes |
-| M4 | Short-lived GitHub access tokens for your repository |
-| M5 | Request counts, to limit rates |
+| M4 | Short-lived GitHub access tokens: for one repository to run the merge check, and read-only for the repositories you gave the App to compare open pull requests |
+| M5 | Request counts, to limit rates: by access token, by tenant, and by the **IP address** a request comes from (for IPv6, its first half). Cloudflare counts addresses for us over 10-second periods. We do not store them |
 | M6 | A single-use ticket that opens your dashboard's live view, for up to 30 seconds |
+| M7 | Your tenant's and workspace's names, status and limits, and a hash of a tenant credential, reused for up to 5 seconds so that not every request asks the account registry |
+| M8 | When your tenant last asked for a comparison with GitHub, to limit how often |
 
 ## Copies outside the service
 
@@ -88,6 +91,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | X2 | If you configure a probe, we send your endpoint the key, lease id, agent ids, token and times |
 | X3 | Your own browser and tools can keep your token |
 | X4 | Cloudflare keeps a recovery history of the stored data for **30 days** |
+| X5 | If a merge check keeps failing, an alert goes to our own alert channel, if we have set one up: your tenant id, workspace name, and the **repository names** and numbers of the pull requests. [Operator: name the channel and how long it keeps messages.] |
 
 ## Who can see it
 
@@ -102,11 +106,11 @@ We do not restrict which country the data is stored in. [Counsel: transfers.]
 
 You can delete a workspace or your whole tenant at any time, with your own credential. Requests stop being served at once and the stored data is removed. After that:
 
-- **For up to 30 days** the deleted data can still be recovered from Cloudflare's point-in-time history. After that nobody can recover it. This also applies to ledger rows removed when they reach their age limit, so a row can stay recoverable for about 30 days after it leaves the ledger.
-- **A workspace you have not deleted** can be put back by us to an earlier moment in those 30 days, for example after damage. Data removed since that moment returns, and you see the restore in your account events.
+- **For up to 30 days** the deleted data can still be recovered from Cloudflare's point-in-time history. After that nobody can recover it. This also applies to data removed when it reaches its age limit, so a ledger row or a day's usage counts can stay recoverable for about 30 days after they are deleted.
+- **A workspace you have not deleted** can be put back by us to an earlier moment in those 30 days, for example after damage. Data removed since that moment returns, and you see the restore in your account events. What is past its age limit is then removed again automatically, normally within minutes.
 - **For up to 7 days** log lines remain.
 - **Indefinitely**, one record remains that a tenant with your id was deleted (R5).
-- Results on GitHub remain until you remove them. Uninstall the GitHub App yourself.
+- Results on GitHub remain until you remove them, and alerts already sent to our alert channel (X5) are not removed. Uninstall the GitHub App yourself: until you do, we keep a record of the installation with your GitHub account name (R6).
 
 ## Your choices and rights
 

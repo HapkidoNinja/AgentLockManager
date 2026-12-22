@@ -65,8 +65,9 @@
       "observability": { "enabled": true, "redact_query_string": true }
     }
   }
-  // Operator secret: set with `npx wrangler secret put API_TOKEN`. It creates, suspends and rotates tenants and
-  // administers the default tenant's workspaces (docs/design.md, "Tenants"). Without it the API is open (local dev only).
+  // Operator secret: set with `npx wrangler secret put API_TOKEN`. It creates, suspends, resumes and deletes tenants, but
+  // never rotates or resets a tenant's credential (docs/issues/070), and it administers the default tenant's workspaces
+  // (docs/design.md, "Tenants"). Without it every route but /health answers 503, unless ALLOW_OPEN_MODE="true" (local dev only).
   // GitHub App merge check (docs/github-app.md): secrets GITHUB_WEBHOOK_SECRET, GITHUB_APP_ID and
   // GITHUB_APP_PRIVATE_KEY, each set with `npx wrangler secret put`. Without them /github/webhook is off.
   // Takeover probes (docs/design.md, "Probes") need no Worker setting: admins configure them per workspace.

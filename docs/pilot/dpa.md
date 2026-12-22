@@ -8,7 +8,7 @@ Row ids such as W2 refer to the [data inventory](data-inventory.md).
 
 ## 1. Roles
 
-The Partner decides which people's data goes into the Service and is the controller (or a processor for its own customers). The Operator is the processor. [Counsel: confirm the Operator's role for request logs (L9) and account records (R1 to R6), where it may be a controller.]
+The Partner decides which people's data goes into the Service and is the controller (or a processor for its own customers). The Operator is the processor. [Counsel: confirm the Operator's role for request logs (L9) and account records (R1 to R8), where it may be a controller.]
 
 ## 2. Instructions
 
@@ -42,7 +42,7 @@ The Operator tells the Partner without undue delay, and within [48] hours, after
 
 - **During the pilot** the Partner can delete a workspace or its tenant itself, and set how long the ledger (W9) and retry results (W5) are kept.
 - **At the end** the Partner deletes its tenant, or the Operator does within [14] days.
-- **Recovery window.** Deleted data can be recovered from the platform's point-in-time history for **up to 30 days**, and not after that. The same is true of ledger rows removed by retention. The Operator does not restore deleted data unless the Partner asks in writing or the law requires it.
+- **Recovery window.** Deleted data can be recovered from the platform's point-in-time history for **up to 30 days**, and not after that. The same is true of ledger rows and daily usage counts removed at their age limit. The Operator does not restore deleted data unless the Partner asks in writing or the law requires it.
 - **Logs** (L1 to L9) are kept for **at most 7 days** and are not removed earlier.
 - **What stays:** one record with the tenant id, the time, the role that deleted it and counts (R5). It holds no personal data unless the tenant id names a person.
 - **Return.** There is no one-step export. The Partner can read its data through the API before deleting it, and the Operator gives reasonable help.
@@ -73,11 +73,11 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 |---|---|---|
 | GitHub logins of agents' owners | W2 (`meta.github`) | Until the workspace is deleted |
 | GitHub logins of pull request authors | W13 | While the pull request is open, or longer if GitHub's notice of its closing is missed |
-| GitHub account names, in repository and workspace names | W13, R2, R4, L1, L7, L9 | As the inventory says for each row |
-| Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, R1 | As the inventory says for each row |
-| Activity of agents that belong to one person (times, resources, last contact) | W4, W5, W8, W9, W12 | W9: 30 days by default. W5: 24 hours by default. W12: until revoked |
-| Personal data in branch names and file paths | W4, W5, W9, W13, W14, L5 | As the inventory says for each row |
-| IP address, approximate location, client details | L9 | At most 7 days |
+| GitHub account names, alone or in repository and workspace names | W13, R2, R4, R6, R7, L9, X5 | As the inventory says for each row |
+| Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, R1, R4, R7 | As the inventory says for each row |
+| Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12 | W9: 30 days by default. W7: 90 days. W5: 24 hours by default. W12: until revoked |
+| Personal data in branch names and file paths | W4, W5, W7, W9, W13, W14 | As the inventory says for each row |
+| IP address, approximate location, client details | L9; the IP address alone also in M5 | L9: at most 7 days. M5: not stored; counted over 10-second periods |
 | Pull request descriptions and diffs | M1, M2 | Not stored; in memory while handled |
 
 ## Annex B: Security measures
@@ -89,9 +89,9 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 - Agent tokens expire after 90 days by default. Tokens can be revoked at once.
 - Tenants are separated by two independent checks, in the router and in each workspace. Refusals are logged.
 - The operator credential cannot open a tenant's workspaces or reset its credential.
-- GitHub deliveries are checked by signature. GitHub access tokens are short-lived, limited to one repository, and not stored.
+- GitHub deliveries are checked by signature. GitHub access tokens are short-lived and not stored: the merge check's are limited to one repository, and the hourly comparison with GitHub uses a read-only one for the repositories the Partner gave the App.
 - Text from agents is limited in length, checked for hidden characters, and marked as untrusted when shown to other agents.
-- Requests are limited per token and per workspace.
+- Requests are limited per token, workspace, tenant and client IP address. Each tenant has quotas.
 - Administrative changes are recorded with the credential that made them.
 - Deletion is checked: the Service counts remaining rows before reporting success.
 
@@ -99,7 +99,7 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 
 **To be confirmed by the Operator before signing:** [multi-factor authentication and a list of people with access to the Cloudflare and GitHub accounts; where the operator secret and App key are kept; device security.]
 
-**Not in place:** customer-held encryption keys; a record visible to the Partner of platform-level access; single sign-on; quotas between tenants; automatic notice of operator actions; a rehearsed restore; an independent audit; the completed log review ([#79](https://github.com/HapkidoNinja/AgentLockManager/issues/79)).
+**Not in place:** customer-held encryption keys; a record visible to the Partner of platform-level access; single sign-on; automatic notice of operator actions; a rehearsed restore (it is built, but the drill on the deployed service has not been run); an independent audit.
 
 ## Annex C: Subprocessors
 
