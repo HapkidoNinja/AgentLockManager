@@ -20,6 +20,9 @@
     "check": "npm run typecheck && npm test",
     "alm": "node src/client/bin.ts",
     "demo:partner": "node --disable-warning=ExperimentalWarning examples/partner-demo/run.ts",
+    "demo:deploy": "node --disable-warning=ExperimentalWarning examples/partner-demo/deploy.ts",
+    "demo:contention": "node --disable-warning=ExperimentalWarning examples/partner-demo/contention.ts",
+    "demo:history": "node --disable-warning=ExperimentalWarning examples/partner-demo/history.ts",
     "build:cli": "node scripts/pack-cli.mjs"
   },
   "devDependencies": {

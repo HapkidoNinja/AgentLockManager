@@ -1,84 +1,74 @@
 /// <reference types="node" />
-// The partner demo (docs/partner-demo.md): five agent processes contend for one shared resource.
-//   npm run demo:partner                 runs straight through and exits 0 only if every check passes
-//   npm run demo:partner -- --present    pauses between the parts and shows the dashboard's address
-//
-// It starts its own copy of the service on this machine (wrangler dev, on 127.0.0.1) with a
-// throwaway secret and an empty database in a temporary folder, and deletes both at the end. It
-// calls no deployment, needs no account and reads no settings from .dev.vars.
+// The partner demo (docs/partner-demo.md): an agent freezes halfway through a deployment, loses
+// ownership of staging, and wakes up after another agent has taken over.
+//   npm run demo:partner                          runs straight through; exits 0 only if every check passes
+//   npm run demo:partner -- --present             waits for Enter before each part and keeps the audit page open
+//   npm run demo:partner -- --present --live      adds a part where two real coding agents compete for staging
 
-import { fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { fork, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { fileURLToPath } from "node:url";
-import { AlmClient, type ClaimResult, type FenceValidation, type Lease } from "../../src/client/client.ts";
-import { meetsNodeRequirement, readLedger } from "../demo/lib.ts";
-import { currentToken, openFencedDb } from "../fenced-migration/fenced-db.ts";
-import type { Command } from "./agent.ts";
-import { keyStats, parseDemoArgs, recovery, type Check } from "./lib.ts";
+import { AlmClient } from "../../src/client/client.ts";
+import { readLedger } from "../demo/lib.ts";
+import { auditRows, keyStats, recovery, resourceKey, STAGING_KEY, type AuditRow, type Check, type DemoArgs } from "./lib.ts";
+import { freePort, out, paint, ROOT, runDemo, Service, type Cleanup } from "./local-service.ts";
+import { COMPONENTS, serveStaging, Staging } from "./staging.ts";
 
-const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const WORKSPACE = "partner-demo";
-const DB_KEY = "staging-db";
-const NAMES = ["ana", "ben", "cleo", "dev", "eli"] as const;
-type Name = (typeof NAMES)[number];
-const JOBS = 4;
+const TTL_MS = 6000;
+const A = "Agent A";
+const B = "Agent B";
+const COLORS: Record<string, string> = { [A]: "36", [B]: "33" };
+const say = (who: string, text: string) => out(`  ${paint(COLORS[who] ?? "0", who)}  ${text}`);
 
-const color = process.stdout.isTTY && !process.env.NO_COLOR;
-const paint = (code: string, text: string) => (color ? `\x1b[${code}m${text}\x1b[0m` : text);
-const COLORS: Record<Name, string> = { ana: "36", ben: "33", cleo: "35", dev: "34", eli: "32" };
-const out = (text = "") => void process.stdout.write(`${text}\n`);
-const say = (who: Name, text: string) => out(`  ${paint(COLORS[who], who.padEnd(5))} ${text}`);
-const note = (text: string) => out(`  ${text}`);
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-// ----- Agents: one process each -----
-
-class Agent {
-  readonly name: Name;
-  readonly id: string;
+/** One agent's run of the deploy command, as a process of its own. */
+class Deployment {
+  readonly done: Promise<number>;
   private readonly child: ChildProcess;
-  private next = 0;
-  private readonly waiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  private readonly lines: string[] = [];
+  private watchers: (() => void)[] = [];
+  private exited = false;
 
-  constructor(name: Name, id: string, env: Record<string, string>) {
-    this.name = name;
-    this.id = id;
-    this.child = fork(join(ROOT, "examples/partner-demo/agent.ts"), { env: { ...process.env, ...env }, execArgv: ["--disable-warning=ExperimentalWarning"] });
-    this.child.on("message", (m: { id: number; ok?: unknown; error?: string }) => {
-      const w = this.waiting.get(m.id);
-      this.waiting.delete(m.id);
-      if (m.error !== undefined) w?.reject(new Error(`${name}: ${m.error}`));
-      else w?.resolve(m.ok);
+  constructor(who: string, args: string[], env: Record<string, string>) {
+    this.child = fork(join(ROOT, "examples/partner-demo/deploy.ts"), args, { env: { ...process.env, ...env }, execArgv: ["--disable-warning=ExperimentalWarning"], stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    let rest = "";
+    for (const stream of [this.child.stdout, this.child.stderr]) {
+      stream?.on("data", (d: Buffer) => {
+        const parts = (rest + d).split("\n");
+        rest = parts.pop() ?? "";
+        for (const line of parts) {
+          this.lines.push(line);
+          say(who, line.includes("REFUSED") ? paint("1;31", line) : line);
+        }
+        this.wake();
+      });
+    }
+    this.done = new Promise((resolve, reject) => {
+      this.child.on("error", reject);
+      this.child.on("close", (code) => {
+        this.exited = true;
+        this.wake();
+        resolve(code ?? 1);
+      });
     });
-    this.child.on("exit", () => {
-      for (const w of this.waiting.values()) w.reject(new Error(`${name}'s process ended`));
-      this.waiting.clear();
-    });
+    this.done.catch(() => {});
   }
 
-  get pid() {
-    return this.child.pid;
+  private wake() {
+    for (const w of this.watchers.splice(0)) w();
   }
 
-  do<T>(command: Command): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const id = ++this.next;
-      this.waiting.set(id, { resolve, reject });
-      this.child.send({ id, command }, (e) => e && reject(e));
-    });
+  async line(text: string): Promise<void> {
+    while (!this.lines.some((l) => l.includes(text))) {
+      if (this.exited) throw new Error(`a deployment ended before it printed "${text}"`);
+      await new Promise<void>((r) => this.watchers.push(r));
+    }
   }
 
-  /** SIGKILL (TerminateProcess on Windows): no handler runs, so nothing is released. */
-  async crash(): Promise<void> {
-    const gone = new Promise((r) => this.child.once("exit", r));
-    this.child.kill("SIGKILL");
-    await gone;
+  freeze() {
+    this.child.send("freeze");
   }
 
   stop() {
@@ -86,62 +76,7 @@ class Agent {
   }
 }
 
-// ----- The service: a local Worker of our own -----
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const s = createServer();
-    s.on("error", reject);
-    s.listen(0, "127.0.0.1", () => {
-      const { port } = s.address() as { port: number };
-      s.close(() => resolve(port));
-    });
-  });
-}
-
-class Service {
-  readonly url: string;
-  private readonly child: ChildProcess;
-  private log = "";
-  private ended = false;
-
-  constructor(port: number, dir: string, secret: string) {
-    this.url = `http://127.0.0.1:${port}`;
-    const envFile = join(dir, "service.env"); // given explicitly, so wrangler does not read .dev.vars
-    writeFileSync(envFile, `API_TOKEN=${secret}\n`, { mode: 0o600 });
-    const wrangler = join(dirname(createRequire(import.meta.url).resolve("wrangler/package.json")), "bin/wrangler.js");
-    this.child = spawn(
-      process.execPath,
-      [wrangler, "dev", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", "0", "--persist-to", join(dir, "state"), "--env-file", envFile, "--show-interactive-dev-session=false"],
-      // A process group of its own, so stop() can end wrangler and the runtime it starts.
-      { cwd: ROOT, env: { ...process.env, WRANGLER_SEND_METRICS: "false" }, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" },
-    );
-    for (const s of [this.child.stdout, this.child.stderr]) s?.on("data", (d: Buffer) => (this.log = (this.log + d).slice(-8000)));
-    this.child.on("exit", () => (this.ended = true));
-  }
-
-  async ready(timeoutMs = 90_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !this.ended) {
-      const health = await fetch(`${this.url}/health`).then((r) => r.json() as Promise<{ secured?: boolean }>, () => undefined);
-      if (health?.secured) return;
-      await sleep(250);
-    }
-    throw new Error(`The local service did not start.\n${this.log}`);
-  }
-
-  async stop(): Promise<void> {
-    if (this.ended || !this.child.pid) return;
-    const gone = new Promise((r) => this.child.once("exit", r));
-    if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(this.child.pid), "/T", "/F"], { stdio: "ignore" });
-    else process.kill(-this.child.pid, "SIGTERM");
-    await Promise.race([gone, sleep(5000)]);
-  }
-}
-
-// ----- The demo -----
-
-async function demo(present: boolean, port: number, dir: string, cleanup: (() => void | Promise<void>)[]): Promise<Check[]> {
+async function demo({ present, live }: DemoArgs, port: number, dir: string, cleanup: Cleanup): Promise<Check[]> {
   const checks: Check[] = [];
   const check = (ok: boolean, text: string) => {
     checks.push({ ok, text });
@@ -152,161 +87,178 @@ async function demo(present: boolean, port: number, dir: string, cleanup: (() =>
     rl.on("SIGINT", () => process.kill(process.pid, "SIGINT"));
     cleanup.push(() => rl.close());
   }
+  const enter = async (what = "") => void (rl && (await rl.question(paint("2", `\n  [Enter] ${what}`))));
   const part = async (title: string) => {
-    if (rl) await rl.question(paint("2", "\n  [Enter] "));
+    await enter();
     out(`\n${paint("1", title)}\n`);
   };
 
-  out("Starting a private copy of the service on this machine...");
+  out("Starting a private copy of the service and a staging environment on this machine...");
   const secret = randomBytes(32).toString("base64url");
   const service = new Service(port, dir, secret);
   cleanup.push(() => service.stop());
   await service.ready();
-
   const operator = new AlmClient({ baseUrl: service.url, workspace: WORKSPACE, token: secret });
-  await operator.defineResource({ key: DB_KEY, rank: 10, description: "demo: the shared staging database" });
-  const dbPath = join(dir, "staging.db");
-  const db = openFencedDb(dbPath);
-  cleanup.push(() => db.close());
-  db.exec("PRAGMA busy_timeout = 5000; CREATE TABLE changes (n INTEGER NOT NULL); INSERT INTO changes VALUES (0)");
-  const changes = () => (db.prepare("SELECT n FROM changes").get() as { n: number }).n;
+  await operator.defineResource({ key: STAGING_KEY, rank: 30, description: "demo: the shared staging environment" });
 
-  const agents = {} as Record<Name, Agent>;
-  for (const name of NAMES) {
-    const { id, token } = await operator.registerAgent({ name });
-    agents[name] = new Agent(name, id, { ALM_URL: service.url, ALM_WORKSPACE: WORKSPACE, ALM_TOKEN: token, DEMO_DB: dbPath });
-    cleanup.push(() => agents[name].stop());
+  const names: Record<string, string> = {};
+  const tokens: Record<string, string> = {};
+  for (const name of [A, B]) {
+    const agent = await operator.registerAgent({ name });
+    names[agent.id] = name;
+    tokens[name] = agent.token;
   }
-  const { ana, ben, cleo, dev, eli } = agents;
-  const nameOf = (id: string | undefined) => NAMES.find((n) => agents[n].id === id) ?? id ?? "?";
-  out(`Five agents are running, each its own process with its own token: ${NAMES.map((n) => paint(COLORS[n], n)).join(", ")}.`);
-  if (rl) {
-    const viewer = await operator.registerAgent({ name: "viewer" });
-    out(`\nDashboard: ${service.url}/dashboard/${WORKSPACE}\nToken:     ${viewer.token}   (works only for this run, on this machine)`);
+  const staging = new Staging(join(dir, "staging.db"));
+  cleanup.push(() => staging.close());
+  /** The page shows ownership after this ledger row, so the live part does not run into the next one. */
+  let pageFrom = 0;
+  const audit = async () => {
+    const [all, state] = await Promise.all([readLedger(operator), operator.state()]);
+    const ledger = all.filter((e) => (e.seq ?? 0) > pageFrom);
+    const holder = state.leases.find((l) => l.key === STAGING_KEY);
+    return { owner: holder ? `${names[holder.agentId]} (token ${holder.fencingToken})` : "nobody", components: staging.components(), rows: auditRows(ledger, staging.log(), names) };
+  };
+  const stagingPort = await freePort();
+  const stagingUrl = `http://127.0.0.1:${stagingPort}`;
+  const server = await serveStaging(staging, stagingPort, audit);
+  cleanup.push(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+
+  const settings = (who: string) => ({ ALM_URL: service.url, ALM_WORKSPACE: WORKSPACE, ALM_TOKEN: tokens[who], STAGING_URL: stagingUrl, DEMO_AGENT: who });
+  const start = (who: string, args: string[], env: Record<string, string> = {}) => {
+    const d = new Deployment(who, args, { ...settings(who), DEMO_TTL_MS: String(TTL_MS), ...env });
+    cleanup.push(() => d.stop());
+    return d;
+  };
+  const shows = () => {
+    const c = staging.components();
+    out(`  Staging now:  ${COMPONENTS.map((n) => `${n} ${c[n]}`).join("   ")}`);
+  };
+  if (rl) out(`\nOpen this page beside the terminal: ${stagingUrl}/`);
+
+  out(`\n${paint("1", "What happens when an AI agent freezes halfway through a deployment, loses its lock,\nand wakes up after another agent has taken control?")}`);
+
+  // The failure, briefly
+  await part("Without ALM");
+  staging.reset(false);
+  const thaw0 = join(dir, "thaw-0");
+  const a0 = start(A, ["release-a", "--without-alm"], { DEMO_THAW_FILE: thaw0 });
+  await a0.line("database");
+  a0.freeze();
+  say(A, "freezes halfway through");
+  await start(B, ["release-b", "--without-alm"]).done;
+  writeFileSync(thaw0, "");
+  await a0.done;
+  out();
+  shows();
+  const mixed = new Set(Object.values(staging.components())).size > 1;
+  out();
+  check(mixed, "Staging is a mix of two releases that nobody deployed, and neither agent saw an error.");
+  staging.reset(true);
+
+  // Real agents, for the normal workflow
+  if (live && rl) {
+    await part("Two real agents, one staging environment");
+    printLiveSetup(settings);
+    const since = (await readLedger(operator)).at(-1)?.seq ?? 0;
+    await enter("when both agents have finished ");
+    const rows = (await readLedger(operator)).filter((e) => (e.seq ?? 0) > since);
+    const s = keyStats(rows, STAGING_KEY);
+    const pairs = COMPONENTS.map((n) => staging.components()[n]);
+    out(`\n  The ledger shows ${s.granted} deployments granted and ${s.refused} attempts refused. At most one agent held staging: ${s.overlaps === 0 ? "yes" : "NO"}.`);
+    if (s.granted > 0) check(s.overlaps === 0 && new Set(pairs).size === 1, "Staging holds one complete release.");
+    // Start the next part with an empty page.
+    pageFrom = (await readLedger(operator)).at(-1)?.seq ?? 0;
+    staging.reset(true);
   }
 
-  // 1. Acquisition and release
-  await part("1. One agent holds, another is refused");
-  const claim = (key: string, purpose: string, ttlMs = 60_000): Command => ({ cmd: "claim", key, ttlMs, purpose });
-  const first = await ana.do<ClaimResult>(claim("path:src/", "refactor the API"));
-  if (first.status !== "granted") throw new Error(`ana's first claim: ${first.status}`);
-  say("ana", `claims the folder src/          granted, token ${first.lease.fencingToken}`);
-  const refused = await ben.do<ClaimResult>(claim("path:src/app.ts", "fix a typo"));
-  const holder = refused.status === "conflict" ? refused.holders[0] : undefined;
-  say("ben", `claims the file src/app.ts      ${refused.status}${holder ? `: ${nameOf(holder.agentId)} holds ${holder.key}` : ""}`);
-  await ana.do({ cmd: "release" });
-  say("ana", "releases src/");
-  const second = await ben.do<ClaimResult>(claim("path:src/app.ts", "fix a typo"));
-  say("ben", `claims src/app.ts again         ${second.status}${second.status === "granted" ? `, token ${second.lease.fencingToken}` : ""}`);
-  await ben.do({ cmd: "release" });
+  // 1. Ownership
+  await part("1. Agent A takes ownership of staging and starts deploying");
+  const before = (await readLedger(operator)).at(-1)?.seq ?? 0;
+  const mine = async () => (await readLedger(operator)).filter((e) => (e.seq ?? 0) > before);
+  const thaw = join(dir, "thaw");
+  const a = start(A, ["release-a"], { DEMO_THAW_FILE: thaw });
+  await a.line("database");
+  const refusedB = await start(B, ["release-b"]).done;
   out();
-  check(holder?.agentId === ana.id && second.status === "granted", "The second agent was refused, told who held it, and granted after the release.");
+  check(refusedB === 3, "While Agent A owned staging, Agent B was refused and told who owns it.");
 
-  // 2. Contention
-  await part("2. Five agents change one staging database at once");
-  const total = NAMES.length * JOBS;
-  const everyone = (key?: string) => Promise.all(NAMES.map((n) => agents[n].do({ cmd: "jobs", count: JOBS, key })));
-  note(`Each agent makes ${JOBS} changes: read the database, work for a moment, write back. ${total} changes in all.`);
-  await everyone();
-  const without = changes();
-  note(`Without the service:  ${without} of ${total} changes survive. ${total - without} were silently overwritten.`);
-  db.exec("UPDATE changes SET n = 0");
-  await everyone(DB_KEY);
-  const withService = changes();
-  const contended = keyStats(await readLedger(operator), DB_KEY);
-  note(`With the service:     ${withService} of ${total} changes survive.`);
-  note(`The ledger shows ${contended.granted} grants, ${contended.refused} refused attempts and ${contended.released} releases.`);
+  // 2. Expiry and the next owner
+  await part("2. Agent A freezes. Its ownership runs out, and Agent B takes over");
+  a.freeze();
+  say(A, paint("31", "FROZEN: the process has stopped responding. Nothing was released"));
+  say(B, `asks for staging and waits. A lease lasts ${TTL_MS / 1000} s without a heartbeat`);
+  const doneB = await start(B, ["release-b", "--wait", "120"]).done;
+  const grantA = (await mine()).find((e) => e.event === "claim_granted" && names[e.agentId ?? ""] === A);
+  const taken = recovery(await mine(), grantA?.leaseId ?? "");
   out();
-  check(without < total, "Uncoordinated agents lost work.");
-  check(withService === total && contended.refused > 0, "Coordinated agents contended for the same lock and lost nothing.");
-
-  // 3. Expiration and failure recovery
-  await part("3. An agent crashes while holding the lock");
-  const ttlMs = 5000;
-  const held = await cleo.do<Lease>({ cmd: "hold", key: DB_KEY, ttlMs, purpose: "long staging job" });
-  say("cleo", `holds the database, token ${held.fencingToken}. Its lease lasts ${ttlMs / 1000} s unless its heartbeats renew it`);
-  await sleep(ttlMs + 2000);
-  const alive = await dev.do<ClaimResult>(claim(DB_KEY, "next staging job"));
-  say("dev", `claims it ${(ttlMs + 2000) / 1000} s later: ${alive.status}, because cleo is alive and still renewing`);
-  await cleo.crash();
-  const crashedAt = Date.now();
-  say("cleo", paint("31", `KILLED (process ${cleo.pid}). Nothing was released`));
-  await dev.do({ cmd: "jobs", count: 1, key: DB_KEY });
-  const waited = (Date.now() - crashedAt) / 1000;
-  const recovered = recovery(await readLedger(operator), held.id);
-  say("dev", `keeps asking, and finishes its own change ${waited.toFixed(1)} s after the crash${recovered ? `, token ${recovered.regrant.fencingToken}` : ""}`);
+  shows();
   out();
-  check(alive.status === "conflict", "Heartbeats kept a working agent's lease alive past its expiry time.");
-  check(
-    recovered?.regrant.agentId === dev.id && (recovered.regrant.fencingToken ?? 0) > held.fencingToken && changes() === total + 1,
-    "The crashed agent's lease expired by itself, and another agent took over the work. Nobody cleaned up.",
-  );
+  check(doneB === 0 && !!taken && names[taken.regrant.agentId ?? ""] === B, "Agent A's lease expired by itself, and Agent B became the owner. Nobody cleaned up.");
+  check((taken?.regrant.fencingToken ?? 0) > (grantA?.fencingToken ?? Infinity), `Agent B's token (${taken?.regrant.fencingToken}) is higher than Agent A's (${grantA?.fencingToken}).`);
 
-  // 4. Fencing
-  await part("4. A paused agent wakes up and writes late");
-  const stale = await eli.do<ClaimResult>(claim(DB_KEY, "change before a long pause", 2000));
-  if (stale.status !== "granted") throw new Error(`eli's claim: ${stale.status}`);
-  say("eli", `gets the lock, token ${stale.lease.fencingToken}, then freezes. No heartbeats`);
-  await ana.do({ cmd: "jobs", count: 1, key: DB_KEY });
-  const newest = currentToken(db, DB_KEY);
-  say("ana", `waits for the lease to expire, gets token ${newest} and writes`);
-  const beforeLate = changes();
-  const late = await eli.do<{ written: boolean; message?: string; service?: FenceValidation }>({ cmd: "write", key: DB_KEY });
-  say("eli", `wakes up, still believes it holds the lock, and writes: ${late.written ? "written" : paint("31", "REFUSED BY THE DATABASE")}`);
-  if (late.message) note(`      ${late.message}`);
+  // 3. The stale owner
+  await part("3. Agent A wakes up and tries to finish its deployment");
+  const good = JSON.stringify(staging.components());
+  writeFileSync(thaw, "");
+  const doneA = await a.done;
+  const late = staging.log().at(-1);
   out();
-  check(newest > stale.lease.fencingToken && !late.written && changes() === beforeLate, "The database compared tokens inside its own write and refused the late one.");
-  check(late.service?.valid === false, "Asked directly, the service also says the old token is no longer valid.");
+  shows();
+  out();
+  check(doneA === 4 && late?.accepted === false && late.token === grantA?.fencingToken, "Staging itself refused the old token, inside the same transaction as the write.");
+  check(JSON.stringify(staging.components()) === good, "Agent B's release is untouched.");
 
-  // The whole run
-  await part("The whole run, read back from the service's ledger");
-  const events = await readLedger(operator);
-  const s = keyStats(events, DB_KEY);
+  // 4. The record
+  await part("4. The record: who owned staging, and what it accepted");
+  const ledger = await mine();
+  for (const r of auditRows(ledger, staging.log(), names)) out(`  ${formatRow(r)}`);
+  out();
   const response = await fetch(`${service.url}/v1/workspaces/${WORKSPACE}/verify`, { headers: { authorization: `Bearer ${secret}` } });
-  const verify = (await response.json()) as { ok?: boolean };
-  note(`${s.granted} grants on the database: ${s.released} released, ${s.expired} expired. ${s.refused} refused attempts.`);
-  out();
-  check(s.overlaps === 0, "At no point did two agents hold the database.");
-  check(s.tokensRise, "Every grant carried a higher token than the one before.");
-  check(verify.ok === true, "The service's own invariant check found nothing wrong.");
-  if (rl) await rl.question(paint("2", "\n  [Enter] stops the service and deletes everything "));
+  const s = keyStats(ledger, STAGING_KEY);
+  check(s.overlaps === 0 && s.tokensRise, "Staging never had two owners, and every new owner got a higher token.");
+  check(((await response.json()) as { ok?: boolean }).ok === true, "The service's own invariant check found nothing wrong.");
+
+  out(`\n  ${paint("1", "An agent that has lost ownership must never be allowed to act as though it still owns the resource.")}`);
+
+  // Theirs
+  if (rl) {
+    await part("What do your agents fight over?");
+    const answer = await rl.question("  Name it (Enter to skip): ");
+    const key = resourceKey(answer);
+    if (key) {
+      await operator.defineResource({ key, rank: 40 });
+      const clients = [A, B].map((who) => new AlmClient({ baseUrl: service.url, workspace: WORKSPACE, token: tokens[who] }));
+      const first = await clients[0].claim(key);
+      const second = await clients[1].claim(key);
+      say(A, `claims ${key}: ${first.status}${first.status === "granted" ? `, token ${first.lease.fencingToken}` : ""}`);
+      say(B, `claims ${key}: ${second.status}`);
+      if (first.status === "granted") await clients[0].release(first.lease.id);
+      out("\n  It is a lock from the first claim. Refusing late writes needs one check in the system that does the writing.");
+    } else if (answer.trim()) out("  That name has no letters or digits to make a key from.");
+    await enter("stops the service and deletes everything ");
+  }
   return checks;
 }
 
-async function main(): Promise<number> {
-  if (!meetsNodeRequirement(process.version)) {
-    console.error(`This demo needs Node 22.18 or newer. This is ${process.version}.`);
-    return 2;
-  }
-  let args: ReturnType<typeof parseDemoArgs>;
-  try {
-    args = parseDemoArgs(process.argv.slice(2));
-  } catch (e) {
-    console.error((e as Error).message);
-    return 2;
-  }
-  const dir = mkdtempSync(join(tmpdir(), "alm-partner-demo-"));
-  const cleanup: (() => void | Promise<void>)[] = [];
-  let cleaned: Promise<void> | undefined;
-  const clean = () =>
-    (cleaned ??= (async () => {
-      for (const step of cleanup.reverse()) await step();
-      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); // Windows frees files late
-    })());
-  for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => void clean().finally(() => process.exit(130)));
-  try {
-    const checks = await demo(args.present, args.port ?? (await freePort()), dir, cleanup);
-    const failed = checks.filter((c) => !c.ok).length;
-    out(failed ? `\n${failed} of ${checks.length} checks FAILED.` : `\nAll ${checks.length} checks passed.`);
-    return failed ? 1 : 0;
-  } finally {
-    await clean();
-  }
+function formatRow(r: AuditRow): string {
+  const text = r.kind === "refused" ? paint("1;31", r.text) : r.kind === "owner" ? paint("1", r.text) : r.text;
+  return `${new Date(r.ts).toLocaleTimeString("en-GB")}  ${r.agent.padEnd(8)} ${`token ${r.token ?? "-"}`.padEnd(9)} ${text}`;
 }
 
-try {
-  process.exitCode = await main();
-} catch (e) {
-  console.error(`The demo stopped: ${e instanceof Error ? e.message : String(e)}`);
-  process.exitCode = 1;
+/** What to paste into two terminals. The tokens are for this run only, on this machine. */
+function printLiveSetup(settings: (who: string) => Record<string, string>) {
+  const windows = process.platform === "win32";
+  out("  Open two terminals in this folder. Paste one block into each, then start a coding agent there.");
+  for (const who of [A, B]) {
+    out(`\n  ${paint("1", who)}\n`);
+    for (const [k, v] of Object.entries(settings(who))) out(windows ? `$env:${k} = "${v}"` : `export ${k}="${v}"`);
+  }
+  out(`\n  Give both agents this task, at about the same time, with their own release name:\n`);
+  out('  Deploy to the shared staging environment by running: npm run demo:deploy -- release-x');
+  out("  If another agent owns staging, do not work around it. Tell me who owns it, then try again with --wait 60.");
 }
+
+await runDemo(demo);

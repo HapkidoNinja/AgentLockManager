@@ -1,5 +1,5 @@
 /// <reference types="node" />
-// One demo agent (docs/partner-demo.md): a process of its own, with its own token. run.ts starts
+// One agent of the contention demo: a process of its own, with its own token. contention.ts starts
 // five and sends them commands over Node's IPC channel. Agents never talk to each other. All they
 // share is the lock service and the "staging database", a SQLite file.
 
@@ -16,7 +16,7 @@ export type Command =
 
 const { ALM_URL, ALM_WORKSPACE, ALM_TOKEN, DEMO_DB } = process.env;
 if (!ALM_URL || !ALM_WORKSPACE || !ALM_TOKEN || !DEMO_DB || !process.send) {
-  console.error("This is a helper process. Run `npm run demo:partner` instead.");
+  console.error("This is a helper process. Run `npm run demo:contention` instead.");
   process.exit(2);
 }
 
