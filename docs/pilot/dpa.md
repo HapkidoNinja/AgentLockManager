@@ -74,7 +74,7 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 | GitHub logins of agents' owners | W2 (`meta.github`) | Until the workspace is deleted |
 | GitHub logins of pull request authors | W13 | While the pull request is open, or longer if GitHub's notice of its closing is missed |
 | GitHub account names, alone or in repository and workspace names | W13, W19, R2, R4, R6, R7, L9, X5 | As the inventory says for each row |
-| Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, R1, R4, R7 | As the inventory says for each row |
+| Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, R1, R4, R5, R7, R10 | As the inventory says for each row |
 | Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12 | W9: 30 days by default. W7: 90 days. W5: 24 hours by default. W12: until revoked |
 | Personal data in branch names and file paths | W4, W5, W7, W9, W13, W14 | As the inventory says for each row |
 | IP address, approximate location, client details | L9; the IP address alone also in M5 | L9: at most 7 days. M5: not stored; counted over 10-second periods |
@@ -85,21 +85,22 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 **In place, in the code:**
 
 - Every route except the health check, the static dashboard page, GitHub's signed webhook, and enrollment and recovery with a one-time code needs a bearer credential. A deployment without its operator secret serves nothing.
-- Tokens, credentials and codes are 256-bit random values, stored only as SHA-256 hashes. The exception is the probe signing secret (W11), stored readable because the Service signs with it.
+- Tokens, credentials and codes are 256-bit random values, stored only as SHA-256 hashes. The exceptions are the signing secrets of probes (W11) and of the Partner's security webhook (R9, R10), stored readable because the Service signs with them.
 - Agent tokens expire after 90 days by default. Tokens can be revoked at once.
 - Tenants are separated by two independent checks, in the router and in each workspace. Refusals are logged.
 - The operator credential cannot open a tenant's workspaces or reset its credential.
 - GitHub deliveries are checked by signature. GitHub access tokens are short-lived and not stored: the merge check's are limited to one repository, and the hourly comparison with GitHub uses a read-only one for the repositories the Partner gave the App.
 - Text from agents is limited in length, checked for hidden characters, and marked as untrusted when shown to other agents.
 - Requests are limited per token, workspace, tenant and client IP address. Each tenant has quotas.
-- Administrative changes are recorded with the credential that made them.
+- Administrative changes are recorded with the credential that made them. The operator must give a reason for each change to a tenant.
+- If the Partner sets a security webhook, the Service sends it a signed notice of each such change and of changes to the tenant's credentials.
 - Deletion is checked: the Service counts remaining rows before reporting success.
 
 **Provided by the platform:** transport encryption, encryption at rest and physical security, under Cloudflare's terms. [Operator: confirm and cite Cloudflare's current documents.]
 
 **To be confirmed by the Operator before signing:** [multi-factor authentication and a list of people with access to the Cloudflare and GitHub accounts; where the operator secret and App key are kept; device security.]
 
-**Not in place:** customer-held encryption keys; a record visible to the Partner of platform-level access; single sign-on; automatic notice of operator actions; a rehearsed restore (it is built, but the drill on the deployed service has not been run); an independent audit.
+**Not in place:** customer-held encryption keys; a record visible to the Partner of platform-level access; single sign-on; a rehearsed restore (it is built, but the drill on the deployed service has not been run); an independent audit.
 
 ## Annex C: Subprocessors
 

@@ -19,13 +19,15 @@ export { Coordinator, TenantRegistry };
 // and authorization of workspace tokens happen in the Coordinator, through the engine
 // (docs/design.md, "Identity and access" and "Tenants"). Send `Authorization: Bearer <token>`.
 // Tenant lifecycle, served by handleTenantRoute (docs/design.md, "Tenants"):
-//   POST /v1/tenants {id,label?} -> enrollment code   GET /v1/tenants    operator
+//   POST /v1/tenants {id,label?,reason} -> enrollment code   GET /v1/tenants    operator
 //   GET  /v1/tenants/<t>           GET .../events                        operator or the tenant's administrator
-//   POST /v1/tenants/<t>/suspend | resume | installations | installations/remove | enrollment | limits   operator
+//   POST /v1/tenants/<t>/suspend | resume | installations | installations/remove | enrollment | limits   operator, with a {reason}
 //   POST /v1/tenants/<t>/enroll {code}  .../recover {recoveryCode}       whoever holds the code (docs/issues/070)
 //   POST /v1/tenants/<t>/rotate | recovery-code                          the tenant's administrator (never the operator)
 //   POST|GET /v1/tenants/<t>/workspaces {name}                           the tenant's administrator
 //   DELETE /v1/tenants/<t>/workspaces/<ws> | POST .../workspaces/remove {name}   the tenant's administrator
+//   DELETE /v1/tenants/<t>                                               the operator with a {reason}, or the tenant's administrator
+//   GET|POST /v1/tenants/<t>/webhook {url} | POST .../webhook/secret | .../webhook/remove   the tenant's administrator (docs/issues/074)
 // Restore (docs/issues/078), served by handleRestoreRoute:
 //   POST /v1/tenants/<t>/workspaces/<ws>/restore {minutesAgo|at|undo, reason} | {resume}   operator
 // GitHub administration (docs/issues/076), served by handleGitHubRoute:

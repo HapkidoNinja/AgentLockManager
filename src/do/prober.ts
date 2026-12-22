@@ -5,18 +5,18 @@
 // - Each attempt has a hard deadline (the probe's timeoutMs) covering the request and reading the
 //   answer. Timeouts, network errors, 429 and 5xx are retried up to the probe's `retries`, with a
 //   short backoff. Other answers are final.
-// - Redirects are never followed, and the answer is read up to 4 KiB.
+// - Redirects are never followed, and the answer is read up to 4 KiB (outbound.ts).
 // - The answer must be signed with the workspace's probe secret and echo the request's probeId.
 // - The secret and signatures are never logged. Logs carry only the lease and probe ids and the error (docs/issues/079).
 //
 // No Cloudflare imports: the unit tests run this file in Node with a fake fetch.
 
-import { InputError, readBoundedBytes } from "../core/limits";
 import { PROBE_HEADERS, PROBE_PROTOCOL_VERSION, signProbeRequest, verifyProbeAnswer, type ProbeRequestBody } from "../core/probe-protocol";
 import { PROBE_LIMITS, probeHost, probeUrlProblem, readProbeAnswer, type ProbeCheck, type ProbeErrorCode, type ProbeOutcome, type ProbeSpec } from "../core/probes";
 import type { Lease } from "../core/types";
+import { postOnce, type FetchLike } from "./outbound";
 
-export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+export type { FetchLike } from "./outbound";
 
 export interface ProberOptions {
   /** ALLOW_LOCAL_PROBES: loopback probe URLs are allowed (local development only). */
@@ -100,48 +100,14 @@ type Attempt =
   | { kind: "error"; error: ProbeErrorCode; status?: number; retry: boolean };
 
 async function attemptOnce(fetchFn: FetchLike, spec: ProbeSpec, headers: Record<string, string>, body: string, secret: string, probeId: string): Promise<Attempt> {
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, spec.timeoutMs);
-  try {
-    let res: Response;
-    try {
-      res = await fetchFn(spec.url, { method: "POST", headers, body, redirect: "manual", signal: controller.signal });
-    } catch {
-      return { kind: "error", error: timedOut ? "timeout" : "network", retry: true };
-    }
-    const status = res.status;
-    if (status >= 300 && status < 400) {
-      await res.body?.cancel().catch(() => {});
-      return { kind: "error", error: "redirect", status, retry: false };
-    }
-    if (status < 200 || status >= 300) {
-      await res.body?.cancel().catch(() => {});
-      return { kind: "error", error: "http_status", status, retry: status === 429 || status >= 500 };
-    }
-    let text: string;
-    try {
-      // The deadline covers reading the answer too, whether or not the runtime aborts the body stream.
-      const deadline = new Promise<never>((_, reject) => {
-        if (controller.signal.aborted) reject(new Error("timeout"));
-        controller.signal.addEventListener("abort", () => reject(new Error("timeout")), { once: true });
-      });
-      const read = readBoundedBytes(res, PROBE_LIMITS.answerBytes);
-      read.catch(() => {}); // settled by the race below; never an unhandled rejection
-      text = new TextDecoder().decode(await Promise.race([read, deadline]));
-    } catch (err) {
-      if (timedOut) await res.body?.cancel().catch(() => {});
-      if (err instanceof InputError && err.code === "payload_too_large") return { kind: "error", error: "too_large", status, retry: false };
-      return { kind: "error", error: timedOut ? "timeout" : "network", status, retry: true };
-    }
-    if (!(await verifyProbeAnswer(secret, text, res.headers.get(PROBE_HEADERS.signature)))) return { kind: "error", error: "bad_signature", status, retry: false };
-    const answer = readProbeAnswer(text, probeId);
-    if (!answer.ok) return { kind: "error", error: "bad_response", status, retry: false };
-    return { kind: "answer", free: answer.free, note: answer.note, status };
-  } finally {
-    clearTimeout(timer);
+  const res = await postOnce(fetchFn, spec.url, { headers, body, timeoutMs: spec.timeoutMs, answerBytes: PROBE_LIMITS.answerBytes });
+  if (!res.ok) {
+    const retry = res.error === "timeout" || res.error === "network" || (res.error === "http_status" && (res.status === 429 || res.status! >= 500));
+    return { kind: "error", error: res.error, ...(res.status !== undefined ? { status: res.status } : {}), retry };
   }
+  const { status, text } = res;
+  if (!(await verifyProbeAnswer(secret, text, res.headers.get(PROBE_HEADERS.signature)))) return { kind: "error", error: "bad_signature", status, retry: false };
+  const answer = readProbeAnswer(text, probeId);
+  if (!answer.ok) return { kind: "error", error: "bad_response", status, retry: false };
+  return { kind: "answer", free: answer.free, note: answer.note, status };
 }

@@ -166,7 +166,7 @@ GitHub ──webhook──▶ Worker /github/webhook ──RPC──▶ Coordina
 
 Issue 049. A signature shows that a delivery came from GitHub, not whose repository it is: anyone can install a public App. So with tenants, the **installation** decides which tenant's workspaces a delivery may reach.
 
-- The operator binds an installation to a tenant: `POST /v1/tenants/<tenant>/installations {"installationId": 12345}` (find the id in the installation's URL on GitHub, or in a delivery's `installation.id`). Only the operator can, and one installation belongs to one tenant.
+- The operator binds an installation to a tenant: `POST /v1/tenants/<tenant>/installations {"installationId": 12345, "reason": "their pilot repository"}` (find the id in the installation's URL on GitHub, or in a delivery's `installation.id`). Only the operator can, and one installation belongs to one tenant.
 - A delivery from a bound installation is checked against the tenant's workspace named `<owner>.<repo>`, and only if the tenant created it (`POST /v1/tenants/<tenant>/workspaces {"name":"<owner>.<repo>"}`). A repository the tenant has no such workspace for is ignored, and nothing is created for it. `GITHUB_WORKSPACES` does not apply, so there is no per-repository mapping for a tenant yet (deferred).
 - The check run's link goes to `/dashboard/<tenant>/<workspace>`.
 - A delivery from an installation no tenant owns is handled as before tenants, in the default tenant's workspaces, unless `GITHUB_REQUIRE_TENANT` is `true`, which rejects it. An installation bound to a tenant can never reach the default tenant's workspaces or another tenant's.
@@ -180,7 +180,7 @@ Issue 076.
 
 | On GitHub | What the service does |
 |---|---|
-| The App is installed, or installed again | Records the installation as **pending**. GitHub gives a reinstalled App a **new** installation id, so the old binding does not carry over. The operator lists pending installations with `GET /v1/github/installations/pending` and binds one with `POST /v1/tenants/<tenant>/installations`. A delivery never binds an installation by itself. |
+| The App is installed, or installed again | Records the installation as **pending**. GitHub gives a reinstalled App a **new** installation id, so the old binding does not carry over. The operator lists pending installations with `GET /v1/github/installations/pending` and binds one with `POST /v1/tenants/<tenant>/installations {installationId, reason}`. A delivery never binds an installation by itself. |
 | The App is uninstalled | Forgets every pull request watched through that installation, then unbinds it from its tenant (tenant event `installation_deleted`, actor `github`). If a workspace cannot be reached the delivery is answered 500 and the installation stays bound: redeliver it from **Advanced → Recent Deliveries**. |
 | Repositories are removed from the installation | Forgets those repositories' pull requests. The installation stays bound. |
 | Repositories are added | Nothing at once. Their open pull requests are picked up by their next event or the next resync. |

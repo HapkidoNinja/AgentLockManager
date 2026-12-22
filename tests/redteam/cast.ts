@@ -142,7 +142,7 @@ const suffix = () => Math.random().toString(36).slice(2, 8);
 
 export async function makeTenant(name: string): Promise<Tenant> {
   const id = `${name}-${suffix()}`;
-  const created = await ok("POST", "/v1/tenants", OPERATOR, { id });
+  const created = await ok("POST", "/v1/tenants", OPERATOR, { id, reason: "red team" });
   const enrolled = await ok("POST", `/v1/tenants/${id}/enroll`, undefined, { code: created.enrollment.code });
   return { id, code: created.enrollment.code, recovery: enrolled.recoveryCode, cred: enrolled.credential };
 }
@@ -186,7 +186,7 @@ export async function makeWorld(): Promise<World> {
   const side = await makeTenantCrew(first, "side");
   const grace = (await ok("POST", `/v1/tenants/${first.id}/rotate`, first.cred, {})).credential as string;
   const cred = (await ok("POST", `/v1/tenants/${first.id}/rotate`, grace, {})).credential as string;
-  await ok("POST", `/v1/tenants/${first.id}/installations`, OPERATOR, { installationId: 850 });
+  await ok("POST", `/v1/tenants/${first.id}/installations`, OPERATOR, { installationId: 850, reason: "red team" });
 
   const other = await makeTenant("other");
   const otherMain = await makeTenantCrew(other, "main");
@@ -194,7 +194,7 @@ export async function makeWorld(): Promise<World> {
   const legacy = await makeDefaultCrew();
 
   const pendingId = `pending-${suffix()}`;
-  const pending = { id: pendingId, code: (await ok("POST", "/v1/tenants", OPERATOR, { id: pendingId })).enrollment.code as string };
+  const pending = { id: pendingId, code: (await ok("POST", "/v1/tenants", OPERATOR, { id: pendingId, reason: "red team" })).enrollment.code as string };
 
   const doomed = await makeTenant("gone");
   const doomedMain = await makeTenantCrew(doomed, "main");

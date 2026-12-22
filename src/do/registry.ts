@@ -1,5 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
+import { flag } from "../core/config";
 import { mintToken, TENANT_TOKEN_PREFIX } from "../core/engine";
+import { InputError } from "../core/limits";
+import { WEBHOOK_SECRET_PREFIX } from "../core/tenant-webhook";
 import {
   doNameFor,
   ENROLLMENT_CODE_PREFIX,
@@ -23,9 +26,10 @@ import type { Env } from "./coordinator";
 import type { RestoreRequest, RestoreState } from "../core/restore";
 import { runRestore, type RestoreReply } from "./restore";
 import { TenantSqlStore } from "./tenant-sql-store";
+import { deliverDue } from "./tenant-webhook";
 
 /** The reply of every registry call: a value, or the refusal as an HTTP status and code. RPC does not keep error classes, so errors travel as values. */
-export type RegistryReply<T> = { ok: true; value: T } | { ok: false; status: number; error: string; message: string; limit?: string };
+export type RegistryReply<T> = { ok: true; value: T } | { ok: false; status: number; error: string; message: string; limit?: string; field?: string };
 
 const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_found: 404, conflict: 409, invalid_input: 400, tenant_limit: 429, unavailable: 503 };
 
@@ -33,6 +37,8 @@ const STATUS: Record<string, number> = { unauthorized: 401, forbidden: 403, not_
 const SIGNATURE_FAILURES_KEY = "github:signature_failures";
 /** Least time between two resyncs a tenant asks for: each one reads GitHub for every repository of its installations. */
 const RESYNC_COOLDOWN_MS = 60_000;
+/** The wait after a run of the alarm that failed as a whole. */
+const ALARM_PAUSE_MS = 30_000;
 
 /** What deleting one workspace proves (docs/issues/071): its Coordinator holds no rows and the registry no record. */
 export interface WorkspaceDeletion {
@@ -81,6 +87,7 @@ export class TenantRegistry extends DurableObject<Env> {
       return { ok: true, value: await fn() };
     } catch (err) {
       if (err instanceof TenantError) return { ok: false, status: STATUS[err.code] ?? 400, error: err.code, message: err.message, ...(err.limit ? { limit: err.limit } : {}) };
+      if (err instanceof InputError) return { ok: false, status: 400, error: err.code, message: err.message, field: err.field };
       console.error("registry: unexpected failure", errorFields(err));
       return { ok: false, status: 500, error: "internal", message: "The tenant registry failed." };
     }
@@ -90,21 +97,21 @@ export class TenantRegistry extends DurableObject<Env> {
    * Creates a tenant and returns its one-time enrollment code, once (issue 070). Operator. The reply holds no
    * credential: the tenant gets that by redeeming the code itself.
    */
-  createTenant(input: { id: unknown; label?: unknown }, by: TenantCaller) {
+  createTenant(input: { id: unknown; label?: unknown; reason: unknown }, by: TenantCaller) {
     return this.run(async () => {
       const code = await mintToken(ENROLLMENT_CODE_PREFIX);
       const id = crypto.randomUUID();
-      const tenant = this.directory.createTenant({ id: input.id, label: input.label, enrollment: { id, hash: code.hash } }, by);
+      const tenant = this.directory.createTenant({ id: input.id, label: input.label, reason: input.reason, enrollment: { id, hash: code.hash } }, by);
       return { tenant, enrollment: { id, code: code.token, expiresAt: tenant.enrollment!.expiresAt } };
     });
   }
 
   /** A fresh enrollment code for a tenant that has not enrolled, once. Operator. */
-  reissueEnrollment(tenantId: string, by: TenantCaller) {
+  reissueEnrollment(tenantId: string, by: TenantCaller, reason: unknown) {
     return this.run(async () => {
       const code = await mintToken(ENROLLMENT_CODE_PREFIX);
       const id = crypto.randomUUID();
-      const tenant = this.directory.reissueEnrollment(tenantId, { id, hash: code.hash }, by);
+      const tenant = this.directory.reissueEnrollment(tenantId, { id, hash: code.hash }, by, reason);
       return { tenant, enrollment: { id, code: code.token, expiresAt: tenant.enrollment!.expiresAt } };
     });
   }
@@ -150,8 +157,8 @@ export class TenantRegistry extends DurableObject<Env> {
   }
 
   /** Changes the tenant's limits (docs/issues/072). Operator. */
-  setLimits(tenantId: string, changes: unknown, by: TenantCaller) {
-    return this.run(() => this.directory.setLimits(tenantId, changes, by));
+  setLimits(tenantId: string, changes: unknown, by: TenantCaller, reason: unknown) {
+    return this.run(() => this.directory.setLimits(tenantId, changes, by, reason));
   }
 
   /**
@@ -159,9 +166,9 @@ export class TenantRegistry extends DurableObject<Env> {
    * then told, so its own Coordinator refuses requests and closes its dashboard sockets even if
    * a request somehow arrived another way. A workspace that could not be told is listed: repeat the call.
    */
-  setStatus(tenantId: string, status: "active" | "suspended", by: TenantCaller) {
+  setStatus(tenantId: string, status: "active" | "suspended", by: TenantCaller, reason: unknown) {
     return this.run(async () => {
-      const tenant = this.directory.setStatus(tenantId, status, by);
+      const tenant = this.directory.setStatus(tenantId, status, by, reason);
       const failed: string[] = [];
       for (const name of this.directory.workspaceNames(tenantId)) {
         try {
@@ -186,12 +193,12 @@ export class TenantRegistry extends DurableObject<Env> {
     });
   }
 
-  bindInstallation(tenantId: string, installationId: unknown, by: TenantCaller) {
-    return this.run(() => this.directory.bindInstallation(tenantId, installationId, by));
+  bindInstallation(tenantId: string, installationId: unknown, by: TenantCaller, reason: unknown) {
+    return this.run(() => this.directory.bindInstallation(tenantId, installationId, by, reason));
   }
 
-  unbindInstallation(tenantId: string, installationId: unknown, by: TenantCaller) {
-    return this.run(() => this.directory.unbindInstallation(tenantId, installationId, by));
+  unbindInstallation(tenantId: string, installationId: unknown, by: TenantCaller, reason: unknown) {
+    return this.run(() => this.directory.unbindInstallation(tenantId, installationId, by, reason));
   }
 
   /** Creates a workspace owned by the tenant and binds its Coordinator to that tenant. Tenant administrator. */
@@ -213,6 +220,54 @@ export class TenantRegistry extends DurableObject<Env> {
     return this.run(() => this.directory.events(tenantId, since, by));
   }
 
+  // ----- Security webhook (docs/issues/074) -----
+
+  /** The tenant's webhook, without its URL or secret, or null. Tenant administrator, as for the three below. */
+  webhook(tenantId: string, by: TenantCaller) {
+    return this.run(() => ({ webhook: this.directory.webhook(tenantId, by) ?? null }));
+  }
+
+  /** Sets or replaces the URL. The first time, the reply has the signing secret, this once. */
+  setWebhook(tenantId: string, url: unknown, by: TenantCaller) {
+    return this.run(async () => {
+      const secret = (await mintToken(WEBHOOK_SECRET_PREFIX)).token;
+      const { webhook, issued } = this.directory.setWebhook(tenantId, url, secret, by, this.allowLocal());
+      return { webhook, ...(issued ? { secret } : {}) };
+    });
+  }
+
+  /** A new signing secret, returned this once. */
+  rotateWebhookSecret(tenantId: string, by: TenantCaller) {
+    return this.run(async () => {
+      const secret = (await mintToken(WEBHOOK_SECRET_PREFIX)).token;
+      return { webhook: this.directory.rotateWebhookSecret(tenantId, secret, by), secret };
+    });
+  }
+
+  removeWebhook(tenantId: string, by: TenantCaller) {
+    return this.run(() => ({ removed: this.directory.removeWebhook(tenantId, by) }));
+  }
+
+  private allowLocal(): boolean {
+    return flag(this.env.ALLOW_LOCAL_PROBES);
+  }
+
+  /**
+   * Sends the notices that are due, then sets the alarm for the next one. This is the registry's only use of its alarm.
+   * TenantSqlStore sets it when a notice is queued, so no request waits for a webhook.
+   */
+  async alarm(): Promise<void> {
+    let earliest = 0;
+    try {
+      await deliverDue(this.directory, { allowLocal: this.allowLocal() });
+    } catch (err) {
+      console.error("registry: sending webhook notices failed", errorFields(err));
+      earliest = Date.now() + ALARM_PAUSE_MS; // what failed may still be due, and must not make a tight loop
+    }
+    const next = this.directory.nextDeliveryAt();
+    if (next !== undefined) await this.ctx.storage.setAlarm(Math.max(next, earliest, Date.now()));
+  }
+
   // ----- Deletion (docs/issues/071) -----
   //
   // The order makes a failure at any point safe to repeat: the directory marks the record deleting first (routing
@@ -230,16 +285,17 @@ export class TenantRegistry extends DurableObject<Env> {
 
   /**
    * Deletes a tenant: the operator or the tenant's administrator (current credential). Every workspace is purged
-   * and removed, then its installations, credentials and events go, leaving one `tenant_deleted` tombstone.
+   * and removed, then its installations, credentials and events go, leaving one `tenant_deleted` tombstone. `reason`:
+   * why, required of the operator (issue 074).
    */
-  deleteTenant(tenantId: string, by: TenantCaller): Promise<RegistryReply<TenantDeletionReply>> {
+  deleteTenant(tenantId: string, by: TenantCaller, reason: unknown): Promise<RegistryReply<TenantDeletionReply>> {
     return this.run(async (): Promise<TenantDeletionReply> => {
-      const begun = this.directory.beginTenantDeletion(tenantId, by);
+      const begun = this.directory.beginTenantDeletion(tenantId, by, reason);
       if (begun.state === "deleted") return { tenantId, deleted: true, alreadyDeleted: true, workspaces: [], tombstone: begun.tombstone };
       return this.once(`tenant\u0000${tenantId}`, async () => {
         const workspaces: WorkspaceDeletion[] = [];
         for (const name of begun.workspaces) workspaces.push(await this.completeWorkspaceDeletion(tenantId, name, begun.actor));
-        const tombstone = this.directory.finishTenantDeletion(tenantId, begun.actor);
+        const tombstone = this.directory.finishTenantDeletion(tenantId, begun.actor, begun.reason);
         return { tenantId, deleted: true as const, workspaces, tombstone };
       });
     });

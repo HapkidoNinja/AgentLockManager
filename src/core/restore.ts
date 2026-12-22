@@ -7,7 +7,7 @@
 //
 // This file holds the request's rules and the record. No Cloudflare imports: unit tests run it in Node.
 
-import { checkReason, InputError } from "./limits";
+import { checkOperatorReason, InputError } from "./limits";
 import type { TenantActorRecord } from "./tenancy";
 
 /** How far back Cloudflare keeps a Durable Object's history. */
@@ -94,7 +94,7 @@ export function parseRestoreRequest(body: Record<string, unknown>, now: number):
   }
   const given = ["minutesAgo", "at", "undo"].filter((k) => body[k] !== undefined);
   if (given.length !== 1) throw new InputError("at", "Send exactly one of minutesAgo, at or undo.");
-  const reason = checkReason(body.reason ?? null);
+  const reason = checkOperatorReason(body.reason);
   if (given[0] === "undo") {
     if (body.undo !== true) throw new InputError("undo", "undo must be true.");
     return { target: { undo: true }, reason };

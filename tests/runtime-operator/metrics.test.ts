@@ -176,7 +176,7 @@ describe("who may read the metrics", () => {
 
   it("allows a tenant's administrator and workspace admin in that tenant only", async () => {
     const make = async (id: string) => {
-      const created = (await call("/v1/tenants", OPERATOR, { id })).body;
+      const created = (await call("/v1/tenants", OPERATOR, { id, reason: "test" })).body;
       const cred = (await call(`/v1/tenants/${id}/enroll`, undefined, { code: created.enrollment.code })).body.credential as string;
       await call(`/v1/tenants/${id}/workspaces`, cred, { name: "main" });
       const base = `/v1/tenants/${id}/workspaces/main`;

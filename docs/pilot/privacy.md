@@ -48,15 +48,17 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | R1 | Tenant id, label, status, dates, any limits we set for you, and hashes of your credential, the one it replaced, your recovery code and your enrollment code | To administer the account and authenticate you | Until the tenant is deleted |
 | R2 | Your workspaces' names (often **owner.repo**) and dates | To route requests | Until the workspace is deleted |
 | R3 | Your GitHub App installation id | To send your pull requests to your tenant only | Until unbound, you uninstall the App, or the tenant is deleted |
-| R4 | Account events: created, enrolled, suspended, rotated, limits changed, GitHub App linked or removed, workspaces created, deleted and restored (with the reason we gave), and so on, with time and role of who acted | An audit trail you can read | Until the tenant is deleted, with no age limit |
-| R5 | One deletion record: tenant id, time, who deleted it (a role), counts | To show that the deletion happened | **Indefinitely** |
+| R4 | Account events: created, enrolled, suspended, rotated, limits changed, GitHub App linked or removed, workspaces created, deleted and restored, your security webhook changed (its host), and so on, with time, role of who acted, and the reason we gave when it was us | An audit trail you can read | Until the tenant is deleted, with no age limit |
+| R5 | One deletion record: tenant id, time, who deleted it (a role), the reason if it was us, counts | To show that the deletion happened | **Indefinitely** |
 | R6 | GitHub App installations not linked to a tenant: id, **GitHub account name**, date. We record one when the App is installed, and also if you delete your tenant, or we unlink the installation, while the App is still installed | To link an installation to the right tenant | Until it is linked or you uninstall the App, with no age limit |
 | R7 | The last restore of each workspace: its name, the moment restored to, the reason we gave, who did it (a role), times and technical markers; until it finishes, also the ids of revoked tokens and agents | To finish or undo a restore safely | Until the next restore, or the workspace is deleted |
 | R8 | The times of recent GitHub notices whose signature was wrong, for all tenants together, and of our last alert. Nothing about who sent them | To notice a wrong secret or an attack | At most 11 times, until a later one replaces them |
+| R9 | Your security webhook, if you set one: its full address, the secret we sign with (readable, because we sign with it), and how the last delivery went | To tell you at once what we do to your account | Until you remove it or the tenant is deleted |
+| R10 | Notices on their way to that address, with a copy of the address and secret | To send them, and to try again if your endpoint is down | Until delivered, at most about an hour |
 
 ## Logs
 
-Logs are kept by Cloudflare for **at most 7 days** and are not removed early when you delete a workspace or tenant. Our own log lines (L1 to L8) hold ids, counts and error details, not names, file paths, tokens or the text your agents write. "Error details" are the kind of error and where in our code it happened.
+Logs are kept by Cloudflare for **at most 7 days** and are not removed early when you delete a workspace or tenant. Our own log lines (L1 to L8 and L11) hold ids, counts and error details, not names, file paths, tokens or the text your agents write. "Error details" are the kind of error and where in our code it happened.
 
 | Id | What | Why |
 |---|---|---|
@@ -70,6 +72,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | L8 | GitHub deliveries and resyncs: tenant id, GitHub's installation and **repository ids**, counts, error details | Fixing faults |
 | L9 | Cloudflare's record of each request: address requested (with tenant and workspace name), method, status, headers and connection data, which can include your **IP address** and approximate location. Credentials are masked, and query strings are left out. Not the content of requests or replies | Security and fixing faults |
 | L10 | Timing of our own test runs, in staging only; no data about you. Kept three months | Reliability |
+| L11 | Security webhook notices we could not deliver: tenant id, notice id, kind of event, error. Not the address or the reason | Fixing faults |
 
 ## What we handle but do not store
 
@@ -77,7 +80,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 |---|---|
 | M1 | Diffs. GitHub includes them when we ask which files a pull request changes. We keep only the file names |
 | M2 | GitHub's notifications, and hourly lists of your open pull requests, both including pull request descriptions. We read two kinds of line from a description (`ALM-Agent:` and `ALM-Fence:`) and keep only the id, key and number |
-| M3 | Your tokens, credentials and codes as you send them, and once when we issue them. We store only hashes |
+| M3 | Your tokens, credentials and codes as you send them, and once when we issue them. We store only hashes, except the secret of your security webhook (R9) |
 | M4 | Short-lived GitHub access tokens: for one repository to run the merge check, and read-only for the repositories you gave the App to compare open pull requests |
 | M5 | Request counts, to limit rates: by access token, by tenant, and by the **IP address** a request comes from (for IPv6, its first half). Cloudflare counts addresses for us over 10-second periods. We do not store them |
 | M6 | A single-use ticket that opens your dashboard's live view, for up to 30 seconds |
@@ -93,6 +96,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | X3 | Your own browser and tools can keep your token |
 | X4 | Cloudflare keeps a recovery history of the stored data for **30 days** |
 | X5 | If a merge check keeps failing, an alert goes to our own alert channel, if we have set one up: your tenant id, workspace name, and the **repository names** and numbers of the pull requests. [Operator: name the channel and how long it keeps messages.] |
+| X6 | If you set a security webhook, we send that address a notice of what we do to your account and of changes to its credentials: ids, event, time, workspace name, role of who acted, and our reason |
 
 ## Who can see it
 
@@ -110,6 +114,7 @@ You can delete a workspace or your whole tenant at any time, with your own crede
 - **For up to 30 days** the deleted data can still be recovered from Cloudflare's point-in-time history. After that nobody can recover it. This also applies to data removed when it reaches its age limit, so a ledger row or a day's usage counts can stay recoverable for about 30 days after they are deleted.
 - **A workspace you have not deleted** can be put back by us to an earlier moment in those 30 days, for example after damage. Data removed since that moment returns, and you see the restore in your account events. What is past its age limit is then removed again automatically, normally within minutes.
 - **For up to 7 days** log lines remain.
+- **For up to about an hour** notices of the deletion can still be on their way to your security webhook (R10).
 - **Indefinitely**, one record remains that a tenant with your id was deleted (R5).
 - Results on GitHub remain until you remove them, and alerts already sent to our alert channel (X5) are not removed. Uninstall the GitHub App yourself: until you do, we keep a record of the installation with your GitHub account name (R6).
 

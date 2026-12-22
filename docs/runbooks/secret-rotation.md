@@ -11,6 +11,8 @@ After any rotation, **do not roll back to a version from before it**. A Worker v
 | [`GITHUB_APP_PRIVATE_KEY`](#github-app-private-key-github_app_private_key) | Yes | Nothing |
 | [`ALERT_WEBHOOK_URL`](#alert-webhook-alert_webhook_url) | Yes | Nothing |
 
+The signing secret of a tenant's security webhook is the tenant's, not the deployment's. Only its administrator can change it ([onboarding](../onboarding.md#security-webhook)).
+
 ## Operator secret (`API_TOKEN`)
 
 It creates, suspends, deletes and restores tenants and workspaces, and administers the `default` tenant's workspaces. It does not open another tenant's workspaces.
@@ -27,7 +29,7 @@ It creates, suspends, deletes and restores tenants and workspaces, and administe
 
 4. Update everything that used the old one. Dashboards opened with it are closed.
 
-**If it leaked,** do steps 1 and 2 first, then look at what its holder did. In each tenant's events (`GET /v1/tenants/<t>/events`, and `default`), look for actions by `"role":"operator"` that were not yours: tenants suspended, installations bound, workspaces restored. In the `default` tenant's workspaces it can do anything an admin can, so also check each ledger for operator rows, and `GET tokens` for tokens you did not issue. **Those tokens outlive the rotation: revoke them.**
+**If it leaked,** do steps 1 and 2 first, then look at what its holder did. In each tenant's events (`GET /v1/tenants/<t>/events`, and `default`), look for actions by `"role":"operator"` that were not yours: tenants suspended, installations bound, workspaces restored. Do not go by the `reason`: its holder wrote that too. Tenants with a security webhook were told of each action, so ask them. In the `default` tenant's workspaces it can do anything an admin can, so also check each ledger for operator rows, and `GET tokens` for tokens you did not issue. **Those tokens outlive the rotation: revoke them.**
 
 ## GitHub webhook secret (`GITHUB_WEBHOOK_SECRET`)
 

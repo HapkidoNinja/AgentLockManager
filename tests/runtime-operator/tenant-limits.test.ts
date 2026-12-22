@@ -48,7 +48,7 @@ const registry = () => env.TENANTS.get(env.TENANTS.idFromName("registry"));
 
 async function makeTenant(workspace = "main") {
   const id = `lim${++counter}x${Math.random().toString(36).slice(2, 6)}`;
-  const created = await post("/v1/tenants", OPERATOR, { id });
+  const created = await post("/v1/tenants", OPERATOR, { id, reason: "test" });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
   const enrolled = (await post(`/v1/tenants/${id}/enroll`, undefined, { code: created.body.enrollment.code })).body;
   const cred = enrolled.credential as string;
@@ -60,7 +60,7 @@ async function makeTenant(workspace = "main") {
   return { id, cred, recovery: enrolled.recoveryCode as string, base, agent };
 }
 async function setLimits(id: string, limits: unknown) {
-  const r = await post(`/v1/tenants/${id}/limits`, OPERATOR, limits);
+  const r = await post(`/v1/tenants/${id}/limits`, OPERATOR, { ...(limits as object), reason: "test" });
   expect(r.status, JSON.stringify(r.body)).toBe(200);
   return r.body;
 }
@@ -206,7 +206,7 @@ describe("the tenant's limits record", () => {
     const t = await makeTenant();
     expect((await get(`/v1/tenants/${t.id}`, t.cred)).body.limits).toEqual({ workspaces: 50, agentsPerWorkspace: 100, requestsPerMinute: 6000, watchesPerWorkspace: 500 });
     expect((await post(`/v1/tenants/${t.id}/limits`, t.cred, { workspaces: 200 })).status).toBe(403);
-    expect((await post(`/v1/tenants/${t.id}/limits`, OPERATOR, { workspaces: 201 })).status).toBe(400);
+    expect((await post(`/v1/tenants/${t.id}/limits`, OPERATOR, { workspaces: 201, reason: "test" })).status).toBe(400);
     expect((await setLimits(t.id, { workspaces: 3 })).limits.workspaces).toBe(3);
     expect((await get(`/v1/tenants/${t.id}`, t.cred)).body.limits.workspaces).toBe(3);
     const events = (await get(`/v1/tenants/${t.id}/events`, t.cred)).body as any[];
@@ -240,7 +240,7 @@ describe("the tenant's limits record", () => {
   it("caps watched pull requests per workspace: a new one is refused with 429, one already watched is not", async () => {
     const t = await makeTenant(REPO.fullName.replace("/", "."));
     const installationId = 720_000 + counter;
-    expect((await post(`/v1/tenants/${t.id}/installations`, OPERATOR, { installationId })).status).toBe(200);
+    expect((await post(`/v1/tenants/${t.id}/installations`, OPERATOR, { installationId, reason: "test" })).status).toBe(200);
     await setLimits(t.id, { watchesPerWorkspace: 2 });
     const deliver = async (number: number, action = "opened") => {
       const payload = fixture("pull_request.opened");
@@ -310,7 +310,7 @@ describe("the 5-second cache of registry answers", () => {
   it("does not delay a suspension made elsewhere: the workspace itself refuses", async () => {
     const t = await makeTenant();
     expect((await get(`${t.base}/state`, t.agent.token)).status).toBe(200);
-    await registry().setStatus(t.id, "suspended", { role: "operator" });
+    await registry().setStatus(t.id, "suspended", { role: "operator" }, "test");
     const r = await get(`${t.base}/state`, t.agent.token);
     expect([r.status, r.body.error]).toEqual([403, "tenant_suspended"]);
   });
@@ -323,7 +323,7 @@ describe("the 5-second cache of registry answers", () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       for (const token of [t.agent.token, t.cred]) expect((await get(`${t.base}/state`, token)).status).toBe(200);
       const by = { role: "tenant_admin", tenantId: t.id, credentialHash: await hashToken(t.cred) } as const;
-      const done = scope === "workspace" ? await registry().deleteWorkspace(t.id, "main", by) : await registry().deleteTenant(t.id, by);
+      const done = scope === "workspace" ? await registry().deleteWorkspace(t.id, "main", by) : await registry().deleteTenant(t.id, by, undefined);
       expect(done.ok).toBe(true);
       for (const token of [t.agent.token, t.cred]) {
         const r = await get(`${t.base}/state`, token);

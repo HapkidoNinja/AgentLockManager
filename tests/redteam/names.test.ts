@@ -91,7 +91,7 @@ describe("dot segments and odd spellings of a workspace name", () => {
   it("are refused as the name of a new workspace or tenant", async () => {
     for (const name of [".", "..", "%2e", "%2e%2e", "%252e", "../main", "./"]) {
       expect((await send("POST", `/v1/tenants/${w.victim.id}/workspaces`, { auth: bearer(w.victim.cred), body: { name } })).status, name).toBe(400);
-      expect((await send("POST", "/v1/tenants", { auth: bearer(OPERATOR), body: { id: name } })).status, name).toBe(400);
+      expect((await send("POST", "/v1/tenants", { auth: bearer(OPERATOR), body: { id: name, reason: "red team" } })).status, name).toBe(400);
     }
   });
 

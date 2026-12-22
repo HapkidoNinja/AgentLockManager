@@ -24,4 +24,6 @@ export WS=main
 curl -s $BASE/health                                             # expect "secured": true
 ```
 
-Never put a secret in a ticket, a commit or a `reason`. Tenants can read the `reason` of a restore.
+**Every operator call that changes a tenant needs a `reason`** in its JSON body, `DELETE` too: one line, at most 512 characters. Without one it answers `400` and changes nothing. The tenant reads the reason in its events, and its [security webhook](../design.md#security-webhook) sends it at once. Write what you would tell the tenant, and quotes inside it as `\"`.
+
+Never put a secret in a ticket, a commit or a `reason`.

@@ -42,7 +42,7 @@ async function call(method: string, path: string, token?: string, body?: unknown
 }
 const get = (path: string, token?: string) => call("GET", path, token);
 const post = (path: string, token: string | undefined, body: unknown = {}) => call("POST", path, token, body);
-const del = (path: string, token?: string) => call("DELETE", path, token);
+const del = (path: string, token?: string, body?: unknown) => call("DELETE", path, token, body);
 
 const registry = () => env.TENANTS.get(env.TENANTS.idFromName("registry"));
 const coordinator = (tenantId: string, workspace: string) => env.COORDINATOR.get(env.COORDINATOR.idFromName(`${tenantId}:${workspace}`));
@@ -86,7 +86,7 @@ interface Tenant {
 /** A tenant with workspaces that hold real data: tokens, a resource, an agent with a live lease (so an alarm is set), a probe and its secret. */
 async function makeTenant(names: string[] = ["main"]): Promise<Tenant> {
   const id = `del${++counter}x${Math.random().toString(36).slice(2, 6)}`;
-  const created = await post("/v1/tenants", OPERATOR, { id, label: `tenant ${id}` });
+  const created = await post("/v1/tenants", OPERATOR, { id, label: `tenant ${id}`, reason: "test" });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
   const enrolled = await post(`/v1/tenants/${id}/enroll`, undefined, { code: created.body.enrollment.code });
   expect(enrolled.status).toBe(200);
@@ -288,7 +288,7 @@ describe("deleting a tenant", () => {
   it("by its administrator purges every workspace and leaves only a tombstone with no secrets", async () => {
     const t = await makeTenant(["main", "docs"]);
     const installation = 910000 + counter;
-    expect((await post(`/v1/tenants/${t.id}/installations`, OPERATOR, { installationId: installation })).status).toBe(200);
+    expect((await post(`/v1/tenants/${t.id}/installations`, OPERATOR, { installationId: installation, reason: "test" })).status).toBe(200);
     const secrets = [t.cred, t.recovery, await hashToken(t.cred), await hashToken(t.recovery), `tenant ${t.id}`];
     expect(await registryDump()).toContain(secrets[2]); // the credential's hash is there before
 
@@ -327,16 +327,16 @@ describe("deleting a tenant", () => {
 
   it("by the operator records the operator as the actor; a repeat returns the tombstone, which only the operator can read", async () => {
     const t = await makeTenant(["main"]);
-    const r = await del(`/v1/tenants/${t.id}`, OPERATOR);
+    const r = await del(`/v1/tenants/${t.id}`, OPERATOR, { reason: "test" });
     expect(r.status).toBe(200);
     expect(r.body.tombstone.actor).toEqual({ role: "operator" });
-    const again = await del(`/v1/tenants/${t.id}`, OPERATOR);
+    const again = await del(`/v1/tenants/${t.id}`, OPERATOR, { reason: "test" });
     expect(again.status).toBe(200);
     expect(again.body).toEqual({ tenantId: t.id, deleted: true, alreadyDeleted: true, workspaces: [], tombstone: r.body.tombstone });
     expect((await get(`/v1/tenants/${t.id}/events`, OPERATOR)).body).toEqual([r.body.tombstone]);
     expect((await get(`/v1/tenants/${t.id}/events`, t.cred)).status).toBe(401);
     expect((await del(`/v1/tenants/${t.id}`, t.cred)).status).toBe(401);
-    expect((await del("/v1/tenants/never-existed", OPERATOR)).status).toBe(404);
+    expect((await del("/v1/tenants/never-existed", OPERATOR, { reason: "test" })).status).toBe(404);
   });
 
   it("is refused to every other credential, and to a credential in its rotation grace period", async () => {
@@ -355,8 +355,8 @@ describe("deleting a tenant", () => {
   it("lets the id be created again as a fresh, empty tenant", async () => {
     const t = await makeTenant(["main"]);
     const [old] = t.workspaces;
-    expect((await del(`/v1/tenants/${t.id}`, OPERATOR)).status).toBe(200);
-    const created = await post("/v1/tenants", OPERATOR, { id: t.id });
+    expect((await del(`/v1/tenants/${t.id}`, OPERATOR, { reason: "test" })).status).toBe(200);
+    const created = await post("/v1/tenants", OPERATOR, { id: t.id, reason: "test" });
     expect(created.status).toBe(201);
     expect(created.body.tenant).toMatchObject({ id: t.id, status: "active", enrolled: false, workspaceCount: 0, installations: [] });
     const cred = (await post(`/v1/tenants/${t.id}/enroll`, undefined, { code: created.body.enrollment.code })).body.credential as string;
@@ -452,11 +452,11 @@ describe("a deletion that fails part way", () => {
     expect(summary.deletingSince).toBeGreaterThan(0);
     expect(summary.workspaceCount).toBe(1); // "docs" is done; "main" is not
     expect((await post(`/v1/tenants/${t.id}/workspaces`, t.cred, { name: "new" })).status).toBe(409);
-    expect((await post(`/v1/tenants/${t.id}/resume`, OPERATOR)).status).toBe(409);
+    expect((await post(`/v1/tenants/${t.id}/resume`, OPERATOR, { reason: "test" })).status).toBe(409);
     expect(await coordinatorStorage(t.id, "docs")).toEqual({ rows: 0, alarm: null });
     expect((await coordinatorStorage(t.id, "main")).rows).toBeGreaterThan(0);
 
-    const finished = await del(`/v1/tenants/${t.id}`, OPERATOR);
+    const finished = await del(`/v1/tenants/${t.id}`, OPERATOR, { reason: "test" });
     expect(finished.status, JSON.stringify(finished.body)).toBe(200);
     expect(finished.body.workspaces.map((w: any) => w.workspace)).toEqual(["main"]);
     expect(finished.body.tombstone.detail).toMatch(/^workspaces purged: 2; installations unbound: 0;/);

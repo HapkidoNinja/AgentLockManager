@@ -92,11 +92,11 @@ Path resources (`path:src/api/`) need no definition. On Windows PowerShell, use 
 
 #### Hosting more than one team: tenants
 
-To host several teams or customers on one deployment, give each its own **tenant**. A tenant owns its workspaces, has its own administrator credential, and its credentials can never read or change another tenant's workspaces. The operator secret only creates and suspends tenants. It never receives, rotates or resets a tenant's credential, and it does not open a tenant's workspaces, so day-to-day administration does not need it.
+To host several teams or customers on one deployment, give each its own **tenant**. A tenant owns its workspaces, has its own administrator credential, and its credentials can never read or change another tenant's workspaces. The operator secret only creates and suspends tenants. It never receives, rotates or resets a tenant's credential, and it does not open a tenant's workspaces, so day-to-day administration does not need it. Every change it makes to a tenant needs a reason, which the tenant can read in its events and have sent to its own [security webhook](docs/onboarding.md#security-webhook).
 
 ```bash
 # The operator creates the tenant and hands its administrator the one-time enrollment code (valid 24 hours).
-curl -X POST $ALM_URL/v1/tenants -H "authorization: Bearer $API_TOKEN" -d '{"id":"acme","label":"Acme"}'
+curl -X POST $ALM_URL/v1/tenants -H "authorization: Bearer $API_TOKEN" -d '{"id":"acme","label":"Acme","reason":"new customer"}'
 # -> {"tenant":{...},"enrollment":{"id":"...","code":"almenroll_...","expiresAt":...}}
 
 # The tenant's administrator redeems it, once, for its credential and a recovery code. Keep both safe:

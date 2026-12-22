@@ -17,7 +17,7 @@ function setup() {
 }
 /** Creates and enrolls a tenant whose credential hash is `cred`, with the given workspaces. */
 function tenant(dir: TenantDirectory, id: string, cred: string, workspaces: string[] = []) {
-  dir.createTenant({ id, enrollment: { id: `code-${id}`, hash: `e-${id}` } }, OPERATOR);
+  dir.createTenant({ id, reason: "why", enrollment: { id: `code-${id}`, hash: `e-${id}` } }, OPERATOR);
   dir.redeemEnrollment(id, `e-${id}`, cred, `r-${id}`);
   for (const w of workspaces) dir.createWorkspace(id, w, admin(id, cred));
 }
@@ -112,14 +112,14 @@ describe("deleting a tenant", () => {
     tenant(dir, "acme", "h", ["main"]);
     tenant(dir, "other", "h-other");
     for (const by of [admin("acme", "h-other"), admin("other", "h-other"), admin("acme", "")]) {
-      expect(code(() => dir.beginTenantDeletion("acme", by))).toBe("unauthorized");
+      expect(code(() => dir.beginTenantDeletion("acme", by, "why"))).toBe("unauthorized");
     }
     dir.rotateCredential("acme", "h2", admin("acme", "h"));
     expect(code(() => dir.beginTenantDeletion("acme", admin("acme", "h")))).toBe("unauthorized"); // grace period
     for (const by of [OPERATOR, { role: "open" } as TenantCaller, admin(DEFAULT_TENANT, "h")]) {
-      expect(code(() => dir.beginTenantDeletion(DEFAULT_TENANT, by))).toBe("forbidden");
+      expect(code(() => dir.beginTenantDeletion(DEFAULT_TENANT, by, "why"))).toBe("forbidden");
     }
-    expect(code(() => dir.beginTenantDeletion("nobody", OPERATOR))).toBe("not_found");
+    expect(code(() => dir.beginTenantDeletion("nobody", OPERATOR, "why"))).toBe("not_found");
     expect(dir.getTenant("acme", OPERATOR).deletingSince).toBeUndefined();
     expect(dir.beginTenantDeletion("acme", admin("acme", "h2"))).toMatchObject({ state: "deleting", workspaces: ["main"], actor: { role: "tenant_admin", tenantId: "acme" } });
   });
@@ -127,14 +127,14 @@ describe("deleting a tenant", () => {
   it("stops routing, deliveries and every change but the deletion itself as soon as it begins", () => {
     const { dir } = setup();
     tenant(dir, "acme", "h", ["main"]);
-    dir.bindInstallation("acme", 42, OPERATOR);
-    dir.beginTenantDeletion("acme", OPERATOR);
+    dir.bindInstallation("acme", 42, OPERATOR, "why");
+    dir.beginTenantDeletion("acme", OPERATOR, "why");
     expect(dir.resolve("acme", "main", "h")).toEqual({ tenant: "unknown", workspace: false, admin: false });
     expect(dir.tenantForInstallation(42)).toEqual({ tenantId: "acme", status: "suspended" });
     expect(dir.hasWorkspace("acme", "main")).toBe(false);
     expect(code(() => dir.createWorkspace("acme", "new", admin("acme", "h")))).toBe("conflict");
-    expect(code(() => dir.setStatus("acme", "active", OPERATOR))).toBe("conflict");
-    expect(code(() => dir.bindInstallation("acme", 43, OPERATOR))).toBe("conflict");
+    expect(code(() => dir.setStatus("acme", "active", OPERATOR, "why"))).toBe("conflict");
+    expect(code(() => dir.bindInstallation("acme", 43, OPERATOR, "why"))).toBe("conflict");
     expect(code(() => dir.rotateCredential("acme", "x", admin("acme", "h")))).toBe("conflict");
     expect(code(() => dir.recoverCredential("acme", "r-acme", "x", "y"))).toBe("unauthorized");
     expect(code(() => dir.beginWorkspaceDeletion("acme", "main", admin("acme", "h")))).toBe("conflict");
@@ -149,7 +149,7 @@ describe("deleting a tenant", () => {
   it("will not finish while a workspace record remains", () => {
     const { dir } = setup();
     tenant(dir, "acme", "h", ["main"]);
-    const begun = dir.beginTenantDeletion("acme", OPERATOR);
+    const begun = dir.beginTenantDeletion("acme", OPERATOR, "why");
     if (begun.state !== "deleting") throw new Error("expected deleting");
     expect(code(() => dir.finishTenantDeletion("acme", begun.actor))).toBe("conflict");
     expect(dir.getTenant("acme", OPERATOR).id).toBe("acme");
@@ -158,11 +158,11 @@ describe("deleting a tenant", () => {
   it("finishes by removing workspaces, installations, credentials and events, leaving one tombstone with ids and counts only", () => {
     const { dir, store } = setup();
     tenant(dir, "acme", "h-secret-hash", ["main", "docs"]);
-    dir.bindInstallation("acme", 42, OPERATOR);
-    dir.bindInstallation("acme", 43, OPERATOR);
+    dir.bindInstallation("acme", 42, OPERATOR, "why");
+    dir.bindInstallation("acme", 43, OPERATOR, "why");
     tenant(dir, "other", "h-other", ["main"]);
-    dir.bindInstallation("other", 44, OPERATOR);
-    const begun = dir.beginTenantDeletion("acme", OPERATOR);
+    dir.bindInstallation("other", 44, OPERATOR, "why");
+    const begun = dir.beginTenantDeletion("acme", OPERATOR, "why");
     if (begun.state !== "deleting") throw new Error("expected deleting");
     for (const w of begun.workspaces) dir.finishWorkspaceDeletion("acme", w, begun.actor);
     const tombstone = dir.finishTenantDeletion("acme", begun.actor);
@@ -196,7 +196,7 @@ describe("deleting a tenant", () => {
     dir.finishWorkspaceDeletion("acme", "main", begun.actor);
     const tombstone = dir.finishTenantDeletion("acme", begun.actor);
     expect(dir.finishTenantDeletion("acme", begun.actor)).toEqual(tombstone);
-    expect(dir.beginTenantDeletion("acme", OPERATOR)).toEqual({ state: "deleted", tombstone });
+    expect(dir.beginTenantDeletion("acme", OPERATOR, "why")).toEqual({ state: "deleted", tombstone });
     // The former administrator's credential is simply unknown now.
     expect(code(() => dir.beginTenantDeletion("acme", admin("acme", "h")))).toBe("unauthorized");
     expect(store.readEvents("acme", 0, 100)).toHaveLength(1);
@@ -208,8 +208,8 @@ describe("deleting a tenant", () => {
   it("lets the id be created again as a fresh, empty tenant that does not see the old one's tombstone", () => {
     const { dir } = setup();
     tenant(dir, "acme", "h-old", ["main"]);
-    dir.bindInstallation("acme", 42, OPERATOR);
-    const begun = dir.beginTenantDeletion("acme", OPERATOR);
+    dir.bindInstallation("acme", 42, OPERATOR, "why");
+    const begun = dir.beginTenantDeletion("acme", OPERATOR, "why");
     if (begun.state !== "deleting") throw new Error("expected deleting");
     dir.finishWorkspaceDeletion("acme", "main", begun.actor);
     dir.finishTenantDeletion("acme", begun.actor);
@@ -223,7 +223,7 @@ describe("deleting a tenant", () => {
     expect(dir.events("acme", 0, OPERATOR).map((e) => e.event)).toEqual(["tenant_created", "tenant_enrolled"]);
     // The name "main" is free again in the new tenant, and the old installation binds afresh.
     expect(dir.createWorkspace("acme", "main", admin("acme", "h-new")).created).toBe(true);
-    expect(dir.bindInstallation("acme", 42, OPERATOR).installations).toEqual([42]);
+    expect(dir.bindInstallation("acme", 42, OPERATOR, "why").installations).toEqual([42]);
   });
 });
 
@@ -231,7 +231,7 @@ describe("GitHub installation lifecycle (for issue 076)", () => {
   it("unbinds an uninstalled installation from its tenant, with GitHub as the actor, and is idempotent", () => {
     const { dir } = setup();
     tenant(dir, "acme", "h");
-    dir.bindInstallation("acme", 42, OPERATOR);
+    dir.bindInstallation("acme", 42, OPERATOR, "why");
     expect(dir.installationDeleted(42)).toEqual({ tenantId: "acme" });
     expect(dir.tenantForInstallation(42)).toBeUndefined();
     expect(dir.getTenant("acme", OPERATOR).installations).toEqual([]);
@@ -249,7 +249,7 @@ describe("GitHub installation lifecycle (for issue 076)", () => {
     expect(dir.tenantForInstallation(7)).toBeUndefined(); // pending binds nothing
     expect(dir.pendingInstallations(OPERATOR).map((p) => p.installationId)).toEqual([7]);
     expect(code(() => dir.pendingInstallations(admin("acme", "h")))).toBe("forbidden");
-    dir.bindInstallation("acme", 7, OPERATOR);
+    dir.bindInstallation("acme", 7, OPERATOR, "why");
     expect(dir.pendingInstallations(OPERATOR)).toEqual([]);
     expect(dir.installationCreated(7)).toEqual({ status: "bound", tenantId: "acme" });
     // Uninstalling a pending installation forgets it.

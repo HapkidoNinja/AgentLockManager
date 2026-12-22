@@ -3,7 +3,7 @@
 //
 // It captures what would reach Workers Logs: every console.* call (the Worker and its Durable Objects share the test's
 // console), and a model of the invocation log Cloudflare writes for each request. After each test it fails on any
-// alm_ or almt_ substring, or any secret sent or issued so far in the file, as it is or in base64.
+// alm_, almt_ or almhook_ substring, or any secret sent or issued so far in the file, as it is or in base64.
 
 import { env } from "cloudflare:test";
 import { afterAll, afterEach, vi } from "vitest";
@@ -44,7 +44,7 @@ function indexForms(secrets: Iterable<string>): Map<string, Set<string>> {
 
 /** Why a log line may not be written, or undefined if it is clean. */
 export function leakIn(line: string, secrets: Iterable<string> = state.secrets, index = indexForms(secrets)): string | undefined {
-  const prefix = line.match(/almt?_/)?.[0];
+  const prefix = line.match(/alm(?:t|hook)?_/)?.[0];
   if (prefix) return `the token prefix ${prefix}`;
   for (let i = 0; i + MIN_SECRET <= line.length; i++) {
     for (const form of index.get(line.slice(i, i + MIN_SECRET)) ?? []) if (line.startsWith(form, i)) return "a secret used or issued in this file";

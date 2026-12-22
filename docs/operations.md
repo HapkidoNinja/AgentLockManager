@@ -37,9 +37,13 @@ Issue 076. Both environments run an hourly GitHub resync (`7 * * * *`), which do
 
 `ops_event` `github_resync` reports each resync (`ok`, counts, `failures`), and `github_installation` each uninstall, install and repository removal. Pending installations: `GET /v1/github/installations/pending` with the operator secret. More in [github-app.md](github-app.md#lifecycle-and-resync).
 
+## Tenant webhook notices
+
+Issue 074. `ops_event` `tenant_webhook_failed`: a notice to a tenant's [security webhook](design.md#security-webhook) was given up, with the tenant id, the notice id, the event, an error code and the number of attempts. Nothing the tenant asked for was lost: the event is in `GET /v1/tenants/<t>/events`. If one tenant's notices keep failing, tell its administrator, who sees the cause in `GET /v1/tenants/<t>/webhook`. The operator can neither see nor change the address. `timeout` or `network` for several tenants at once points at our side: check Cloudflare's status.
+
 ## Create the canary workspace
 
-1. With the deployment's operator secret, `POST /v1/tenants {"id":"canary"}` on the deployment the canary targets. The reply holds a one-time enrollment code (valid 24 hours), not a credential. Redeem it with `POST /v1/tenants/canary/enroll {"code":"almenroll_..."}`: that reply holds the tenant administrator credential and the recovery code, once, so store both. Then, with the credential, `POST /v1/tenants/canary/workspaces {"name":"canary"}`.
+1. With the deployment's operator secret, `POST /v1/tenants {"id":"canary","reason":"monitoring"}` on the deployment the canary targets. The reply holds a one-time enrollment code (valid 24 hours), not a credential. Redeem it with `POST /v1/tenants/canary/enroll {"code":"almenroll_..."}`: that reply holds the tenant administrator credential and the recovery code, once, so store both. Then, with the credential, `POST /v1/tenants/canary/workspaces {"name":"canary"}`.
 2. As that administrator, `POST /v1/tenants/canary/workspaces/canary/agents {"name":"canary"}`. The reply's `token` is `CANARY_TOKEN`.
 
 ## Reading it

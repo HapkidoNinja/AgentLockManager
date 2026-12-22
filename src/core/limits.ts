@@ -111,6 +111,20 @@ export const checkReason = (v: unknown): string => {
   if (v === undefined || v === null) throw new InputError("reason", "reason is required: say what destructive operation needs the workspace.");
   return checkString("reason", v, { max: LIMITS.purpose, trimmed: true });
 };
+/** Something shaped like one of the service's own secrets: its prefix and a long random part (mintToken makes 43 characters). */
+const SECRET_SHAPE = /alm(?:t|enroll|recover|probe|hook)?_[A-Za-z0-9_-]{32,}/;
+/**
+ * Why the operator does something to a tenant (issue 074): required on every such call, one line. The tenant reads it
+ * in its events and its security webhook, so text that holds one of the service's secrets is refused.
+ */
+export const checkOperatorReason = (v: unknown): string => {
+  if (v === undefined || v === null || (typeof v === "string" && v.trim() === "")) {
+    throw new InputError("reason", 'reason is required: add "reason" to the JSON body and say why. The tenant sees it.');
+  }
+  const reason = checkString("reason", typeof v === "string" ? v.trim() : v, { max: LIMITS.purpose });
+  if (SECRET_SHAPE.test(reason)) throw new InputError("reason", "reason seems to hold a token or code. The tenant sees it, so leave secrets out.");
+  return reason;
+};
 /** A gate result's note (issue 018), such as a CI run link. One line, like a description. */
 export const checkGateDetail = (v: unknown) => optionalText("detail", v, LIMITS.description);
 /** A full git commit SHA: 40 hex digits (SHA-1) or 64 (SHA-256). Returned lowercase. */
