@@ -1,6 +1,6 @@
 # 10-minute demo script
 
-For showing a prospective design partner what the service does, and what it does not. It uses three shells, the [fenced migration example](../../examples/fenced-migration/README.md) and a workspace [escalation](../design.md#escalation). For the longer demo on two machines, with takeover and the merge check, see [demo.md](../demo.md).
+For showing a prospective design partner what the service does, and what it does not. It uses three shells, the [fenced migration example](../../examples/fenced-migration/README.md) and a workspace [escalation](../design.md#escalation). For the longer demo on two machines, with takeover and the merge check, see [demo.md](../demo.md). For a first call, with nothing to set up, use the [partner demo](../partner-demo.md).
 
 **Status.** The commands were rehearsed by script against a local Worker on 2026-12-21, and the outputs below are from that. The 10 minutes is a plan. Nobody has timed it with a presenter yet.
 

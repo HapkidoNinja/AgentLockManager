@@ -52,7 +52,9 @@ GitHub webhook ──────▶ Worker (signature check) ─RPC─▶ │
 
 ## Demo
 
-See [docs/demo.md](docs/demo.md).
+`npm ci`, then `npm run demo:partner`: five agent processes contend for one resource on your machine, with a crash and a late write. No account or deployment needed ([script](docs/partner-demo.md)).
+
+For three agents on two machines, with takeover and the GitHub merge check, see [docs/demo.md](docs/demo.md).
 
 ## Quick start
 

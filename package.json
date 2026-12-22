@@ -19,6 +19,7 @@
     "test": "vitest run",
     "check": "npm run typecheck && npm test",
     "alm": "node src/client/bin.ts",
+    "demo:partner": "node --disable-warning=ExperimentalWarning examples/partner-demo/run.ts",
     "build:cli": "node scripts/pack-cli.mjs"
   },
   "devDependencies": {
