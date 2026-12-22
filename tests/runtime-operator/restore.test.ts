@@ -1,6 +1,8 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { METRICS_KEEP_DAYS, rollUpMetrics } from "../../src/core/metrics";
 import type { PointInTime } from "../../src/do/restore";
+import { SqlStore } from "../../src/do/sql-store";
 import worker from "../../src/index";
 import { FakeGitHub } from "../github-fake";
 import { fixture, REPO } from "../github-fixtures";
@@ -288,6 +290,34 @@ describe("what else a restore keeps", () => {
     expect(binding).toEqual({ tenantId: ws.tenant, suspended: true });
     await post(`/v1/tenants/${ws.tenant}/resume`, OPERATOR);
     expect((await get(`${ws.base}/state`, ws.cred)).status).toBe(200);
+  });
+
+  it("does not bring expired pilot metrics back for long: the alarm the restore sets deletes them (issue 112)", async () => {
+    const DAY = 86_400_000;
+    const ws = await defaultWs();
+    const today = Math.floor(Date.now() / DAY);
+    const [expired, kept] = [today - METRICS_KEEP_DAYS, today - 5];
+    const entries = () =>
+      runInDurableObject(ws.history.stub(), (_i, s) =>
+        s.storage.sql.exec<{ value: string }>("SELECT value FROM settings WHERE name LIKE 'metrics_day_%'").toArray().map((r) => JSON.parse(r.value).day as number));
+    // As it stood then: one day's entry is past the limit by now, and the workspace had no alarm for it.
+    await runInDurableObject(ws.history.stub(), async (_i, s) => {
+      const store = new SqlStore(s.storage);
+      for (const day of [expired, kept]) store.appendLedger({ ts: day * DAY, event: "claim_granted", agentId: "gone", leaseId: `l${day}`, key: "res:a" });
+      store.transaction(() => rollUpMetrics(store));
+      await s.storage.deleteAlarm();
+    });
+    expect(await entries()).toEqual(expect.arrayContaining([expired, kept]));
+    await ws.history.save(10);
+    // Since then it was deleted, as the alarm does.
+    await runInDurableObject(ws.history.stub(), (_i, s) => void new SqlStore(s.storage).deleteSetting(`metrics_day_${expired % 100}`));
+    expect(await entries()).not.toContain(expired);
+
+    expect((await restore(ws)).status).toBe(200);
+    // Nobody calls the workspace: the alarm fires on its own.
+    for (const deadline = Date.now() + 5000; (await entries()).includes(expired) && Date.now() < deadline; ) await new Promise((r) => setTimeout(r, 25));
+    expect(await entries()).not.toContain(expired);
+    expect(await entries()).toContain(kept);
   });
 
   it("can be undone, and an undo reissues no token either", async () => {

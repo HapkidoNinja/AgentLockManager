@@ -2,9 +2,9 @@ import { describe, expect, it as vitestIt } from "vitest";
 import { CoordinationEngine } from "../src/core/engine";
 import { verifyStore } from "../src/core/invariants";
 import { InputError } from "../src/core/limits";
-import { MAX_HOLD_SAMPLES_PER_DAY, metricsReport, rollUpMetrics, type MetricCounts } from "../src/core/metrics";
+import { MAX_HOLD_SAMPLES_PER_DAY, MAX_METRICS_DAYS, METRICS_KEEP_DAYS, metricsReport, rollUpMetrics, type MetricCounts } from "../src/core/metrics";
 import type { ProbeOutcome } from "../src/core/probes";
-import type { Store } from "../src/core/store";
+import { MemoryStore, type Store } from "../src/core/store";
 import type { LedgerEvent, ProbeEvidence } from "../src/core/types";
 
 /**
@@ -220,6 +220,115 @@ export function metricsSuite(
       clock += MIN;
       expect(engine.pruneRetention(keep)).toMatchObject({ ledgerRows: 10 });
       expect(engine.metrics(7).totals).toMatchObject({ conflictsRefused: 10, gateResults: { passed: 5000, failed: 0, pending: 0 } });
+    });
+  });
+
+  describe("age limit of the daily entries (issue 112)", () => {
+    const dayOf = (ts: number) => Math.floor(ts / DAY);
+    /** The daily entries stored now, by day. */
+    const stored = () =>
+      Array.from({ length: 100 }, (_, slot) => store.getSetting(`metrics_day_${slot}`))
+        .flatMap((text) => (text === undefined ? [] : [JSON.parse(text) as { day: number; agents: string[] }]))
+        .sort((a, b) => a.day - b.day);
+    const days = () => stored().map((b) => b.day);
+    /** What the alarm does while nobody uses the workspace: sleep until the next due time, then prune. Returns the wake-ups. */
+    function idle(until = Infinity): number[] {
+      const wakes: number[] = [];
+      for (let at = engine.nextPruneAt(); at !== undefined && at < until; at = engine.nextPruneAt()) {
+        clock = Math.max(clock, at);
+        wakes.push(clock);
+        engine.pruneRetention();
+        if (wakes.length > 50) throw new Error("the workspace never settles");
+      }
+      return wakes;
+    }
+    /** One agent that claims and releases, on the clock's day. */
+    function work(name: string): string {
+      const id = engine.registerAgent(name).id;
+      const r = engine.claim({ agentId: id, key: "path:src/a.ts", nonce: `${name}-1` });
+      if (r.status !== "granted") throw new Error(r.status);
+      engine.release(id, r.lease.id);
+      return id;
+    }
+
+    it("keeps a day for as long as a report can reach it, and no longer", () => {
+      expect(METRICS_KEEP_DAYS).toBe(MAX_METRICS_DAYS);
+      work("alpha");
+      const last = (dayOf(NOW) + METRICS_KEEP_DAYS) * DAY; // the first moment the longest report leaves that day out
+      idle(last);
+      expect(days()).toContain(dayOf(NOW));
+      expect(metricsReport(store, last - 1, 90).totals).toMatchObject({ claimsGranted: 1, activeAgents: 1 });
+      expect(metricsReport(store, last, 90).totals).toEqual(zero);
+      clock = last;
+      engine.pruneRetention();
+      expect(days()).not.toContain(dayOf(NOW));
+    });
+
+    it("removes them from a workspace nobody uses, which then has nothing left to wake up for", () => {
+      const agent = work("alpha");
+      idle(NOW + 40 * DAY); // the ledger's 30 days pass first: only the daily entries still name the agent
+      expect(store.readLedger(0, 10_000).some((e) => e.agentId === agent)).toBe(false);
+      expect(stored().flatMap((b) => b.agents)).toEqual([agent]);
+
+      const wakes = idle();
+      expect(stored()).toEqual([]);
+      expect(store.readLedger(0, 10_000)).toEqual([]);
+      expect(engine.nextPruneAt()).toBeUndefined();
+      expect(wakes.length).toBeLessThan(10);
+      expect(clock).toBeLessThan(NOW + (30 + METRICS_KEEP_DAYS + 1) * DAY); // the ledger's last summary row counts for its own day
+      // And it works as before when somebody comes back.
+      work("beta");
+      expect(engine.metrics(7).totals).toMatchObject({ claimsGranted: 1, activeAgents: 1 });
+      expect(engine.nextPruneAt()).toBeDefined();
+    });
+
+    it("applies whatever the ledger's limits are, and writes no ledger row", () => {
+      engine.updateSettings({ retention: { ledgerMaxAgeMs: null, ledgerMaxRows: null } });
+      work("alpha");
+      idle(NOW + 2 * DAY); // the nonce results' window ends, which is what counts the rows here
+      expect(days()).toEqual([dayOf(NOW)]);
+      const rows = store.readLedger(0, 10_000);
+      idle();
+      expect(stored()).toEqual([]);
+      expect(store.readLedger(0, 10_000)).toEqual(rows);
+      expect(engine.nextPruneAt()).toBeUndefined();
+    });
+
+    it("deletes only the days past the limit", () => {
+      work("alpha");
+      idle(NOW + 2 * DAY);
+      clock = NOW + 60 * DAY;
+      const beta = work("beta");
+      idle(NOW + METRICS_KEEP_DAYS * DAY);
+      expect(days()).not.toContain(dayOf(NOW));
+      expect(stored().find((b) => b.day === dayOf(NOW + 60 * DAY))?.agents).toEqual([beta]);
+      expect(engine.metrics(90).totals).toMatchObject({ claimsGranted: 1, activeAgents: 1 });
+    });
+
+    it("finds entries stored before there was a limit, and one it cannot read", () => {
+      const [old, recent] = [dayOf(NOW) - 95, dayOf(NOW) - 5];
+      const scratch = new MemoryStore();
+      for (const day of [old, recent]) scratch.appendLedger({ ts: day * DAY, event: "claim_granted", agentId: `agent-${day}`, leaseId: `l${day}`, key: "k" });
+      rollUpMetrics(scratch);
+      // As the version before left it: entries and a cursor, but no record of when they expire. One is damaged.
+      for (const day of [old, recent]) store.putSetting(`metrics_day_${day % 100}`, scratch.getSetting(`metrics_day_${day % 100}`)!);
+      store.putSetting(`metrics_day_${(recent + 1) % 100}`, "{not json");
+      store.putMeta("metrics_cursor", scratch.getMeta("metrics_cursor")!);
+
+      expect(engine.nextPruneAt()).toBeLessThanOrEqual(clock); // it looks at once
+      engine.pruneRetention();
+      expect(days()).toEqual([recent]); // reading them all shows that the damaged one went too
+      expect(idle()).toHaveLength(1);
+      expect(stored()).toEqual([]);
+      expect(engine.nextPruneAt()).toBeUndefined();
+    });
+
+    it("rows counted late, for a day already past the limit, do not leave an entry behind", () => {
+      engine.updateSettings({ retention: { ledgerMaxAgeMs: 200 * DAY, ledgerMaxRows: null } });
+      store.appendLedger({ ts: NOW, event: "gate_result", agentId: "late", detail: `${SHA} passed` });
+      clock = NOW + 200 * DAY + 1; // first counted when the ledger lets go of them
+      engine.pruneRetention();
+      expect(stored().flatMap((b) => b.agents)).toEqual([]);
     });
   });
 

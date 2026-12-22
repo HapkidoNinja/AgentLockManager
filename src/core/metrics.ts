@@ -12,6 +12,9 @@ export type { MetricCounts, MetricsReport };
 // Retention prunes the ledger sooner (30 days by default) than a report looks back (90), so the
 // counts are kept in one small bucket per UTC day, rolled forward before any row is deleted
 // (rollUpMetrics, called by the engine's prune). A report adds the rows not rolled forward yet.
+//
+// A day's bucket holds the ids of the agents active that day, so it has an age limit of its own
+// (docs/issues/112): the same prune run deletes it once no report can reach back to it (expireMetrics).
 
 const DAY = 86_400_000;
 
@@ -19,6 +22,11 @@ export const DEFAULT_METRICS_DAYS = 7;
 export const MAX_METRICS_DAYS = 90;
 /** Day buckets are a ring of this many settings, so storage stays bounded. More than MAX_METRICS_DAYS. */
 const SLOTS = 100;
+/**
+ * Age limit of a day bucket, in UTC days, today included: the longest window a report may ask for
+ * (docs/pilot/metrics.md reads the whole pilot with `--days 90`). An older one can never be read again.
+ */
+export const METRICS_KEEP_DAYS = MAX_METRICS_DAYS;
 /** Most lease hold times kept for one day. The median uses these; `holds` still counts every one. */
 export const MAX_HOLD_SAMPLES_PER_DAY = 2000;
 /** Most ledger rows one roll-forward reads, so a prune run stays short. The rest wait for the next. */
@@ -28,7 +36,12 @@ const READ_BATCH = 500;
 const CURSOR = "metrics_cursor";
 const SINCE = "metrics_since";
 const OPEN = "metrics_open";
+/** When the oldest day bucket passes the age limit; NONE_STORED when there is none. Absent on data from before issue 112. */
+const EXPIRES = "metrics_expires";
+const NONE_STORED = 0;
 const slotName = (day: number) => `metrics_day_${day % SLOTS}`;
+/** The first moment at which no report includes `day` any more. */
+const expiryOf = (day: number) => (day + METRICS_KEEP_DAYS) * DAY;
 
 /** What one merge check verdict was, as its `merge_check` ledger row records it. */
 export type MergeVerdict = "passed" | "blocked" | "failed";
@@ -190,6 +203,12 @@ class Tally {
   }
 
   save(): void {
+    // Unknown (buckets from before issue 112) stays unknown until expireMetrics has looked at them all.
+    const known = this.store.getMeta(EXPIRES) ?? (this.store.getMeta(CURSOR) === undefined ? NONE_STORED : undefined);
+    if (known !== undefined && this.changed.size > 0) {
+      const first = expiryOf(Math.min(...this.changed));
+      this.store.putMeta(EXPIRES, known === NONE_STORED ? first : Math.min(known, first));
+    }
     for (const day of this.changed) this.store.putSetting(slotName(day), JSON.stringify(this.days.get(day)));
     this.changed.clear();
     if (this.open) this.store.putSetting(OPEN, JSON.stringify(this.open));
@@ -228,6 +247,40 @@ export function rollUpMetrics(store: Store, limit: number = ROLLUP_BATCH): { thr
     if (store.getMeta(SINCE) === undefined) store.putMeta(SINCE, done.first.ts);
   }
   return { through: done.through, more: done.more };
+}
+
+/** When expireMetrics next has something to delete, or undefined if no day bucket is stored. Two indexed reads. */
+export function nextMetricsExpiry(store: Store): number | undefined {
+  const at = store.getMeta(EXPIRES);
+  // Rolled up before issue 112: what is stored, and how old it is, is not known yet. Look now.
+  if (at === undefined) return store.getMeta(CURSOR) === undefined ? undefined : 0;
+  return at === NONE_STORED ? undefined : at;
+}
+
+/**
+ * Deletes the day buckets past the age limit, and any that cannot be read, since no report can use one and its age
+ * is unknown. Call it inside a transaction, after rollUpMetrics: rows counted late can add to a day that is
+ * already past the limit. Returns how many were deleted.
+ */
+export function expireMetrics(store: Store, now: number): number {
+  const due = nextMetricsExpiry(store);
+  if (due === undefined || due > now) return 0;
+  let deleted = 0;
+  let next: number | undefined;
+  for (let slot = 0; slot < SLOTS; slot++) {
+    const text = store.getSetting(slotName(slot));
+    if (text === undefined) continue;
+    const day = readJson<DayBucket>(text)?.day;
+    const at = typeof day === "number" && Number.isSafeInteger(day) ? expiryOf(day) : -Infinity;
+    if (at <= now) {
+      store.deleteSetting(slotName(slot));
+      deleted++;
+    } else {
+      next = Math.min(next ?? at, at);
+    }
+  }
+  store.putMeta(EXPIRES, next ?? NONE_STORED);
+  return deleted;
 }
 
 /** The window in days, from a query value. Absent means the default. */

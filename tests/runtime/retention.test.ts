@@ -1,6 +1,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
+import { METRICS_KEEP_DAYS } from "../../src/core/metrics";
 import { DEFAULT_REACHABILITY } from "../../src/core/reachability";
 import { DEFAULT_RETENTION, PRUNE_BATCH, PRUNE_CONTINUE_MS, PRUNE_INTERVAL_MS } from "../../src/core/retention";
 import { SqlStore } from "../../src/do/sql-store";
@@ -16,6 +17,8 @@ import worker from "../../src/index";
 const ORIGIN = "https://example.test";
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+/** When the pilot metrics counted for the day of `at` pass their age limit (docs/issues/112). */
+const metricsExpiry = (at: number) => (Math.floor(at / DAY) + METRICS_KEEP_DAYS) * DAY;
 let counter = 0;
 
 afterEach(() => {
@@ -126,13 +129,16 @@ describe("alarm: ledger age limit", () => {
     clock.now = start + 4 * HOUR;
     await w.runAlarm();
     expect(await w.ledger()).toEqual([]);
+    expect(await w.alarmAt()).toBe(metricsExpiry(start)); // only the pilot metrics are left to expire
+    clock.now = metricsExpiry(start) + DAY; // past midnight too, in case the hours above crossed it
+    await w.runAlarm();
     expect(await w.alarmAt()).toBeNull();
     expect(await w.runAlarm()).toBe(false);
   });
 });
 
 describe("alarm: ledger row cap", () => {
-  it("trims to the newest N rows whatever their age, and then has nothing due", async () => {
+  it("trims to the newest N rows whatever their age, and then has only its metrics left to expire", async () => {
     const w = workspace();
     const clock = await w.useClock();
     clock.now += DAY; // due "now" must still be in the real future, or the runtime fires the alarm by itself
@@ -146,7 +152,7 @@ describe("alarm: ledger row cap", () => {
     expect(rows).toHaveLength(1000);
     expect(rows[rows.length - 1].event).toBe("ledger_pruned");
     expect(rows[0].seq).toBe(rows[rows.length - 1].seq - 999);
-    expect(await w.alarmAt()).toBeNull();
+    expect(await w.alarmAt()).toBe(metricsExpiry(clock.now));
   });
 });
 

@@ -167,6 +167,7 @@ export class SqlStore implements Store {
   putSetting(name: string, value: string) {
     this.storage.sql.exec("INSERT OR REPLACE INTO settings (name, value) VALUES (?, ?)", name, value);
   }
+  deleteSetting(name: string) { this.storage.sql.exec("DELETE FROM settings WHERE name = ?", name); }
 
   // seq orders results by when they were last written: a replaced result moves to the end.
   putGate(gate: GateRecord) {

@@ -1,5 +1,6 @@
 import { describe, expect, it as vitestIt } from "vitest";
 import { CoordinationEngine } from "../src/core/engine";
+import { METRICS_KEEP_DAYS } from "../src/core/metrics";
 import { DEFAULT_REACHABILITY } from "../src/core/reachability";
 import { DEFAULT_RETENTION, PRUNE_BATCH, PRUNE_CONTINUE_MS, PRUNE_INTERVAL_MS, type RetentionPolicy } from "../src/core/retention";
 import type { Store } from "../src/core/store";
@@ -39,6 +40,8 @@ export function retentionSuite(
   /** `count` ledger rows (agent_registered), stamped at the current time. */
   const fill = (count: number) => { for (let i = 0; i < count; i++) engine.registerAgent(`filler-${++n}`); };
   const all = (): LedgerEvent[] => engine.ledger(0, 100_000);
+  /** When the pilot metrics counted for a UTC day pass their age limit (docs/issues/112). */
+  const metricsExpiry = (day: number) => (day + METRICS_KEEP_DAYS) * DAY;
   const events = (name: string) => all().filter((e) => e.event === name);
 
   describe("retention policy", () => {
@@ -178,7 +181,7 @@ export function retentionSuite(
       retain({ ledgerMaxRows: 1000, ledgerMaxAgeMs: null });
       fill(1100);
       engine.pruneRetention();
-      expect(engine.nextPruneAt()).toBeUndefined(); // an idle workspace settles
+      expect(engine.nextPruneAt()).toBe(metricsExpiry(100)); // an idle workspace settles: only its metrics are left to expire
 
       fill(10);
       expect(engine.nextPruneAt()).toBe(clock + PRUNE_INTERVAL_MS); // over again, but one run per pause
@@ -303,7 +306,11 @@ export function retentionSuite(
       const result = engine.pruneRetention();
       expect(result.ledgerRows).toBe(1);
       expect(all()).toEqual([]); // the old summary went, and no new one was written
-      expect(engine.nextPruneAt()).toBeUndefined();
+      expect(engine.nextPruneAt()).toBe(metricsExpiry(100)); // only the pilot metrics of that day are left (issue 112)
+      clock = metricsExpiry(100);
+      engine.pruneRetention();
+      expect(all()).toEqual([]);
+      expect(engine.nextPruneAt()).toBeUndefined(); // and then nothing at all
     });
   });
 

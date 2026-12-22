@@ -16,6 +16,8 @@ Add `ALM_TENANT=<tenant>` for a tenant's workspace. The dashboard's "Pilot metri
 
 The claim and release that `alm doctor` makes to check a setup are not counted.
 
+Counts are kept for 90 UTC days, today included, and then deleted, also in a workspace nobody uses. 90 days is the longest window a report can ask for, and covers a pilot of 8 to 12 weeks. If a pilot is extended, save a report before its first days pass that limit.
+
 Read `coveredFrom` first: if it is later than `window.from`, the window is only partly measured.
 
 ## Metrics and targets

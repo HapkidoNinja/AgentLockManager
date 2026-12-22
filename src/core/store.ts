@@ -45,6 +45,7 @@ export interface Store {
   /** Workspace settings, such as `pathCase`. */
   getSetting(name: string): string | undefined;
   putSetting(name: string, value: string): void;
+  deleteSetting(name: string): void;
 
   /** Gate results (issue 018): one per (sha, agentId), replaced by a newer one. */
   putGate(gate: GateRecord): void;
@@ -185,6 +186,7 @@ export class MemoryStore implements Store {
 
   getSetting(name: string) { return this.settings.get(name); }
   putSetting(name: string, value: string) { this.settings.set(name, value); }
+  deleteSetting(name: string) { this.settings.delete(name); }
 
   putGate(gate: GateRecord) {
     const id = `${gate.sha}\u0000${gate.agentId}`;
