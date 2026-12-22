@@ -401,6 +401,8 @@ export class GitHubWatcher {
   private async sync(row: Row, client: GitHubClient, tokens: Map<string, Promise<string>>): Promise<void> {
     const w = row.watch;
     const { ref } = w;
+    /** A check run was sent and GitHub's answer has not arrived: it may show that run without our knowing. */
+    let unanswered = false;
     try {
       const auth = await this.tokenFor(ref, client, tokens);
 
@@ -421,6 +423,18 @@ export class GitHubWatcher {
         files = { sha: facts.headSha, count: listed.length, complete };
       }
       const paths = listed ?? this.readPaths(ref.repoId, ref.number);
+      if (listed) {
+        // Stored before the decision, with no await between them (issue 107): noteCommits finds a
+        // watch by its stored files and commit, so a claim or gate result that lands while the run
+        // is being posted makes it due again. If the mark moved meanwhile, it is due again already.
+        const known = files;
+        this.storage.transactionSync(() => {
+          const current = this.read(ref.repoId, ref.number);
+          if (current?.mark !== row.mark) return;
+          this.write(ref.repoId, ref.number, { ...current.watch, facts, files: known }, current.dueAt);
+          this.replacePaths(ref.repoId, ref.number, paths);
+        });
+      }
 
       // The engine decides, synchronously, on the state as it is now.
       let outcome: Parameters<typeof renderCheck>[0]["outcome"];
@@ -437,7 +451,13 @@ export class GitHubWatcher {
       } catch (err) {
         outcome = { error: (err as Error).message };
       }
-      const rendered = renderCheck({ workspace: ref.workspace, facts, files: { count: files.count, complete: files.complete }, outcome });
+      const rendered = renderCheck({
+        workspace: ref.workspace,
+        facts,
+        files: { count: files.count, complete: files.complete },
+        outcome,
+        liveLeases: this.engine.state().leases.length,
+      });
       const digest = await sha256Hex(JSON.stringify(rendered.decision));
 
       const verdict = mergeVerdict("result" in outcome ? outcome.result : undefined);
@@ -446,6 +466,7 @@ export class GitHubWatcher {
       /** Set when this run is the commit's first verdict, or a different one: it goes in the ledger. */
       let changed: MergeVerdict | undefined;
       if (w.force || !posted || posted.sha !== facts.headSha || posted.digest !== digest) {
+        unanswered = true;
         const run = await client.createCheckRun(auth, ref.repo, {
           name: CHECK_NAME,
           head_sha: facts.headSha,
@@ -455,6 +476,7 @@ export class GitHubWatcher {
           external_id: ref.workspace,
           output: { title: rendered.title, summary: rendered.summary },
         });
+        unanswered = false;
         if (posted?.sha !== facts.headSha || posted.verdict !== verdict) changed = verdict;
         posted = { sha: facts.headSha, digest, checkRunId: run.id, conclusion: rendered.conclusion, verdict };
       }
@@ -476,7 +498,6 @@ export class GitHubWatcher {
         }
         if (current.mark === row.mark) {
           this.write(ref.repoId, ref.number, { ...w, facts, files, posted, force: false, failures: 0, alerted: undefined }, null);
-          if (listed) this.replacePaths(ref.repoId, ref.number, listed);
         } else {
           // Something changed while posting: it stays due and is checked again. Record what GitHub now shows.
           this.write(ref.repoId, ref.number, { ...current.watch, posted, failures: 0, alerted: undefined }, current.dueAt ?? this.now());
@@ -498,7 +519,9 @@ export class GitHubWatcher {
         if (!current) return;
         const n = current.watch.failures + 1;
         const retryAt = this.now() + Math.min(BASE_BACKOFF_MS * 2 ** (n - 1), MAX_BACKOFF_MS);
-        this.write(ref.repoId, ref.number, { ...current.watch, failures: n, posted: unverified ?? current.watch.posted }, retryAt);
+        // After an unanswered post `posted` may not be what GitHub shows, so the retry posts whatever it decides (issue 107).
+        const force = current.watch.force || unanswered;
+        this.write(ref.repoId, ref.number, { ...current.watch, force, failures: n, posted: unverified ?? current.watch.posted }, retryAt);
       });
     }
   }
