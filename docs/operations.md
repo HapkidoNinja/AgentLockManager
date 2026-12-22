@@ -17,8 +17,10 @@ Set each secret with `npx wrangler secret put NAME --env staging`.
 | `API_TOKEN` | secret | Staging operator secret. Needed to create the canary tenant. |
 | `CANARY_TOKEN` | secret | An agent token of the canary workspace. Without it the cron logs `canary_result` with `failed: "not_configured"` and does nothing else. |
 | `ALERT_WEBHOOK_URL` | secret | An https URL that accepts `POST {"text": "..."}` (a Slack incoming webhook works). Without it a failure is logged and counted but nobody is told. |
-| `CANARY_TARGET_URL` | variable | Base URL of the deployment to watch, for example production's `https://<name>.<account>.workers.dev`. Empty: staging watches itself. |
+| `CANARY_TARGET_URL` | variable | Base URL of the deployment to watch, for example production's `https://<name>.<account>.workers.dev`, or staging's own URL. A `workers.dev` URL of the same account works only with the flag below. Empty: staging calls its own handler, which checks the service but cannot see an outage. |
 | `CANARY_TENANT`, `CANARY_WORKSPACE` | variables | Default `canary` and `canary`. |
+
+**The `global_fetch_strictly_public` flag.** Cloudflare refuses a `fetch` from one Worker to another on the same `workers.dev` subdomain with [error 1042](https://developers.cloudflare.com/workers/observability/errors/) unless the calling Worker has this [compatibility flag](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#global-fetch-strictly-public). `wrangler.jsonc` sets it in `env.staging` only, because only staging runs the canary. An environment's `compatibility_flags` replace the top-level list, so a flag added at the top level must be added to `env.staging` too. The flag does nothing in local development, so only a deployed canary shows that it works.
 
 **Production** takes one of these too: set `ALERT_WEBHOOK_URL` there as well (`npx wrangler secret put ALERT_WEBHOOK_URL`) to receive the merge-check alerts below. The canary's other settings stay in staging.
 
@@ -49,7 +51,7 @@ Issue 076. Both environments run an hourly GitHub resync (`7 * * * *`), which do
 
 Done by the owner, with a log of the times:
 
-1. With the canary running green, stop the target (for example point `CANARY_TARGET_URL` at a Worker you disabled). Note the time. An alert must arrive within 10 minutes.
+1. Set `CANARY_TARGET_URL` first: with it empty the canary cannot see an outage. With the canary running green, stop the target (for example disable its `workers.dev` route in the dashboard, or point `CANARY_TARGET_URL` at a Worker you disabled). Note the time. An alert must arrive within 10 minutes.
 2. Seed a violation in the canary workspace of staging (two exclusive leases for one key, written through the Durable Object's storage in a test deployment). The next run's `verify` step fails and alerts.
 3. Send a request to a workspace stamped with another tenant. One `security_event` appears in Workers Logs.
 
