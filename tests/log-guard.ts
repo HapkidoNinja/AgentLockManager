@@ -25,11 +25,30 @@ export const knownSecrets = (): ReadonlySet<string> => state.secrets;
 const b64 = (s: string) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/=+$/, "");
 const b64url = (s: string) => b64(s).replace(/\+/g, "-").replace(/\//g, "_");
 
+/** Shortest secret looked for: anything shorter would match ordinary text. */
+const MIN_SECRET = 12;
+
+/** Every form of every secret, by its first MIN_SECRET characters, so a line is read once however many secrets there are. */
+function indexForms(secrets: Iterable<string>): Map<string, Set<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const s of secrets) {
+    for (const form of [s, b64(s), b64url(s)]) {
+      const start = form.slice(0, MIN_SECRET);
+      const forms = index.get(start);
+      if (forms) forms.add(form);
+      else index.set(start, new Set([form]));
+    }
+  }
+  return index;
+}
+
 /** Why a log line may not be written, or undefined if it is clean. */
-export function leakIn(line: string, secrets: Iterable<string> = state.secrets): string | undefined {
+export function leakIn(line: string, secrets: Iterable<string> = state.secrets, index = indexForms(secrets)): string | undefined {
   const prefix = line.match(/almt?_/)?.[0];
   if (prefix) return `the token prefix ${prefix}`;
-  for (const s of secrets) if ([s, b64(s), b64url(s)].some((form) => line.includes(form))) return "a secret used or issued in this file";
+  for (let i = 0; i + MIN_SECRET <= line.length; i++) {
+    for (const form of index.get(line.slice(i, i + MIN_SECRET)) ?? []) if (line.startsWith(form, i)) return "a secret used or issued in this file";
+  }
   return undefined;
 }
 
@@ -51,7 +70,7 @@ export function invocationLog(request: Request): string {
 
 const SECRET_FIELD = /^(?:token|secret|code|credential|recoveryCode|ticket)$/;
 function noteSecret(value: unknown): void {
-  if (typeof value === "string" && value.length >= 12) state.secrets.add(value);
+  if (typeof value === "string" && value.length >= MIN_SECRET) state.secrets.add(value);
 }
 function noteIssued(value: unknown): void {
   if (Array.isArray(value)) return value.forEach(noteIssued);
@@ -107,8 +126,9 @@ if (!(globalThis as any).__almLogGuardInstalled) {
   const check = () => {
     const fresh = state.lines.slice(checked);
     checked = state.lines.length;
+    const index = indexForms(state.secrets);
     for (const line of fresh) {
-      const leak = leakIn(line);
+      const leak = leakIn(line, state.secrets, index);
       // The line itself is not printed: it would put the secret in the test log.
       if (leak) throw new Error(`A log line holds ${leak}. It starts: ${line.slice(0, 60).replace(/almt?_\S*/g, "<token>")}`);
     }

@@ -61,7 +61,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | L3 | Results of our own test runs, in staging only, and alerts we could not send | Reliability |
 | L4 | Workspace errors: error details, retry count | Fixing faults |
 | L5 | Failed probes: lease and probe ids, error | Fixing faults |
-| L6 | Account registry errors: error details, counts | Fixing faults |
+| L6 | Account registry errors and failed rate limit checks: error details, counts | Fixing faults |
 | L7 | Failed merge checks: GitHub's **repository id**, pull request number, error details | Fixing faults |
 | L8 | GitHub deliveries and resyncs: tenant id, GitHub's installation and **repository ids**, counts, error details | Fixing faults |
 | L9 | Cloudflare's record of each request: address requested (with tenant and workspace name), method, status, headers and connection data, which can include your **IP address** and approximate location. Credentials are masked, and query strings are left out. Not the content of requests or replies | Security and fixing faults |
