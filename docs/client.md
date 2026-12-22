@@ -94,7 +94,31 @@ export ALM_URL=https://<your-worker> ALM_WORKSPACE=my-repo ALM_TOKEN=alm_...
 alm claim migrations --ttl 10m -- npm run migrate
 ```
 
-It is not published to npm. To build one yourself: `npm run build:cli` writes `build/agent-lock-manager-cli-<version>.tgz` (`scripts/pack-cli.mjs`, `tsconfig.build.json`). The release workflow (`.github/workflows/release.yml`) refuses a tag that does not match the `version` in `package.json`.
+On Windows, npm scripts need `-- cmd /c npm run migrate` (in Git Bash, `cmd //c`), and PowerShell needs the separator quoted: `'--'` ([why](onboarding.md#10-first-claim-and-release)).
+
+It is not published to npm. To build one yourself, run `npm run build:cli`: it writes `build/agent-lock-manager-cli-<version>.tgz` (`scripts/pack-cli.mjs`, `tsconfig.build.json`). To check a tarball:
+
+```
+node scripts/smoke-cli.mjs build/agent-lock-manager-cli-<version>.tgz          # against a local stand-in for the service
+node scripts/smoke-cli.mjs build/agent-lock-manager-cli-<version>.tgz --live   # against ALM_URL, ALM_WORKSPACE, ALM_TOKEN (and ALM_TENANT)
+```
+
+It installs the tarball in an empty folder, checks that it holds exactly the expected files and no secrets, email addresses or local paths, then claims a key through the installed `alm` and releases it. `--live` uses one random key under `path:.alm-smoke/`.
+
+### Publish a release
+
+Pushing a `v*` tag publishes; nothing else does. From an up-to-date `main` with green CI:
+
+1. The tag must match `version` in `package.json`. For a new version, run `npm version <version> --no-git-tag-version`, and merge that change first.
+2. Tag and push:
+   ```
+   git switch main && git pull --ff-only
+   git tag v<version> && git push origin v<version>
+   ```
+3. The release workflow (`.github/workflows/release.yml`) refuses a tag that does not match, runs the tests, builds the tarball once, runs it on Linux, macOS and Windows with Node 20 and 24 (`cli-package.yml`), and only then creates the GitHub Release with that same tarball.
+4. Check the published file: `gh release download v<version> --pattern '*.tgz'`, then `node scripts/smoke-cli.mjs <file> --live` with a staging agent token.
+
+If the workflow fails, no Release exists. Fix `main`, delete the tag (`git push origin :v<version>` and `git tag -d v<version>`) and tag again. Once a Release exists, don't move its tag: release a new version.
 
 ### From a clone
 

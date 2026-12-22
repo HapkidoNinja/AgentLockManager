@@ -55,7 +55,7 @@ These are not part of the 30 minutes.
    curl -i $ALM_URL/v1/workspaces/x/state       # 404: hosted mode is on (401 means it is off)
    curl -i $ALM_URL/github/webhook              # 405: the GitHub App is configured (404 means it is not)
    ```
-5. Get the CLI tarball, `agent-lock-manager-cli-<version>.tgz`, to the partner. It comes from a GitHub Release for a `v*` tag. **No release has been published yet**, so until there is one, build it from a clone with `npm ci && npm run build:cli` (it lands in `build/`) and send it.
+5. Get the CLI tarball, `agent-lock-manager-cli-<version>.tgz`, to the partner. It comes from a GitHub Release for a `v*` tag. **No release has been published yet** ([how to publish one](client.md#publish-a-release)), so until there is one, build it from a clone with `npm ci && npm run build:cli` (it lands in `build/`) and send it.
 
 ### Partner
 

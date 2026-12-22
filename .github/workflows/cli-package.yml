@@ -1,0 +1,61 @@
+name: CLI package
+
+# Builds the alm CLI tarball once, then installs and runs it in an empty folder on Linux, macOS and Windows
+# (scripts/smoke-cli.mjs). Runs on pull requests that can change the package; release.yml calls it and
+# attaches the same tarball. Publishes nothing.
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - src/client/**
+      - src/core/paths.ts
+      - src/core/types.ts
+      - scripts/pack-cli.mjs
+      - scripts/smoke-cli.mjs
+      - tsconfig*.json
+      - package.json
+      - package-lock.json
+      - LICENSE.md
+      - .github/workflows/cli-package.yml
+      - .github/workflows/release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alm-cli
+          path: build/agent-lock-manager-cli-*.tgz
+          if-no-files-found: error
+
+  smoke:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [20, 24]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: alm-cli
+          path: build
+      # No npm ci: nothing but Node, npm and the tarball.
+      - run: node scripts/smoke-cli.mjs build/agent-lock-manager-cli-*.tgz
+        shell: bash
