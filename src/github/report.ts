@@ -183,7 +183,7 @@ export function renderUnverified(workspace: string, failures: number): Pick<Rend
     conclusion: "failure",
     title: "Could not re-check leases",
     summary: [
-      `Agent Lock Manager could not re-check this pull request against workspace ${code(workspace)} after ${failures} attempts in a row, so its earlier pass may no longer hold.`,
+      `Agent Lock Manager could not re-check this pull request against workspace ${code(workspace)} after ${failures} attempts in a row, so an earlier pass may no longer hold.`,
       "",
       "It fails until a check succeeds. Retries continue every 15 minutes, and any new push, edit or re-run retries at once.",
     ].join("\n"),
