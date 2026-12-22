@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 // can reach /mcp loads the module itself, before its first test (issue #109).
 
 const files = Object.fromEntries(
-  ["runtime", "runtime-operator"].flatMap((dir) =>
+  ["runtime", "runtime-operator", "redteam"].flatMap((dir) =>
     readdirSync(`tests/${dir}`).filter((f) => f.endsWith(".test.ts")).map((f) => [`${dir}/${f}`, readFileSync(`tests/${dir}/${f}`, "utf8")]),
   ),
 );

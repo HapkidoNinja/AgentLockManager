@@ -80,7 +80,7 @@ describe("arguments and state", () => {
     expect(parsed).toEqual(STATE);
     expect(() => parseState(JSON.stringify({ ...STATE, agents: [{ name: "mallory", id: "x" }] }))).toThrow(/Bad agent entry/);
     expect(() => parseState(JSON.stringify({ ...STATE, agents: [{ name: "laptop-alpha", id: "../x" }] }))).toThrow(/Bad agent entry/);
-    expect(() => parseState(JSON.stringify({ ...STATE, workspace: "a/b" }))).toThrow(/workspace/);
+    for (const workspace of ["a/b", ".", ".."]) expect(() => parseState(JSON.stringify({ ...STATE, workspace })), workspace).toThrow(/workspace/);
     expect(() => parseState(JSON.stringify({ ...STATE, github: "bad login" }))).toThrow(/GitHub login/);
     expect(() => parseState(JSON.stringify({ ...STATE, agents: [] }))).toThrow(/no agents/);
   });

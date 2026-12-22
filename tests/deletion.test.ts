@@ -54,6 +54,21 @@ describe("deleting a workspace", () => {
     expect(code(() => dir.beginWorkspaceDeletion("acme", "a:b", admin("acme", "h")))).toBe("invalid_input");
   });
 
+  it("still deletes a workspace created while '.' and '..' were allowed, by name, and does not let it be created again", () => {
+    const { dir, store } = setup();
+    tenant(dir, "acme", "h", ["main"]);
+    for (const name of [".", ".."]) {
+      expect(code(() => dir.beginWorkspaceDeletion("acme", name, admin("acme", "h"))), name).toBe("not_found");
+      store.putWorkspace({ tenantId: "acme", name, createdAt: 1 });
+      expect(code(() => dir.beginWorkspaceDeletion("acme", name, OPERATOR)), name).toBe("forbidden");
+      expect(code(() => dir.beginWorkspaceDeletion("acme", name, admin("acme", "wrong"))), name).toBe("unauthorized");
+      const { workspace, actor } = dir.beginWorkspaceDeletion("acme", name, admin("acme", "h"));
+      expect(dir.finishWorkspaceDeletion("acme", workspace.name, actor), name).toBe(true);
+      expect(code(() => dir.createWorkspace("acme", name, admin("acme", "h"))), name).toBe("invalid_input");
+    }
+    expect(dir.listWorkspaces("acme", admin("acme", "h")).map((w) => w.name)).toEqual(["main"]);
+  });
+
   it("stops routing as soon as it is marked, refuses re-creation until it finishes, and can be repeated", () => {
     const { dir } = setup();
     tenant(dir, "acme", "h", ["main", "keep"]);

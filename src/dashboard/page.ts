@@ -165,7 +165,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   var MAX_EVENTS = 500;
   var CONTENDER_WINDOW_MS = 10 * 60 * 1000;
   // "workspace" (the default tenant) or "tenant/workspace" (docs/issues/049).
-  var WORKSPACE_RE = /^(?:[a-z0-9-]{1,40}\\/)?[A-Za-z0-9._-]{1,128}$/;
+  var WORKSPACE_RE = /^(?:[a-z0-9-]{1,40}\\/)?(?!\\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
   function pathOf(target) { return target.split("/").map(encodeURIComponent).join("/"); }
 
   var socket = null, retryTimer = null, retries = 0, everOpened = false;

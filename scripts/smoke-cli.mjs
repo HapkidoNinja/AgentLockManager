@@ -27,6 +27,7 @@ const FILES = [
   "dist/client/client.js",
   "dist/client/doctor.js",
   "dist/client/hook.js",
+  "dist/core/names.js",
   "dist/core/paths.js",
   "dist/core/types.js",
   "package.json",

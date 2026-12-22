@@ -43,7 +43,7 @@ describe("built alm CLI", () => {
     const run = spawnSync(process.execPath, ["scripts/smoke-cli.mjs", join(dir, `agent-lock-manager-cli-${pkg.version}.tgz`)], { encoding: "utf8" });
     expect(run.stderr).toBe("");
     expect(run.status).toBe(0);
-    expect(run.stdout).toContain(`ok: alm ${pkg.version}, 10 files`);
+    expect(run.stdout).toContain(`ok: alm ${pkg.version}, 11 files`);
   }, 60_000); // npm install and four real node processes
 
   // docs/issues/082: the Claude Code hook must work from the built package, not only from sources.

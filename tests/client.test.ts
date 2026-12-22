@@ -78,6 +78,13 @@ describe("requests", () => {
     expect(seen).toBe("https://alm.test/v1/workspaces/my%20repo/ledger?since=12");
   });
 
+  it("refuses '.' and '..' as a workspace or tenant, which would send the token to another route", () => {
+    for (const dots of [".", ".."]) {
+      expect(() => new AlmClient({ baseUrl: "https://alm.test", workspace: dots }), dots).toThrow(/workspace cannot be/);
+      expect(() => new AlmClient({ baseUrl: "https://alm.test", workspace: "main", tenant: dots }), dots).toThrow(/tenant cannot be/);
+    }
+  });
+
   it("puts a tenant in the path (docs/issues/049), and leaves a workspace with no tenant where it always was", async () => {
     const seen: string[] = [];
     const fetch = async (u: string) => (seen.push(u), reply([]));

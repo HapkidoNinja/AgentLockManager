@@ -7,6 +7,8 @@
 // It only calls the service's public routes, with the agent's own token, and holds no rules: what
 // the service answers is reported as it is. The token is never sent over plain http to a remote host.
 
+import { WORKSPACE_NAME } from "../core/names.ts";
+
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type CheckStatus = "ok" | "warn" | "fail" | "skip";
@@ -38,7 +40,6 @@ export interface DoctorOptions {
 
 export const DOCTOR_CHECKS = ["url", "tls", "token", "workspace", "mcp", "github", "canary"] as const;
 
-const WORKSPACE = /^[A-Za-z0-9._-]{1,128}$/;
 const TENANT = /^[a-z0-9-]{1,40}$/;
 const TLS_CODES = /CERT|SSL|TLS|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|HOSTNAME|ERR_TLS/i;
 
@@ -131,8 +132,8 @@ export async function runDoctor(settings: DoctorSettings, options: DoctorOptions
   // ----- settings that need no request -----
   const workspace = settings.workspace;
   const tenant = settings.tenant || undefined;
-  if (!workspace || !WORKSPACE.test(workspace)) {
-    add("workspace", "fail", workspace ? `ALM_WORKSPACE is not a workspace name: ${workspace}.` : "ALM_WORKSPACE is not set.", "export ALM_WORKSPACE=<workspace> (letters, digits, '.', '_' and '-'; up to 128).");
+  if (!workspace || !WORKSPACE_NAME.test(workspace)) {
+    add("workspace", "fail", workspace ? `ALM_WORKSPACE is not a workspace name: ${workspace}.` : "ALM_WORKSPACE is not set.", "export ALM_WORKSPACE=<workspace> (letters, digits, '.', '_' and '-'; up to 128; not '.' or '..').");
   }
   if (tenant && !TENANT.test(tenant)) {
     add("workspace", "fail", `ALM_TENANT is not a tenant id: ${tenant}.`, "Set ALM_TENANT to your tenant id (lowercase letters, digits and '-'), or unset it for a workspace without a tenant.");

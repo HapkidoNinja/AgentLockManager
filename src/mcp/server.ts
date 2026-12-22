@@ -77,11 +77,21 @@ function unauthorized(message: string): Response {
   });
 }
 
+/** The CORS preflight's answer. The handler replies before it builds a server, so nothing can be called through it. */
+function preflight(request: Request): Promise<Response> {
+  const nothing: Send = () => Promise.reject(new Error("A preflight calls nothing."));
+  return createMcpHandler(() => buildMcpServer(nothing), { route: new URL(request.url).pathname }).fetch(request);
+}
+
 /**
  * Serves one MCP request for `workspace`. The bearer token is checked before the MCP exchange,
  * so a bad token gets HTTP 401 (what MCP clients expect) instead of a session whose every tool fails.
  */
 export async function serveMcp(request: Request, env: Env, workspace: string, tenant: string = DEFAULT_TENANT): Promise<Response> {
+  // A browser asks this before its first real request, and never sends the token with it. The answer is the MCP
+  // handler's own and is the same for every path and caller: no tenant, workspace or token is looked up.
+  if (request.method === "OPTIONS") return preflight(request);
+
   const authorization = request.headers.get("authorization");
   if (env.API_TOKEN && !authorization) return unauthorized("A bearer token is required.");
 
@@ -90,7 +100,7 @@ export async function serveMcp(request: Request, env: Env, workspace: string, te
   // MCP clients expect the challenge header on a 401, which the REST routes do not send.
   if (!route.ok) return route.response.status === 401 ? unauthorized("Invalid or revoked token.") : route.response;
   const send = coordinatorSender(route.routed);
-  if (authorization && request.method !== "OPTIONS") {
+  if (authorization) {
     // Any valid principal may read the ledger. Reading past its end changes nothing and
     // returns nothing, so it checks the token in the Coordinator at the cost of one lookup.
     const probe = await send({ method: "GET", path: `ledger?since=${Number.MAX_SAFE_INTEGER}` });

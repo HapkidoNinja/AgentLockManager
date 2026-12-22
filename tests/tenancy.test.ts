@@ -290,7 +290,10 @@ describe("workspaces belong to a tenant", () => {
     const dir = directory();
     enroll(dir, "acme", "ha");
     const by = admin("acme", "ha");
-    for (const bad of ["", "a b", "a:b", "a/b", "x".repeat(129), 5, undefined]) expect(code(() => dir.createWorkspace("acme", bad, by)), String(bad)).toBe("invalid_input");
+    for (const bad of ["", "a b", "a:b", "a/b", ".", "..", "%2e", "%2e%2e", ".%2E", "..\n", "x".repeat(129), 5, undefined]) expect(code(() => dir.createWorkspace("acme", bad, by)), String(bad)).toBe("invalid_input");
+    for (const bad of [".", "..", "a.b", "%2e%2e"]) expect(code(() => dir.createTenant({ id: bad, enrollment: { id: "c", hash: "h" } }, OPERATOR)), bad).toBe("invalid_input");
+    for (const good of ["...", ".a", "a..", "owner.repo"]) expect(dir.createWorkspace("acme", good, by).created, good).toBe(true);
+    for (const name of ["...", ".a", "a..", "owner.repo"]) dir.finishWorkspaceDeletion("acme", name, dir.beginWorkspaceDeletion("acme", name, by).actor);
     dir.setLimits("acme", { workspaces: MAX_WORKSPACES_PER_TENANT }, OPERATOR);
     for (let i = 0; i < MAX_WORKSPACES_PER_TENANT; i++) dir.createWorkspace("acme", `w${i}`, by);
     expect(code(() => dir.createWorkspace("acme", "one-too-many", by))).toBe("tenant_limit");

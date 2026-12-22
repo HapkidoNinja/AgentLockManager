@@ -95,8 +95,8 @@ describe("dashboard page script", () => {
     const body = inlineScripts((await servedPage()).html).map((s) => s.body).join("\n");
     const re = body.match(/var WORKSPACE_RE = (\/.*\/);/)![1];
     const ok = new Function(`return ${re};`)() as RegExp;
-    for (const good of ["main", "acme/main", "a/b.c_d-e"]) expect(ok.test(good), good).toBe(true);
-    for (const bad of ["", "Acme/main", "a/b/c", "/main", "acme/", "a b", "acme:main"]) expect(ok.test(bad), bad).toBe(false);
+    for (const good of ["main", "acme/main", "a/b.c_d-e", "...", "acme/.x"]) expect(ok.test(good), good).toBe(true);
+    for (const bad of ["", "Acme/main", "a/b/c", "/main", "acme/", "a b", "acme:main", ".", "..", "acme/.", "acme/.."]) expect(ok.test(bad), bad).toBe(false);
     expect(body).toContain('"/v1/tenants/" + encodeURIComponent(workspace.split("/")[0]) + "/workspaces/"');
 
     const text = new Function(`${body.match(/function actorText\(a\) \{[\s\S]*?\n  \}/)![0]}; return actorText;`)() as (a: unknown) => string;

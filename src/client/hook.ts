@@ -16,6 +16,7 @@
 // The hook holds no coordination rules beyond "is this path covered by a lease I hold"; the service
 // decides who holds what. It is a local guard for one editor, and the lock stays the safety property.
 
+import { isDotName } from "../core/names.ts";
 import { coversPath, parseFilePath, parsePathKey, type PathOptions } from "../core/paths.ts";
 import type { Lease } from "../core/types";
 
@@ -183,6 +184,8 @@ export function workspaceBase(baseUrl: string, workspace: string, tenant: string
     return { ok: false, reason: `ALM_URL is not a URL (${baseUrl}). Set it to the service's origin, such as https://alm.example.workers.dev.` };
   }
   if (url.protocol !== "https:" && url.protocol !== "http:") return { ok: false, reason: `ALM_URL must start with https:// (got ${url.protocol}).` };
+  if (isDotName(workspace)) return { ok: false, reason: `ALM_WORKSPACE is not a workspace name (${workspace}).` };
+  if (tenant && isDotName(tenant)) return { ok: false, reason: `ALM_TENANT is not a tenant id (${tenant}).` };
   const root = baseUrl.replace(/\/+$/, "");
   return {
     ok: true,

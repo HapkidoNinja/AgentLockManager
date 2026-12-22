@@ -12,7 +12,7 @@
 import { isHosted } from "../core/config";
 import { hashToken, TENANT_TOKEN_PREFIX } from "../core/engine";
 import { InputError, readBoundedText } from "../core/limits";
-import { DEFAULT_TENANT, doNameFor, equalHashes, limitsFor, TENANT_ADMIN_HEADER, TENANT_AGENT_LIMIT_HEADER, TENANT_HEADER, TENANT_ID, type Resolution, type TenantCaller, type TenantLimits } from "../core/tenancy";
+import { DEFAULT_TENANT, doNameFor, equalHashes, limitsFor, TENANT_ADMIN_HEADER, TENANT_AGENT_LIMIT_HEADER, TENANT_HEADER, TENANT_ID, WORKSPACE_NAME, type Resolution, type TenantCaller, type TenantLimits } from "../core/tenancy";
 import type { Coordinator, Env } from "../do/coordinator";
 import type { RegistryReply } from "../do/registry";
 import { limitTenant, ResolveCache, type LimitEnv } from "./limits";
@@ -101,6 +101,7 @@ async function resolve(env: Env, tenant: string, workspace: string, authorizatio
  * table in its own workspace, so another tenant's token never works here.
  */
 export async function routeToWorkspace(env: Env & LimitEnv, tenant: string, workspace: string, authorization: string | null): Promise<RouteResult> {
+  if (!WORKSPACE_NAME.test(workspace)) return { ok: false, response: json({ error: "not_found" }, 404) };
   if (tenant === DEFAULT_TENANT) {
     // A hosted deployment has no default tenant, by any path (docs/issues/069).
     if (isHosted(env)) return { ok: false, response: json({ error: "not_found" }, 404) };
@@ -214,6 +215,11 @@ async function tenantRoute(request: Request, env: Env): Promise<Response | undef
   if (ws && request.method === "DELETE") return deleteWorkspace(request, env, ws[1], ws[2]);
   const m = url.pathname.match(TENANT_ROUTE);
   if (!m) return undefined;
+  // A tenant is deleted only by its exact path. With a slash after it, the path may have been written for something
+  // below the tenant, so nothing is deleted. The answer is the same for every caller.
+  if (request.method === "DELETE" && url.pathname.endsWith("/")) {
+    return json({ error: "not_found", message: 'This path takes no trailing slash with DELETE. To delete a workspace by name: POST /v1/tenants/<tenant>/workspaces/remove {"name"}.' }, 404);
+  }
   const [, tenantId, a, b] = m;
   const route = [a, b].filter(Boolean).join("/");
   const key = `${request.method} ${tenantId === undefined ? "" : ":tenant"}${route ? `/${route}` : ""}`;
@@ -260,6 +266,9 @@ async function tenantRoute(request: Request, env: Env): Promise<Response | undef
         return reply(await registryStub.listWorkspaces(tenantId, by));
       case "POST :tenant/workspaces":
         return reply(await registryStub.createWorkspace(tenantId, body.name, by), 201);
+      case "POST :tenant/workspaces/remove":
+        // The same deletion as DELETE .../workspaces/<workspace>, with the name in the body, where no URL parser changes it.
+        return refuseDefaultTenant(env, tenantId) ?? reply(await registryStub.deleteWorkspace(tenantId, body.name, by));
       case "GET :tenant/events":
         return reply(await registryStub.events(tenantId, Number(url.searchParams.get("since") ?? 0), by));
       case "DELETE :tenant": {
