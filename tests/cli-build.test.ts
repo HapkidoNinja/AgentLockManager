@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,34 +8,43 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runCli } from "../src/client/cli";
 
-// docs/issues/081: the alm CLI ships as plain JavaScript. This compiles it exactly as
-// scripts/pack-cli.mjs does (tsconfig.build.json) and runs the result with no TypeScript support.
+// docs/issues/081: the alm CLI ships as plain JavaScript. This packs it with scripts/pack-cli.mjs, as a
+// release does, and runs the result with no TypeScript support.
 
 const pkg = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };
 
 describe("built alm CLI", () => {
   let dir: string;
+  let pkgDir: string;
   let bin: string;
 
-  // One build for every test here. 60 s: it runs the real TypeScript compiler, about 2 s alone and over 6 s on a busy machine.
+  // One build for every test here. 60 s: it runs the real TypeScript compiler and npm pack, a few seconds alone and more on a busy machine.
   beforeAll(() => {
-    dir = mkdtempSync(join(tmpdir(), "alm-build-"));
-    execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.build.json", "--outDir", join(dir, "dist")], { stdio: "pipe" });
-    writeFileSync(join(dir, "package.json"), JSON.stringify({ version: pkg.version, type: "module" }));
-    bin = join(dir, "dist", "client", "bin.js");
+    dir = mkdtempSync(join(tmpdir(), "alm build ")); // a space in the path must not break packing
+    execFileSync(process.execPath, ["scripts/pack-cli.mjs", dir], { stdio: "pipe" });
+    pkgDir = join(dir, "alm-cli");
+    bin = join(pkgDir, "dist", "client", "bin.js");
   }, 60_000);
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   it("compiles to JavaScript that answers --version", () => {
     expect(readFileSync(bin, "utf8").startsWith("#!/usr/bin/env node")).toBe(true);
     for (const f of ["bin.js", "cli.js", "client.js"]) {
-      expect(readFileSync(join(dir, "dist", "client", f), "utf8")).not.toMatch(/from "\.[^"]*\.ts"/);
+      expect(readFileSync(join(pkgDir, "dist", "client", f), "utf8")).not.toMatch(/from "\.[^"]*\.ts"/);
     }
     // --no-experimental-strip-types: prove the built file needs no TypeScript support.
     const run = spawnSync(process.execPath, ["--no-experimental-strip-types", bin, "--version"], { encoding: "utf8" });
     expect(run.status).toBe(0);
     expect(run.stdout.trim()).toBe(pkg.version);
   });
+
+  // The same check CI runs on Linux, macOS and Windows: file list, contents, then a claim through the installed `alm`.
+  it("installs from the tarball in an empty folder and runs", () => {
+    const run = spawnSync(process.execPath, ["scripts/smoke-cli.mjs", join(dir, `agent-lock-manager-cli-${pkg.version}.tgz`)], { encoding: "utf8" });
+    expect(run.stderr).toBe("");
+    expect(run.status).toBe(0);
+    expect(run.stdout).toContain(`ok: alm ${pkg.version}, 10 files`);
+  }, 60_000); // npm install and four real node processes
 
   // docs/issues/082: the Claude Code hook must work from the built package, not only from sources.
   // A real `node dist/client/bin.js hook pretooluse` process, fed Claude Code's JSON on stdin,
@@ -54,7 +63,7 @@ describe("built alm CLI", () => {
     const port = (server.address() as AddressInfo).port;
     try {
       // The path rules ship as JavaScript too.
-      expect(readFileSync(join(dir, "dist", "core", "paths.js"), "utf8")).toContain("export function coversPath");
+      expect(readFileSync(join(pkgDir, "dist", "core", "paths.js"), "utf8")).toContain("export function coversPath");
       const root = join(dir, "project");
       const run = (file: string, url = `http://127.0.0.1:${port}`) =>
         new Promise<{ code: number | null; stderr: string; stdout: string }>((resolve, reject) => {
