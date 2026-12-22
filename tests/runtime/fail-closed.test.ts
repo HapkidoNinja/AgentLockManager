@@ -1,6 +1,7 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 
 // Fail closed (docs/issues/069). This project binds ALLOW_OPEN_MODE=true (vitest.config.ts), so the rest of
 // the runtime tests run open. Here the Worker is given an environment with the flag and the secret both

@@ -22,7 +22,11 @@ const stubFor = (ws: string) => env.COORDINATOR.get(env.COORDINATOR.idFromName(w
 /** Runs code inside the workspace's Durable Object (typed loosely: the RPC types recurse too deep here). */
 const inObject = <R>(ws: string, fn: (instance: any, state: DurableObjectState) => R | Promise<R>): Promise<R> =>
   runInDurableObject(stubFor(ws) as DurableObjectStub, fn as (instance: unknown, state: DurableObjectState) => Promise<unknown>) as Promise<R>;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Moves the workspace's clock to `ms` ahead of real time, so a lease lapses without a wait. Only ever move it forward. */
+const setClockAhead = (ws: string, ms: number) =>
+  inObject(ws, (instance, state) => {
+    instance.engine = new CoordinationEngine(new SqlStore(state.storage), () => Date.now() + ms);
+  });
 
 /** Runs the `alm` CLI in process against the Worker, as a demo window would. */
 async function alm(argv: string[], cliEnv: Record<string, string>) {
@@ -107,7 +111,7 @@ describe("demo harness against the Worker", () => {
     const valid1 = await almFence("laptop-bravo", fileKey, t1.lease.fencingToken);
     expect(valid1.code).toBe(0);
     expect(JSON.parse(valid1.stdout)).toMatchObject({ valid: true, lease: { key: `path:${SANDBOX_DIR}`, agentId: id["laptop-bravo"] } });
-    await sleep(1100);
+    await setClockAhead(ws, 2_000);
     const t2 = await alpha.claim(fileKey);
     if (t2.status !== "granted") throw new Error(`beat 3 re-grant: ${t2.status}`);
     expect(t2.lease.fencingToken).toBeGreaterThan(t1.lease.fencingToken);
@@ -123,8 +127,8 @@ describe("demo harness against the Worker", () => {
     const dead = await charlie.claim("migrations", { ttlMs: 1000, purpose: "demo: migration 42" });
     if (dead.status !== "granted") throw new Error(`beat 4 claim: ${dead.status}`);
     expect((await alpha.claim("migrations")).status).toBe("conflict");
-    await sleep(1100);
-    // The alarm may already have fired by itself during the sleep; if it is still pending, fire it now.
+    await setClockAhead(ws, 4_000);
+    // Fire the pending alarm now. One firing on its own is covered by tests/runtime/alarm.test.ts.
     await runDurableObjectAlarm(stubFor(ws));
     const ledger = await readLedger(admin);
     expect(ledger.at(-1)).toMatchObject({ event: "expire", key: "migrations", agentId: id["cloud-charlie"] }); // the alarm did it, before anyone claimed
@@ -144,9 +148,7 @@ describe("demo harness against the Worker", () => {
     expect(await charlie.heartbeat()).toEqual([]);
     expect(await charlie.takeover({ leaseId: hung.lease.id, probeConfirmedFree: true })).toEqual({ status: "denied", reason: "heartbeat_fresh" });
     expect((await verify("5")).ok).toBe(false);
-    await inObject(ws, (instance, state) => {
-      instance.engine = new CoordinationEngine(new SqlStore(state.storage), () => Date.now() + 4 * 60_000);
-    });
+    await setClockAhead(ws, 4 * 60_000);
     expect(await charlie.takeover({ leaseId: hung.lease.id, probeConfirmedFree: false })).toEqual({
       status: "denied",
       reason: "probe_not_confirmed",

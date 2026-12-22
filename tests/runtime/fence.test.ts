@@ -2,6 +2,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 
 // Runs in the "runtime" project: open mode. Fence validation for writes through the Worker
 // (POST fence, MCP validate_fence; docs/issues/036). The rules are tested over both stores in

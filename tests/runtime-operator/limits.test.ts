@@ -3,6 +3,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { RateLimiter, type RateLimits } from "../../src/core/limits";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 import { b64url, frames } from "../runtime/live-frames";
 
 // Runs in the "runtime-operator" Vitest project, with API_TOKEN bound as in a deployment.

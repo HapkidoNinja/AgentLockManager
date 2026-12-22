@@ -1,8 +1,9 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 import { SqlStore } from "../../src/do/sql-store";
 import { ROUTES } from "../../src/do/coordinator";
 import { signWebhookBody } from "../../src/github/signature";
@@ -242,25 +243,32 @@ describe("a tenant administrator", () => {
 });
 
 describe("cross-tenant isolation over REST", () => {
-  it("refuses every route to every credential that is not the victim tenant's own, and the victim's ledger does not move", async () => {
-    const a = await makeTenant();
-    const b = await makeTenant();
-    // A default-tenant workspace that also happens to be called "main", with its own admin token.
-    const legacyAdmin = (await post("/v1/workspaces/main/tokens", OPERATOR, { role: "admin" })).body.token as string;
+  // Every route, for every attacker, against each of two tenants in turn: over 400 requests, so one test per attacker and victim.
+  describe("refuses every route to every credential that is not the victim tenant's own, and the victim's ledger does not move", () => {
+    let tenants: [Tenant, Tenant];
+    let legacyAdmin: string;
+    beforeAll(async () => {
+      tenants = [await makeTenant(), await makeTenant()];
+      // A default-tenant workspace that also happens to be called "main", with its own admin token.
+      legacyAdmin = (await post("/v1/workspaces/main/tokens", OPERATOR, { role: "admin" })).body.token as string;
+      expect(legacyAdmin).toBeTruthy();
+    });
+    const attackers: [string, (other: Tenant) => string | undefined][] = [
+      ["no credential", () => undefined],
+      ["a made-up token", () => "alm_made_up"],
+      ["the other tenant's administrator", (other) => other.cred],
+      ["the other tenant's workspace admin", (other) => other.admin.token],
+      ["the other tenant's agent", (other) => other.agent.token],
+      ["the operator secret", () => OPERATOR],
+      ["a default-tenant workspace admin of the same name", () => legacyAdmin],
+    ];
 
-    for (const [victim, other] of [[a, b], [b, a]] as const) {
-      const before = (await get(`${victim.base}/ledger?since=0`, victim.admin.token)).body as any[];
-      const tokensBefore = (await get(`${victim.base}/tokens`, victim.admin.token)).body as any[];
-      const attackers: [string, string | undefined][] = [
-        ["no credential", undefined],
-        ["a made-up token", "alm_made_up"],
-        ["the other tenant's administrator", other.cred],
-        ["the other tenant's workspace admin", other.admin.token],
-        ["the other tenant's agent", other.agent.token],
-        ["the operator secret", OPERATOR],
-        ["a default-tenant workspace admin of the same name", legacyAdmin],
-      ];
-      for (const [who, token] of attackers) {
+    describe.each([["first", 0], ["second", 1]] as const)("the %s tenant", (_name, index) => {
+      it.each(attackers)("from %s", async (who, tokenOf) => {
+        const victim = tenants[index];
+        const token = tokenOf(tenants[1 - index]);
+        const before = (await get(`${victim.base}/ledger?since=0`, victim.admin.token)).body as any[];
+        const tokensBefore = (await get(`${victim.base}/tokens`, victim.admin.token)).body as any[];
         for (const [method, path, body] of OPS) {
           const r = await call(method, `${victim.base}/${path}`, { token, body, headers: path === "live" ? { upgrade: "websocket" } : {} });
           expect(refused(r), `${who}: ${method} ${path} -> ${r.status} ${JSON.stringify(r.body)}`).toBe(true);
@@ -274,16 +282,16 @@ describe("cross-tenant isolation over REST", () => {
           const deleteTenant = await call("DELETE", `/v1/tenants/${victim.id}`, { token });
           expect(refused(deleteTenant), `${who}: DELETE tenant -> ${deleteTenant.status}`).toBe(true);
         }
-      }
-      const after = (await get(`${victim.base}/ledger?since=0`, victim.admin.token)).body as any[];
-      expect(after).toEqual(before);
-      // Nothing was marked for deletion, and the tenant's events show no deletion.
-      expect((await get(`/v1/tenants/${victim.id}`, OPERATOR)).body.deletingSince).toBeUndefined();
-      const events = (await get(`/v1/tenants/${victim.id}/events`, victim.cred)).body as any[];
-      expect(events.some((e) => /delet/.test(e.event))).toBe(false);
-      expect(((await get(`${victim.base}/tokens`, victim.admin.token)).body as any[]).length).toBe(tokensBefore.length);
-      expect((await get(`${victim.base}/state`, victim.agent.token)).status).toBe(200); // the owner is unaffected
-    }
+        const after = (await get(`${victim.base}/ledger?since=0`, victim.admin.token)).body as any[];
+        expect(after).toEqual(before);
+        // Nothing was marked for deletion, and the tenant's events show no deletion.
+        expect((await get(`/v1/tenants/${victim.id}`, OPERATOR)).body.deletingSince).toBeUndefined();
+        const events = (await get(`/v1/tenants/${victim.id}/events`, victim.cred)).body as any[];
+        expect(events.some((e) => /delet/.test(e.event))).toBe(false);
+        expect(((await get(`${victim.base}/tokens`, victim.admin.token)).body as any[]).length).toBe(tokensBefore.length);
+        expect((await get(`${victim.base}/state`, victim.agent.token)).status).toBe(200); // the owner is unaffected
+      });
+    });
   });
 
   it("keeps same-named workspaces and agents of two tenants fully apart", async () => {

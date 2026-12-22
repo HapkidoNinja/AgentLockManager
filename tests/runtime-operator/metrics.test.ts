@@ -2,6 +2,7 @@ import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runDoctor } from "../../src/client/doctor";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 import { signWebhookBody } from "../../src/github/signature";
 import { FakeGitHub } from "../github-fake";
 import { eventOf, fixture, HEAD_SHA, REPO } from "../github-fixtures";
@@ -76,7 +77,7 @@ async function deliver(agentId: string) {
 
 describe("alm doctor and the metrics", () => {
   // Its check claims and releases a key of its own (issue 082). That is a diagnostic, not agent work.
-  it("does not count the claim and release the doctor makes to check a setup", { timeout: 60_000 }, async () => {
+  it("does not count the claim and release the doctor makes to check a setup", async () => {
     const ws = "metrics-doctor";
     const at = (path: string, token: string, body?: unknown) => call(`/v1/workspaces/${ws}/${path}`, token, body);
     const admin = (await at("tokens", OPERATOR, { role: "admin" })).body.token as string;

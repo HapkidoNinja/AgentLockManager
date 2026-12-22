@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { hashToken } from "../../src/core/engine";
 import { ENROLLMENT_TTL_MS, ROTATION_GRACE_MS } from "../../src/core/tenancy";
 import worker from "../../src/index";
@@ -340,17 +340,30 @@ describe("the tenant-route matrix", () => {
   const GRACE: Record<RouteKey, number> = { ...OTHER, "GET :t": 200, "GET :t/workspaces": 200, "POST :t/workspaces": 201, "GET :t/events": 200 };
   const CURRENT: Record<RouteKey, number> = { ...GRACE, "POST :t/recovery-code": 409, "POST :t/rotate": 200, "DELETE :t/workspaces/doomed": 200, "DELETE :t": 200 };
 
-  it("gives each caller exactly the documented status on each route", async () => {
-    const victim = await enrolledTenant();
-    const other = await enrolledTenant();
-    // A rotation, so the victim has a current credential and one in its grace period.
-    let current = (await post(`/v1/tenants/${victim.id}/rotate`, victim.cred)).body.credential as string;
-    expect((await post(`/v1/tenants/${victim.id}/workspaces`, current, { name: "main" })).status).toBe(201);
-    const wsAdmin = (await post(`/v1/tenants/${victim.id}/workspaces/main/tokens`, current, { role: "admin" })).body.token as string;
-    const agent = (await post(`/v1/tenants/${victim.id}/workspaces/main/agents`, wsAdmin, { name: "matrix" })).body.token as string;
-    const installation = 870000 + counter;
+  // About 190 requests, so one test per caller. They share one victim and run in order; the victim's own current
+  // credential goes last, because its rotate and its deletion of the victim succeed.
+  describe("gives each caller exactly the documented status on each route", () => {
+    type Enrolled = Awaited<ReturnType<typeof enrolledTenant>>;
+    let victim: Enrolled;
+    let other: Enrolled;
+    let current: string;
+    let wsAdmin: string;
+    let agent: string;
+    let installation: number;
     // The operator's DELETE :t is aimed at a tenant of its own; the victim's own current credential deletes the victim, last.
-    const sacrifice = await createTenant(newId("sacrifice"));
+    let sacrifice: Awaited<ReturnType<typeof createTenant>>;
+
+    beforeAll(async () => {
+      victim = await enrolledTenant();
+      other = await enrolledTenant();
+      // A rotation, so the victim has a current credential and one in its grace period.
+      current = (await post(`/v1/tenants/${victim.id}/rotate`, victim.cred)).body.credential as string;
+      expect((await post(`/v1/tenants/${victim.id}/workspaces`, current, { name: "main" })).status).toBe(201);
+      wsAdmin = (await post(`/v1/tenants/${victim.id}/workspaces/main/tokens`, current, { role: "admin" })).body.token as string;
+      agent = (await post(`/v1/tenants/${victim.id}/workspaces/main/agents`, wsAdmin, { name: "matrix" })).body.token as string;
+      installation = 870000 + counter;
+      sacrifice = await createTenant(newId("sacrifice"));
+    });
 
     const callers: [Caller, Record<RouteKey, number>][] = [
       [{ name: "none", token: () => undefined }, NONE],
@@ -362,8 +375,8 @@ describe("the tenant-route matrix", () => {
       [{ name: "recovery code as bearer", token: () => victim.recovery }, OTHER],
       [{ name: "operator", token: () => OPERATOR }, OPERATOR_EXPECT],
       [{ name: "tenant credential in its grace period", token: () => victim.cred }, GRACE],
-      [{ name: "tenant's current credential", token: () => current }, CURRENT], // last: its rotate succeeds
     ];
+    const currentCaller: Caller = { name: "tenant's current credential", token: () => current };
     const bodies: Record<RouteKey, () => unknown> = {
       "POST /v1/tenants": () => ({ id: newId("matrix") }),
       "GET /v1/tenants": () => undefined,
@@ -385,7 +398,6 @@ describe("the tenant-route matrix", () => {
       "DELETE :t": () => undefined,
     };
 
-    const mismatches: string[] = [];
     const run = async (caller: Caller, expected: Record<RouteKey, number>, key: RouteKey) => {
       const [method, route] = key.split(" ");
       const tenantId = key === "DELETE :t" && caller.name === "operator" ? sacrifice.id : victim.id;
@@ -397,7 +409,8 @@ describe("the tenant-route matrix", () => {
       if (key === "POST :t/rotate" && expected === CURRENT && r.status === 200) current = r.body.credential as string;
       return { r, path };
     };
-    for (const [caller, expected] of callers) {
+    const runAll = async (caller: Caller, expected: Record<RouteKey, number>) => {
+      const mismatches: string[] = [];
       for (const key of ROUTE_KEYS) {
         // The victim's own deletion of itself comes after the checks below, which need it.
         if (key === "DELETE :t" && expected === CURRENT) continue;
@@ -408,23 +421,36 @@ describe("the tenant-route matrix", () => {
         if (key !== "POST /v1/tenants" || r.status !== 201) expect(text, `${caller.name} ${key}`).not.toMatch(/almenroll_[A-Za-z0-9_-]{20}/);
         if (key !== "POST :t/rotate" || r.status !== 200) expect(text, `${caller.name} ${key}`).not.toMatch(/almt_[A-Za-z0-9_-]{20}|almrecover_[A-Za-z0-9_-]{20}/);
       }
-    }
-    expect(mismatches).toEqual([]);
-    // After all of it, the victim is active, enrolled, its workspace intact, and nobody but the tenant rotated it.
-    const summary = (await get(`/v1/tenants/${victim.id}`, OPERATOR)).body;
-    expect(summary).toMatchObject({ status: "active", enrolled: true, recoveryCode: true });
-    const events = (await get(`/v1/tenants/${victim.id}/events`, OPERATOR)).body as any[];
-    expect(events.filter((e) => e.event === "tenant_credential_rotated").every((e) => e.actor.role === "tenant_admin")).toBe(true);
-    expect(events.some((e) => e.event === "tenant_credential_recovered")).toBe(false);
-    // Only the current credential deleted "doomed", each time; the operator deleted only its own tenant.
-    expect(events.filter((e) => e.event === "workspace_deleted").map((e) => e.actor)).toEqual([{ role: "tenant_admin", tenantId: victim.id }]);
-    expect(events.some((e) => e.event === "tenant_deletion_started")).toBe(false);
-    expect((await get(`/v1/tenants/${sacrifice.id}`, OPERATOR)).status).toBe(404);
+      expect(mismatches).toEqual([]);
+    };
+    /** After any caller's requests, the victim is active and enrolled, and nobody but the tenant rotated, recovered or deleted anything of it. */
+    const victimIntact = async (workspaceDeletions: unknown[]) => {
+      const summary = (await get(`/v1/tenants/${victim.id}`, OPERATOR)).body;
+      expect(summary).toMatchObject({ status: "active", enrolled: true, recoveryCode: true });
+      const events = (await get(`/v1/tenants/${victim.id}/events`, OPERATOR)).body as any[];
+      expect(events.filter((e) => e.event === "tenant_credential_rotated").every((e) => e.actor.role === "tenant_admin")).toBe(true);
+      expect(events.some((e) => e.event === "tenant_credential_recovered")).toBe(false);
+      expect(events.filter((e) => e.event === "workspace_deleted").map((e) => e.actor)).toEqual(workspaceDeletions);
+      expect(events.some((e) => e.event === "tenant_deletion_started")).toBe(false);
+    };
 
-    // Last: the victim's current credential deletes the victim.
-    const { r } = await run(callers.at(-1)![0], CURRENT, "DELETE :t");
-    expect(r.status, JSON.stringify(r.body)).toBe(CURRENT["DELETE :t"]);
-    expect(JSON.stringify(r.body)).not.toMatch(/almt_|almrecover_|almenroll_/);
-    expect((await get(`/v1/tenants/${victim.id}`, OPERATOR)).status).toBe(404);
+    it.each(callers)("$name", async (caller, expected) => {
+      await runAll(caller, expected);
+      await victimIntact([]);
+      // The operator deleted only its own tenant.
+      if (expected === OPERATOR_EXPECT) expect((await get(`/v1/tenants/${sacrifice.id}`, OPERATOR)).status).toBe(404);
+    });
+
+    it(currentCaller.name, async () => {
+      await runAll(currentCaller, CURRENT);
+      // Only the current credential deleted "doomed".
+      await victimIntact([{ role: "tenant_admin", tenantId: victim.id }]);
+
+      // Last: it deletes the victim.
+      const { r } = await run(currentCaller, CURRENT, "DELETE :t");
+      expect(r.status, JSON.stringify(r.body)).toBe(CURRENT["DELETE :t"]);
+      expect(JSON.stringify(r.body)).not.toMatch(/almt_|almrecover_|almenroll_/);
+      expect((await get(`/v1/tenants/${victim.id}`, OPERATOR)).status).toBe(404);
+    });
   });
 });
