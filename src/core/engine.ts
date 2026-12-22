@@ -20,6 +20,7 @@ import {
   InputError,
 } from "./limits";
 import { metricsReport, rollUpMetrics, type MergeVerdict } from "./metrics";
+import { describeTarget, type RestoreCarry, type RestoreTarget } from "./restore";
 import {
   applyRetention,
   retentionChanges,
@@ -868,6 +869,53 @@ export class CoordinationEngine {
     });
   }
 
+  /**
+   * Makes a workspace whose storage was just put back to an earlier moment safe to use (docs/issues/078). Runs once,
+   * before the workspace answers anyone, in one transaction:
+   *  - fencing tokens and ledger sequence numbers continue above every one already used (invariant 5);
+   *  - every restored lease ends. It says who held what then, not now, and its holder may have released it since;
+   *  - what was revoked since stays revoked;
+   *  - nonce results are dropped: they answer with leases that no longer exist;
+   *  - a `workspace_restored` row names the actor and the reason.
+   */
+  applyRestore(carry: RestoreCarry, info: { id: string; target: RestoreTarget; reason: string }, by: Principal): { leasesEnded: number; fence: number } {
+    return this.store.transaction(() => {
+      const actor = this.actorFor(by);
+      const last = this.store.ledgerBounds()?.maxSeq ?? 0;
+      const leases = this.store.allLeases();
+      const fence = leases.reduce((max, l) => Math.max(max, l.fencingToken), carry.fence);
+      this.store.raiseFencingFloor(fence);
+      this.store.raiseLedgerFloor(carry.ledgerSeq);
+      // The verifier reads this range to explain the gap, and nothing from "; reason: " on: that is a person's text.
+      const gap = carry.ledgerSeq > last ? `; ledger rows seq ${last + 1} to ${carry.ledgerSeq} are not in it` : "";
+      this.log({
+        event: "workspace_restored",
+        detail: `${describeTarget(info.target)}${gap}; restore ${info.id}; leases ended: ${leases.length}; fencing tokens continue above ${fence}; reason: ${info.reason}`,
+        actor,
+      });
+      for (const l of leases) {
+        this.store.deleteLease(l.id);
+        this.log({ event: "release", agentId: l.agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "workspace restored", actor });
+        this.logEscalationEnd(l, "workspace restored", actor);
+      }
+      for (const { id, revokedAt } of carry.revokedTokens) {
+        const token = this.store.getToken(id);
+        if (!token || token.revokedAt !== undefined) continue;
+        this.store.putToken({ ...token, revokedAt });
+        this.log({ event: "token_revoked", agentId: token.agentId, detail: `${id} role=${token.role}; revoked before the restore`, actor });
+      }
+      for (const { id, revokedAt } of carry.revokedAgents) {
+        const agent = this.store.getAgent(id);
+        if (!agent || agent.revokedAt !== undefined) continue;
+        this.store.putAgent({ ...agent, revokedAt });
+        this.store.deleteContact(id);
+        this.log({ event: "agent_revoked", agentId: id, detail: "revoked before the restore", actor });
+      }
+      this.store.deleteNoncesBefore(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+      return { leasesEnded: leases.length, fence };
+    });
+  }
+
   private putToken(role: TokenRole, hash: string, agentId: string | undefined, label: string | undefined, actor: Actor | undefined, ttlSeconds?: number): TokenInfo {
     if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("tokenHash must be a hex SHA-256.");
     if (this.store.getTokenByHash(hash)) throw new Error("Token already exists.");
@@ -1276,7 +1324,7 @@ export class CoordinationEngine {
     return escalation.agentId === agentId ? undefined : escalation;
   }
 
-  private logEscalationEnd(lease: Lease, how: "released" | "expired" | "revoked", actor?: Actor): void {
+  private logEscalationEnd(lease: Lease, how: "released" | "expired" | "revoked" | "workspace restored", actor?: Actor): void {
     if (!isEscalation(lease)) return;
     this.log({
       ...(actor ? { actor } : {}),

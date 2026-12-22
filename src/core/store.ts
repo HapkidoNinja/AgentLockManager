@@ -39,6 +39,8 @@ export interface Store {
   deleteLease(id: string): void;
 
   nextFencingToken(): number;
+  /** Makes every later fencing token higher than `floor` (docs/issues/078). Never lowers the counter. */
+  raiseFencingFloor(floor: number): void;
 
   /** Workspace settings, such as `pathCase`. */
   getSetting(name: string): string | undefined;
@@ -64,6 +66,8 @@ export interface Store {
 
   appendLedger(event: LedgerEvent): void;
   readLedger(sinceSeq?: number, limit?: number): LedgerEvent[];
+  /** Makes every later ledger row's sequence number higher than `floor` (docs/issues/078). Never lowers it. */
+  raiseLedgerFloor(floor: number): void;
 
   /** Server-side probes (docs/issues/016), by prefix. */
   listProbes(): ProbeSpec[];
@@ -177,6 +181,7 @@ export class MemoryStore implements Store {
   deleteLease(id: string) { this.leases.delete(id); }
 
   nextFencingToken() { return ++this.fence; }
+  raiseFencingFloor(floor: number) { this.fence = Math.max(this.fence, floor); }
 
   getSetting(name: string) { return this.settings.get(name); }
   putSetting(name: string, value: string) { this.settings.set(name, value); }
@@ -209,6 +214,7 @@ export class MemoryStore implements Store {
   }
 
   appendLedger(event: LedgerEvent) { this.ledger.push({ ...event, seq: ++this.lastSeq }); }
+  raiseLedgerFloor(floor: number) { this.lastSeq = Math.max(this.lastSeq, floor); }
   readLedger(sinceSeq = 0, limit = 500) { return this.ledger.filter((e) => (e.seq ?? 0) > sinceSeq).slice(0, limit); }
 
   listProbes() { return [...this.probes.values()].map((p) => ({ ...p })).sort((a, b) => (a.prefix < b.prefix ? -1 : a.prefix > b.prefix ? 1 : 0)); }

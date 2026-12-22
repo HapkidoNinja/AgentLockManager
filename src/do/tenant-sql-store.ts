@@ -1,3 +1,4 @@
+import type { RestoreRecord } from "../core/restore";
 import type { PendingInstallation, TenantEvent, TenantEventName, TenantRecord, TenantStore, WorkspaceRecord } from "../core/tenancy";
 
 // TenantStore backed by the registry Durable Object's SQLite storage (docs/issues/049).
@@ -11,6 +12,7 @@ CREATE INDEX IF NOT EXISTS installations_tenant ON installations(tenant_id);
 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_tenant ON events(tenant_id, seq);
 CREATE TABLE IF NOT EXISTS pending_installations (installation_id INTEGER PRIMARY KEY, record TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS restores (tenant_id TEXT NOT NULL, workspace TEXT NOT NULL, object_id TEXT NOT NULL UNIQUE, record TEXT NOT NULL, PRIMARY KEY (tenant_id, workspace));
 `;
 
 export class TenantSqlStore implements TenantStore {
@@ -88,6 +90,20 @@ export class TenantSqlStore implements TenantStore {
   latestEventSeq(tenantId: string, event: TenantEventName) {
     const v = this.rows<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events WHERE tenant_id = ? AND event = ?", tenantId, event)[0]?.seq;
     return v === null || v === undefined ? undefined : Number(v);
+  }
+
+  // The latest restore of each workspace (docs/issues/078).
+  private restore(query: string, ...bindings: unknown[]) {
+    const r = this.rows<{ record: string }>(query, ...bindings)[0];
+    return r ? (JSON.parse(r.record) as RestoreRecord) : undefined;
+  }
+  getRestore(tenantId: string, workspace: string) { return this.restore("SELECT record FROM restores WHERE tenant_id = ? AND workspace = ?", tenantId, workspace); }
+  getRestoreByObject(objectId: string) { return this.restore("SELECT record FROM restores WHERE object_id = ?", objectId); }
+  putRestore(r: RestoreRecord) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO restores (tenant_id, workspace, object_id, record) VALUES (?, ?, ?, ?)", r.tenantId, r.workspace, r.objectId, JSON.stringify(r));
+  }
+  deleteRestore(tenantId: string, workspace: string) {
+    this.storage.sql.exec("DELETE FROM restores WHERE tenant_id = ? AND workspace = ?", tenantId, workspace);
   }
 
   // GitHub installations no tenant owns yet (docs/issues/071, for the installation lifecycle of docs/issues/076).

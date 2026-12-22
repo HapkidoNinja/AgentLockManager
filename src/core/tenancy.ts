@@ -14,6 +14,7 @@
 // No Cloudflare imports: unit tests run this in Node.
 
 import { checkLabel } from "./limits";
+import { describeTarget, RESTORE_CREATION_MARGIN_MS, RESTORE_WINDOW_MS, type RestoreCarry, type RestoreRecord, type RestoreRequest, type RestoreState } from "./restore";
 
 /**
  * The tenant every workspace that existed before tenants belongs to. Its workspaces keep their
@@ -101,6 +102,8 @@ export const TENANT_EVENTS = [
   "installation_deleted",
   // Issue 072: the operator changed the tenant's limits.
   "tenant_limits_changed",
+  // Issue 078: a workspace put back to an earlier moment.
+  "workspace_restored",
 ] as const;
 export type TenantEventName = (typeof TENANT_EVENTS)[number];
 
@@ -286,6 +289,11 @@ export interface TenantStore {
   putPendingInstallation(record: PendingInstallation): void;
   deletePendingInstallation(installationId: number): void;
   listPendingInstallations(): PendingInstallation[];
+  /** The latest restore of each workspace (issue 078), found by name or by its Coordinator's Durable Object id. */
+  getRestore(tenantId: string, workspace: string): RestoreRecord | undefined;
+  getRestoreByObject(objectId: string): RestoreRecord | undefined;
+  putRestore(record: RestoreRecord): void;
+  deleteRestore(tenantId: string, workspace: string): void;
 }
 
 /** The name of a workspace's Durable Object. Never derived from a client-chosen string alone. */
@@ -675,6 +683,8 @@ export class TenantDirectory {
   events(tenantId: string, sinceSeq: number, by: TenantCaller): TenantEvent[] {
     const since = Number.isFinite(sinceSeq) && sinceSeq > 0 ? sinceSeq : 0;
     if (!this.isOperator(by)) this.requireTenantAdmin(tenantId, by);
+    // The default tenant has no record, but its workspaces' restores are recorded (issue 078). The operator administers it.
+    if (tenantId === DEFAULT_TENANT) return this.store.readEvents(tenantId, since, EVENT_READ_LIMIT);
     if (!this.store.getTenant(tenantId)) {
       if (this.isOperator(by) && this.store.latestEventSeq(tenantId, "tenant_deleted") !== undefined) {
         return this.store.readEvents(tenantId, since, EVENT_READ_LIMIT).filter((e) => e.event === "tenant_deleted");
@@ -706,6 +716,7 @@ export class TenantDirectory {
       this.refuseWhileDeleting(t);
       const w = this.store.getWorkspace(tenantId, checked);
       if (!w) throw new TenantError("not_found", "No such workspace.");
+      this.refuseWhileRestoring(tenantId, checked);
       if (w.deletingSince !== undefined) return { workspace: w, actor: this.actorOf(by) };
       const next: WorkspaceRecord = { ...w, deletingSince: this.now() };
       this.store.putWorkspace(next);
@@ -723,6 +734,7 @@ export class TenantDirectory {
       const w = this.store.getWorkspace(tenantId, name);
       if (!w || w.deletingSince === undefined) return false;
       this.store.deleteWorkspace(tenantId, name);
+      this.store.deleteRestore(tenantId, name); // and with it the bookmark that could undo a restore
       this.store.appendEvent({ ts: this.now(), event: "workspace_deleted", tenantId, workspace: name, actor });
       return true;
     });
@@ -743,6 +755,7 @@ export class TenantDirectory {
         if (tombstone) return { state: "deleted", tombstone };
       }
       const t = this.isOperator(by) ? this.mustGet(tenantId) : this.requireTenantAdmin(tenantId, by, true);
+      for (const w of this.store.listWorkspaces(tenantId)) this.refuseWhileRestoring(tenantId, w.name);
       const now = this.now();
       const actor = this.actorOf(by);
       if (t.deletingSince === undefined) {
@@ -792,6 +805,129 @@ export class TenantDirectory {
   private latestTombstone(tenantId: string): TenantEvent | undefined {
     const seq = this.store.latestEventSeq(tenantId, "tenant_deleted");
     return seq === undefined ? undefined : this.store.readEvents(tenantId, seq - 1, 1)[0];
+  }
+
+  // ----- Restore (issue 078): used by the registry, src/do/restore.ts -----
+  //
+  // The record is written here first, because the workspace's own storage is about to be replaced. A workspace that
+  // starts while its record is unfinished stays stopped until the restored state has been made safe.
+
+  /** An armed restore can still replace the storage when the workspace next starts, so nothing may be deleted under it. */
+  private refuseWhileRestoring(tenantId: string, workspace: string): void {
+    if (this.store.getRestore(tenantId, workspace)?.phase === "armed") {
+      throw new TenantError("conflict", `Workspace ${workspace} is being restored. The operator must finish that first: POST .../workspaces/${workspace}/restore {"resume": true}.`);
+    }
+  }
+
+  /**
+   * Records that a restore begins, or returns the interrupted one to finish (`resume`). Operator only. Refused for a
+   * workspace that is deleted or being deleted, and for a moment before the present workspace of that name existed.
+   */
+  beginRestore(tenantId: string, name: unknown, objectId: string, id: string, request: RestoreRequest, by: TenantCaller): RestoreRecord {
+    this.requireOperator(by);
+    const workspace = checkWorkspaceName(name);
+    return this.store.transaction(() => {
+      const current = this.store.getRestore(tenantId, workspace);
+      if (tenantId !== DEFAULT_TENANT) {
+        this.refuseWhileDeleting(this.mustGet(tenantId));
+        const w = this.store.getWorkspace(tenantId, workspace);
+        if (!w) throw new TenantError("not_found", "No such workspace. A deleted workspace cannot be restored.");
+        if (w.deletingSince !== undefined) throw new TenantError("conflict", "The workspace is being deleted. It cannot be restored.");
+        if (!request.resume && "at" in request.target && request.target.at < w.createdAt + RESTORE_CREATION_MARGIN_MS) {
+          throw new TenantError("invalid_input", `The workspace was created at ${new Date(w.createdAt).toISOString()}. Restore to 5 minutes after that, or later.`);
+        }
+      }
+      if (request.resume) {
+        if (current?.phase !== "armed") throw new TenantError("conflict", "No interrupted restore to finish.");
+        return current;
+      }
+      if (current?.phase === "armed") {
+        throw new TenantError("conflict", `An earlier restore of this workspace (${describeTarget(current.target)}) was interrupted. Finish it with {"resume": true}; it can be undone afterwards.`);
+      }
+      // A `preparing` record is one whose request died before anything changed: it is replaced.
+      const previous = current?.phase === "preparing" ? current.previous : current;
+      if ("undo" in request.target && (!previous?.undoBookmark || (previous.finishedAt ?? 0) < this.now() - RESTORE_WINDOW_MS)) {
+        throw new TenantError("conflict", "There is no restore in the last 30 days to undo.");
+      }
+      const record: RestoreRecord = {
+        id, tenantId, workspace, objectId, phase: "preparing", target: request.target, reason: request.reason, actor: this.actorOf(by), requestedAt: this.now(),
+        ...(previous ? { previous: { ...previous, previous: undefined } } : {}),
+      };
+      this.store.putRestore(record);
+      return record;
+    });
+  }
+
+  /** The unfinished restore with this id, or undefined if it was replaced, cancelled or finished. */
+  private unfinishedRestore(r: RestoreRecord, phase: "preparing" | "armed"): RestoreRecord | undefined {
+    const current = this.store.getRestore(r.tenantId, r.workspace);
+    return current?.id === r.id && current.phase === phase ? current : undefined;
+  }
+
+  /** The workspace has stopped: stores what to restore to and what must survive it. False if the restore may no longer go ahead. */
+  armRestore(r: RestoreRecord, bookmark: string, carry: RestoreCarry): boolean {
+    return this.store.transaction(() => {
+      const current = this.unfinishedRestore(r, "preparing");
+      if (!current || (r.tenantId !== DEFAULT_TENANT && !this.hasWorkspace(r.tenantId, r.workspace))) return false;
+      const { previous, ...rest } = current;
+      // The floor the last restore set stands even if the workspace's own counter was damaged since.
+      this.store.putRestore({ ...rest, phase: "armed", bookmark, carry: { ...carry, fence: Math.max(carry.fence, previous?.fence ?? 0) } });
+      return true;
+    });
+  }
+
+  /** Nothing was changed: forgets a restore that could not be prepared. */
+  cancelRestore(r: RestoreRecord): void {
+    this.store.transaction(() => {
+      const current = this.unfinishedRestore(r, "preparing");
+      if (!current) return;
+      if (current.previous) this.store.putRestore(current.previous);
+      else this.store.deleteRestore(r.tenantId, r.workspace);
+    });
+  }
+
+  /** What an armed restore goes back to. */
+  armedBookmark(r: RestoreRecord): string | undefined {
+    return this.unfinishedRestore(r, "armed")?.bookmark;
+  }
+
+  /** Keeps the way back before the restore happens. */
+  noteUndoBookmark(r: RestoreRecord, undoBookmark: string): void {
+    this.store.transaction(() => {
+      const current = this.unfinishedRestore(r, "armed");
+      if (current) this.store.putRestore({ ...current, undoBookmark });
+    });
+  }
+
+  /** The workspace runs on the restored state: closes the record and writes `workspace_restored`, once. */
+  finishRestore(r: RestoreRecord, done: { leasesEnded: number; fence: number }): RestoreRecord {
+    return this.store.transaction(() => {
+      const current = this.unfinishedRestore(r, "armed");
+      if (!current) throw new TenantError("conflict", "The restore was finished by another request.");
+      const { carry, ...rest } = current;
+      const finished: RestoreRecord = { ...rest, phase: "done", finishedAt: this.now(), ...done };
+      this.store.putRestore(finished);
+      const unreadable = carry?.unreadable ? `; damaged credential rows not checked: ${carry.unreadable}` : "";
+      this.store.appendEvent({
+        ts: this.now(),
+        event: "workspace_restored",
+        tenantId: r.tenantId,
+        workspace: r.workspace,
+        actor: current.actor,
+        detail: `${describeTarget(current.target)}; restore ${current.id}; leases ended: ${done.leasesEnded}; fencing tokens continue above ${done.fence}${unreadable}; reason: ${current.reason}`,
+      });
+      return finished;
+    });
+  }
+
+  /** What a starting Coordinator must know: its unfinished restore, if any. `running`: ids whose request is still at work. */
+  restoreState(objectId: string, running: ReadonlySet<string>): RestoreState | undefined {
+    const r = this.store.getRestoreByObject(objectId);
+    if (!r || r.phase === "done") return undefined;
+    // Its request died before anything changed, so there is nothing to wait for. armRestore needs the same request.
+    if (r.phase === "preparing" && !running.has(r.id)) return undefined;
+    const suspended = this.store.getTenant(r.tenantId)?.status === "suspended";
+    return { id: r.id, phase: r.phase, tenantId: r.tenantId, suspended, target: r.target, reason: r.reason, actor: r.actor, ...(r.carry ? { carry: r.carry } : {}) };
   }
 
   // ----- GitHub installation lifecycle: the webhook (issue 076) calls these after verifying a delivery -----
@@ -913,12 +1049,13 @@ export class MemoryTenantStore implements TenantStore {
   private workspaces = new Map<string, WorkspaceRecord>();
   private installations = new Map<number, string>();
   private pending = new Map<number, PendingInstallation>();
+  private restores = new Map<string, RestoreRecord>();
   private events: TenantEvent[] = [];
   private seq = 0;
 
   transaction<T>(fn: () => T): T {
     // Snapshot and restore on a throw, so a failed change leaves nothing behind (as transactionSync does).
-    const snapshot = { t: new Map(this.tenants), w: new Map(this.workspaces), i: new Map(this.installations), p: new Map(this.pending), e: this.events.slice(), s: this.seq };
+    const snapshot = { t: new Map(this.tenants), w: new Map(this.workspaces), i: new Map(this.installations), p: new Map(this.pending), r: new Map(this.restores), e: this.events.slice(), s: this.seq };
     try {
       return fn();
     } catch (err) {
@@ -926,6 +1063,7 @@ export class MemoryTenantStore implements TenantStore {
       this.workspaces = snapshot.w;
       this.installations = snapshot.i;
       this.pending = snapshot.p;
+      this.restores = snapshot.r;
       this.events = snapshot.e;
       this.seq = snapshot.s;
       throw err;
@@ -957,5 +1095,9 @@ export class MemoryTenantStore implements TenantStore {
   getPendingInstallation(installationId: number) { return this.pending.get(installationId); }
   putPendingInstallation(record: PendingInstallation) { this.pending.set(record.installationId, record); }
   deletePendingInstallation(installationId: number) { this.pending.delete(installationId); }
+  getRestore(tenantId: string, workspace: string) { return this.restores.get(`${tenantId}\u0000${workspace}`); }
+  getRestoreByObject(objectId: string) { return [...this.restores.values()].find((r) => r.objectId === objectId); }
+  putRestore(record: RestoreRecord) { this.restores.set(`${record.tenantId}\u0000${record.workspace}`, record); }
+  deleteRestore(tenantId: string, workspace: string) { this.restores.delete(`${tenantId}\u0000${workspace}`); }
   listPendingInstallations() { return [...this.pending.values()].sort((a, b) => a.installationId - b.installationId); }
 }

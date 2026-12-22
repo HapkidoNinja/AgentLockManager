@@ -11,7 +11,8 @@ import { ESCALATION_KEY, type Lease, type LedgerEvent } from "./types";
  *  1. Fencing tokens rise strictly. Each grant, takeover and escalation grant in the ledger carries a token
  *     higher than every earlier one, and no two live leases share a token (design rule 5).
  *  2. No two agents hold overlapping live leases when either is exclusive (design rule 2 and the lock itself).
- *  3. Ledger sequence numbers have no unexplained gaps: a missing number must be covered by a `ledger_pruned` row (retention).
+ *  3. Ledger sequence numbers have no unexplained gaps: a missing number must be covered by a `ledger_pruned` row
+ *     (retention) or a `workspace_restored` row (docs/issues/078: the rows after the restored moment).
  */
 
 export type InvariantName = "fencing_rising" | "fencing_unique" | "exclusive_overlap" | "ledger_gap";
@@ -95,7 +96,7 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
   }
 
   // 3. Ledger gaps.
-  const pruned = input.ledger.filter((e) => e.event === "ledger_pruned").map((e) => prunedRange(e.detail)).filter((r): r is [number, number] => r !== undefined);
+  const pruned = input.ledger.filter((e) => e.event === "ledger_pruned" || e.event === "workspace_restored").map((e) => prunedRange(e.detail)).filter((r): r is [number, number] => r !== undefined);
   const explained = (seq: number) => pruned.some(([from, to]) => seq >= from && seq <= to);
   const reportGap = (from: number, to: number) => {
     // Report a gap once, by its first unexplained number, and as a range.
@@ -104,7 +105,7 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
       const bad = s <= to && !explained(s);
       if (bad && start === undefined) start = s;
       if (!bad && start !== undefined) {
-        add("ledger_gap", `ledger seq ${start === s - 1 ? start : `${start} to ${s - 1}`} is missing and no ledger_pruned row explains it`);
+        add("ledger_gap", `ledger seq ${start === s - 1 ? start : `${start} to ${s - 1}`} is missing and no ledger_pruned or workspace_restored row explains it`);
         start = undefined;
       }
     }
@@ -123,9 +124,9 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
   return { ok: count === 0, checkedAt: input.now, liveLeases: live.length, ledgerRows: input.ledger.length, violations, violationCount: count };
 }
 
-/** "deleted 3 ledger row(s), seq 4 to 9; ..." -> [4, 9]. The engine writes this text itself. */
+/** "deleted 3 ledger row(s), seq 4 to 9; ..." -> [4, 9]. The engine writes this text itself. A restore's reason, a person's text, comes after it and is not read. */
 function prunedRange(detail: string | undefined): [number, number] | undefined {
-  const m = /seq (\d+) to (\d+)/.exec(detail ?? "");
+  const m = /seq (\d+) to (\d+)/.exec((detail ?? "").split("; reason: ")[0]);
   return m ? [Number(m[1]), Number(m[2])] : undefined;
 }
 

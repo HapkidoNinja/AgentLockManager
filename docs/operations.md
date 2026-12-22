@@ -2,6 +2,8 @@
 
 Staging, the canary and correctness monitoring (issue 075; design in [design.md](design.md#monitoring)).
 
+Procedures are in [runbooks/](runbooks/README.md): restoring a workspace, rotating secrets, suspending a tenant, revoking an agent, and deploying.
+
 ## Staging
 
 `npx wrangler deploy --env staging` creates a second Worker, `agent-lock-manager-staging`, with its own Durable Objects. Nothing in it touches production data. Only this environment has the canary cron (`*/5 * * * *`), the canary settings and the Analytics Engine dataset `alm_canary`. Check the bundle with `npx wrangler deploy --dry-run --outdir dist --env staging`.
@@ -62,4 +64,4 @@ Done by the owner against staging, never production; staging has its own rate-li
 
 ## Verify by hand
 
-`GET /v1/workspaces/<ws>/verify` (or the tenant path) with any workspace token returns `{ ok: true, ... }` or the violations.
+`GET /v1/workspaces/<ws>/verify` (or the tenant path) with any workspace token returns `{ ok: true, ... }` or the violations. If a workspace's data is damaged, see [runbooks/restore.md](runbooks/restore.md).

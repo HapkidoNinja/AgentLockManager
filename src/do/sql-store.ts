@@ -31,7 +31,21 @@ CREATE TABLE IF NOT EXISTS contacts (agent_id TEXT PRIMARY KEY, last_at INTEGER 
 CREATE INDEX IF NOT EXISTS contacts_reachable ON contacts(last_at) WHERE dark_since IS NULL;
 `;
 
+/** A change was refused because the workspace is stopped for a restore (docs/issues/078). The API answers 503. */
+export class WorkspaceFrozenError extends Error {
+  constructor() {
+    super("The workspace is being restored.");
+    this.name = "WorkspaceFrozenError";
+  }
+}
+
 export class SqlStore implements Store {
+  /**
+   * While true no transaction runs, so the engine can change nothing and hand out no fencing token, whichever way
+   * it is called. Set for the length of a restore (src/do/restore.ts).
+   */
+  frozen = false;
+
   constructor(private readonly storage: DurableObjectStorage) {
     for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) {
       this.storage.sql.exec(stmt);
@@ -57,6 +71,7 @@ export class SqlStore implements Store {
   }
 
   transaction<T>(fn: () => T): T {
+    if (this.frozen) throw new WorkspaceFrozenError();
     return this.storage.transactionSync(fn);
   }
 
@@ -142,6 +157,9 @@ export class SqlStore implements Store {
     );
     return Number(this.rows<{ value: number }>("SELECT value FROM counters WHERE name = 'fence'")[0].value);
   }
+  raiseFencingFloor(floor: number) {
+    this.storage.sql.exec("INSERT INTO counters (name, value) VALUES ('fence', ?) ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)", floor);
+  }
 
   getSetting(name: string) {
     return this.rows<{ value: string }>("SELECT value FROM settings WHERE name = ?", name)[0]?.value;
@@ -185,6 +203,12 @@ export class SqlStore implements Store {
   appendLedger(event: LedgerEvent) {
     const { ts, event: name, ...rest } = event;
     this.storage.sql.exec("INSERT INTO ledger (ts, event, body) VALUES (?, ?, ?)", ts, name, JSON.stringify(rest));
+  }
+  raiseLedgerFloor(floor: number) {
+    if (floor <= (this.ledgerBounds()?.maxSeq ?? 0)) return;
+    // AUTOINCREMENT remembers the highest number ever used, even by a row that is gone.
+    this.storage.sql.exec("INSERT INTO ledger (seq, ts, event, body) VALUES (?, 0, 'floor', '{}')", floor);
+    this.storage.sql.exec("DELETE FROM ledger WHERE seq = ?", floor);
   }
   readLedger(sinceSeq = 0, limit = 500) {
     return this.rows<{ seq: number; ts: number; event: string; body: string }>(
