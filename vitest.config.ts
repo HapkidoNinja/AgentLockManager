@@ -33,9 +33,9 @@ const RATE_LIMITS = {
   TENANT_RATE_LIMIT: { namespace_id: "7202", simple: { limit: 600_000, period: 60 as const } },
 };
 
-// Three projects: pure-logic tests run in Node; runtime tests run inside workerd with a
-// real Durable Object and SQLite storage, once in open mode (no API_TOKEN) and once with
-// an operator secret bound.
+// Four projects: pure-logic tests run in Node; runtime tests run inside workerd with a
+// real Durable Object and SQLite storage: in open mode (no API_TOKEN), and twice with an
+// operator secret bound (the feature tests, and the authorization red-team suite).
 export default defineConfig({
   test: {
     projects: [
@@ -63,6 +63,17 @@ export default defineConfig({
           }),
         ],
         test: { name: "runtime-operator", setupFiles: ["./tests/log-guard.ts"], include: ["tests/runtime-operator/**/*.test.ts"] },
+      },
+      {
+        // The authorization red-team suite (docs/issues/085), set up as a deployment like runtime-operator. A project of
+        // its own, so `npx vitest run --project redteam` runs every credential against every route and nothing else.
+        plugins: [
+          cloudflareTest({
+            wrangler: { configPath: "./wrangler.jsonc" },
+            miniflare: { compatibilityFlags: ["nodejs_compat"], ratelimits: RATE_LIMITS, bindings: { API_TOKEN: OPERATOR_TOKEN, ...GITHUB_TEST_BINDINGS } },
+          }),
+        ],
+        test: { name: "redteam", setupFiles: ["./tests/log-guard.ts"], include: ["tests/redteam/**/*.test.ts"] },
       },
     ],
   },
