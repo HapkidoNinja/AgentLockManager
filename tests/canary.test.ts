@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { alertText, runCanary, runScheduledCanary, sendAlert, type CanaryEnv, type FetchFn } from "../src/ops/canary";
 import { buildEvent, opsEvent, securityEvent } from "../src/ops/events";
@@ -170,6 +171,16 @@ describe("sendAlert", () => {
     const text = alertText({ ok: false, failed: "claim", target: "t.test", totalMs: 12, steps: [{ name: "claim", ok: false, ms: 5, error: "HTTP 503" }, { name: "verify", ok: true, ms: 1 }] });
     expect(text).toContain("claim: HTTP 503");
     expect(text).not.toContain("verify:");
+  });
+});
+
+describe("the staging configuration", () => {
+  it("lets the canary fetch a Worker on its own workers.dev subdomain, and leaves production's flags alone", () => {
+    const text = readFileSync("wrangler.jsonc", "utf8").replace(/^\s*\/\/.*$/gm, "").replace(/\s\/\/ .*$/gm, "");
+    const config = JSON.parse(text);
+    expect(config.compatibility_flags).toEqual(["nodejs_compat"]);
+    // An environment's list replaces the top-level one: every production flag must be repeated.
+    expect(config.env.staging.compatibility_flags).toEqual([...config.compatibility_flags, "global_fetch_strictly_public"]);
   });
 });
 

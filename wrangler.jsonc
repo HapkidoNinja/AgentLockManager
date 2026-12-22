@@ -40,6 +40,9 @@
   //   API_TOKEN           the staging operator secret, as in production
   "env": {
     "staging": {
+      // This list replaces the top-level one, so it repeats nodejs_compat. global_fetch_strictly_public lets the canary
+      // fetch a CANARY_TARGET_URL on this account's own workers.dev subdomain; without it Cloudflare answers error 1042.
+      "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
       "durable_objects": {
         "bindings": [
           { "name": "COORDINATOR", "class_name": "Coordinator" },
