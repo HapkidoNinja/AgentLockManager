@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentClaim, changedPaths, fenceClaims, pullFacts, workspaceFor } from "../src/github/mapping";
+import { agentClaim, changedPaths, derivedWorkspace, fenceClaims, pullFacts, workspaceFor } from "../src/github/mapping";
 import { fixture, HEAD_SHA } from "./github-fixtures";
 
 // How a pull request names its agent and fences, and which workspace it is checked against
@@ -91,5 +91,14 @@ describe("workspaceFor", () => {
     expect(workspaceFor("a/b", '["a/b"]').ok).toBe(false);
     expect(workspaceFor("a/b", '{"a/b": "bad name!"}').ok).toBe(false);
     expect(workspaceFor("a/b", '{"a/b": 3}').ok).toBe(false);
+  });
+
+  it("never yields '.' or '..', from a repository's name or from GITHUB_WORKSPACES", () => {
+    for (const fullName of ["/", "./", "/.", "..", "."]) {
+      expect(derivedWorkspace(fullName), fullName).toBeUndefined();
+      expect(workspaceFor(fullName, undefined), fullName).toEqual({ ok: true });
+    }
+    for (const ws of [".", "..", "%2e%2e"]) expect(workspaceFor("a/b", JSON.stringify({ "a/b": ws })).ok, ws).toBe(false);
+    expect(derivedWorkspace("owner/.github")).toBe("owner..github");
   });
 });

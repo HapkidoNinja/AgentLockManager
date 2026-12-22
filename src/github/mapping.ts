@@ -6,6 +6,7 @@
 // patterns below are read from it, and only as identifiers and numbers; nothing in it is
 // ever followed as an instruction (design rule 9).
 
+import { WORKSPACE_NAME } from "../core/names";
 import type { PullFile, PullRequestData } from "./api";
 
 /** The check run's name. Branch protection requires it by this name. */
@@ -19,7 +20,6 @@ const AGENT_TRAILER = /^[ \t]*ALM-Agent:[ \t]*(\S+)[ \t]*$/gim;
 const FENCE_TRAILER = /^[ \t]*ALM-Fence:[ \t]*(\S+)[ \t]+(\d{1,15})[ \t]*$/gim;
 const AGENT_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const MAX_FENCES = 100;
-const WORKSPACE = /^[A-Za-z0-9._-]{1,128}$/;
 
 /** Where the pull request's agent came from. */
 export type AgentClaim =
@@ -105,7 +105,7 @@ export function changedPaths(files: PullFile[]): string[] {
 /** The workspace name a repository gets when nothing maps it: "<owner>.<repo>", or undefined if that is not a valid name. */
 export function derivedWorkspace(fullName: string): string | undefined {
   const derived = fullName.replace("/", ".");
-  return WORKSPACE.test(derived) ? derived : undefined;
+  return WORKSPACE_NAME.test(derived) ? derived : undefined;
 }
 
 export type WorkspaceMapping = { ok: true; workspace?: string } | { ok: false; error: string };
@@ -132,7 +132,7 @@ export function workspaceFor(fullName: string, config: string | undefined): Work
   const wanted = fullName.toLowerCase();
   for (const [repo, ws] of Object.entries(map as Record<string, unknown>)) {
     if (repo.toLowerCase() !== wanted) continue;
-    if (typeof ws !== "string" || !WORKSPACE.test(ws)) return { ok: false, error: `GITHUB_WORKSPACES has an invalid workspace for ${repo}.` };
+    if (typeof ws !== "string" || !WORKSPACE_NAME.test(ws)) return { ok: false, error: `GITHUB_WORKSPACES has an invalid workspace for ${repo}.` };
     return { ok: true, workspace: ws };
   }
   return { ok: true };

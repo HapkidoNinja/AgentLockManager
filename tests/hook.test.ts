@@ -189,6 +189,14 @@ describe("PreToolUse hook (fail closed)", () => {
     expect((await hook(win, { leases: [lease("path:src/b.ts")] }, env)).code).toBe(2);
   });
 
+  it("blocks on a workspace or tenant called '.' or '..', without calling the service", async () => {
+    for (const env of [{ ...ENV, ALM_WORKSPACE: ".." }, { ...ENV, ALM_WORKSPACE: "." }, { ...ENV, ALM_TENANT: ".." }]) {
+      const r = await hook(edit(`${ROOT}/a.ts`), { leases: [lease("path:a.ts")] }, env);
+      expect(r.code).toBe(2);
+      expect(r.calls).toEqual([]);
+    }
+  });
+
   it("runs through runCli, where a wrong subcommand also blocks", async () => {
     const err: string[] = [];
     const io = { env: ENV, stdout: () => undefined, stderr: (t: string) => void err.push(t), runCommand: async () => 0, stdin: async () => JSON.stringify(edit(`${ROOT}/a.ts`)), fetch: fakeService({ leases: [lease("path:a.ts")] }).fetch };

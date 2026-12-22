@@ -67,6 +67,34 @@ describe("dot segments and odd spellings of a workspace name", () => {
     expect(await w.main.snapshot()).toEqual(before);
   });
 
+  // The victim's own administrator and the operator may delete the tenant, so only the path protects it here.
+  it.each<Credential>([
+    ["the tenant's administrator", (w) => bearer(w.victim.cred)],
+    ["the operator", () => bearer(OPERATOR)],
+    ...attackers,
+  ])("never turn a workspace's deletion into the tenant's, for %s", async (_name, header) => {
+    const auth = await header(w);
+    const before = await w.main.snapshot();
+    const base = `/v1/tenants/${w.victim.id}/workspaces`;
+    const wrong: string[] = [];
+    for (const name of [".", "..", "%2e", "%2E%2e", ".%2e", "%2e.", "../", "..?x=1", "..#x", "..\\", "%252e%252e", "..%2f", "...", "no-such/..", "no-such/../..", ""]) {
+      for (const env of [undefined, hosted]) {
+        const r = await send("DELETE", `${base}/${name}`, { auth, env });
+        if (![401, 403, 404].includes(r.status)) wrong.push(`${name} -> ${r.status}`);
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect((await send("GET", `/v1/tenants/${w.victim.id}`, { auth: bearer(OPERATOR) })).body).toMatchObject({ status: "active", workspaceCount: 2 });
+    expect(await w.main.snapshot()).toEqual(before);
+  });
+
+  it("are refused as the name of a new workspace or tenant", async () => {
+    for (const name of [".", "..", "%2e", "%2e%2e", "%252e", "../main", "./"]) {
+      expect((await send("POST", `/v1/tenants/${w.victim.id}/workspaces`, { auth: bearer(w.victim.cred), body: { name } })).status, name).toBe(400);
+      expect((await send("POST", "/v1/tenants", { auth: bearer(OPERATOR), body: { id: name } })).status, name).toBe(400);
+    }
+  });
+
   it("reach nothing over MCP", async () => {
     const list = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
     for (const token of [w.other.cred, w.otherMain.agent, w.victim.cred, w.main.agent, OPERATOR]) {
@@ -83,9 +111,11 @@ describe("dot segments and odd spellings of a workspace name", () => {
       expect(tenantOfDoName(doNameFor(w.victim.id, name))).toBe(w.victim.id);
       expect(tenantOfDoName(doNameFor("default", name))).toBe("default");
       // Past the URL parser, as if a caller had got the raw name through.
-      for (const token of [w.other.cred, w.otherMain.admin, "alm_made_up"]) {
-        const r = await routeToWorkspace(env, w.victim.id, name, bearer(token));
-        expect(r.ok ? "routed" : r.response.status).toBe(401);
+      for (const token of [w.other.cred, w.otherMain.admin, "alm_made_up", w.victim.cred, OPERATOR]) {
+        for (const tenant of [w.victim.id, "default"]) {
+          const r = await routeToWorkspace(env, tenant, name, bearer(token));
+          expect(r.ok ? "routed" : r.response.status).toBe(404);
+        }
       }
       const hidden = await routeToWorkspace(hosted, "default", name, bearer(OPERATOR));
       expect(hidden.ok ? "routed" : hidden.response.status).toBe(404);

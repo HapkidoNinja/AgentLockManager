@@ -14,6 +14,7 @@
 // No Cloudflare imports: unit tests run this in Node.
 
 import { checkLabel } from "./limits";
+import { isDotName, TENANT_ID, WORKSPACE_NAME } from "./names";
 import { describeTarget, RESTORE_CREATION_MARGIN_MS, RESTORE_WINDOW_MS, type RestoreCarry, type RestoreRecord, type RestoreRequest, type RestoreState } from "./restore";
 
 /**
@@ -30,8 +31,7 @@ export const TENANT_ADMIN_HEADER = "x-alm-tenant-admin";
 /** Set by the Worker for a tenant's workspace: the most active agents it may have (docs/issues/072). */
 export const TENANT_AGENT_LIMIT_HEADER = "x-alm-tenant-agent-limit";
 
-export const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
-export const WORKSPACE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
+export { TENANT_ID, WORKSPACE_NAME };
 /** Ids that cannot name a tenant: the default tenant, and words that appear in routes. */
 const RESERVED_TENANTS: ReadonlySet<string> = new Set([DEFAULT_TENANT, "operator", "tenants", "workspaces", "system", "admin"]);
 
@@ -319,7 +319,7 @@ export function checkTenantId(value: unknown): string {
 
 export function checkWorkspaceName(value: unknown): string {
   if (typeof value !== "string" || !WORKSPACE_NAME.test(value)) {
-    throw new TenantError("invalid_input", "A workspace name is 1 to 128 characters from letters, digits, '.', '_' and '-'.");
+    throw new TenantError("invalid_input", "A workspace name is 1 to 128 characters from letters, digits, '.', '_' and '-', and not '.' or '..'.");
   }
   return value;
 }
@@ -710,7 +710,8 @@ export class TenantDirectory {
    */
   beginWorkspaceDeletion(tenantId: string, name: unknown, by: TenantCaller): { workspace: WorkspaceRecord; actor: TenantActorRecord } {
     if (tenantId === DEFAULT_TENANT) throw new TenantError("forbidden", "The default tenant's workspaces cannot be deleted through this route.");
-    const checked = checkWorkspaceName(name);
+    // A workspace created while "." and ".." were allowed keeps its record, so it can still be deleted.
+    const checked = typeof name === "string" && isDotName(name) ? name : checkWorkspaceName(name);
     return this.store.transaction(() => {
       const t = this.requireTenantAdmin(tenantId, by, true);
       this.refuseWhileDeleting(t);

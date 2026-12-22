@@ -289,6 +289,7 @@ describe("the tenant-route matrix", () => {
     "POST :t/rotate",
     // Deletion (docs/issues/071). The workspace is created again before each call, so every refusal is of a real one.
     "DELETE :t/workspaces/doomed",
+    "POST :t/workspaces/remove",
     "DELETE :t",
   ] as const;
   type RouteKey = (typeof ROUTE_KEYS)[number];
@@ -313,6 +314,7 @@ describe("the tenant-route matrix", () => {
     "POST :t/recovery-code": 401,
     "POST :t/rotate": 401,
     "DELETE :t/workspaces/doomed": 401,
+    "POST :t/workspaces/remove": 401,
     "DELETE :t": 401,
   };
   const NONE: Record<RouteKey, number> = { ...OTHER, "POST :t/suspend": 401, "POST :t/resume": 401, "POST :t/enrollment": 401, "POST :t/limits": 401, "POST :t/installations": 401, "POST :t/installations/remove": 401 };
@@ -334,11 +336,12 @@ describe("the tenant-route matrix", () => {
     "POST :t/recovery-code": 403,
     "POST :t/rotate": 403,
     "DELETE :t/workspaces/doomed": 403, // no access to a tenant's workspaces
+    "POST :t/workspaces/remove": 403,
     "DELETE :t": 200, // tenant lifecycle is the operator's (run against a tenant of its own, so the victim survives the matrix)
   };
   // A credential in its grace period may not delete: deletion cannot be undone.
   const GRACE: Record<RouteKey, number> = { ...OTHER, "GET :t": 200, "GET :t/workspaces": 200, "POST :t/workspaces": 201, "GET :t/events": 200 };
-  const CURRENT: Record<RouteKey, number> = { ...GRACE, "POST :t/recovery-code": 409, "POST :t/rotate": 200, "DELETE :t/workspaces/doomed": 200, "DELETE :t": 200 };
+  const CURRENT: Record<RouteKey, number> = { ...GRACE, "POST :t/recovery-code": 409, "POST :t/rotate": 200, "DELETE :t/workspaces/doomed": 200, "POST :t/workspaces/remove": 200, "DELETE :t": 200 };
 
   // About 190 requests, so one test per caller. They share one victim and run in order; the victim's own current
   // credential goes last, because its rotate and its deletion of the victim succeed.
@@ -395,6 +398,7 @@ describe("the tenant-route matrix", () => {
       "POST :t/recovery-code": () => ({}),
       "POST :t/rotate": () => ({}),
       "DELETE :t/workspaces/doomed": () => undefined,
+      "POST :t/workspaces/remove": () => ({ name: "doomed" }),
       "DELETE :t": () => undefined,
     };
 
@@ -402,7 +406,7 @@ describe("the tenant-route matrix", () => {
       const [method, route] = key.split(" ");
       const tenantId = key === "DELETE :t" && caller.name === "operator" ? sacrifice.id : victim.id;
       const path = route.startsWith(":t") ? `/v1/tenants/${tenantId}${route.slice(2)}` : route;
-      if (key === "DELETE :t/workspaces/doomed") expect((await post(`/v1/tenants/${victim.id}/workspaces`, current, { name: "doomed" })).status).toBe(201);
+      if (key === "DELETE :t/workspaces/doomed" || key === "POST :t/workspaces/remove") expect((await post(`/v1/tenants/${victim.id}/workspaces`, current, { name: "doomed" })).status).toBe(201);
       const body = bodies[key]();
       const r = await call(method, path, caller.token(), body);
       // The current credential's own rotation replaces it: carry on with the new one, as the tenant would.
@@ -443,8 +447,9 @@ describe("the tenant-route matrix", () => {
 
     it(currentCaller.name, async () => {
       await runAll(currentCaller, CURRENT);
-      // Only the current credential deleted "doomed".
-      await victimIntact([{ role: "tenant_admin", tenantId: victim.id }]);
+      // Only the current credential deleted "doomed", once by each route.
+      const itself = { role: "tenant_admin", tenantId: victim.id };
+      await victimIntact([itself, itself]);
 
       // Last: it deletes the victim.
       const { r } = await run(currentCaller, CURRENT, "DELETE :t");

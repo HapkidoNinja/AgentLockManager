@@ -161,6 +161,35 @@ describe("deleting a workspace", () => {
     expect((await get(`${keep.base}/state`, keep.agent)).body.leases).toHaveLength(1);
   });
 
+  it("deletes a workspace by a name in the body, including one created while '.' and '..' were allowed, and nothing else", async () => {
+    const t = await makeTenant(["main", "extra"]);
+    const names = async () => ((await get(`/v1/tenants/${t.id}/workspaces`, t.cred)).body as any[]).map((w) => w.name).sort();
+    for (const name of [".", ".."]) {
+      // As an earlier version left it: a record, and a Coordinator bound to the tenant.
+      await runInDurableObject(registry(), (_instance, state) => void state.storage.sql.exec("INSERT INTO workspaces (tenant_id, name, record) VALUES (?, ?, ?)", t.id, name, JSON.stringify({ tenantId: t.id, name, createdAt: Date.now() })));
+      expect(await coordinator(t.id, name).bindTenant(t.id)).toBe(true);
+      expect((await coordinatorStorage(t.id, name)).rows).toBeGreaterThan(0);
+    }
+    expect(await names()).toEqual([".", "..", "extra", "main"]);
+
+    // Its own path leads nowhere: no workspace and no tenant is deleted, whoever asks.
+    for (const token of [t.cred, OPERATOR]) {
+      for (const name of [".", "..", "%2e", "%2e%2e"]) expect((await del(`/v1/tenants/${t.id}/workspaces/${name}`, token)).status, name).toBe(404);
+    }
+    expect(await names()).toEqual([".", "..", "extra", "main"]);
+
+    for (const name of [".", "..", "extra"]) {
+      const r = await post(`/v1/tenants/${t.id}/workspaces/remove`, t.cred, { name });
+      expect(r, name).toEqual({ status: 200, body: { tenantId: t.id, workspace: name, deleted: true, coordinatorRows: 0, registryRecord: false } });
+      expect(await coordinatorStorage(t.id, name)).toEqual({ rows: 0, alarm: null });
+      expect((await post(`/v1/tenants/${t.id}/workspaces/remove`, t.cred, { name })).status, name).toBe(404);
+    }
+    expect(await names()).toEqual(["main"]);
+    for (const name of [".", "..", undefined]) expect((await post(`/v1/tenants/${t.id}/workspaces`, t.cred, { name })).status, name).toBe(400);
+    expect((await post(`/v1/tenants/${t.id}/workspaces/remove`, t.cred, {})).status).toBe(400);
+    expect((await get(`${t.workspaces[0].base}/state`, t.workspaces[0].agent)).body.leases).toHaveLength(1);
+  });
+
   it("makes its workspace tokens answer 401 like any unknown token, everywhere", async () => {
     const t = await makeTenant();
     const [main] = t.workspaces;

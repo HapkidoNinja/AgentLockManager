@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
-import { bearer, hosted, leaks, makeWorld, NOBODY, OPERATOR, OPERATOR_CREDENTIAL, OUTSIDERS, secretsOf, send, SIBLINGS, type Credential, type Crew, type Reply, type TestEnv, type World } from "./cast";
+import { bearer, hosted, leaks, makeTenant, makeTenantCrew, makeWorld, NOBODY, OPERATOR, OPERATOR_CREDENTIAL, OUTSIDERS, secretsOf, send, SIBLINGS, type Credential, type Crew, type Reply, type TestEnv, type World } from "./cast";
 import { MCP_TOOLS, type WorkspaceAccess } from "./surface";
 
 // Every MCP tool, with every credential (docs/issues/085). A credential that is not the workspace's is refused over
@@ -60,6 +60,34 @@ describe("/mcp/<workspace> of the default tenant refuses every tool to", () => {
     ["its own expired agent token", (w) => bearer(w.legacy.dead["an expired agent token"])],
     ["its own revoked admin token", (w) => bearer(w.legacy.dead["a revoked admin token"])],
   ])("%s", (name, header) => refusedEverywhere(w.legacy, [name, header], 401));
+});
+
+describe("OPTIONS, which a browser sends without a credential", () => {
+  const answer = (r: Reply) => ({ status: r.status, text: r.text, headers: Object.fromEntries(r.res.headers) });
+
+  it("answers the same for every caller, whether or not the tenant and the workspace exist", async () => {
+    const suspended = await makeTenant("asleep");
+    await makeTenantCrew(suspended, "main");
+    expect((await send("POST", `/v1/tenants/${suspended.id}/suspend`, { auth: bearer(OPERATOR), body: {} })).status).toBe(200);
+    const before = await w.main.snapshot();
+    const expected = answer(await send("OPTIONS", "/mcp/no-such-tenant/no-such-workspace"));
+    expect(expected.status).toBe(200);
+    expect(expected.text).toBe("");
+    // What a browser needs before it may send a token.
+    expect(expected.headers["access-control-allow-headers"].toLowerCase()).toContain("authorization");
+
+    const tenantPaths = [w.main.mcp, w.side.mcp, `/mcp/${w.victim.id}/no-such-workspace`, "/mcp/no-such-tenant/main", `/mcp/${w.pending.id}/main`, `/mcp/${suspended.id}/main`];
+    const defaultPaths = [w.legacy.mcp, w.legacyMain.mcp, "/mcp/no-such-workspace", "/mcp/default/main"];
+    const headers = [undefined, "Bearer ", ...["alm_made_up", "almt_made_up", w.main.agent, w.main.admin, w.main.dead["a revoked admin token"], w.victim.cred, w.other.cred, w.legacy.agent, OPERATOR].map(bearer)];
+    const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "claim", arguments: MCP_TOOLS.claim.args(w.main.target) } };
+    for (const auth of headers) {
+      for (const path of [...tenantPaths, ...defaultPaths]) expect(answer(await send("OPTIONS", path, { auth, body })), `${path} ${auth}`).toEqual(expected);
+      for (const path of tenantPaths) expect(answer(await send("OPTIONS", path, { auth, env: hosted })), `hosted ${path} ${auth}`).toEqual(expected);
+      // A hosted deployment has no default tenant: 404 by the path alone.
+      for (const path of defaultPaths) expect((await send("OPTIONS", path, { auth, env: hosted })).status, `hosted ${path} ${auth}`).toBe(404);
+    }
+    expect(await w.main.snapshot()).toEqual(before);
+  });
 });
 
 describe("the workspace's own credentials get the tools of their role and no more", () => {

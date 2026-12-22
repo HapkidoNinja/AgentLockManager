@@ -20,6 +20,9 @@ The suite runs in CI and fails if any cell grants access it should not.
 - `cast.ts` holds the attackers' credentials: none, malformed, expired, revoked, replaced, deleted, one-time codes, dashboard tickets, stored hashes, another tenant's, another workspace's, and the operator's.
 - What each tenant route answers a caller that may use it stays in `tests/runtime-operator/enrollment.test.ts`.
 - The runtime lower-cases header names and joins repeated ones before the Worker sees them, so the header tests also check exactly what the Coordinator receives.
+- Tightened name validation: `.` and `..` are refused as workspace names wherever one is accepted (`src/core/names.ts`), a tenant is deleted only by its exact path, and `POST /v1/tenants/<t>/workspaces/remove {name}` deletes a workspace by a name in the body, including one an earlier version accepted (`docs/design.md`, "Deletion").
+- Uniform `OPTIONS` response on `/mcp`: the same preflight answer for every path and caller. A browser sends no token with a preflight, so requiring one would shut browser clients out.
+- Methods a route does not serve are swept on the workspace routes, the tenant routes and `/mcp`.
 
 **Gate:** A - required before design partners.
 

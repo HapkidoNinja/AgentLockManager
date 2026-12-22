@@ -80,7 +80,7 @@ export interface TenantRoute {
   body?: Record<string, unknown>;
 }
 
-/** Every route of a tenant's lifecycle and of GitHub administration (src/tenancy/gateway.ts, src/github/routes.ts). */
+/** Every route of a tenant's lifecycle and of GitHub administration (src/tenancy/gateway.ts, src/tenancy/restore.ts, src/github/routes.ts). */
 export const TENANT_ROUTES: Record<string, TenantRoute> = {
   "POST ": { who: ["operator"], path: "/v1/tenants", body: { id: "planted" } },
   "GET ": { who: ["operator"], path: "/v1/tenants" },
@@ -98,9 +98,11 @@ export const TENANT_ROUTES: Record<string, TenantRoute> = {
   "POST :tenant/recovery-code": { who: ["current"], path: "/v1/tenants/:tenant/recovery-code", body: {} },
   "GET :tenant/workspaces": { who: ["tenant"], path: "/v1/tenants/:tenant/workspaces" },
   "POST :tenant/workspaces": { who: ["tenant"], path: "/v1/tenants/:tenant/workspaces", body: { name: "planted" } },
+  "POST :tenant/workspaces/remove": { who: ["current"], path: "/v1/tenants/:tenant/workspaces/remove", body: { name: "main" } },
   "GET :tenant/events": { who: ["operator", "tenant"], path: "/v1/tenants/:tenant/events" },
   // Served by a path pattern of their own rather than by the gateway's switch.
   "DELETE :tenant/workspaces/:workspace": { who: ["current"], path: "/v1/tenants/:tenant/workspaces/:workspace" },
+  "POST :tenant/workspaces/:workspace/restore": { who: ["operator"], path: "/v1/tenants/:tenant/workspaces/:workspace/restore", body: { minutesAgo: 10, reason: "red team" } },
   "POST :tenant/github/resync": { who: ["tenant"], path: "/v1/tenants/:tenant/github/resync", body: {} },
   "GET /v1/github/installations/pending": { who: ["operator"], path: "/v1/github/installations/pending" },
 };
@@ -143,6 +145,9 @@ export const ENTRY_POINTS: Record<string, Record<string, "WORKSPACE_ROUTES" | "T
     "`^/v1/tenants(?:/(${TENANT_SEGMENT})(?:/(${ACTION})(?:/(${ACTION}))?)?)?/?$`": "TENANT_ROUTES",
     "`^/v1/tenants/(${TENANT_SEGMENT})/workspaces/([A-Za-z0-9._-]{1,128})/?$`": ["DELETE :tenant/workspaces/:workspace"],
     "/^\\/v1\\/tenants\\/([^/]+)/": "TENANT_ROUTES", // which tenant's cached answers to drop, after the route was served
+  },
+  "tenancy/restore.ts": {
+    "/^\\/v1\\/tenants\\/([a-z0-9-]{1,40})\\/workspaces\\/([A-Za-z0-9._-]{1,128})\\/restore\\/?$/": ["POST :tenant/workspaces/:workspace/restore"],
   },
   "github/routes.ts": {
     "/^\\/v1\\/tenants\\/([a-z0-9-]{1,40})\\/github\\/resync\\/?$/": ["POST :tenant/github/resync"],

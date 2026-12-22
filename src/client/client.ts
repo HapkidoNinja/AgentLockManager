@@ -10,8 +10,9 @@
 // - `withLease` claims, heartbeats in the background, and always releases.
 //
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
-// Types come from src/core/types.ts as type-only imports (erased at runtime).
+// Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
+import { isDotName } from "../core/names.ts";
 import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult } from "../core/types";
 
 export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult };
@@ -241,6 +242,9 @@ export class AlmClient {
     this.options = options;
     if (!options.baseUrl) throw new Error("baseUrl is required.");
     if (!options.workspace) throw new Error("workspace is required.");
+    // A URL would read these as steps in the path, and the request would go to another route.
+    if (isDotName(options.workspace)) throw new Error(`workspace cannot be "${options.workspace}".`);
+    if (options.tenant && isDotName(options.tenant)) throw new Error(`tenant cannot be "${options.tenant}".`);
     const root = options.baseUrl.replace(/\/+$/, "");
     this.base = options.tenant
       ? `${root}/v1/tenants/${encodeURIComponent(options.tenant)}/workspaces/${encodeURIComponent(options.workspace)}`

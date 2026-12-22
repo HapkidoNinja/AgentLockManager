@@ -10,6 +10,7 @@
 // Nothing here prints or returns it.
 
 import { AlmClient, type LedgerEvent, type ResourceSpec } from "../../src/client/client.ts";
+import { WORKSPACE_NAME } from "../../src/core/names.ts";
 
 /** The repository's workspace: the merge check maps owner/repo to `<owner>.<repo>`. */
 export const DEFAULT_WORKSPACE = "HapkidoNinja.AgentLockManager";
@@ -105,12 +106,11 @@ export interface DemoState {
 }
 
 const ID = /^[A-Za-z0-9._-]{1,128}$/;
-const WORKSPACE = /^[A-Za-z0-9._-]{1,128}$/;
 /** GitHub logins: letters, digits and single hyphens; bot accounts end in `[bot]`. */
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 
 export function checkWorkspace(workspace: string): string {
-  if (!WORKSPACE.test(workspace)) throw new Error(`Not a workspace name: ${JSON.stringify(workspace)}.`);
+  if (!WORKSPACE_NAME.test(workspace)) throw new Error(`Not a workspace name: ${JSON.stringify(workspace)}.`);
   return workspace;
 }
 

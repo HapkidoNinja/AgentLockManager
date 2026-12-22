@@ -160,7 +160,7 @@ describe("alm doctor", () => {
     expect(failed(noToken.checks)).toEqual(["token"]);
     expect(noToken.by("token").detail).toBe("ALM_TOKEN is not set.");
     expect(failed((await doctor({ ...GOOD, workspace: undefined })).checks)).toEqual(["workspace"]);
-    expect(failed((await doctor({ ...GOOD, workspace: "bad/name" })).checks)).toEqual(["workspace"]);
+    for (const workspace of ["bad/name", ".", ".."]) expect(failed((await doctor({ ...GOOD, workspace })).checks), workspace).toEqual(["workspace"]);
     expect((await doctor({ ...GOOD, token: "almt_tenantcred" })).by("token").detail).toContain("tenant administrator's credential");
     const operator = await doctor({ ...GOOD, token: "0123abcd".repeat(8) });
     expect(operator.by("token").detail).toContain("operator secret");

@@ -49,6 +49,41 @@ describe.each([["a secured deployment", undefined], ["a hosted deployment", host
   it("a replaced credential in its grace period, on what needs the current one", () => refused(["the replaced credential", (w) => bearer(w.victim.grace)], ["tenant"], env));
 });
 
+describe("a method a tenant route does not serve", () => {
+  const METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+  const served = new Set(Object.entries(TENANT_ROUTES).map(([key, { path }]) => `${key.split(" ")[0]} ${path}`));
+  // A workspace may be called "remove", so this path is also a workspace's own.
+  served.add("DELETE /v1/tenants/:tenant/workspaces/remove");
+  const paths = [...new Set(Object.values(TENANT_ROUTES).map((r) => r.path))];
+  const at = (path: string, tenant: string) => path.replace(":tenant", tenant).replace(":workspace", "main");
+
+  describe.each(METHODS)("%s", (method) => it.each<[...Credential, stranger: boolean]>([
+    ["no credential", () => undefined, true],
+    ["a made-up credential", () => bearer("almt_made_up"), true],
+    ["another tenant's administrator", (w) => bearer(w.other.cred), true],
+    ["the workspace's admin", (w) => bearer(w.main.admin), true],
+    ["the operator", () => bearer(OPERATOR), false],
+    ["the tenant's administrator", (w) => bearer(w.victim.cred), false],
+  ])("does nothing for %s", async (_name, header, stranger) => {
+    const auth = await header(w);
+    const before = await snapshot();
+    const wrong: string[] = [];
+    for (const path of paths) {
+      if (served.has(`${method} ${path}`)) continue;
+      for (const env of [undefined, hosted]) {
+        const r = await send(method, at(path, w.victim.id), { auth, body: {}, env });
+        if (![401, 403, 404, 405].includes(r.status)) wrong.push(`${path} -> ${r.status}`);
+        // Nor does the answer tell a stranger whether the tenant exists.
+        if (!stranger) continue;
+        const missing = await send(method, at(path, "no-such-tenant"), { auth, body: {}, env });
+        if (missing.status !== r.status || missing.text !== r.text) wrong.push(`${path} -> ${r.status}, for no tenant ${missing.status}`);
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect(await snapshot()).toEqual(before);
+  }));
+});
+
 describe("enrollment and recovery codes", () => {
   it("only the victim's own recovery code opens it: every other secret, in either route, is a 401", async () => {
     const secrets: Record<string, string> = {
@@ -98,6 +133,10 @@ describe("the default tenant has no lifecycle", () => {
         if (!route.path.includes(":tenant")) continue;
         // Outside hosted mode the default tenant's resync is the operator's (docs/issues/076).
         if (key === "POST :tenant/github/resync" && mode === "secured" && auth === bearer(OPERATOR)) continue;
+        // So is a restore of its workspaces (docs/issues/078); tests/runtime-operator/restore.test.ts runs it.
+        if (key === "POST :tenant/workspaces/:workspace/restore" && mode === "secured" && auth === bearer(OPERATOR)) continue;
+        // And its events, which hold only those restores.
+        if (key === "GET :tenant/events" && auth === bearer(OPERATOR)) continue;
         const r = await send(key.split(" ")[0], pathOf(key, "default"), { auth, body: route.body, env });
         if (![401, 403, 404].includes(r.status)) granted.push(`${mode}: ${key} -> ${r.status}`);
       }

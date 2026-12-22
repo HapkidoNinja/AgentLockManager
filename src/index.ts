@@ -25,6 +25,7 @@ export { Coordinator, TenantRegistry };
 //   POST /v1/tenants/<t>/enroll {code}  .../recover {recoveryCode}       whoever holds the code (docs/issues/070)
 //   POST /v1/tenants/<t>/rotate | recovery-code                          the tenant's administrator (never the operator)
 //   POST|GET /v1/tenants/<t>/workspaces {name}                           the tenant's administrator
+//   DELETE /v1/tenants/<t>/workspaces/<ws> | POST .../workspaces/remove {name}   the tenant's administrator
 // Restore (docs/issues/078), served by handleRestoreRoute:
 //   POST /v1/tenants/<t>/workspaces/<ws>/restore {minutesAgo|at|undo, reason} | {resume}   operator
 // GitHub administration (docs/issues/076), served by handleGitHubRoute:
