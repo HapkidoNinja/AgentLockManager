@@ -50,7 +50,7 @@ export default defineConfig({
             miniflare: { compatibilityFlags: ["nodejs_compat"], ratelimits: RATE_LIMITS, bindings: { ALLOW_OPEN_MODE: "true" } }, // test runner needs node:* modules
           }),
         ],
-        test: { name: "runtime", include: ["tests/runtime/**/*.test.ts"] },
+        test: { name: "runtime", setupFiles: ["./tests/log-guard.ts"], include: ["tests/runtime/**/*.test.ts"] },
       },
       {
         // Same runtime with the operator secret bound, as in a deployment. The Worker and the
@@ -62,7 +62,7 @@ export default defineConfig({
             miniflare: { compatibilityFlags: ["nodejs_compat"], ratelimits: RATE_LIMITS, bindings: { API_TOKEN: OPERATOR_TOKEN, ...GITHUB_TEST_BINDINGS } },
           }),
         ],
-        test: { name: "runtime-operator", include: ["tests/runtime-operator/**/*.test.ts"] },
+        test: { name: "runtime-operator", setupFiles: ["./tests/log-guard.ts"], include: ["tests/runtime-operator/**/*.test.ts"] },
       },
     ],
   },

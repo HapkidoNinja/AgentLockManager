@@ -1,6 +1,6 @@
 # Data inventory
 
-Every field the hosted service stores or logs, how long it is kept, and what deletes it. It was read from the code at commit `8605718` (2026-12-21); file and line references are to that commit, except the pilot metrics parts of rows W6, W7 and W9, which were added from commit `a0025e6`. The [privacy notice](privacy.md) and the [DPA](dpa.md) are built from it and use the same row ids (W1, R1, ...).
+Every field the hosted service stores or logs, how long it is kept, and what deletes it. It was read from the code at commit `8605718` (2026-12-21); file and line references are to that commit, except the pilot metrics parts of rows W6, W7 and W9, which were added from commit `a0025e6`, and the [Logs](#logs) section, which was rewritten for issue 079 and names files, not lines. The [privacy notice](privacy.md) and the [DPA](dpa.md) are built from it and use the same row ids (W1, R1, ...).
 
 **Keep it current.** A change that adds a table, a stored field or a log line updates this file and the matching row of the privacy notice.
 
@@ -61,24 +61,28 @@ The code sets no Durable Object jurisdiction or location, so it does not restric
 
 ## Logs
 
-All log lines go to Cloudflare Workers Logs (`security_event` and `ops_event` lines are written as JSON at `events.ts:45`). **Cloudflare keeps them for at most 7 days** ([limits](https://developers.cloudflare.com/workers/observability/logs/workers-logs/), read 2026-12-21). Deleting a workspace or tenant does not remove log lines already written. No `console.*` call is passed a token, code, hash, request body, purpose or agent name. "Error text" is the message of an unexpected error, which the code does not filter.
+All log lines go to Cloudflare Workers Logs (`security_event` and `ops_event` lines are JSON, written by `src/ops/events.ts`). **Cloudflare keeps them for at most 7 days** ([limits](https://developers.cloudflare.com/workers/observability/logs/workers-logs/), read 2026-12-21); the service sets no shorter time and sends them nowhere else. Deleting a workspace or tenant does not remove log lines already written.
+
+The rows below are as reviewed in [issue 079](https://github.com/HapkidoNinja/AgentLockManager/issues/79). Our own lines (L1 to L8) carry ids, counts and fixed words. No `console.*` call is passed a token, code, credential, request body, purpose, agent or workspace name, repository name, file path or resource key. **Error details** means the error's class, an HTTP status or SQLite code if it has one, and up to three positions in our own code. It is never the error's message, which can quote stored text, a URL or GitHub's reply.
 
 | Id | Log line | Fields | Code |
 |---|---|---|---|
-| L1 | `security_event` `tenant_refused` | Time, `source`, `reason`, the tenant id the request named, the tenant id that owns the workspace, the workspace's name | `coordinator.ts:384`, `coordinator.ts:414` |
-| L2 | `ops_event` `verify_result` (only when the check fails) | Time, number of violations, names of the rules broken | `coordinator.ts:168` |
-| L3 | `ops_event` `canary_result`, `canary_alert_failed` (staging only) | Time, result, failed step, duration, target host, reason | `canary.ts:143`, `canary.ts:159`, `canary.ts:171` |
-| L4 | Workspace errors (alarm, expiry, retention, contact, merge check notes) | Error text, retry count | `coordinator.ts:287`, `293`, `307`, `473`, `479`, `493`, `511`, `521`, `530` |
-| L5 | Probe gave no usable answer | The probe's **prefix (a resource key or path)** and **host**, error code, HTTP status, attempts | `prober.ts:51` |
-| L6 | Registry errors | Error text; for a failed purge, whether it was refused and the rows left | `registry.ts:69`, `246`, `250` |
-| L7 | Merge check errors | **Repository owner/name and pull request number**, failure count, error text (which can include up to 300 characters of GitHub's error message) | `watcher.ts:267`, `353`, `360`, `401`, `444` |
-| L8 | Webhook errors | Tenant id, or a configuration error that can name a repository from the operator's own mapping | `webhook.ts:151`, `163` |
-| L9 | Cloudflare's own record of each request ("invocation log"), on by default | Request URL (so **tenant id and workspace name**, which can be owner.repo), method, status, request headers and connection data, which can include the caller's **IP address** and approximate location. No request or response bodies. Cloudflare masks values whose names look like credentials, by pattern. It calls this heuristic, so do not assume it catches everything | Platform, `wrangler.jsonc` |
-| L10 | Analytics Engine dataset `alm_canary` (staging only) | Target host, ok or fail, failed step, durations. No partner data | `canary.ts:120` |
+| L1 | `security_event` `tenant_refused` | Time, `source`, `reason`, the tenant id the request named, the tenant id that owns the workspace, the workspace's Durable Object id (a hash) | `coordinator.ts` (`checkTenant`, `purge`) |
+| L2 | `ops_event` `verify_result` (only when the check fails) | Time, number of violations, names of the rules broken | `coordinator.ts` (`GET verify`) |
+| L3 | `ops_event` `canary_result` (staging only), `canary_alert_failed` | Time, result, failed step, duration, target host; for an alert, error details | `canary.ts` |
+| L4 | Workspace errors (alarm, expiry, retention, contact, merge check notes) | Error details, retry count | `coordinator.ts` |
+| L5 | Probe gave no usable answer | Lease id, probe id, error code, HTTP status, attempts | `prober.ts` |
+| L6 | Registry errors, a failed rate limit check, `security_event` `github_signature_failures` | Error details; for a failed purge, whether it was refused and the rows left; a count of failures | `registry.ts`, `limits.ts` |
+| L7 | Merge check errors and `ops_event` `merge_check_stuck` | GitHub's **repository id**, pull request number, installation id, failure count, error details | `watcher.ts` |
+| L8 | GitHub webhook, resync and installation lines, with `ops_event`s `github_resync` and `github_installation` | Tenant id, GitHub installation id and **repository id**, event and action, counts, error details | `webhook.ts`, `resync.ts` |
+| L9 | Cloudflare's own record of each request ("invocation log"), on by default | Request URL path (so **tenant id and workspace name**, which can be owner.repo), method, status, request headers and connection data, which can include the caller's **IP address** and approximate location. An uncaught error's message and stack are logged with it. No request or response bodies. See below for what is masked | Platform, `wrangler.jsonc` |
+| L10 | Analytics Engine dataset `alm_canary` (staging only) | Target host, ok or fail, failed step, durations. No partner data | `canary.ts` |
+
+**What L9 masks.** Cloudflare replaces the value of a header named `cookie` or `set-cookie`, or whose name contains `auth`, `jwt`, `key`, `secret` or `token`, so `Authorization` is masked. Other headers are logged as sent. It also masks URL parts that look like ids, by pattern, and calls its rules heuristic. The service therefore sends a credential in `Authorization` or in a request body only. The one exception is the dashboard's socket, whose URL carries a ticket that works once, for 30 seconds, and opens a read-only view; `redact_query_string` in `wrangler.jsonc` keeps query strings, which can also hold file paths, out of the logged URL. This is from Cloudflare's documentation, not from inspecting stored logs. Until issue 079 the dashboard sent its token in `Sec-WebSocket-Protocol`, which is not masked, so logs from before that change can hold dashboard tokens for up to 7 days after it was deployed.
+
+A test (`tests/log-guard.ts`) captures every `console.*` line, and a model of L9, across the runtime test suites, and fails on a token prefix or any secret used or issued in them.
 
 L10 is not a log. Cloudflare keeps it for [three months](https://developers.cloudflare.com/analytics/analytics-engine/limits/).
-
-A full review of the logs, including L9, is [issue 079](https://github.com/HapkidoNinja/AgentLockManager/issues/79). It is open.
 
 ## Handled in memory, not stored
 
@@ -89,6 +93,7 @@ A full review of the logs, including L9, is [issue 079](https://github.com/Hapki
 | M3 | Bearer tokens, tenant credentials, enrollment and recovery codes in the clear | While a request is handled: when one is presented, and once when it is issued. Only the hash is stored |
 | M4 | GitHub installation tokens | For one run of the merge check (`api.ts:117`) |
 | M5 | Request counters for rate limits, by token id | Until Cloudflare unloads the workspace (`limits.ts:274`) |
+| M6 | Dashboard tickets: a hash of each, with the kind and hash of the credential that asked | Until used, or 30 seconds (`tickets.ts`) |
 
 ## Copies outside the service
 

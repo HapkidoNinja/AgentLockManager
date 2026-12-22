@@ -28,7 +28,7 @@ import { ALL_PATHS, canonicalPath, coversPath, isPathKey, parseFilePath, parsePa
 import type { LedgerEvent } from "../core/types";
 import { ledgerTail } from "../dashboard/live";
 import { sendAlert } from "../ops/canary";
-import { opsEvent } from "../ops/events";
+import { errorFields, opsEvent } from "../ops/events";
 import { GitHubClient, MAX_LISTED_FILES, type FetchLike } from "./api";
 import { CHECK_NAME, changedPaths, pullFacts, type PullFacts, type PullRef } from "./mapping";
 import { renderCheck, renderUnverified } from "./report";
@@ -387,7 +387,7 @@ export class GitHubWatcher {
     const workspace = this.workspaceName ?? stuck[0].ref.workspace;
     const named = stuck.slice(0, MAX_NAMED).map((w) => `${w.ref.repo}#${w.ref.number}`).join(", ");
     const more = stuck.length > MAX_NAMED ? ` and ${stuck.length - MAX_NAMED} more` : "";
-    opsEvent("merge_check_stuck", { workspace, pulls: stuck.length, failures: MAX_FAILURES });
+    opsEvent("merge_check_stuck", { installation: stuck[0].ref.installationId, repoId: stuck[0].ref.repoId, pulls: stuck.length, failures: MAX_FAILURES });
     const text = `Agent Lock Manager: the merge check failed to update ${MAX_FAILURES} times in a row in workspace ${workspace} for ${named}${more}. It keeps retrying every ${MAX_BACKOFF_MS / 60_000} minutes. See the Worker's logs for the GitHub errors.`;
     if (this.env.ALERT_WEBHOOK_URL && !(await sendAlert(this.env, text))) return;
     this.storage.transactionSync(() => {
@@ -504,14 +504,14 @@ export class GitHubWatcher {
         }
       });
     } catch (err) {
-      console.error(`github: merge check for ${ref.repo}#${ref.number} failed: ${(err as Error).message}`);
+      console.error("github: a merge check failed", { repoId: ref.repoId, pr: ref.number, ...errorFields(err) });
       const failures = w.failures + 1;
       // Issue 057: a watch is never given up, so the check catches up once GitHub answers again.
       // Until then a passing run may no longer be true, so replace it with a failing one if GitHub
       // takes that (the failure may have been elsewhere, such as listing files). Best effort.
       let unverified: Watch["posted"];
       if (failures >= MAX_FAILURES) {
-        console.error(`github: ${ref.repo}#${ref.number} failed ${failures} times in a row; retrying every ${MAX_BACKOFF_MS / 60_000} minutes.`);
+        console.error("github: a merge check keeps failing; retrying at the longest interval", { repoId: ref.repoId, pr: ref.number, failures });
         if (w.posted && w.posted.conclusion !== "failure") unverified = await this.postUnverified(w, client, tokens, failures);
       }
       this.storage.transactionSync(() => {
@@ -554,7 +554,7 @@ export class GitHubWatcher {
       });
       return { sha: posted.sha, digest: UNVERIFIED, checkRunId: run.id, conclusion: rendered.conclusion, verdict: posted.verdict };
     } catch (err) {
-      console.error(`github: could not mark ${ref.repo}#${ref.number} unverified: ${(err as Error).message}`);
+      console.error("github: could not mark a pull request unverified", { repoId: ref.repoId, pr: ref.number, ...errorFields(err) });
       return undefined;
     }
   }
@@ -601,7 +601,7 @@ export class GitHubWatcher {
     if (count < MAX_WATCHES) return;
     const oldest = this.sql.exec("SELECT repo_id, number FROM github_pulls ORDER BY updated_at LIMIT ?", count - MAX_WATCHES + 1).toArray() as { repo_id: number; number: number }[];
     for (const r of oldest) {
-      console.warn(`github: watching ${MAX_WATCHES} pull requests; dropping the least recently requested (#${r.number}).`);
+      console.warn("github: too many pull requests watched; dropping the least recently requested", { repoId: r.repo_id, pr: r.number, limit: MAX_WATCHES });
       this.remove(r.repo_id, r.number);
     }
   }

@@ -208,7 +208,7 @@ describe("alarm: failures and retries", () => {
         real(id);
       };
     });
-    await expect(runDurableObjectAlarm(w.stub)).rejects.toThrow(/injected storage failure/);
+    await expect(runDurableObjectAlarm(w.stub)).rejects.toThrow(/alarm failed and will be retried/);
     expect(errors).toHaveBeenCalledWith("alarm: expiry failed, will retry", expect.objectContaining({ retryCount: 0 }));
     expect(await w.expires()).toEqual([]);
     expect(await w.storedLeases()).toHaveLength(2);

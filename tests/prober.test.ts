@@ -122,7 +122,9 @@ describe("calling a probe", () => {
     fake.mode = { status: 500 };
     await call();
     const logged = JSON.stringify(warn.mock.calls);
-    expect(logged).toContain("probe.example.com");
+    expect(logged).toContain(lease.id);
+    // Ids only: the prefix is a resource key and the host is the customer's (docs/issues/079).
+    expect(logged).not.toMatch(/probe\.example\.com|"db:/);
     expect(logged).not.toContain(SECRET);
     expect(logged).not.toMatch(/sha256=/);
   });

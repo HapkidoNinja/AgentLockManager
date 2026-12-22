@@ -221,11 +221,6 @@ const PAGE = /* html */ `<!DOCTYPE html>
     return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
   }
   function time(ts) { return typeof ts === "number" ? new Date(ts).toLocaleTimeString() : ""; }
-  function b64url(text) {
-    var bytes = new TextEncoder().encode(text), bin = "";
-    bytes.forEach(function (b) { bin += String.fromCharCode(b); });
-    return btoa(bin).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
-  }
 
   function setStatus(text, cls) { var s = $("status"); s.textContent = text; s.className = "status " + (cls || ""); }
 
@@ -298,11 +293,32 @@ const PAGE = /* html */ `<!DOCTYPE html>
     metricsAsked++;
     if (socket) { socket.onclose = null; socket.close(); socket = null; }
     clearTimeout(retryTimer);
-    var url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + apiBase(workspace) + "/live";
-    var protocols = ["alm.v1"];
-    if (token) protocols.push("bearer." + b64url(token));
     setStatus("connecting…");
-    var ws = new WebSocket(url, protocols);
+    if (!token) return openSocket(workspace, token, "");
+    // The token goes only in an Authorization header, which logs mask. The socket's URL gets a single-use ticket (docs/issues/079).
+    var asked = target;
+    Promise.resolve().then(function () {
+      return fetch(apiBase(workspace) + "/live/ticket", { method: "POST", headers: { authorization: "Bearer " + token }, cache: "no-store" });
+    }).then(function (res) {
+      if (!res.ok) throw new Error(String(res.status));
+      return res.json();
+    }).then(function (t) {
+      if (target === asked) openSocket(workspace, token, "?ticket_token=" + encodeURIComponent(t.ticket));
+    }).catch(function () {
+      if (target === asked) retryLater(workspace, token);
+    });
+  }
+
+  function retryLater(workspace, token) {
+    var delay = Math.min(30000, 1000 * Math.pow(2, retries++));
+    setStatus((everOpened ? "disconnected" : "could not connect: check the workspace and token") +
+      ", retrying in " + Math.round(delay / 1000) + "s", "down");
+    retryTimer = setTimeout(function () { connect(workspace, token); }, delay);
+  }
+
+  function openSocket(workspace, token, query) {
+    var url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + apiBase(workspace) + "/live" + query;
+    var ws = new WebSocket(url, ["alm.v1"]);
     socket = ws;
     ws.onopen = function () { retries = 0; everOpened = true; setStatus("live", "live"); loadMetrics(); };
     ws.onmessage = function (msg) {
@@ -322,10 +338,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     ws.onclose = function () {
       if (socket !== ws) return;
       socket = null;
-      var delay = Math.min(30000, 1000 * Math.pow(2, retries++));
-      setStatus((everOpened ? "disconnected" : "could not connect: check the workspace and token") +
-        ", retrying in " + Math.round(delay / 1000) + "s", "down");
-      retryTimer = setTimeout(function () { connect(workspace, token); }, delay);
+      retryLater(workspace, token);
     };
   }
 

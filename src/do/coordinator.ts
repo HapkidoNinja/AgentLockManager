@@ -4,11 +4,12 @@ import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { verifyStore } from "../core/invariants";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
+import { LiveTickets, TICKET_PREFIX } from "../dashboard/tickets";
 import type { ResyncRequest, ResyncResult } from "../github/resync";
 import { GitHubWatcher, type TrackRequest } from "../github/watcher";
 import { checkAgentQuota, DEFAULT_TENANT, limitsFor, TENANT_ADMIN_HEADER, TENANT_AGENT_LIMIT_HEADER, TENANT_HEADER, TenantError, tenantOfDoName } from "../core/tenancy";
 import { RESOLVE_CACHE_MS } from "../tenancy/limits";
-import { opsEvent, securityEvent } from "../ops/events";
+import { errorFields, opsEvent, securityEvent } from "../ops/events";
 import { runProbes } from "./prober";
 import type { TenantRegistry } from "./registry";
 import { SqlStore } from "./sql-store";
@@ -52,6 +53,7 @@ export const ROUTES: Record<string, Operation> = {
   "GET ledger": "read",
   "GET metrics": "read_metrics", // pilot metrics (docs/issues/087): counts only, ?days= up to 90; admin or operator
   "GET live": "watch", // dashboard WebSocket (docs/issues/006): read-only, and not for a tenant administrator
+  "POST live/ticket": "watch", // a single-use ticket that opens the dashboard socket (docs/issues/079)
   "GET holders": "read",
   "GET verify": "read", // invariant check (docs/issues/075): read-only
   "POST fence": "read", // validate a fencing token for a write (docs/issues/036): read-only
@@ -89,6 +91,8 @@ export class Coordinator extends DurableObject<Env> {
   private store!: SqlStore;
   /** Per-token and per-workspace request limits (docs/issues/011). In memory: a guard, not a safety property. */
   private limiter = new RateLimiter();
+  /** Single-use tickets for the dashboard socket (docs/issues/079). In memory: a lost one is asked for again. */
+  private liveTickets = new LiveTickets();
   private operatorHashCache?: { token: string; hash: string };
   /** GitHub merge check state (docs/issues/007): watched pull requests, posted from the alarm. */
   private github!: GitHubWatcher;
@@ -110,6 +114,7 @@ export class Coordinator extends DurableObject<Env> {
     if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
     this.github = new GitHubWatcher(this.ctx.storage, this.engine, this.env, {}, this.ctx.id.name);
     this.limiter = new RateLimiter();
+    this.liveTickets = new LiveTickets();
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -134,11 +139,13 @@ export class Coordinator extends DurableObject<Env> {
       // The one exception, a takeover that calls probes, authenticates again after them.
       // The Worker verified a tenant administrator against the registry and removed its credential from the request.
       const adminOf = request.headers.get(TENANT_ADMIN_HEADER);
-      const credential: Credential =
+      let credential: Credential =
         adminOf !== null ? { kind: "tenant_admin", tenantId: adminOf } : await readCredential(request.headers.get("authorization"), this.env.API_TOKEN);
       const text = request.method === "POST" ? await readBoundedText(request) : "";
-      const minted = key === "POST agents" || key === "POST tokens" ? await mintToken() : undefined;
+      const minted = key === "POST agents" || key === "POST tokens" ? await mintToken() : key === "POST live/ticket" ? await mintToken(TICKET_PREFIX) : undefined;
       const operatorHash = await this.operatorHash();
+      // A dashboard ticket stands for the credential that asked for it, which is authenticated as it is now.
+      if (key === "GET live" && credential.kind === "token") credential = this.liveTickets.redeem(credential.hash, Date.now()) ?? credential;
 
       const principal = this.engine.authenticate(credential);
       // Only authenticated requests count, so callers without a valid token cannot use up a workspace's budget.
@@ -161,6 +168,8 @@ export class Coordinator extends DurableObject<Env> {
         case "GET live":
           if (replan) await this.afterCommit(operatorHash);
           return acceptLiveSocket(this.ctx, request, this.engine, credential);
+        case "POST live/ticket":
+          return read({ ticket: minted!.token, ...this.liveTickets.issue(minted!.hash, credential, Date.now()) });
         case "GET state":
           return read(this.engine.state());
         case "GET ledger":
@@ -299,13 +308,13 @@ export class Coordinator extends DurableObject<Env> {
       this.engine.expireStale();
     } catch (err) {
       failure = err;
-      console.error("alarm: expiry failed, will retry", { retryCount: info?.retryCount ?? 0, error: String(err) });
+      console.error("alarm: expiry failed, will retry", { retryCount: info?.retryCount ?? 0, ...errorFields(err) });
     }
     try {
       this.engine.markDarkAgents();
     } catch (err) {
       failure ??= err; // the backstop alarm then holds the retry off, so a persistent fault cannot spin
-      console.error("alarm: recording dark agents failed, will retry", { retryCount: info?.retryCount ?? 0, error: String(err) });
+      console.error("alarm: recording dark agents failed, will retry", { retryCount: info?.retryCount ?? 0, ...errorFields(err) });
     }
     this.noteLeaseChanges(); // an expiry can unblock a pull request
     this.pruneRetention(); // after the cursor is current, so unread rows stay
@@ -319,14 +328,15 @@ export class Coordinator extends DurableObject<Env> {
         await this.github.flush();
       } catch (err) {
         postFailed = true; // flush handles GitHub errors itself; this is a storage or code fault
-        console.error("alarm: posting merge checks failed", { error: String(err) });
+        console.error("alarm: posting merge checks failed", errorFields(err));
       }
       this.noteLeaseChanges(); // leases may have changed while posting
       // Still inside the handler, so write the plan again, from the state as it is now. After a
       // failed post the due checks wait EXPIRY_RETRY_MS, so a persistent fault cannot spin the alarm.
       await this.armAlarm(undefined, failure !== undefined, postFailed ? Date.now() + EXPIRY_RETRY_MS : undefined);
     }
-    if (failure !== undefined) throw failure;
+    // Not `failure` itself: the platform logs an uncaught error's message, which can quote stored text (docs/issues/079).
+    if (failure !== undefined) throw new Error("The alarm failed and will be retried; the cause is logged above.");
   }
 
   // GitHub merge check (docs/issues/007). RPC only: the Worker calls these after verifying a
@@ -422,7 +432,7 @@ export class Coordinator extends DurableObject<Env> {
     const wanted = stamp ?? DEFAULT_TENANT;
     // Every refusal below is a security_event (docs/issues/075): a request reached a workspace that is not its tenant's.
     const refuse = (reason: string): Response => {
-      securityEvent("tenant_refused", { source, reason, stamped: wanted, bound: this.tenant?.tenantId, workspace: this.ctx.id.name });
+      securityEvent("tenant_refused", { source, reason, stamped: wanted, bound: this.tenant?.tenantId, object: this.ctx.id.toString() });
       return json({ error: "not_found" }, 404);
     };
     if (!this.nameAgrees(wanted)) return refuse("name_mismatch");
@@ -454,7 +464,7 @@ export class Coordinator extends DurableObject<Env> {
   async purge(tenantId: string): Promise<{ purged: boolean; rows: number }> {
     const mismatch = tenantId === DEFAULT_TENANT ? "default_tenant" : !this.nameAgrees(tenantId) ? "name_mismatch" : this.tenant && this.tenant.tenantId !== tenantId ? "tenant_mismatch" : undefined;
     if (mismatch) {
-      securityEvent("tenant_refused", { source: "rpc", reason: `purge_${mismatch}`, stamped: tenantId, bound: this.tenant?.tenantId, workspace: this.ctx.id.name });
+      securityEvent("tenant_refused", { source: "rpc", reason: `purge_${mismatch}`, stamped: tenantId, bound: this.tenant?.tenantId, object: this.ctx.id.toString() });
       return { purged: false, rows: this.storedRows() };
     }
     for (const ws of this.ctx.getWebSockets()) closeSocket(ws, "workspace deleted");
@@ -514,13 +524,13 @@ export class Coordinator extends DurableObject<Env> {
       this.engine.expireStale();
     } catch (err) {
       failed = true;
-      console.error("expiry after request failed", { error: String(err) });
+      console.error("expiry after request failed", errorFields(err));
     }
     this.noteLeaseChanges();
     try {
       await this.armAlarm(await this.ctx.storage.getAlarm(), failed);
     } catch (err) {
-      console.error("re-arming the alarm after request failed", { error: String(err) });
+      console.error("re-arming the alarm after request failed", errorFields(err));
     }
     broadcastLedger(this.ctx, this.engine, operatorHash); // live dashboard: push what just committed
   }
@@ -534,7 +544,7 @@ export class Coordinator extends DurableObject<Env> {
     try {
       this.engine.pruneRetention({ unreadFrom: this.github.unreadFrom(), keepGateShas: this.github.watchedHeadShas() });
     } catch (err) {
-      console.error("alarm: retention pruning failed", { error: String(err) });
+      console.error("alarm: retention pruning failed", errorFields(err));
       try {
         this.engine.deferPruning(EXPIRY_RETRY_MS);
       } catch {
@@ -552,7 +562,7 @@ export class Coordinator extends DurableObject<Env> {
     try {
       return this.engine.recordContact(agentId, op).reachable;
     } catch (err) {
-      console.error("recording agent contact failed", { error: String(err) });
+      console.error("recording agent contact failed", errorFields(err));
       return false;
     }
   }
@@ -562,7 +572,7 @@ export class Coordinator extends DurableObject<Env> {
     try {
       this.github.noteCommits();
     } catch (err) {
-      console.error("noting lease changes for merge checks failed", { error: String(err) });
+      console.error("noting lease changes for merge checks failed", errorFields(err));
     }
   }
 
@@ -571,7 +581,7 @@ export class Coordinator extends DurableObject<Env> {
     try {
       return this.engine.nextPruneAt();
     } catch (err) {
-      console.error("planning retention pruning failed", { error: String(err) });
+      console.error("planning retention pruning failed", errorFields(err));
       return undefined;
     }
   }

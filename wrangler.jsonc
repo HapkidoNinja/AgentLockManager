@@ -24,7 +24,8 @@
     { "name": "CLIENT_RATE_LIMIT", "namespace_id": "7201", "simple": { "limit": 600, "period": 10 } },
     { "name": "TENANT_RATE_LIMIT", "namespace_id": "7202", "simple": { "limit": 600000, "period": 60 } }
   ],
-  "observability": { "enabled": true },
+  // Logs (docs/design.md, "Logs"): kept by Cloudflare for at most 7 days. Query strings are left out of logged URLs.
+  "observability": { "enabled": true, "redact_query_string": true },
   // The hourly GitHub resync (docs/issues/076). It does nothing without the GitHub App's secrets. The same string is
   // RESYNC_CRON in src/github/resync.ts, which is how the Worker tells it from the canary's cron.
   // ALERT_WEBHOOK_URL (secret, optional) receives merge-check and signature-failure alerts (docs/operations.md).
@@ -61,7 +62,7 @@
         "CANARY_TENANT": "canary",
         "CANARY_WORKSPACE": "canary"
       },
-      "observability": { "enabled": true }
+      "observability": { "enabled": true, "redact_query_string": true }
     }
   }
   // Operator secret: set with `npx wrangler secret put API_TOKEN`. It creates, suspends and rotates tenants and

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { RateLimiter, type RateLimits } from "../../src/core/limits";
 import worker from "../../src/index";
 import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
-import { b64url, frames } from "../runtime/live-frames";
+import { frames, openWithTicket } from "../runtime/live-frames";
 
 // Runs in the "runtime-operator" Vitest project, with API_TOKEN bound as in a deployment.
 // docs/issues/011: per-token and per-workspace rate limits with real credentials, refused
@@ -132,7 +132,7 @@ describe("refused input through MCP", () => {
 describe("dashboard sockets and operator-secret rotation (issue 006 gap)", () => {
   it("closes a socket opened with the operator secret once API_TOKEN is rotated; others keep streaming", async () => {
     const { w, admin, a } = await setup();
-    const opLive = frames(await w.open({ "sec-websocket-protocol": `alm.v1, bearer.${b64url(OPERATOR)}` }));
+    const opLive = frames(await openWithTicket(workerFetch, `${ORIGIN}/v1/workspaces/${w.name}`, OPERATOR));
     await opLive.next();
     const adminLive = frames(await w.open({ authorization: `Bearer ${admin.token}` }));
     await adminLive.next();

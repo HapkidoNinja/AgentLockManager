@@ -9,7 +9,7 @@
 //
 // No Cloudflare runtime imports: unit tests run this in Node with a fake fetch.
 
-import { opsEvent } from "./events";
+import { errorFields, opsEvent } from "./events";
 
 /** Settings and bindings of the canary. Under `env.staging` in wrangler.jsonc only; the production config has none of them. */
 export interface CanaryEnv {
@@ -134,13 +134,18 @@ export async function sendAlert(env: Pick<CanaryEnv, "ALERT_WEBHOOK_URL">, text:
   const url = env.ALERT_WEBHOOK_URL;
   if (!url) return false;
   try {
-    if (!url.startsWith("https://")) throw new Error("not https");
+    if (!url.startsWith("https://")) {
+      opsEvent("canary_alert_failed", { error: "not_https" });
+      return false;
+    }
     const response = await fetchFn(new Request(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(STEP_TIMEOUT_MS) }));
     await response.body?.cancel();
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return true;
+    if (response.ok) return true;
+    opsEvent("canary_alert_failed", { error: "http_status", status: response.status });
+    return false;
   } catch (err) {
-    opsEvent("canary_alert_failed", { reason: (err as Error).message });
+    // Never the message: a fetch error can quote the webhook URL, which is a secret (docs/issues/079).
+    opsEvent("canary_alert_failed", { ...errorFields(err) });
     return false;
   }
 }

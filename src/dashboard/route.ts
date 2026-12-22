@@ -1,5 +1,6 @@
-import { LIVE_PROTOCOL, offeredProtocols } from "./live";
+import { LIVE_PROTOCOL } from "./live";
 import { renderDashboardPage } from "./page";
+import { TICKET_PARAM, TICKET_PREFIX } from "./tickets";
 
 // Worker-side routing for the live dashboard (docs/issues/006).
 //
@@ -8,17 +9,17 @@ import { renderDashboardPage } from "./page";
 //
 // The stream is an ordinary workspace operation, so it goes through the Worker's normal
 // auth check like every other API call. This module does no auth of its own. A browser
-// cannot set an Authorization header on a WebSocket, so the page sends its token as a
-// subprotocol, "bearer.<base64url token>", and translateLiveCredentials turns that into
-// the Authorization header the auth check already reads. The token subprotocol is
-// stripped before the request goes on, so it never reaches the Durable Object.
+// cannot set an Authorization header on a WebSocket, so the page first exchanges its token
+// for a single-use ticket (POST .../live/ticket, tickets.ts) and puts that in the socket's
+// URL. translateLiveCredentials moves it into the Authorization header the auth check
+// already reads. The token itself never travels where Cloudflare's logs would record it.
 
 const WORKSPACE = "[A-Za-z0-9._-]{1,128}";
 const TENANT = "[a-z0-9-]{1,40}";
 // /dashboard, /dashboard/<workspace> (the default tenant) and /dashboard/<tenant>/<workspace> (docs/issues/049).
 const PAGE_PATH = new RegExp(`^/dashboard(?:/(?:${TENANT}/)?(${WORKSPACE}))?/?$`);
 const LIVE_PATH = new RegExp(`^/v1/(?:workspaces|tenants/${TENANT}/workspaces)/${WORKSPACE}/live$`);
-const BEARER_PREFIX = "bearer.";
+const TICKET = new RegExp(`^${TICKET_PREFIX}[A-Za-z0-9_-]{1,100}$`);
 
 /**
  * Returns a Response for the page, a rewritten Request for a live socket (to continue
@@ -38,40 +39,16 @@ export function routeDashboard(request: Request): Response | Request | undefined
   return undefined;
 }
 
-/** Moves a "bearer.<base64url>" subprotocol into the Authorization header, if none is set. */
+/** Moves a ticket from the socket's URL into the Authorization header, so it goes no further in the URL. An Authorization header already set wins. */
 export function translateLiveCredentials(request: Request): Request {
-  const offered = offeredProtocols(request);
-  const bearer = offered.find((p) => p.startsWith(BEARER_PREFIX));
-  if (!bearer) return request;
-
+  const url = new URL(request.url);
+  const ticket = url.searchParams.get(TICKET_PARAM);
+  if (ticket === null) return request;
+  url.searchParams.delete(TICKET_PARAM);
   const headers = new Headers(request.headers);
-  const rest = offered.filter((p) => !p.startsWith(BEARER_PREFIX));
-  if (rest.length) headers.set("sec-websocket-protocol", rest.join(", "));
-  else headers.delete("sec-websocket-protocol");
-
-  if (!headers.has("authorization")) {
-    const token = decodeBase64Url(bearer.slice(BEARER_PREFIX.length));
-    // An undecodable or header-unsafe token is dropped; the auth check then rejects the request.
-    if (token !== undefined) {
-      try {
-        headers.set("authorization", `Bearer ${token}`);
-      } catch {
-        /* invalid header characters */
-      }
-    }
-  }
-  return new Request(request, { headers });
-}
-
-function decodeBase64Url(value: string): string | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(value)) return undefined;
-  try {
-    const b64 = value.replace(/-/g, "+").replace(/_/g, "/");
-    const bytes = Uint8Array.from(atob(b64.padEnd(Math.ceil(b64.length / 4) * 4, "=")), (c) => c.charCodeAt(0));
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return undefined;
-  }
+  // Anything else is dropped; the auth check then rejects the request.
+  if (!headers.has("authorization") && TICKET.test(ticket)) headers.set("authorization", `Bearer ${ticket}`);
+  return new Request(url, new Request(request, { headers }));
 }
 
 export { LIVE_PROTOCOL };

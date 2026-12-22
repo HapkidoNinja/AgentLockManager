@@ -84,10 +84,10 @@ describe("dashboard page script", () => {
 
   it("serves the page and the socket for a tenant's workspace, and names a tenant administrator (issue 049)", async () => {
     expect((await servedPage("/dashboard/acme/main")).html).toContain("<script");
-    // The socket path continues to the Worker's auth and tenant routing, with its token moved into the header.
-    const live = routeDashboard(new Request("https://alm.example.com/v1/tenants/acme/workspaces/main/live", { headers: { upgrade: "websocket", "sec-websocket-protocol": "alm.v1, bearer.YWJj" } }));
+    // The socket path continues to the Worker's auth and tenant routing, with its ticket moved into the header.
+    const live = routeDashboard(new Request("https://alm.example.com/v1/tenants/acme/workspaces/main/live?ticket_token=almlive_abc", { headers: { upgrade: "websocket" } }));
     expect(live).toBeInstanceOf(Request);
-    expect((live as Request).headers.get("authorization")).toBe("Bearer abc");
+    expect((live as Request).headers.get("authorization")).toBe("Bearer almlive_abc");
     expect(routeDashboard(new Request("https://alm.example.com/dashboard/acme/main/extra"))).toBeUndefined();
     expect(routeDashboard(new Request("https://alm.example.com/v1/tenants/ACME/workspaces/main/live"))).toBeUndefined();
 
@@ -101,6 +101,15 @@ describe("dashboard page script", () => {
 
     const text = new Function(`${body.match(/function actorText\(a\) \{[\s\S]*?\n  \}/)![0]}; return actorText;`)() as (a: unknown) => string;
     expect(text({ role: "tenant_admin", tenantId: "acme" })).toBe("tenant admin");
+  });
+
+  it("sends its token only in an Authorization header, never in the socket's URL or subprotocol (issue 079)", async () => {
+    const script = inlineScripts((await servedPage()).html).map((s) => s.body).join("\n");
+    expect(script).toContain('fetch(apiBase(workspace) + "/live/ticket", { method: "POST", headers: { authorization: "Bearer " + token }');
+    expect(script).toContain('new WebSocket(url, ["alm.v1"])');
+    expect(script).not.toContain("bearer.");
+    const uses = script.split("\n").filter((l) => /WebSocket\(|"\/live"/.test(l));
+    expect(uses.join()).not.toMatch(/\btoken\b/);
   });
 
   it("catches a broken string literal (the check itself works)", () => {

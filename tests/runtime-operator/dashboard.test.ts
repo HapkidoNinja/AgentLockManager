@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import worker from "../../src/index";
-import { b64url, frames } from "../runtime/live-frames";
+import { frames, openWithTicket } from "../runtime/live-frames";
 
 // Runs in the "runtime-operator" Vitest project, with API_TOKEN bound as in a deployment.
 // The dashboard stream is the "read" operation: any valid token for the workspace (agent,
@@ -45,7 +45,9 @@ async function setup() {
 }
 
 const asHeader = (token: string) => ({ authorization: `Bearer ${token}` });
-const asProtocol = (token: string) => ({ "sec-websocket-protocol": `alm.v1, bearer.${b64url(token)}` });
+const send = (url: string, init?: RequestInit) => worker.fetch(new Request(url, init), env);
+/** As the page does it: the token buys a ticket, and the ticket opens the socket (docs/issues/079). */
+const byTicket = (w: { name: string }, token: string) => openWithTicket(send, `${ORIGIN}/v1/workspaces/${w.name}`, token);
 
 describe("live dashboard auth (operator mode)", () => {
   it("rejects a socket with no credential before waking the Durable Object", async () => {
@@ -58,12 +60,13 @@ describe("live dashboard auth (operator mode)", () => {
     expect((await w.open({ "sec-websocket-protocol": "alm.v1" })).status).toBe(401);
   });
 
-  it("rejects unknown, malformed and undecodable tokens with 401", async () => {
+  it("rejects unknown, malformed and misplaced tokens with 401", async () => {
     const { w } = await setup();
     expect((await w.open(asHeader("alm_unknown"))).status).toBe(401);
-    expect((await w.open(asProtocol("alm_unknown"))).status).toBe(401);
+    expect((await byTicket(w, "alm_unknown")).status).toBe(401);
     expect((await w.open({ authorization: `Basic ${OPERATOR}` })).status).toBe(401);
-    expect((await w.open({ "sec-websocket-protocol": "alm.v1, bearer.!!not-base64!!" })).status).toBe(401);
+    // The subprotocol no longer carries a token, not even a good one: logs would record it (issue 079).
+    expect((await w.open({ "sec-websocket-protocol": "alm.v1, bearer.YWJj" })).status).toBe(401);
   });
 
   it("rejects a token from another workspace with 401", async () => {
@@ -71,30 +74,60 @@ describe("live dashboard auth (operator mode)", () => {
     const other = workspace();
     await other.post("tokens", OPERATOR, { role: "admin" });
     expect((await other.open(asHeader(admin.token))).status).toBe(401);
-    expect((await other.open(asProtocol(agent.token))).status).toBe(401);
+    expect((await byTicket(other, agent.token)).status).toBe(401);
   });
 
   it.each([
     ["operator", "header"],
-    ["operator", "subprotocol"],
+    ["operator", "ticket"],
     ["admin", "header"],
-    ["admin", "subprotocol"],
+    ["admin", "ticket"],
     ["agent", "header"],
-    ["agent", "subprotocol"],
+    ["agent", "ticket"],
   ] as const)("lets a %s token watch, sent as a %s", async (who, how) => {
     const { w, admin, agent } = await setup();
     const token = who === "operator" ? OPERATOR : who === "admin" ? admin.token : agent.token;
-    const res = await w.open(how === "header" ? asHeader(token) : asProtocol(token));
+    const res = await (how === "header" ? w.open(asHeader(token)) : byTicket(w, token));
     expect(res.status).toBe(101);
-    if (how === "subprotocol") expect(res.headers.get("sec-websocket-protocol")).toBe("alm.v1");
+    if (how === "ticket") expect(res.headers.get("sec-websocket-protocol")).toBe("alm.v1");
     const snap = await frames(res).next();
     expect(snap.type).toBe("snapshot");
     expect(snap.resources.map((r: any) => r.key)).toEqual(["migrations"]);
   });
 
+  it("takes a ticket once, for the socket only, in its own workspace only, while its token is valid", async () => {
+    const { w, admin } = await setup();
+    const other = await setup();
+    const base = `${ORIGIN}/v1/workspaces/${w.name}`;
+    const watcher = (await w.post("agents", admin.token, { name: "watcher" })).body;
+    const ticket = async () => (await w.post("live/ticket", watcher.token)).body as { ticket: string; expiresAt: number };
+    const open = (t: string, at = base) => send(`${at}/live?ticket_token=${t}`, { headers: { upgrade: "websocket" } });
+
+    const first = await ticket();
+    expect(first.ticket).toMatch(/^almlive_/);
+    expect(first.expiresAt).toBeGreaterThan(Date.now());
+    expect(first.expiresAt).toBeLessThanOrEqual(Date.now() + 30_000);
+    // Not a credential for anything else, and trying does not spend it.
+    expect((await w.get("state", first.ticket)).status).toBe(401);
+    expect((await w.post("live/ticket", first.ticket)).status).toBe(401);
+    expect((await open(first.ticket, `${ORIGIN}/v1/workspaces/${other.w.name}`)).status).toBe(401);
+    expect((await open(first.ticket)).status).toBe(101);
+    expect((await open(first.ticket)).status).toBe(401);
+    expect((await open("almlive_made_up")).status).toBe(401);
+    // A token is not accepted in the URL.
+    expect((await send(`${base}/live?ticket_token=${watcher.token}`, { headers: { upgrade: "websocket" } })).status).toBe(401);
+
+    // Revoking the token kills a ticket already issued.
+    const late = await ticket();
+    await w.post("revoke", admin.token, { tokenId: watcher.tokenId });
+    expect((await open(late.ticket)).status).toBe(401);
+    expect((await w.post("live/ticket", watcher.token)).status).toBe(401);
+    expect((await w.post("live/ticket", undefined)).status).toBe(401);
+  });
+
   it("streams the grant to an agent's dashboard", async () => {
     const { w, agent } = await setup();
-    const live = frames(await w.open(asProtocol(agent.token)));
+    const live = frames(await byTicket(w, agent.token));
     await live.next();
     const claim = await w.post("claim", agent.token, { key: "migrations", nonce: "n1" });
     expect(claim.body.status).toBe("granted");
@@ -104,7 +137,7 @@ describe("live dashboard auth (operator mode)", () => {
 
   it("stays read-only for an agent token: client frames never act", async () => {
     const { w, admin, agent } = await setup();
-    const live = frames(await w.open(asProtocol(agent.token)));
+    const live = frames(await byTicket(w, agent.token));
     await live.next();
     live.ws.send(JSON.stringify({ op: "claim", key: "migrations", nonce: "x" }));
     live.ws.send("resync");
@@ -114,7 +147,7 @@ describe("live dashboard auth (operator mode)", () => {
 
   it("never echoes the token, in headers or frames", async () => {
     const { w, admin } = await setup();
-    const res = await w.open(asProtocol(admin.token));
+    const res = await byTicket(w, admin.token);
     expect(res.headers.get("sec-websocket-protocol")).toBe("alm.v1");
     const snap = await frames(res).next();
     expect(JSON.stringify(snap)).not.toContain(admin.token);
@@ -123,7 +156,7 @@ describe("live dashboard auth (operator mode)", () => {
   it("closes an open socket with 1008 once its token is revoked, and refuses it afterwards", async () => {
     const { w, admin, agent } = await setup();
     const watcher = (await w.post("agents", admin.token, { name: "watcher" })).body;
-    const live = frames(await w.open(asProtocol(watcher.token)));
+    const live = frames(await byTicket(w, watcher.token));
     await live.next();
     const adminLive = frames(await w.open(asHeader(admin.token)));
     await adminLive.next();
@@ -134,7 +167,7 @@ describe("live dashboard auth (operator mode)", () => {
     const frame = await adminLive.until((f) => f.events.some((e: any) => e.event === "token_revoked"));
     expect(frame.type).toBe("events");
 
-    expect((await w.open(asProtocol(watcher.token))).status).toBe(401);
+    expect((await byTicket(w, watcher.token)).status).toBe(401);
     // An unrelated agent's commit does not reopen anything.
     expect((await w.post("claim", agent.token, { key: "migrations", nonce: "n1" })).body.status).toBe("granted");
   });
@@ -143,7 +176,7 @@ describe("live dashboard auth (operator mode)", () => {
     const { w, admin } = await setup();
     const short = (await w.post("agents", admin.token, { name: "short", expiresInSeconds: 1 })).body;
     expect(typeof short.expiresAt).toBe("number");
-    const live = frames(await w.open(asProtocol(short.token)));
+    const live = frames(await byTicket(w, short.token));
     await live.next();
     expect((await w.get("state", short.token)).status).toBe(200);
 
@@ -154,7 +187,7 @@ describe("live dashboard auth (operator mode)", () => {
       expect((await w.get(path, short.token)).status).toBe(401);
     }
     expect((await w.post("claim", short.token, { key: "migrations", nonce: "x" })).status).toBe(401);
-    expect((await w.open(asProtocol(short.token))).status).toBe(401);
+    expect((await byTicket(w, short.token)).status).toBe(401);
     // A token without an expiry is unaffected.
     expect((await w.get("state", admin.token)).status).toBe(200);
   });

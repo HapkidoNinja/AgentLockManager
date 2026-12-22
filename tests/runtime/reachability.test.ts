@@ -149,7 +149,7 @@ describe("reachability: driven from the alarm", () => {
         throw new Error("storage hiccup");
       };
     });
-    await expect(runDurableObjectAlarm(w.stub)).rejects.toThrow("storage hiccup");
+    await expect(runDurableObjectAlarm(w.stub)).rejects.toThrow(/alarm failed and will be retried/);
     expect(errors).toHaveBeenCalled();
     expect(await w.alarmAt()).toBe(clock.now + EXPIRY_RETRY_MS); // never spins
     expect(await w.events("agent_dark")).toEqual([]);

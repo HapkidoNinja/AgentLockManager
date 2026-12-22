@@ -17,7 +17,7 @@ import {
   type WorkspaceRecord,
 } from "../core/tenancy";
 import { sendAlert, type CanaryEnv } from "../ops/canary";
-import { securityEvent } from "../ops/events";
+import { errorFields, securityEvent } from "../ops/events";
 import { addSignatureFailure, MAX_SIGNATURE_FAILURES_PER_HOUR, type SignatureFailures } from "../ops/signature-failures";
 import type { Env } from "./coordinator";
 import { TenantSqlStore } from "./tenant-sql-store";
@@ -79,7 +79,7 @@ export class TenantRegistry extends DurableObject<Env> {
       return { ok: true, value: await fn() };
     } catch (err) {
       if (err instanceof TenantError) return { ok: false, status: STATUS[err.code] ?? 400, error: err.code, message: err.message, ...(err.limit ? { limit: err.limit } : {}) };
-      console.error("registry: unexpected failure", { error: String(err) });
+      console.error("registry: unexpected failure", errorFields(err));
       return { ok: false, status: 500, error: "internal", message: "The tenant registry failed." };
     }
   }
@@ -261,7 +261,7 @@ export class TenantRegistry extends DurableObject<Env> {
     try {
       result = await this.env.COORDINATOR.get(this.env.COORDINATOR.idFromName(doNameFor(tenantId, name))).purge(tenantId);
     } catch (err) {
-      console.error("registry: purging a workspace failed", { error: String(err) });
+      console.error("registry: purging a workspace failed", errorFields(err));
       throw new TenantError("unavailable", "The workspace's data could not be deleted. Nothing is routed to it any more; repeat the DELETE to finish.");
     }
     if (!result.purged || result.rows !== 0) {
