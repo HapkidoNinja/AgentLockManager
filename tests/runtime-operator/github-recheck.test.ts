@@ -4,7 +4,7 @@ import worker from "../../src/index";
 import type { Coordinator } from "../../src/do/coordinator";
 import { pullFacts } from "../../src/github/mapping";
 import { signWebhookBody } from "../../src/github/signature";
-import { MAX_REFUSED, MAX_WATCHES } from "../../src/github/watcher";
+import { MAX_FAILURES, MAX_REFUSED, MAX_WATCHES } from "../../src/github/watcher";
 import { FakeGitHub } from "../github-fake";
 import { fixture, HEAD_SHA, REPO } from "../github-fixtures";
 
@@ -53,6 +53,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   vi.unstubAllGlobals();
+  if (clocked) await runInDurableObject(clocked, (i) => void ((i as any).store.frozen = false)); // in case a test failed while it was stopped
   if (clocked) await setClock(clocked, Date.now);
   clocked = undefined;
 });
@@ -216,6 +217,232 @@ describe("a posted merge check follows the leases (docs/issues/107)", () => {
     await sendPull("edited");
     await settle(stub);
     expect(fake.latest()!.body.output.summary).not.toContain("**No live leases:**");
+  });
+});
+
+describe("a check that finishes late never touches a newer watch of the pull request (docs/issues/117)", () => {
+  const NEW_SHA = "7".repeat(40);
+  const FILE = "path:src/api/client.ts"; // changed by 7
+  type Stub = DurableObjectStub<Coordinator>;
+  const own = () => env.COORDINATOR.get(env.COORDINATOR.idFromName(WORKSPACE)); // a stub works only in the context that made it
+  const close = () => own().githubForget(REPO.id, 7);
+  const reopen = (sha = HEAD_SHA) => sendPull("reopened", (pull) => void (pull.head.sha = sha));
+  const runs = (sha = HEAD_SHA) => fake.runsFor(sha).map((r) => r.body.conclusion);
+  const watch = (stub: Stub) => runInDurableObject(stub, (i) => (i as any).github.read(REPO.id, 7));
+  const settled = async (stub: Stub, sha = HEAD_SHA) =>
+    expect(await watch(stub)).toMatchObject({ dueAt: null, watch: { failures: 0, force: false, facts: { headSha: sha }, posted: { sha } } });
+  const sql = (stub: Stub, text: string, ...args: unknown[]) => runInDurableObject(stub, (_i, state) => void state.storage.sql.exec(text, ...args));
+
+  it("closed and reopened with a new commit while the old check is posted: the new commit gets its check", async () => {
+    const { stub } = await setup({ frozen: true });
+    whilePosting = async () => {
+      await close();
+      await reopen(NEW_SHA);
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs(NEW_SHA)).toEqual(["success"]);
+    await settled(stub, NEW_SHA);
+  });
+
+  it("the same while the files are being listed: and the old commit is not posted on any more", async () => {
+    const { stub } = await setup({ frozen: true });
+    whileListing = async () => {
+      await close();
+      await reopen(NEW_SHA);
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs(NEW_SHA)).toEqual(["success"]);
+    expect(runs()).toEqual([]);
+    await settled(stub, NEW_SHA);
+  });
+
+  it("closed, a changed file claimed, and reopened with the same commit while its check is posted: it does not stay green", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    whilePosting = async () => {
+      await close();
+      await claim(b.token, FILE); // seen by no watch
+      await reopen();
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs()).toEqual(["success", "failure"]);
+    await settled(stub);
+  });
+
+  it("the same while the files are being listed: only the answer that holds is posted", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    whileListing = async () => {
+      await close();
+      await claim(b.token, FILE);
+      await reopen();
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs()).toEqual(["failure"]);
+    await settled(stub);
+  });
+
+  it("a release instead of a claim: it does not stay red", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    const held = await claim(b.token, FILE);
+    whilePosting = async () => {
+      await close();
+      await rest("release", b.token, { leaseId: held.lease.id });
+      await reopen();
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs()).toEqual(["failure", "success"]);
+    await settled(stub);
+  });
+
+  it("closed and reopened twice during one post costs one more check", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    whilePosting = async () => {
+      await close();
+      await reopen(NEW_SHA);
+      await close();
+      await claim(b.token, FILE);
+      await reopen();
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs(NEW_SHA)).toEqual([]);
+    expect(runs()).toEqual(["success", "failure"]);
+    await settled(stub);
+  });
+
+  it("closed and reopened again while the check of the reopened one is posted", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    whilePosting = async () => {
+      await close();
+      await reopen();
+      whilePosting = async () => {
+        await close();
+        await claim(b.token, FILE);
+        await reopen();
+      };
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs()).toEqual(["success", "success", "failure"]);
+    await settled(stub);
+  });
+
+  it("a push during the post, alone and after a reopen: the pushed commit gets its check", async () => {
+    for (const reopened of [false, true]) {
+      const { b, stub } = await setup({ frozen: true });
+      fake.checkRuns.length = 0;
+      whilePosting = async () => {
+        if (reopened) await close();
+        if (reopened) await reopen();
+        await claim(b.token, FILE);
+        await sendPull("synchronize", (pull) => void (pull.head.sha = NEW_SHA));
+      };
+      await sendPull("opened");
+      await settle(stub);
+      expect(runs()).toEqual(["success"]);
+      expect(runs(NEW_SHA)).toEqual(["failure"]);
+      await settled(stub, NEW_SHA);
+    }
+  });
+
+  it("GitHub's reply to the old post is lost: the newer watch neither waits for its retry nor counts its failure", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    loseReply = true;
+    whilePosting = async () => {
+      await close();
+      await claim(b.token, FILE);
+      await reopen();
+    };
+    await sendPull("opened");
+    await settle(stub); // the clock stands still, so a watch waiting for a retry would not be checked
+    expect(runs()).toEqual(["success", "failure"]);
+    await settled(stub);
+  });
+
+  it("the workspace stops for a restore before the old answer is stored, and goes on: the newer watch is still checked", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    const stop = (stopped: boolean, on: Stub) => runInDurableObject(on, (i) => void ((i as any).store.frozen = stopped));
+    whilePosting = async () => {
+      await close();
+      await claim(b.token, FILE);
+      await reopen();
+      await stop(true, own());
+    };
+    await sendPull("opened");
+    await runDurableObjectAlarm(stub);
+    expect(runs()).toEqual(["success"]);
+    expect(await watch(stub)).toMatchObject({ watch: { force: true, failures: 0, facts: { headSha: HEAD_SHA } } });
+    expect((await watch(stub)).watch.posted).toBeUndefined();
+    await stop(false, stub);
+    await claim(b.token, "path:assets/"); // any request plans the alarm again
+    await settle(stub);
+    expect(runs()).toEqual(["success", "failure"]);
+    await settled(stub);
+  });
+
+  it("closed and not reopened: nothing is stored, and nothing is posted if the post had not started", async () => {
+    const { stub } = await setup({ frozen: true });
+    whileListing = async () => void (await close());
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs()).toEqual([]);
+    expect(await watch(stub)).toBeUndefined();
+    loseReply = true;
+    whilePosting = async () => void (await close());
+    await sendPull("reopened");
+    await settle(stub);
+    expect(await watch(stub)).toBeUndefined();
+  });
+
+  it("a pass the newer watch never recorded is replaced too when its own checks keep failing", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    whilePosting = async () => {
+      await close();
+      await claim(b.token, FILE);
+      await reopen();
+      fake.failNext("GET", /\/files$/, 503, 2);
+    };
+    await sendPull("opened");
+    await settle(stub);
+    expect(runs()).toEqual(["success"]);
+    await sql(stub, "UPDATE github_pulls SET watch = json_set(watch, '$.failures', ?), due_at = 1", MAX_FAILURES - 1);
+    await settle(stub);
+    expect(runs()).toEqual(["success", "failure"]);
+    expect(fake.latest()!.body.output.title).toBe("Could not re-check leases");
+  });
+
+  it("a push back to a commit that has a pass, whose checks keep failing: that pass is replaced, once", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    await sendPull("opened");
+    await settle(stub);
+    await claim(b.token, FILE);
+    await sendPull("synchronize", (pull) => void (pull.head.sha = NEW_SHA));
+    await settle(stub);
+    expect([runs(), runs(NEW_SHA)]).toEqual([["success"], ["failure"]]);
+    await sendPull("synchronize");
+    fake.failNext("GET", /\/files$/, 503, 3);
+    for (let i = 0; i < 3; i++) {
+      await sql(stub, "UPDATE github_pulls SET watch = json_set(watch, '$.failures', ?), due_at = 1", MAX_FAILURES - 1);
+      await runDurableObjectAlarm(stub);
+    }
+    expect([runs(), runs(NEW_SHA)]).toEqual([["success", "failure"], ["failure"]]);
+    expect(fake.latest()!.body.output.title).toBe("Could not re-check leases");
+  });
+
+  it("a watch stored before watches had an id is checked and settled as before", async () => {
+    const { b, stub } = await setup({ frozen: true });
+    await sendPull("opened");
+    await settle(stub);
+    await sql(stub, "UPDATE github_pulls SET watch = json_remove(watch, '$.id')");
+    whilePosting = async () => void (await claim(b.token, "path:src/api/retry.ts"));
+    await claim(b.token, FILE);
+    await settle(stub);
+    expect(runs()).toEqual(["success", "failure", "failure"]);
+    await settled(stub);
   });
 });
 

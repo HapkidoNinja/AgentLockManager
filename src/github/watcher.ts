@@ -56,6 +56,11 @@ export interface TrackRequest {
 }
 
 interface Watch {
+  /**
+   * Which watch of the pull request this is (issue 117). Closing a pull request ends its watch and reopening starts another,
+   * so a check still under way for the old one can tell that it is over. Absent on watches stored before this.
+   */
+  id?: string;
   ref: PullRef;
   facts?: PullFacts;
   /** The changed files listed for a head SHA. The paths themselves are in github_pull_files. */
@@ -72,6 +77,7 @@ interface Watch {
 
 interface Row {
   watch: Watch;
+  /** Goes up when something changes for this watch. It starts again with each watch, so it says nothing without `watch.id`. */
   mark: number;
   dueAt: number | null;
 }
@@ -93,8 +99,6 @@ interface RefusedRow {
   mark: string;
   /** Null once a failing run is known to be on `sha`. */
   dueAt: number | null;
-  /** When it was refused. The longest-waiting one is watched first. */
-  since: number;
 }
 
 /** Most pull requests watched per workspace. The least recently requested is dropped first. */
@@ -227,6 +231,7 @@ export class GitHubWatcher {
         this.sql.exec("DELETE FROM github_refused WHERE repo_id = ? AND number = ?", repoId, number);
       }
       const watch: Watch = {
+        id: current ? current.watch.id : crypto.randomUUID(),
         ref: req.ref,
         facts: req.facts,
         // Listed again on every request: the base branch, and so the diff, may have changed.
@@ -240,10 +245,7 @@ export class GitHubWatcher {
       this.sql.exec(
         `INSERT INTO github_pulls (repo_id, number, watch, due_at, mark, updated_at) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT (repo_id, number) DO UPDATE SET watch = excluded.watch, due_at = excluded.due_at, mark = excluded.mark, updated_at = excluded.updated_at`,
-        repoId, number, JSON.stringify(watch), this.now(),
-        // After a refusal, a time: far above any mark of the earlier watch, whose sync may still be under way and must not settle this one.
-        (current?.mark ?? refused?.since ?? 0) + 1,
-        this.now(),
+        repoId, number, JSON.stringify(watch), this.now(), (current?.mark ?? 0) + 1, this.now(),
       );
       return true;
     });
@@ -608,16 +610,19 @@ export class GitHubWatcher {
     const { ref } = w;
     /** A check run was sent and its answer has not been stored: GitHub may show that run without our knowing. */
     let unrecorded = false;
+    /** The head commit, as far as it is known. */
+    let head = w.facts?.headSha;
     try {
       const auth = await this.tokenFor(ref, client, tokens);
 
       const facts = w.facts ?? pullFacts(await client.getPull(auth, ref.repo, ref.number));
       if (facts.state !== "open") {
         this.storage.transactionSync(() => {
-          if (this.read(ref.repoId, ref.number)?.mark === row.mark) this.remove(ref.repoId, ref.number);
+          if (this.latest(w)?.mark === row.mark) this.remove(ref.repoId, ref.number);
         });
         return;
       }
+      head = facts.headSha;
 
       let files = w.files;
       let listed: string[] | undefined;
@@ -634,7 +639,7 @@ export class GitHubWatcher {
         // is being posted makes it due again. If the mark moved meanwhile, it is due again already.
         const known = files;
         this.storage.transactionSync(() => {
-          const current = this.read(ref.repoId, ref.number);
+          const current = this.latest(w);
           if (current?.mark !== row.mark) return;
           this.write(ref.repoId, ref.number, { ...current.watch, facts, files: known }, current.dueAt);
           this.replacePaths(ref.repoId, ref.number, paths);
@@ -664,6 +669,7 @@ export class GitHubWatcher {
         liveLeases: this.engine.state().leases.length,
       });
       const digest = await sha256Hex(JSON.stringify(rendered.decision));
+      if (!this.latest(w)) return; // closed meanwhile: a newer watch, if there is one, is due and posts its own answer
 
       const verdict = mergeVerdict("result" in outcome ? outcome.result : undefined);
 
@@ -690,8 +696,9 @@ export class GitHubWatcher {
       }
 
       this.storage.transactionSync(() => {
-        const current = this.read(ref.repoId, ref.number);
-        // Gone: closed meanwhile, or the workspace was deleted (issue 071), and nothing may be written into that.
+        const current = this.latest(w);
+        // Over: closed meanwhile, or the workspace was deleted (issue 071), and nothing may be written into that. A newer
+        // watch (issue 117) starts due and posts whatever it decides, so it replaces this run and needs nothing from here.
         if (!current) return;
         // With the watch's new state, so a verdict is recorded once.
         if (changed) {
@@ -713,17 +720,20 @@ export class GitHubWatcher {
       });
     } catch (err) {
       console.error("github: a merge check failed", { repoId: ref.repoId, pr: ref.number, ...errorFields(err) });
+      if (!this.latest(w)) return; // not a newer watch's failure, and no reason for it to wait
       const failures = w.failures + 1;
       // Issue 057: a watch is never given up, so the check catches up once GitHub answers again.
       // Until then a passing run may no longer be true, so replace it with a failing one if GitHub
-      // takes that (the failure may have been elsewhere, such as listing files). Best effort.
+      // takes that (the failure may have been elsewhere, such as listing files). Best effort. Unless
+      // the last run on the head commit is known to be a failing one: it may have a pass from an earlier watch (issue 117).
       let unverified: Watch["posted"];
       if (failures >= MAX_FAILURES) {
         console.error("github: a merge check keeps failing; retrying at the longest interval", { repoId: ref.repoId, pr: ref.number, failures });
-        if (w.posted && w.posted.conclusion !== "failure") unverified = await this.postUnverified(w, client, tokens, failures);
+        const sha = head ?? w.posted?.sha;
+        if (sha !== undefined && !(w.posted?.sha === sha && w.posted.conclusion === "failure")) unverified = await this.postUnverified(w, sha, client, tokens, failures);
       }
       this.storage.transactionSync(() => {
-        const current = this.read(ref.repoId, ref.number);
+        const current = this.latest(w);
         if (!current) return;
         const n = current.watch.failures + 1;
         const retryAt = this.now() + backoff(n);
@@ -746,22 +756,21 @@ export class GitHubWatcher {
     return token;
   }
 
-  /** Posts a failing run over a passing one the watch could not keep current (issue 057). Undefined if GitHub refused it too. */
-  private async postUnverified(w: Watch, client: GitHubClient, tokens: Map<string, Promise<string>>, failures: number): Promise<Watch["posted"]> {
-    const { ref, posted } = w;
-    if (!posted) return undefined;
+  /** Posts a failing run on `sha`, over a pass that could not be kept current (issue 057). Undefined if GitHub refused it too. */
+  private async postUnverified(w: Watch, sha: string, client: GitHubClient, tokens: Map<string, Promise<string>>, failures: number): Promise<Watch["posted"]> {
+    const { ref } = w;
     try {
       const rendered = renderUnverified(ref.workspace, failures);
       const run = await client.createCheckRun(await this.tokenFor(ref, client, tokens), ref.repo, {
         name: CHECK_NAME,
-        head_sha: posted.sha,
+        head_sha: sha,
         status: "completed",
         conclusion: rendered.conclusion,
         details_url: w.detailsUrl,
         external_id: ref.workspace,
         output: { title: rendered.title, summary: rendered.summary },
       });
-      return { sha: posted.sha, digest: UNVERIFIED, checkRunId: run.id, conclusion: rendered.conclusion, verdict: posted.verdict };
+      return { sha, digest: UNVERIFIED, checkRunId: run.id, conclusion: rendered.conclusion, verdict: w.posted?.sha === sha ? w.posted.verdict : undefined };
     } catch (err) {
       console.error("github: could not mark a pull request unverified", { repoId: ref.repoId, pr: ref.number, ...errorFields(err) });
       return undefined;
@@ -777,11 +786,17 @@ export class GitHubWatcher {
     return r ? { watch: JSON.parse(r.watch) as Watch, mark: r.mark, dueAt: r.due_at } : undefined;
   }
 
+  /** The row of the watch `w` as it is now. Undefined once that watch is over, also if the pull request has a newer one (issue 117). */
+  private latest(w: Watch): Row | undefined {
+    const row = this.read(w.ref.repoId, w.ref.number);
+    return row?.watch.id === w.id ? row : undefined;
+  }
+
   private readRefused(repoId: number, number: number): RefusedRow | undefined {
-    const r = this.sql.exec("SELECT refusal, sha, mark, due_at, since FROM github_refused WHERE repo_id = ? AND number = ?", repoId, number).toArray()[0] as
-      | { refusal: string; sha: string | null; mark: string; due_at: number | null; since: number }
+    const r = this.sql.exec("SELECT refusal, sha, mark, due_at FROM github_refused WHERE repo_id = ? AND number = ?", repoId, number).toArray()[0] as
+      | { refusal: string; sha: string | null; mark: string; due_at: number | null }
       | undefined;
-    return r && { refusal: JSON.parse(r.refusal) as Refusal, sha: r.sha, mark: r.mark, dueAt: r.due_at, since: r.since };
+    return r && { refusal: JSON.parse(r.refusal) as Refusal, sha: r.sha, mark: r.mark, dueAt: r.due_at };
   }
 
   /** Rewrites a watch's data and due time, leaving its mark alone. */

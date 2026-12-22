@@ -222,7 +222,7 @@ describe("renderUnverified (docs/issues/057)", () => {
     const r = renderUnverified("ws", 8);
     expect(r.conclusion).toBe("failure");
     expect(r.title).toBe("Could not re-check leases");
-    expect(r.summary).toContain("after 8 attempts in a row, so its earlier pass may no longer hold");
+    expect(r.summary).toContain("after 8 attempts in a row, so an earlier pass may no longer hold");
   });
 });
 
