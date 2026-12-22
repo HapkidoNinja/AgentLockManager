@@ -97,7 +97,7 @@ async function defaultWs(name = `restore-${++counter}`): Promise<Ws> {
 /** A tenant's workspace, made to look an hour old: a restore may not aim before it was created. */
 async function tenantWs(name = "main"): Promise<Ws & { cred: string }> {
   const tenant = `rst${++counter}x${Math.random().toString(36).slice(2, 6)}`;
-  const { code } = (await post("/v1/tenants", OPERATOR, { id: tenant })).body.enrollment;
+  const { code } = (await post("/v1/tenants", OPERATOR, { id: tenant, reason: "test" })).body.enrollment;
   const cred = (await post(`/v1/tenants/${tenant}/enroll`, undefined, { code })).body.credential as string;
   expect((await post(`/v1/tenants/${tenant}/workspaces`, cred, { name })).status).toBe(201);
   await age(tenant, 60);
@@ -243,9 +243,27 @@ describe("what else a restore keeps", () => {
     expect(row).toMatchObject({ actor: { role: "operator", tenantId: ws.tenant } });
     expect(row.detail).toMatch(/^restored to .*reason: resources were lost$/);
     const event = (await get(`/v1/tenants/${ws.tenant}/events`, ws.cred)).body.find((e: any) => e.event === "workspace_restored");
-    expect(event).toMatchObject({ workspace: "main", actor: { role: "operator" } });
+    expect(event).toMatchObject({ workspace: "main", actor: { role: "operator" }, reason: "resources were lost" });
     expect(event.detail).toContain("reason: resources were lost");
   });
+
+  it("tells the tenant's security webhook, with the reason (docs/issues/074)", async () => {
+    const ws = await tenantWs();
+    const sent: { url: string; body: any }[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => (sent.push({ url, body: JSON.parse(init.body as string) }), new Response()));
+    expect((await post(`/v1/tenants/${ws.tenant}/webhook`, ws.cred, { url: "https://hooks.example.com/x" })).status).toBe(200);
+    await ws.history.save(10);
+    const began = Date.now();
+    expect((await restore(ws, { minutesAgo: 10, reason: "resources were lost" })).status).toBe(200);
+    const notice = await vi.waitFor(() => {
+      const found = sent.find((s) => s.body.event === "workspace_restored");
+      if (!found) throw new Error("not yet");
+      return found;
+    }, { timeout: 15_000 });
+    expect(Date.now() - began).toBeLessThan(60_000);
+    expect(notice.body).toMatchObject({ tenantId: ws.tenant, workspace: "main", actor: { role: "operator" }, reason: { untrusted_text: "resources were lost" } });
+    expect(notice.body).not.toHaveProperty("detail");
+  }, 30_000);
 
   it("records a default-tenant workspace's restore where the operator can read it", async () => {
     const ws = await defaultWs();
@@ -284,11 +302,11 @@ describe("what else a restore keeps", () => {
   it("a suspended tenant's workspace is still suspended after a restore to before the suspension", async () => {
     const ws = await tenantWs();
     await ws.history.save(10);
-    await post(`/v1/tenants/${ws.tenant}/suspend`, OPERATOR);
+    await post(`/v1/tenants/${ws.tenant}/suspend`, OPERATOR, { reason: "test" });
     expect((await restore(ws)).status).toBe(200);
     const binding = await runInDurableObject(ws.history.stub(), (_i, s) => s.storage.kv.get("alm:tenant"));
     expect(binding).toEqual({ tenantId: ws.tenant, suspended: true });
-    await post(`/v1/tenants/${ws.tenant}/resume`, OPERATOR);
+    await post(`/v1/tenants/${ws.tenant}/resume`, OPERATOR, { reason: "test" });
     expect((await get(`${ws.base}/state`, ws.cred)).status).toBe(200);
   });
 
@@ -452,7 +470,7 @@ describe("the tenant's limits and a restore (docs/issues/072)", () => {
     expect((await get(`${ws.base}/state`, ws.cred)).status).toBe(200); // refused before anything stopped
     await api("POST", ws.restore, "not-the-operator", body, busy);
     expect(keys).toHaveLength(2); // someone else's request is refused before it costs the tenant anything
-    await post(`/v1/tenants/${ws.tenant}/suspend`, OPERATOR);
+    await post(`/v1/tenants/${ws.tenant}/suspend`, OPERATOR, { reason: "test" });
     await ws.history.attach();
     expect((await api("POST", ws.restore, OPERATOR, body, busy)).status).toBe(200);
   });
@@ -478,9 +496,9 @@ describe("the tenant's limits and a restore (docs/issues/072)", () => {
     const ws = await tenantWs("example-org.example-repo");
     await agent(ws, "a");
     await ws.history.save(10); // no pull request watched yet
-    await post(`/v1/tenants/${ws.tenant}/limits`, OPERATOR, { agentsPerWorkspace: 1, watchesPerWorkspace: 1 });
+    await post(`/v1/tenants/${ws.tenant}/limits`, OPERATOR, { agentsPerWorkspace: 1, watchesPerWorkspace: 1, reason: "test" });
     const installation = 9000 + counter;
-    expect((await post(`/v1/tenants/${ws.tenant}/installations`, OPERATOR, { installationId: installation })).status).toBe(200);
+    expect((await post(`/v1/tenants/${ws.tenant}/installations`, OPERATOR, { installationId: installation, reason: "test" })).status).toBe(200);
     fake.setInstallation(installation, [{ id: REPO.id, full_name: REPO.fullName }]);
     for (const n of [7, 8]) open(n);
     const r = await restore(ws);
@@ -697,7 +715,7 @@ describe("who may restore what", () => {
       expect((await restore(ws)).status).toBe(503);
     });
     expect((await api("DELETE", ws.base, ws.cred)).status).toBe(409);
-    expect((await api("DELETE", `/v1/tenants/${ws.tenant}`, OPERATOR)).status).toBe(409);
+    expect((await api("DELETE", `/v1/tenants/${ws.tenant}`, OPERATOR, { reason: "test" })).status).toBe(409);
     expect((await restore(ws, { resume: true })).status).toBe(200);
     expect((await api("DELETE", ws.base, ws.cred)).status).toBe(200);
   });

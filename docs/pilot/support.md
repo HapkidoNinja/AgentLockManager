@@ -57,7 +57,7 @@ Agents are uncoordinated while a guard is off. Put it back afterwards.
 
 1. **Report or alert.** You tell us, or our monitoring does. The canary that watches the service runs from a staging deployment, and is still being set up ([#75](https://github.com/HapkidoNinja/AgentLockManager/issues/75), [#88](https://github.com/HapkidoNinja/AgentLockManager/issues/88)). Until then we may learn of an outage from you.
 2. **Triage.** We confirm the severity and name one person who owns the incident.
-3. **Contain.** We may suspend your tenant if that protects your data. Suspension stops all requests, keeps your data, and leases still expire. We tell you when we do it, because the service does not notify you itself yet ([#74](https://github.com/HapkidoNinja/AgentLockManager/issues/74)).
+3. **Contain.** We may suspend your tenant if that protects your data. Suspension stops all requests, keeps your data, and leases still expire. We tell you when we do it. If you set a [security webhook](../onboarding.md#security-webhook), the service also tells you at once, with the reason.
 4. **Fix and check.** For a correctness problem we ask you to run, or let us talk you through, the read-only check `GET .../verify` on your workspace. The operator credential cannot call it.
 5. **Close.** For S1 and S2 you get a short written account: what happened, what was affected, what changes. [Within 5 working days.]
 

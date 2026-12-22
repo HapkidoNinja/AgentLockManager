@@ -40,7 +40,7 @@ Use it when a workspace's data is damaged or was changed by mistake, and the cha
 5. **Start again.** Resume the tenant. For a suspended tenant the restore could not run the resync, so its administrator runs it now: `POST /v1/tenants/$TENANT/github/resync` (or wait for the hourly one).
 6. **Check.** The workspace's administrator calls `GET verify` and expects `ok: true`, then checks the settings and the tokens. Tell the agents to claim again.
 
-The restore is on record: `GET /v1/tenants/$TENANT/events` (`default` too) and the workspace's ledger, each with the actor and the reason.
+The restore is on record: `GET /v1/tenants/$TENANT/events` (`default` too) and the workspace's ledger, each with the actor and the reason. The tenant's security webhook, if it has one, sends it too.
 
 ## If something goes wrong
 
@@ -67,7 +67,7 @@ This is the acceptance test of issue #78: restore a corrupted workspace to T-10 
 ```bash
 export TENANT=drill-$(date +%m%d%H%M) WS=main
 T=$BASE/v1/tenants/$TENANT; W=$T/workspaces/$WS
-CODE=$(curl -s -X POST $BASE/v1/tenants -H "authorization: Bearer $OPERATOR" -d "{\"id\":\"$TENANT\"}" | jq -r .enrollment.code)
+CODE=$(curl -s -X POST $BASE/v1/tenants -H "authorization: Bearer $OPERATOR" -d "{\"id\":\"$TENANT\",\"reason\":\"staging drill\"}" | jq -r .enrollment.code)
 CRED=$(curl -s -X POST $T/enroll -d "{\"code\":\"$CODE\"}" | jq -r .credential)
 admin() { curl -s -H "authorization: Bearer $CRED" "$@"; }
 admin -X POST $T/workspaces -d "{\"name\":\"$WS\"}" | jq -c
@@ -123,7 +123,7 @@ admin $W/state | jq '.resources | length'                            # 6
 LAST=$(claim db:good); test "$LAST" -gt "$NEW" && echo PASS          # PASS
 ```
 
-**7. Record the result** below and on issue #78, then clean up: `curl -s -X DELETE $T -H "authorization: Bearer $OPERATOR" | jq -c`.
+**7. Record the result** below and on issue #78, then clean up: `curl -s -X DELETE $T -H "authorization: Bearer $OPERATOR" -d '{"reason":"staging drill done"}' | jq -c`.
 
 If a check fails, keep the tenant, save `restore.json` and the logs, and do not use the restore in production.
 

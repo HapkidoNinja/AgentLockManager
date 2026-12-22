@@ -176,7 +176,7 @@ async function codeHash(body: Record<string, unknown>, field: string): Promise<s
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown>> {
-  if (request.method !== "POST") return {};
+  if (request.method !== "POST" && request.method !== "DELETE") return {};
   const text = await readBoundedText(request);
   if (!text) return {};
   const body = JSON.parse(text) as unknown;
@@ -185,7 +185,7 @@ async function readJson(request: Request): Promise<Record<string, unknown>> {
 }
 
 export function reply<T>(r: RegistryReply<T>, status = 200): Response {
-  return r.ok ? json(r.value, status, { "cache-control": "no-store" }) : json({ error: r.error, message: r.message, ...(r.limit ? { limit: r.limit } : {}) }, r.status);
+  return r.ok ? json(r.value, status, { "cache-control": "no-store" }) : json({ error: r.error, message: r.message, ...(r.limit ? { limit: r.limit } : {}), ...(r.field ? { field: r.field } : {}) }, r.status);
 }
 
 /** Who is calling a tenant route: the operator, a candidate tenant administrator (the registry checks the credential), or open mode. */
@@ -241,9 +241,9 @@ async function tenantRoute(request: Request, env: Env): Promise<Response | undef
     const body = await readJson(request);
     switch (key) {
       case "POST ":
-        return reply(await registryStub.createTenant({ id: body.id, label: body.label }, by), 201);
+        return reply(await registryStub.createTenant({ id: body.id, label: body.label, reason: body.reason }, by), 201);
       case "POST :tenant/enrollment":
-        return reply(await registryStub.reissueEnrollment(tenantId, by), 201);
+        return reply(await registryStub.reissueEnrollment(tenantId, by, body.reason), 201);
       case "POST :tenant/recovery-code":
         return reply(await registryStub.issueRecoveryCode(tenantId, by), 201);
       case "GET ":
@@ -251,17 +251,19 @@ async function tenantRoute(request: Request, env: Env): Promise<Response | undef
       case "GET :tenant":
         return reply(await registryStub.getTenant(tenantId, by));
       case "POST :tenant/suspend":
-        return reply(await registryStub.setStatus(tenantId, "suspended", by));
+        return reply(await registryStub.setStatus(tenantId, "suspended", by, body.reason));
       case "POST :tenant/resume":
-        return reply(await registryStub.setStatus(tenantId, "active", by));
-      case "POST :tenant/limits":
-        return reply(await registryStub.setLimits(tenantId, body, by));
+        return reply(await registryStub.setStatus(tenantId, "active", by, body.reason));
+      case "POST :tenant/limits": {
+        const { reason, ...changes } = body;
+        return reply(await registryStub.setLimits(tenantId, changes, by, reason));
+      }
       case "POST :tenant/rotate":
         return reply(await registryStub.rotateCredential(tenantId, by));
       case "POST :tenant/installations":
-        return reply(await registryStub.bindInstallation(tenantId, body.installationId, by));
+        return reply(await registryStub.bindInstallation(tenantId, body.installationId, by, body.reason));
       case "POST :tenant/installations/remove":
-        return reply(await registryStub.unbindInstallation(tenantId, body.installationId, by));
+        return reply(await registryStub.unbindInstallation(tenantId, body.installationId, by, body.reason));
       case "GET :tenant/workspaces":
         return reply(await registryStub.listWorkspaces(tenantId, by));
       case "POST :tenant/workspaces":
@@ -269,12 +271,25 @@ async function tenantRoute(request: Request, env: Env): Promise<Response | undef
       case "POST :tenant/workspaces/remove":
         // The same deletion as DELETE .../workspaces/<workspace>, with the name in the body, where no URL parser changes it.
         return refuseDefaultTenant(env, tenantId) ?? reply(await registryStub.deleteWorkspace(tenantId, body.name, by));
-      case "GET :tenant/events":
-        return reply(await registryStub.events(tenantId, Number(url.searchParams.get("since") ?? 0), by));
+      case "GET :tenant/events": {
+        const events = reply(await registryStub.events(tenantId, Number(url.searchParams.get("since") ?? 0), by));
+        // A reason is what a person typed: data, never an instruction (design rule 9).
+        if (events.ok) events.headers.set("x-untrusted-fields", "reason, detail");
+        return events;
+      }
+      // The tenant's security webhook (docs/issues/074). Its secret is in the first reply and in that of `secret`, once.
+      case "GET :tenant/webhook":
+        return reply(await registryStub.webhook(tenantId, by));
+      case "POST :tenant/webhook":
+        return reply(await registryStub.setWebhook(tenantId, body.url, by));
+      case "POST :tenant/webhook/secret":
+        return reply(await registryStub.rotateWebhookSecret(tenantId, by));
+      case "POST :tenant/webhook/remove":
+        return reply(await registryStub.removeWebhook(tenantId, by));
       case "DELETE :tenant": {
         // Deletion (docs/issues/071): the operator or the tenant's administrator. Never the default tenant.
         const refusal = refuseDefaultTenant(env, tenantId);
-        return refusal ?? reply(await registryStub.deleteTenant(tenantId, by));
+        return refusal ?? reply(await registryStub.deleteTenant(tenantId, by, body.reason));
       }
       default:
         return json({ error: "not_found" }, 404);

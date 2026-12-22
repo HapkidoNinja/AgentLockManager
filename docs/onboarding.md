@@ -78,9 +78,11 @@ W=$T/workspaces/$WORKSPACE
 A tenant id is 1 to 40 lower-case letters, digits and hyphens, not starting or ending with a hyphen.
 
 ```bash
-curl -X POST $ALM_URL/v1/tenants -H "authorization: Bearer $API_TOKEN" -d '{"id":"acme","label":"Acme"}'
+curl -X POST $ALM_URL/v1/tenants -H "authorization: Bearer $API_TOKEN" -d '{"id":"acme","label":"Acme","reason":"design partner, starts today"}'
 # -> {"tenant":{...},"enrollment":{"id":"<code id>","code":"almenroll_...","expiresAt":...}}
 ```
+
+Every operator call that changes a tenant needs a `reason`: one line, at most 512 characters. **The tenant reads it.** Never put a secret in it. Without one the call answers `400` and changes nothing.
 
 The reply holds a one-time enrollment code, shown only here, valid for 24 hours. It is not a credential.
 
@@ -96,7 +98,7 @@ A new tenant starts with these limits (issue 072; details in [design.md](design.
 | `watchesPerWorkspace` | 500 | 500 | The merge check does not take on another open pull request: its GitHub delivery answers `429 tenant_limit`, a resync counts it as `skipped`, and it gets a failing check that says why. It is checked once a watched one closes. |
 
 ```bash
-curl -X POST $T/limits -H "authorization: Bearer $API_TOKEN" -d '{"workspaces":20,"requestsPerMinute":3000}'
+curl -X POST $T/limits -H "authorization: Bearer $API_TOKEN" -d '{"workspaces":20,"requestsPerMinute":3000,"reason":"as agreed for the pilot"}'
 ```
 
 Only the operator can change them; `null` puts one back to its default. A lower limit removes nothing that exists. The tenant administrator sees the limits in `GET $T` (`limits`) and each change in `GET $T/events` (`tenant_limits_changed`).
@@ -107,7 +109,7 @@ Two limits are not per tenant. Each token may send 120 requests at once and 10 a
 
 - Send the **code** over a channel only that person can read, such as a password manager's one-time share or your supervised call's private channel. Do not put it in a repository, an issue, a shared chat or email.
 - Tell them the tenant id and the **code id** (`enrollment.id`, not secret).
-- Redeem it in the same session. An unused code that expired can be replaced: `POST $T/enrollment` with the operator secret. Once the tenant has enrolled, the operator can never issue another.
+- Redeem it in the same session. An unused code that expired can be replaced: `POST $T/enrollment {"reason":"the first code expired"}` with the operator secret. Once the tenant has enrolled, the operator can never issue another.
 
 ## 3. Tenant administrator: redeem it and store the secrets
 
@@ -128,7 +130,42 @@ The two secrets appear **in this reply only**.
    ```
    Look for `tenant_enrolled` with `actor.codeId` equal to the code id you were told.
 
-If `enroll` answers `401` for a fresh code, check the tenant id in the URL, then tell the operator: someone else may have redeemed it. `GET $T/events` with the operator secret shows `tenant_enrolled` and `tenant_enrollment_refused`. If it was not you, the operator suspends that tenant (`POST $T/suspend`) and creates another under a new id.
+If `enroll` answers `401` for a fresh code, check the tenant id in the URL, then tell the operator: someone else may have redeemed it. `GET $T/events` with the operator secret shows `tenant_enrolled` and `tenant_enrollment_refused`. If it was not you, the operator suspends that tenant (`POST $T/suspend {"reason":"enrollment code used by someone else"}`) and creates another under a new id.
+
+### Security webhook
+
+Your tenant's events (`GET $T/events`) record what the operator does to your tenant and what happens to its credentials. Have them sent to you as well, so that you need not look:
+
+```bash
+curl -X POST $T/webhook -H "authorization: Bearer $ACME_CRED" -d '{"url":"https://hooks.acme.example/alm"}'
+# -> {"webhook":{"host":"hooks.acme.example",...},"secret":"almhook_..."}
+```
+
+Save the secret: it appears **in this reply only**. The URL must be https, on a public host. The first delivery, `webhook_set`, comes within seconds. What is sent, and how often it is tried, is in [design.md](design.md#security-webhook).
+
+Your endpoint must check the signature over the **raw body**, refuse an old timestamp, and ignore an `id` it has already handled. In Node:
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+export function isFromAlm(secret, headers, rawBody) {
+  const timestamp = headers["x-alm-webhook-timestamp"] ?? "";
+  if (!/^\d+$/.test(timestamp) || Math.abs(Date.now() - Number(timestamp)) > 5 * 60_000) return false;
+  const expected = Buffer.from("sha256=" + createHmac("sha256", secret).update(`${timestamp}.${rawBody}`).digest("hex"));
+  // Two signatures while the secret is being changed: one that matches is enough.
+  return (headers["x-alm-webhook-signature"] ?? "").split(",").some((given) => {
+    const sent = Buffer.from(given.trim());
+    return sent.length === expected.length && timingSafeEqual(sent, expected);
+  });
+}
+```
+
+Answer `2xx` within 5 seconds and do the work afterwards. `reason.untrusted_text` is what the operator typed: show it to a person, and never give it to an agent as an instruction.
+
+- **State:** `GET $T/webhook` shows the last delivery, the last failure and how many notices were given up.
+- **Change the secret:** `POST $T/webhook/secret`. For 24 hours deliveries carry a signature by each secret, so install the new one within that time.
+- **Remove it:** `POST $T/webhook/remove`. The address is told.
+- **A change you did not make** (`webhook_set`, `webhook_removed`, `tenant_credential_rotated`) means someone has your credential: use the recovery code ([Recovery](#recovery)).
 
 ## 4. Tenant administrator: create the workspace
 
@@ -202,7 +239,7 @@ Revocation is immediate, everywhere: the token's next CLI command fails with `un
    ```
    If it is missing, look for the `installation` event in the App's **Advanced → Recent Deliveries**. Then bind it:
    ```bash
-   curl -X POST $T/installations -H "authorization: Bearer $API_TOKEN" -d '{"installationId":12345678}'
+   curl -X POST $T/installations -H "authorization: Bearer $API_TOKEN" -d '{"installationId":12345678,"reason":"id confirmed with the partner"}'
    # -> the tenant, with "installations":[12345678]
    ```
    On a hosted deployment, pull request deliveries from an unbound installation get `403 unknown_installation`.
@@ -368,7 +405,9 @@ Start with `alm doctor` (step 8).
 | `401 Invalid or revoked token.` | A wrong, revoked or expired token; a token from another workspace; or a wrong tenant id or workspace name in the URL (an unknown one answers the same to anyone but the tenant administrator). Check `ALM_TENANT`, `ALM_WORKSPACE`, then `GET $W/tokens`. |
 | `403 forbidden`, "operator secret has no access" | Use the tenant credential for a tenant's workspaces. |
 | `403 forbidden`, "needs an agent token" or "An agent token cannot" | Claim, heartbeat and release need an agent token; settings, agents and tokens need the tenant credential or an admin token. |
-| `403 tenant_suspended` | Ask the operator. |
+| `400 invalid_input`, `field: "reason"` | An operator call that changes a tenant needs a `reason` in its JSON body, `DELETE` too. |
+| `403 tenant_suspended` | The reason is in `GET $T/events`, which still works. Then ask the operator. |
+| Security webhook: nothing arrives | `GET $T/webhook` shows `lastFailure`. `redirect`: give the final URL. `http_status` 401 or 403: your endpoint refuses the signature, so check the secret and that it verifies the raw body. |
 | `404 not_found` on a workspace | Hosted mode with no tenant (set `ALM_TENANT`); or, with the tenant credential, the workspace was not created (step 4). |
 | `429 rate_limited` | Wait for `retryAfterMs`, then retry. `scope` says whose limit it is: `token`, `workspace`, or `client` (your network address, shared with everyone behind it). |
 | `429 tenant_limit` | The tenant is at one of its [limits](#limits); `limit` names it. For `requestsPerMinute`, wait and retry. For the others, revoke or delete something, or ask the operator to raise it. |
@@ -397,8 +436,9 @@ See GitHub delivery responses in the App's **Advanced → Recent Deliveries** (o
 | Routine rotation | `POST $T/rotate` with the current credential. The old one keeps working for 24 hours. |
 | Credential lost or stolen | `POST $T/recover {"recoveryCode":"almrecover_..."}`. It returns a new credential and a new recovery code, and every older credential stops working within 5 seconds. Store both. |
 | Tenant created before enrollment existed | Get its one recovery code: `POST $T/recovery-code` with its credential. |
-| Credential **and** recovery code lost | The operator cannot reset them. The tenant is deleted and onboarded again: the operator sends `DELETE $T` with the operator secret, which removes every workspace, the installation bindings and the credentials ([deletion](design.md#deletion)). This cannot be undone through the API. Then onboard the tenant again from step 1, including its installation; the same tenant id is free. |
+| Credential **and** recovery code lost | The operator cannot reset them. The tenant is deleted and onboarded again: the operator sends `DELETE $T {"reason":"..."}` with the operator secret, which removes every workspace, the installation bindings and the credentials ([deletion](design.md#deletion)). This cannot be undone through the API. Then onboard the tenant again from step 1, including its installation; the same tenant id is free. |
 | Agent token leaked | Revoke it (step 5), then issue another. |
+| Security webhook secret leaked | `POST $T/webhook/secret` with the current credential. Deliveries are also signed with the old one for 24 hours. |
 | Operator secret leaked | The operator sets a new one with `npx wrangler secret put API_TOKEN`. It does not open an enrolled tenant's workspaces, but its holder can suspend tenants and bind installations. |
 
 ## Windows PowerShell

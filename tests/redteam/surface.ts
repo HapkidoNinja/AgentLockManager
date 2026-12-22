@@ -82,16 +82,16 @@ export interface TenantRoute {
 
 /** Every route of a tenant's lifecycle and of GitHub administration (src/tenancy/gateway.ts, src/tenancy/restore.ts, src/github/routes.ts). */
 export const TENANT_ROUTES: Record<string, TenantRoute> = {
-  "POST ": { who: ["operator"], path: "/v1/tenants", body: { id: "planted" } },
+  "POST ": { who: ["operator"], path: "/v1/tenants", body: { id: "planted", reason: "red team" } },
   "GET ": { who: ["operator"], path: "/v1/tenants" },
   "GET :tenant": { who: ["operator", "tenant"], path: "/v1/tenants/:tenant" },
-  "DELETE :tenant": { who: ["operator", "current"], path: "/v1/tenants/:tenant" },
-  "POST :tenant/suspend": { who: ["operator"], path: "/v1/tenants/:tenant/suspend", body: {} },
-  "POST :tenant/resume": { who: ["operator"], path: "/v1/tenants/:tenant/resume", body: {} },
-  "POST :tenant/enrollment": { who: ["operator"], path: "/v1/tenants/:tenant/enrollment", body: {} },
-  "POST :tenant/limits": { who: ["operator"], path: "/v1/tenants/:tenant/limits", body: { workspaces: 1 } },
-  "POST :tenant/installations": { who: ["operator"], path: "/v1/tenants/:tenant/installations", body: { installationId: 851 } },
-  "POST :tenant/installations/remove": { who: ["operator"], path: "/v1/tenants/:tenant/installations/remove", body: { installationId: 850 } },
+  "DELETE :tenant": { who: ["operator", "current"], path: "/v1/tenants/:tenant", body: { reason: "red team" } },
+  "POST :tenant/suspend": { who: ["operator"], path: "/v1/tenants/:tenant/suspend", body: { reason: "red team" } },
+  "POST :tenant/resume": { who: ["operator"], path: "/v1/tenants/:tenant/resume", body: { reason: "red team" } },
+  "POST :tenant/enrollment": { who: ["operator"], path: "/v1/tenants/:tenant/enrollment", body: { reason: "red team" } },
+  "POST :tenant/limits": { who: ["operator"], path: "/v1/tenants/:tenant/limits", body: { workspaces: 1, reason: "red team" } },
+  "POST :tenant/installations": { who: ["operator"], path: "/v1/tenants/:tenant/installations", body: { installationId: 851, reason: "red team" } },
+  "POST :tenant/installations/remove": { who: ["operator"], path: "/v1/tenants/:tenant/installations/remove", body: { installationId: 850, reason: "red team" } },
   "POST :tenant/enroll": { who: ["code"], path: "/v1/tenants/:tenant/enroll", body: { code: "almenroll_guess" } },
   "POST :tenant/recover": { who: ["code"], path: "/v1/tenants/:tenant/recover", body: { recoveryCode: "almrecover_guess" } },
   "POST :tenant/rotate": { who: ["current"], path: "/v1/tenants/:tenant/rotate", body: {} },
@@ -100,6 +100,11 @@ export const TENANT_ROUTES: Record<string, TenantRoute> = {
   "POST :tenant/workspaces": { who: ["tenant"], path: "/v1/tenants/:tenant/workspaces", body: { name: "planted" } },
   "POST :tenant/workspaces/remove": { who: ["current"], path: "/v1/tenants/:tenant/workspaces/remove", body: { name: "main" } },
   "GET :tenant/events": { who: ["operator", "tenant"], path: "/v1/tenants/:tenant/events" },
+  // The security webhook (docs/issues/074): the tenant's alone, so that nobody it reports on can turn it off.
+  "GET :tenant/webhook": { who: ["current"], path: "/v1/tenants/:tenant/webhook" },
+  "POST :tenant/webhook": { who: ["current"], path: "/v1/tenants/:tenant/webhook", body: { url: "https://planted.example.com/hook" } },
+  "POST :tenant/webhook/secret": { who: ["current"], path: "/v1/tenants/:tenant/webhook/secret", body: {} },
+  "POST :tenant/webhook/remove": { who: ["current"], path: "/v1/tenants/:tenant/webhook/remove", body: {} },
   // Served by a path pattern of their own rather than by the gateway's switch.
   "DELETE :tenant/workspaces/:workspace": { who: ["current"], path: "/v1/tenants/:tenant/workspaces/:workspace" },
   "POST :tenant/workspaces/:workspace/restore": { who: ["operator"], path: "/v1/tenants/:tenant/workspaces/:workspace/restore", body: { minutesAgo: 10, reason: "red team" } },

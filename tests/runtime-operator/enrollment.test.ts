@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { hashToken } from "../../src/core/engine";
 import { ENROLLMENT_TTL_MS, ROTATION_GRACE_MS } from "../../src/core/tenancy";
 import worker from "../../src/index";
@@ -51,7 +51,7 @@ const newId = (prefix = "en") => `${prefix}${++counter}x${Math.random().toString
 
 /** The operator creates a tenant: the reply carries the enrollment code. */
 async function createTenant(id = newId()) {
-  const created = await post("/v1/tenants", OPERATOR, { id, label: `tenant ${id}` });
+  const created = await post("/v1/tenants", OPERATOR, { id, label: `tenant ${id}`, reason: "test" });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
   return { id, created: created.body, code: created.body.enrollment.code as string };
 }
@@ -123,14 +123,14 @@ describe("enrollment", () => {
 
     // Only the operator reissues; the new code works, the old does not.
     expect((await post(`/v1/tenants/${id}/enrollment`, undefined)).status).toBe(401);
-    const again = await post(`/v1/tenants/${id}/enrollment`, OPERATOR);
+    const again = await post(`/v1/tenants/${id}/enrollment`, OPERATOR, { reason: "test" });
     expect(again.status).toBe(201);
     expect(again.body.enrollment.code).toMatch(/^almenroll_/);
     expect((await post(`/v1/tenants/${id}/enroll`, undefined, { code })).status).toBe(401);
     const enrolled = await post(`/v1/tenants/${id}/enroll`, undefined, { code: again.body.enrollment.code });
     expect(enrolled.status).toBe(200);
     // Once enrolled, the operator can never issue another code, so it can never obtain a credential.
-    expect((await post(`/v1/tenants/${id}/enrollment`, OPERATOR)).status).toBe(409);
+    expect((await post(`/v1/tenants/${id}/enrollment`, OPERATOR, { reason: "test" })).status).toBe(409);
   });
 
   it("answers an unknown tenant, a wrong code and a missing code without telling which tenants exist", async () => {
@@ -239,7 +239,7 @@ describe("a tenant created before enrollment existed", () => {
     expect(admin.status).toBe(200);
     expect((await get(`/v1/tenants/${t.id}/workspaces/main/state`, admin.body.token)).status).toBe(200);
     expect((await post(`/v1/tenants/${t.id}/rotate`, OPERATOR)).status).toBe(403);
-    expect((await post(`/v1/tenants/${t.id}/enrollment`, OPERATOR)).status).toBe(409);
+    expect((await post(`/v1/tenants/${t.id}/enrollment`, OPERATOR, { reason: "test" })).status).toBe(409);
   });
 
   it("obtains its first recovery code with its current credential, once, and can then recover", async () => {
@@ -291,6 +291,11 @@ describe("the tenant-route matrix", () => {
     "DELETE :t/workspaces/doomed",
     "POST :t/workspaces/remove",
     "DELETE :t",
+    // The security webhook (docs/issues/074): the operator may not touch it.
+    "GET :t/webhook",
+    "POST :t/webhook",
+    "POST :t/webhook/secret",
+    "POST :t/webhook/remove",
   ] as const;
   type RouteKey = (typeof ROUTE_KEYS)[number];
 
@@ -316,6 +321,10 @@ describe("the tenant-route matrix", () => {
     "DELETE :t/workspaces/doomed": 401,
     "POST :t/workspaces/remove": 401,
     "DELETE :t": 401,
+    "GET :t/webhook": 401,
+    "POST :t/webhook": 401,
+    "POST :t/webhook/secret": 401,
+    "POST :t/webhook/remove": 401,
   };
   const NONE: Record<RouteKey, number> = { ...OTHER, "POST :t/suspend": 401, "POST :t/resume": 401, "POST :t/enrollment": 401, "POST :t/limits": 401, "POST :t/installations": 401, "POST :t/installations/remove": 401 };
   const OPERATOR_EXPECT: Record<RouteKey, number> = {
@@ -338,10 +347,14 @@ describe("the tenant-route matrix", () => {
     "DELETE :t/workspaces/doomed": 403, // no access to a tenant's workspaces
     "POST :t/workspaces/remove": 403,
     "DELETE :t": 200, // tenant lifecycle is the operator's (run against a tenant of its own, so the victim survives the matrix)
+    "GET :t/webhook": 403,
+    "POST :t/webhook": 403,
+    "POST :t/webhook/secret": 403,
+    "POST :t/webhook/remove": 403,
   };
   // A credential in its grace period may not delete: deletion cannot be undone.
   const GRACE: Record<RouteKey, number> = { ...OTHER, "GET :t": 200, "GET :t/workspaces": 200, "POST :t/workspaces": 201, "GET :t/events": 200 };
-  const CURRENT: Record<RouteKey, number> = { ...GRACE, "POST :t/recovery-code": 409, "POST :t/rotate": 200, "DELETE :t/workspaces/doomed": 200, "POST :t/workspaces/remove": 200, "DELETE :t": 200 };
+  const CURRENT: Record<RouteKey, number> = { ...GRACE, "POST :t/recovery-code": 409, "POST :t/rotate": 200, "DELETE :t/workspaces/doomed": 200, "POST :t/workspaces/remove": 200, "DELETE :t": 200, "GET :t/webhook": 200, "POST :t/webhook": 200, "POST :t/webhook/secret": 200, "POST :t/webhook/remove": 200 };
 
   // About 190 requests, so one test per caller. They share one victim and run in order; the victim's own current
   // credential goes last, because its rotate and its deletion of the victim succeed.
@@ -357,6 +370,7 @@ describe("the tenant-route matrix", () => {
     let sacrifice: Awaited<ReturnType<typeof createTenant>>;
 
     beforeAll(async () => {
+      vi.stubGlobal("fetch", async () => new Response()); // where the security webhook would post
       victim = await enrolledTenant();
       other = await enrolledTenant();
       // A rotation, so the victim has a current credential and one in its grace period.
@@ -381,15 +395,15 @@ describe("the tenant-route matrix", () => {
     ];
     const currentCaller: Caller = { name: "tenant's current credential", token: () => current };
     const bodies: Record<RouteKey, () => unknown> = {
-      "POST /v1/tenants": () => ({ id: newId("matrix") }),
+      "POST /v1/tenants": () => ({ id: newId("matrix"), reason: "test" }),
       "GET /v1/tenants": () => undefined,
       "GET :t": () => undefined,
-      "POST :t/suspend": () => ({}),
-      "POST :t/resume": () => ({}),
-      "POST :t/enrollment": () => ({}),
-      "POST :t/limits": () => ({ workspaces: 25 }),
-      "POST :t/installations": () => ({ installationId: installation }),
-      "POST :t/installations/remove": () => ({ installationId: installation }),
+      "POST :t/suspend": () => ({ reason: "test" }),
+      "POST :t/resume": () => ({ reason: "test" }),
+      "POST :t/enrollment": () => ({ reason: "test" }),
+      "POST :t/limits": () => ({ workspaces: 25, reason: "test" }),
+      "POST :t/installations": () => ({ installationId: installation, reason: "test" }),
+      "POST :t/installations/remove": () => ({ installationId: installation, reason: "test" }),
       "GET :t/workspaces": () => undefined,
       "POST :t/workspaces": () => ({ name: "matrix" }),
       "GET :t/events": () => undefined,
@@ -399,7 +413,11 @@ describe("the tenant-route matrix", () => {
       "POST :t/rotate": () => ({}),
       "DELETE :t/workspaces/doomed": () => undefined,
       "POST :t/workspaces/remove": () => ({ name: "doomed" }),
-      "DELETE :t": () => undefined,
+      "DELETE :t": () => ({ reason: "test" }),
+      "GET :t/webhook": () => undefined,
+      "POST :t/webhook": () => ({ url: "https://hooks.example.com/matrix" }),
+      "POST :t/webhook/secret": () => ({}),
+      "POST :t/webhook/remove": () => ({}),
     };
 
     const run = async (caller: Caller, expected: Record<RouteKey, number>, key: RouteKey) => {

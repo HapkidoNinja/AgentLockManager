@@ -35,8 +35,8 @@ beforeEach(async () => {
     return new Response("ok", { status: alertStatus });
   });
   // Installation ids are unique in the registry, so an earlier test's tenant must let go of the fixtures' ids.
-  for (const t of (await api("GET", "/v1/tenants", OPERATOR)).body as { id: string; installations: number[] }[]) {
-    for (const installationId of t.installations) await api("POST", `/v1/tenants/${t.id}/installations/remove`, OPERATOR, { installationId });
+  for (const t of (await api("GET", "/v1/tenants", OPERATOR)).body as { id: string; installations: number[], reason: "test" }[]) {
+    for (const installationId of t.installations) await api("POST", `/v1/tenants/${t.id}/installations/remove`, OPERATOR, { installationId, reason: "test" });
   }
 });
 
@@ -88,7 +88,7 @@ const coordinator = (tenantId: string, workspace: string) => env.COORDINATOR.get
 /** A tenant that owns the fixtures' installation and workspace, with one agent, on a clock 30 s ahead (see github.test.ts, issue 48). */
 async function tenant(opts: { bind?: boolean; workspaces?: string[] } = {}) {
   const id = `gh${++counter}x${Math.random().toString(36).slice(2, 6)}`;
-  const created = await api("POST", "/v1/tenants", OPERATOR, { id });
+  const created = await api("POST", "/v1/tenants", OPERATOR, { id, reason: "test" });
   const cred = (await api("POST", `/v1/tenants/${id}/enroll`, undefined, { code: created.body.enrollment.code })).body.credential as string;
   for (const name of opts.workspaces ?? [WS]) expect((await api("POST", `/v1/tenants/${id}/workspaces`, cred, { name })).status).toBe(201);
   if (opts.bind !== false) await bind(id, REPO.installationId);
@@ -102,7 +102,7 @@ async function tenant(opts: { bind?: boolean; workspaces?: string[] } = {}) {
 }
 
 async function bind(id: string, installationId: number) {
-  expect((await api("POST", `/v1/tenants/${id}/installations`, OPERATOR, { installationId })).status).toBe(200);
+  expect((await api("POST", `/v1/tenants/${id}/installations`, OPERATOR, { installationId, reason: "test" })).status).toBe(200);
 }
 
 /** Freezes the Coordinator's clock ahead of real time, so the runtime never fires a due alarm by itself during the test. */
@@ -185,7 +185,7 @@ describe("installation lifecycle (recorded payloads)", () => {
   it("uninstall: a suspended tenant's watches are forgotten too", async () => {
     const t = await tenant();
     await send("pull_request.opened", t.agent.id);
-    await api("POST", `/v1/tenants/${t.id}/suspend`, OPERATOR);
+    await api("POST", `/v1/tenants/${t.id}/suspend`, OPERATOR, { reason: "test" });
     expect((await send("installation.deleted")).body.forgotten).toBe(1);
     expect(await numbers(t.stub)).toEqual([]);
   });
@@ -344,7 +344,7 @@ describe("resync", () => {
     expect(fake.calls).toEqual([]);
     expect((await api("POST", path, t.cred)).status).toBe(200);
     expect((await api("POST", path, t.cred)).status).toBe(429);
-    await api("POST", `/v1/tenants/${stranger.id}/suspend`, OPERATOR);
+    await api("POST", `/v1/tenants/${stranger.id}/suspend`, OPERATOR, { reason: "test" });
     expect((await api("POST", `/v1/tenants/${stranger.id}/github/resync`, stranger.cred)).status).toBe(403);
   });
 
@@ -358,7 +358,7 @@ describe("resync", () => {
 
   it("stops at the tenant's watch limit (072), on request and from the cron, exactly where a webhook does", async () => {
     const t = await tenant();
-    expect((await api("POST", `/v1/tenants/${t.id}/limits`, OPERATOR, { watchesPerWorkspace: 2 })).status).toBe(200);
+    expect((await api("POST", `/v1/tenants/${t.id}/limits`, OPERATOR, { watchesPerWorkspace: 2, reason: "test" })).status).toBe(200);
     fake.setInstallation(REPO.installationId, [REPO_DATA]);
     for (const n of [8, 9]) fake.setPull(REPO.fullName, n, { ...fixture("pulls.get", t.agent.id), number: n }, fixture("pulls.files"));
     const open = (n: number) => send("pull_request.opened", t.agent.id, (p) => void (p.pull_request.number = p.number = n));
@@ -381,7 +381,7 @@ describe("resync", () => {
 
   it("a pull request refused at the limit gets a failing check over its old pass, by delivery and from the cron, and a normal one when another closes (116)", async () => {
     const t = await tenant();
-    await api("POST", `/v1/tenants/${t.id}/limits`, OPERATOR, { watchesPerWorkspace: 1 });
+    await api("POST", `/v1/tenants/${t.id}/limits`, OPERATOR, { watchesPerWorkspace: 1, reason: "test" });
     fake.setInstallation(REPO.installationId, [REPO_DATA]);
     const event = (action: string, n: number, sha: string) =>
       send("pull_request.opened", t.agent.id, (p) => {

@@ -43,7 +43,7 @@ Creating your tenant shows the operator a one-time enrollment code, which the op
 
 ### 3. The operator can suspend, delete and link
 
-With the operator secret, the operator can suspend or delete your tenant and link or unlink GitHub installations. These appear in your tenant's events, which you can read; after a deletion only the operator can read what remains. You are not notified automatically ([#74](https://github.com/HapkidoNinja/AgentLockManager/issues/74) is open).
+With the operator secret, the operator can suspend or delete your tenant and link or unlink GitHub installations. These appear in your tenant's events, which you can read; after a deletion only the operator can read what remains. The operator must give a reason each time, which is in the event. If you set a [security webhook](../onboarding.md#security-webhook), each of these is also sent to you, normally within seconds. The operator cannot see, change or remove it. Without one you are not notified.
 
 ### 4. Losing both secrets means starting again
 

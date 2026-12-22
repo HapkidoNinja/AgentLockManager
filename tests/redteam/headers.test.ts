@@ -76,7 +76,7 @@ describe("forged x-alm-* headers, repeated and in mixed case", () => {
   it("do not raise the tenant's agent limit", async () => {
     const t = await makeTenant("quota");
     const crew = await makeTenantCrew(t, "main");
-    expect((await send("POST", `/v1/tenants/${t.id}/limits`, { auth: bearer(OPERATOR), body: { agentsPerWorkspace: 1 } })).status).toBe(200);
+    expect((await send("POST", `/v1/tenants/${t.id}/limits`, { auth: bearer(OPERATOR), body: { agentsPerWorkspace: 1, reason: "red team" } })).status).toBe(200);
     const r = await send("POST", `${crew.base}/agents`, { auth: bearer(crew.admin), body: { name: "one more" }, headers: forged(t.id) });
     expect(r).toMatchObject({ status: 429, body: { error: "tenant_limit" } });
   });

@@ -61,7 +61,7 @@ interface Tenant {
 /** A tenant with one workspace "main": an admin token, a resource and an enrolled agent. */
 async function makeTenant(): Promise<Tenant> {
   const id = `t${++counter}x${Math.random().toString(36).slice(2, 6)}`;
-  const created = await post("/v1/tenants", OPERATOR, { id, label: `tenant ${id}` });
+  const created = await post("/v1/tenants", OPERATOR, { id, label: `tenant ${id}`, reason: "test" });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
   expect(created.body.credential).toBeUndefined();
   const enrolled = await post(`/v1/tenants/${id}/enroll`, undefined, { code: created.body.enrollment.code });
@@ -146,11 +146,11 @@ describe("tenant lifecycle", () => {
     const listing = JSON.stringify((await get("/v1/tenants", OPERATOR)).body) + JSON.stringify((await get(`/v1/tenants/${t.id}`, OPERATOR)).body);
     expect(listing).not.toContain(t.cred);
     expect(listing).not.toMatch(/credentialHash|recoveryHash|"hash"|almt_|almenroll_|almrecover_/);
-    expect((await post("/v1/tenants", OPERATOR, { id: t.id })).status).toBe(409);
+    expect((await post("/v1/tenants", OPERATOR, { id: t.id, reason: "test" })).status).toBe(409);
   });
 
   it.each(["default", "operator", "Acme", "a:b", "-x", "x".repeat(41), ""])("refuses the tenant id %j", async (id) => {
-    const r = await post("/v1/tenants", OPERATOR, { id });
+    const r = await post("/v1/tenants", OPERATOR, { id, reason: "test" });
     expect(r.status).toBe(400);
   });
 
@@ -520,7 +520,7 @@ describe("suspension", () => {
     await socket.next();
     const lease = (await post(`${a.base}/claim`, a.agent.token, { key: "res:a", nonce: "s1" })).body.lease;
 
-    const suspended = await post(`/v1/tenants/${a.id}/suspend`, OPERATOR);
+    const suspended = await post(`/v1/tenants/${a.id}/suspend`, OPERATOR, { reason: "test" });
     expect(suspended.status).toBe(200);
     expect(suspended.body).toMatchObject({ tenant: { status: "suspended" }, notifyFailed: [] });
     expect(await socket.closed()).toBe(1008);
@@ -543,7 +543,7 @@ describe("suspension", () => {
     // Another tenant is untouched.
     expect((await get(`${b.base}/state`, b.agent.token)).status).toBe(200);
 
-    expect((await post(`/v1/tenants/${a.id}/resume`, OPERATOR)).body).toMatchObject({ tenant: { status: "active" } });
+    expect((await post(`/v1/tenants/${a.id}/resume`, OPERATOR, { reason: "test" })).body).toMatchObject({ tenant: { status: "active" } });
     const state = (await get(`${a.base}/state`, a.agent.token)).body as any;
     expect(state.leases.map((l: any) => l.id)).toEqual([lease.id]);
     const events = (await get(`/v1/tenants/${a.id}/events`, OPERATOR)).body as any[];
@@ -551,9 +551,9 @@ describe("suspension", () => {
   });
 
   it("refuses a tenant that does not exist", async () => {
-    expect((await post("/v1/tenants/never-created/suspend", OPERATOR)).status).toBe(404);
+    expect((await post("/v1/tenants/never-created/suspend", OPERATOR, { reason: "test" })).status).toBe(404);
     expect((await post("/v1/tenants/never-created/rotate", OPERATOR)).status).toBe(403); // the operator may never rotate
-    expect((await post("/v1/tenants/never-created/enrollment", OPERATOR)).status).toBe(404);
+    expect((await post("/v1/tenants/never-created/enrollment", OPERATOR, { reason: "test" })).status).toBe(404);
   });
 });
 
@@ -682,11 +682,11 @@ describe("GitHub installations and tenants", () => {
     const installation = 800000 + counter;
     expect(refused(await post(`/v1/tenants/${a.id}/installations`, a.cred, { installationId: installation }))).toBe(true);
     expect(refused(await post(`/v1/tenants/${a.id}/installations`, a.admin.token, { installationId: installation }))).toBe(true);
-    expect((await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation })).body.installations).toContain(installation);
+    expect((await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation, reason: "test" })).body.installations).toContain(installation);
     // Another tenant cannot take it, whoever asks.
-    expect((await post(`/v1/tenants/${b.id}/installations`, OPERATOR, { installationId: installation })).status).toBe(409);
+    expect((await post(`/v1/tenants/${b.id}/installations`, OPERATOR, { installationId: installation, reason: "test" })).status).toBe(409);
     expect(refused(await post(`/v1/tenants/${b.id}/installations`, b.cred, { installationId: installation }))).toBe(true);
-    expect((await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: "not-a-number" })).status).toBe(400);
+    expect((await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: "not-a-number", reason: "test" })).status).toBe(400);
   });
 
   it("tracks a tenant installation's pull request in that tenant's workspace of the derived name, and in no other", async () => {
@@ -696,7 +696,7 @@ describe("GitHub installations and tenants", () => {
     // Both tenants and the default tenant own a workspace called "example-org.example-repo".
     for (const t of [a, b]) await post(`/v1/tenants/${t.id}/workspaces`, t.cred, { name: "example-org.example-repo" });
     await post("/v1/workspaces/example-org.example-repo/tokens", OPERATOR, { role: "admin" });
-    await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation });
+    await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation, reason: "test" });
 
     const res = await deliver(opened(installation));
     expect(res).toMatchObject({ status: 202, body: { tasks: 1 } });
@@ -711,7 +711,7 @@ describe("GitHub installations and tenants", () => {
     const installation = 820000 + counter;
     await post(`/v1/tenants/${b.id}/workspaces`, b.cred, { name: "example-org.repo-b" }); // only B has it
     await post("/v1/workspaces/example-org.repo-b/tokens", OPERATOR, { role: "admin" }); // and so does the default tenant
-    await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation });
+    await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation, reason: "test" });
     expect(await deliver(opened(installation, "example-org/repo-b"))).toMatchObject({ status: 202, body: { tasks: 0, note: "repository not mapped to a workspace of the tenant" } });
     expect(await pulls(`${b.id}:example-org.repo-b`)).toBe(0);
     expect(await pulls("example-org.repo-b")).toBe(0);
@@ -723,7 +723,7 @@ describe("GitHub installations and tenants", () => {
     const b = await makeTenant();
     const installation = 830000 + counter;
     await post(`/v1/tenants/${a.id}/workspaces`, a.cred, { name: "example-org.example-repo" });
-    await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation });
+    await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation, reason: "test" });
     // The operator's mapping names a workspace; a tenant's installation does not use it, and the mapping cannot name a tenant's workspace anyway.
     const mapped = { ...env, GITHUB_WORKSPACES: JSON.stringify({ "example-org/example-repo": `${b.id}:main` }) } as typeof env;
     expect(await deliver(opened(installation), mapped)).toMatchObject({ status: 202, body: { tasks: 1 } });
@@ -737,13 +737,13 @@ describe("GitHub installations and tenants", () => {
     const a = await makeTenant();
     const installation = 840000 + counter;
     await post(`/v1/tenants/${a.id}/workspaces`, a.cred, { name: "example-org.suspended-repo" });
-    await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation });
+    await post(`/v1/tenants/${a.id}/installations`, OPERATOR, { installationId: installation, reason: "test" });
     const strict = { ...env, GITHUB_REQUIRE_TENANT: "true" } as typeof env;
     expect(await deliver(opened(1), strict)).toMatchObject({ status: 403, body: { error: "unknown_installation" } });
     expect((await deliver(opened(installation, "example-org/suspended-repo"), strict)).status).toBe(202);
     expect(await pulls(`${a.id}:example-org.suspended-repo`)).toBe(1);
 
-    await post(`/v1/tenants/${a.id}/suspend`, OPERATOR);
+    await post(`/v1/tenants/${a.id}/suspend`, OPERATOR, { reason: "test" });
     const pr = opened(installation, "example-org/suspended-repo");
     pr.pull_request.number = 99;
     expect(await deliver(pr, strict)).toMatchObject({ status: 202, body: { tasks: 0, note: "tenant suspended" } });

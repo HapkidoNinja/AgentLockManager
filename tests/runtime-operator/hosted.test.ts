@@ -47,7 +47,7 @@ describe("hosted mode", () => {
   it("still serves /health, the tenant lifecycle and a tenant's own routes", async () => {
     expect(await (await call("GET", "/health", { env: hosted })).json()).toMatchObject({ secured: true });
     const id = `hosted${Math.random().toString(36).slice(2, 8)}`;
-    const created = await call("POST", "/v1/tenants", { token: OPERATOR, body: { id }, env: hosted });
+    const created = await call("POST", "/v1/tenants", { token: OPERATOR, body: { id, reason: "test" }, env: hosted });
     expect(created.status).toBe(201);
     const code = ((await created.json()) as any).enrollment.code as string;
     const enrolled = await call("POST", `/v1/tenants/${id}/enroll`, { body: { code }, env: hosted });

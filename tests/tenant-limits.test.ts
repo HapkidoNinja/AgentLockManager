@@ -13,7 +13,7 @@ const ADMIN: TenantCaller = { role: "tenant_admin", tenantId: "acme", credential
 function directory() {
   let t = 1000;
   const dir = new TenantDirectory(new MemoryTenantStore(), () => ++t);
-  dir.createTenant({ id: "acme", enrollment: { id: "c", hash: "e" } }, OPERATOR);
+  dir.createTenant({ id: "acme", reason: "why", enrollment: { id: "c", hash: "e" } }, OPERATOR);
   dir.redeemEnrollment("acme", "e", "h", "r");
   return dir;
 }
@@ -35,17 +35,17 @@ describe("a tenant's limits record", () => {
 
   it("is changed by the operator only, in part, and null restores a default", () => {
     const dir = directory();
-    expect(failure(() => dir.setLimits("acme", { workspaces: 200 }, ADMIN))?.code).toBe("forbidden");
-    expect(dir.setLimits("acme", { workspaces: 2, requestsPerMinute: 60 }, OPERATOR).limits).toEqual({ ...limitsFor(), workspaces: 2, requestsPerMinute: 60 });
-    expect(dir.setLimits("acme", { workspaces: null }, OPERATOR).limits).toEqual({ ...limitsFor(), requestsPerMinute: 60 });
+    expect(failure(() => dir.setLimits("acme", { workspaces: 200 }, ADMIN, "why"))?.code).toBe("forbidden");
+    expect(dir.setLimits("acme", { workspaces: 2, requestsPerMinute: 60 }, OPERATOR, "why").limits).toEqual({ ...limitsFor(), workspaces: 2, requestsPerMinute: 60 });
+    expect(dir.setLimits("acme", { workspaces: null }, OPERATOR, "why").limits).toEqual({ ...limitsFor(), requestsPerMinute: 60 });
     expect(dir.resolve("acme", "w", "h").limits).toEqual({ ...limitsFor(), requestsPerMinute: 60 });
-    expect(failure(() => dir.setLimits("nope", { workspaces: 2 }, OPERATOR))?.code).toBe("not_found");
+    expect(failure(() => dir.setLimits("nope", { workspaces: 2 }, OPERATOR, "why"))?.code).toBe("not_found");
   });
 
   it("writes one event the tenant can read, and none when nothing changed", () => {
     const dir = directory();
-    dir.setLimits("acme", { workspaces: 2, agentsPerWorkspace: 5 }, OPERATOR);
-    dir.setLimits("acme", { workspaces: 2 }, OPERATOR);
+    dir.setLimits("acme", { workspaces: 2, agentsPerWorkspace: 5 }, OPERATOR, "why");
+    dir.setLimits("acme", { workspaces: 2 }, OPERATOR, "why");
     const events = dir.events("acme", 0, ADMIN).filter((e) => e.event === "tenant_limits_changed");
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ actor: { role: "operator" }, detail: "workspaces: 50 -> 2; agentsPerWorkspace: 100 -> 5" });
@@ -54,19 +54,19 @@ describe("a tenant's limits record", () => {
   it("refuses anything but whole numbers from 1 to the maximum, and applies nothing of a bad change", () => {
     const dir = directory();
     for (const bad of [{}, null, [], "x", { nope: 1 }, { constructor: 1 }, { workspaces: 0 }, { workspaces: -1 }, { workspaces: 1.5 }, { workspaces: "5" }, { workspaces: 201 }, { agentsPerWorkspace: 3, requestsPerMinute: 60_001 }]) {
-      expect(failure(() => dir.setLimits("acme", bad, OPERATOR))?.code, JSON.stringify(bad)).toBe("invalid_input");
+      expect(failure(() => dir.setLimits("acme", bad, OPERATOR, "why"))?.code, JSON.stringify(bad)).toBe("invalid_input");
     }
     expect(dir.getTenant("acme", OPERATOR).limits).toEqual(limitsFor());
   });
 
   it("refuses the workspace past the limit with tenant_limit; a lower limit removes nothing", () => {
     const dir = directory();
-    dir.setLimits("acme", { workspaces: 2 }, OPERATOR);
+    dir.setLimits("acme", { workspaces: 2 }, OPERATOR, "why");
     dir.createWorkspace("acme", "a", ADMIN);
     dir.createWorkspace("acme", "b", ADMIN);
     expect(failure(() => dir.createWorkspace("acme", "c", ADMIN))).toEqual({ code: "tenant_limit", limit: "workspaces" });
     expect(dir.createWorkspace("acme", "a", ADMIN).created).toBe(false); // a repeat is not a new one
-    dir.setLimits("acme", { workspaces: 1 }, OPERATOR);
+    dir.setLimits("acme", { workspaces: 1 }, OPERATOR, "why");
     expect(dir.listWorkspaces("acme", ADMIN)).toHaveLength(2);
   });
 

@@ -31,7 +31,7 @@ function clocked() {
 const ENROLL = { id: "code-id", hash: "e-hash" };
 /** Creates a tenant (operator) and enrolls it, so its administrator credential hash is `credentialHash`. */
 function enroll(dir: TenantDirectory, id: string, credentialHash: string, recoveryHash = `r-${id}`) {
-  dir.createTenant({ id, enrollment: { id: `code-${id}`, hash: `e-${id}` } }, OPERATOR);
+  dir.createTenant({ id, reason: "why", enrollment: { id: `code-${id}`, hash: `e-${id}` } }, OPERATOR);
   return dir.redeemEnrollment(id, `e-${id}`, credentialHash, recoveryHash);
 }
 const code = (fn: () => unknown): string | undefined => {
@@ -69,10 +69,10 @@ describe("tenant lifecycle", () => {
     const dir = directory();
     enroll(dir, "acme", "h-acme");
     for (const by of [admin("acme", "h-acme"), admin("other", "x")]) {
-      expect(code(() => dir.createTenant({ id: "new", enrollment: ENROLL }, by))).toBe("forbidden");
+      expect(code(() => dir.createTenant({ id: "new", reason: "why", enrollment: ENROLL }, by))).toBe("forbidden");
       expect(code(() => dir.listTenants(by))).toBe("forbidden");
-      expect(code(() => dir.setStatus("acme", "suspended", by))).toBe("forbidden");
-      expect(code(() => dir.bindInstallation("acme", 1, by))).toBe("forbidden");
+      expect(code(() => dir.setStatus("acme", "suspended", by, "why"))).toBe("forbidden");
+      expect(code(() => dir.bindInstallation("acme", 1, by, "why"))).toBe("forbidden");
     }
     expect(dir.listTenants(OPERATOR).map((t) => t.id)).toEqual(["acme"]);
   });
@@ -80,7 +80,7 @@ describe("tenant lifecycle", () => {
   it("refuses a duplicate id and never lists or returns a credential hash", () => {
     const dir = directory();
     enroll(dir, "acme", "h-acme");
-    expect(code(() => dir.createTenant({ id: "acme", enrollment: ENROLL }, OPERATOR))).toBe("conflict");
+    expect(code(() => dir.createTenant({ id: "acme", reason: "why", enrollment: ENROLL }, OPERATOR))).toBe("conflict");
     expect(JSON.stringify(dir.listTenants(OPERATOR))).not.toContain("h-acme");
     expect(JSON.stringify(dir.getTenant("acme", OPERATOR))).not.toContain("h-acme");
   });
@@ -122,9 +122,9 @@ describe("tenant lifecycle", () => {
   it("records each lifecycle change with who made it", () => {
     const dir = directory();
     enroll(dir, "acme", "h1");
-    dir.setStatus("acme", "suspended", OPERATOR);
-    dir.setStatus("acme", "suspended", OPERATOR); // no change, no event
-    dir.setStatus("acme", "active", OPERATOR);
+    dir.setStatus("acme", "suspended", OPERATOR, "why");
+    dir.setStatus("acme", "suspended", OPERATOR, "why"); // no change, no event
+    dir.setStatus("acme", "active", OPERATOR, "why");
     dir.rotateCredential("acme", "h2", admin("acme", "h1"));
     const events = dir.events("acme", 0, admin("acme", "h2"));
     expect(events.map((e) => [e.event, e.actor.role])).toEqual([
@@ -142,7 +142,7 @@ describe("tenant lifecycle", () => {
 describe("enrollment (issue 070)", () => {
   it("creates a tenant with no credential: nothing administers it until the code is redeemed", () => {
     const { dir, clock } = clocked();
-    const created = dir.createTenant({ id: "acme", enrollment: ENROLL }, OPERATOR);
+    const created = dir.createTenant({ id: "acme", reason: "why", enrollment: ENROLL }, OPERATOR);
     expect(created).toMatchObject({ enrolled: false, enrollment: { id: "code-id", expiresAt: clock.now + ENROLLMENT_TTL_MS }, recoveryCode: false });
     for (const hash of ["", "e-hash", "anything"]) {
       expect(dir.resolve("acme", "w", hash).admin).toBe(false);
@@ -153,7 +153,7 @@ describe("enrollment (issue 070)", () => {
 
   it("redeems the code once for the administrator credential and recovery code; a second redemption is 401", () => {
     const { dir } = clocked();
-    dir.createTenant({ id: "acme", enrollment: ENROLL }, OPERATOR);
+    dir.createTenant({ id: "acme", reason: "why", enrollment: ENROLL }, OPERATOR);
     const t = dir.redeemEnrollment("acme", "e-hash", "cred", "rec");
     expect(t).toMatchObject({ enrolled: true, recoveryCode: true });
     expect(t.enrollment).toBeUndefined();
@@ -165,7 +165,7 @@ describe("enrollment (issue 070)", () => {
 
   it("refuses an expired code with 401, and refuses a wrong code, an empty one and an unknown tenant the same way", () => {
     const { dir, clock } = clocked();
-    dir.createTenant({ id: "acme", enrollment: ENROLL }, OPERATOR);
+    dir.createTenant({ id: "acme", reason: "why", enrollment: ENROLL }, OPERATOR);
     expect(code(() => dir.redeemEnrollment("acme", "wrong", "c", "r"))).toBe("unauthorized");
     expect(code(() => dir.redeemEnrollment("acme", "", "c", "r"))).toBe("unauthorized");
     expect(code(() => dir.redeemEnrollment("ghost", "e-hash", "c", "r"))).toBe("unauthorized");
@@ -181,7 +181,7 @@ describe("enrollment (issue 070)", () => {
 
   it("shows the tenant who enrolled (the code, by id) and any later attempt to use the same code", () => {
     const { dir } = clocked();
-    dir.createTenant({ id: "acme", enrollment: ENROLL }, OPERATOR);
+    dir.createTenant({ id: "acme", reason: "why", enrollment: ENROLL }, OPERATOR);
     dir.redeemEnrollment("acme", "e-hash", "cred", "rec");
     expect(code(() => dir.redeemEnrollment("acme", "e-hash", "c2", "r2"))).toBe("unauthorized");
     const events = dir.events("acme", 0, admin("acme", "cred"));
@@ -193,14 +193,14 @@ describe("enrollment (issue 070)", () => {
 
   it("lets the operator reissue a code only while the tenant has not enrolled", () => {
     const { dir, clock } = clocked();
-    dir.createTenant({ id: "acme", enrollment: ENROLL }, OPERATOR);
+    dir.createTenant({ id: "acme", reason: "why", enrollment: ENROLL }, OPERATOR);
     clock.now += ENROLLMENT_TTL_MS + 1;
-    expect(code(() => dir.reissueEnrollment("acme", { id: "x", hash: "e2" }, admin("acme", "e-hash")))).toBe("forbidden");
-    dir.reissueEnrollment("acme", { id: "code-2", hash: "e2" }, OPERATOR);
+    expect(code(() => dir.reissueEnrollment("acme", { id: "x", hash: "e2" }, admin("acme", "e-hash"), "why"))).toBe("forbidden");
+    dir.reissueEnrollment("acme", { id: "code-2", hash: "e2" }, OPERATOR, "why");
     expect(code(() => dir.redeemEnrollment("acme", "e-hash", "c", "r"))).toBe("unauthorized"); // the old code is gone
     dir.redeemEnrollment("acme", "e2", "cred", "rec");
-    expect(code(() => dir.reissueEnrollment("acme", { id: "code-3", hash: "e3" }, OPERATOR))).toBe("conflict");
-    expect(code(() => dir.reissueEnrollment("ghost", { id: "code-3", hash: "e3" }, OPERATOR))).toBe("not_found");
+    expect(code(() => dir.reissueEnrollment("acme", { id: "code-3", hash: "e3" }, OPERATOR, "why"))).toBe("conflict");
+    expect(code(() => dir.reissueEnrollment("ghost", { id: "code-3", hash: "e3" }, OPERATOR, "why"))).toBe("not_found");
   });
 });
 
@@ -291,13 +291,13 @@ describe("workspaces belong to a tenant", () => {
     enroll(dir, "acme", "ha");
     const by = admin("acme", "ha");
     for (const bad of ["", "a b", "a:b", "a/b", ".", "..", "%2e", "%2e%2e", ".%2E", "..\n", "x".repeat(129), 5, undefined]) expect(code(() => dir.createWorkspace("acme", bad, by)), String(bad)).toBe("invalid_input");
-    for (const bad of [".", "..", "a.b", "%2e%2e"]) expect(code(() => dir.createTenant({ id: bad, enrollment: { id: "c", hash: "h" } }, OPERATOR)), bad).toBe("invalid_input");
+    for (const bad of [".", "..", "a.b", "%2e%2e"]) expect(code(() => dir.createTenant({ id: bad, reason: "why", enrollment: { id: "c", hash: "h" } }, OPERATOR)), bad).toBe("invalid_input");
     for (const good of ["...", ".a", "a..", "owner.repo"]) expect(dir.createWorkspace("acme", good, by).created, good).toBe(true);
     for (const name of ["...", ".a", "a..", "owner.repo"]) dir.finishWorkspaceDeletion("acme", name, dir.beginWorkspaceDeletion("acme", name, by).actor);
-    dir.setLimits("acme", { workspaces: MAX_WORKSPACES_PER_TENANT }, OPERATOR);
+    dir.setLimits("acme", { workspaces: MAX_WORKSPACES_PER_TENANT }, OPERATOR, "why");
     for (let i = 0; i < MAX_WORKSPACES_PER_TENANT; i++) dir.createWorkspace("acme", `w${i}`, by);
     expect(code(() => dir.createWorkspace("acme", "one-too-many", by))).toBe("tenant_limit");
-    dir.setStatus("acme", "suspended", OPERATOR);
+    dir.setStatus("acme", "suspended", OPERATOR, "why");
     expect(code(() => dir.createWorkspace("acme", "w0", by))).toBe("forbidden");
   });
 
@@ -314,27 +314,27 @@ describe("GitHub installations", () => {
     const dir = directory();
     enroll(dir, "acme", "ha");
     enroll(dir, "beta", "hb");
-    expect(code(() => dir.bindInstallation("acme", 42, admin("acme", "ha")))).toBe("forbidden");
-    dir.bindInstallation("acme", 42, OPERATOR);
-    dir.bindInstallation("acme", 42, OPERATOR); // again: no error, no second event
-    expect(code(() => dir.bindInstallation("beta", 42, OPERATOR))).toBe("conflict");
+    expect(code(() => dir.bindInstallation("acme", 42, admin("acme", "ha"), "why"))).toBe("forbidden");
+    dir.bindInstallation("acme", 42, OPERATOR, "why");
+    dir.bindInstallation("acme", 42, OPERATOR, "why"); // again: no error, no second event
+    expect(code(() => dir.bindInstallation("beta", 42, OPERATOR, "why"))).toBe("conflict");
     expect(dir.tenantForInstallation(42)).toEqual({ tenantId: "acme", status: "active" });
     expect(dir.tenantForInstallation(43)).toBeUndefined();
-    for (const bad of [0, -1, 1.5, "42", undefined]) expect(code(() => dir.bindInstallation("acme", bad, OPERATOR)), String(bad)).toBe("invalid_input");
+    for (const bad of [0, -1, 1.5, "42", undefined]) expect(code(() => dir.bindInstallation("acme", bad, OPERATOR, "why")), String(bad)).toBe("invalid_input");
     expect(dir.events("acme", 0, OPERATOR).filter((e) => e.event === "installation_bound")).toHaveLength(1);
-    dir.unbindInstallation("acme", 42, OPERATOR);
+    dir.unbindInstallation("acme", 42, OPERATOR, "why");
     expect(dir.tenantForInstallation(42)).toBeUndefined();
-    dir.bindInstallation("beta", 42, OPERATOR); // free again
+    dir.bindInstallation("beta", 42, OPERATOR, "why"); // free again
   });
 
   it("report the tenant's suspension and whether the tenant owns a workspace", () => {
     const dir = directory();
     enroll(dir, "acme", "ha");
     dir.createWorkspace("acme", "org.repo", admin("acme", "ha"));
-    dir.bindInstallation("acme", 42, OPERATOR);
+    dir.bindInstallation("acme", 42, OPERATOR, "why");
     expect(dir.hasWorkspace("acme", "org.repo")).toBe(true);
     expect(dir.hasWorkspace("acme", "other")).toBe(false);
-    dir.setStatus("acme", "suspended", OPERATOR);
+    dir.setStatus("acme", "suspended", OPERATOR, "why");
     expect(dir.tenantForInstallation(42)).toEqual({ tenantId: "acme", status: "suspended" });
   });
 });
@@ -347,7 +347,7 @@ describe("a failed change leaves nothing behind", () => {
     store.appendEvent = () => {
       throw new Error("disk full");
     };
-    expect(() => dir.createTenant({ id: "acme", enrollment: ENROLL }, OPERATOR)).toThrow("disk full");
+    expect(() => dir.createTenant({ id: "acme", reason: "why", enrollment: ENROLL }, OPERATOR)).toThrow("disk full");
     store.appendEvent = original;
     expect(dir.listTenants(OPERATOR)).toEqual([]);
   });

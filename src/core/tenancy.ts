@@ -13,9 +13,11 @@
 //
 // No Cloudflare imports: unit tests run this in Node.
 
-import { checkLabel } from "./limits";
+import { checkLabel, checkOperatorReason } from "./limits";
 import { isDotName, TENANT_ID, WORKSPACE_NAME } from "./names";
 import { describeTarget, RESTORE_CREATION_MARGIN_MS, RESTORE_WINDOW_MS, type RestoreCarry, type RestoreRecord, type RestoreRequest, type RestoreState } from "./restore";
+import { deliveryOrder, webhookBody, WEBHOOK_EVENTS, WEBHOOK_LIMITS, type DeliveryOutcome, type WebhookDelivery, type WebhookInfo, type WebhookRecord } from "./tenant-webhook";
+import { checkProbeUrl, probeHost } from "./probes";
 
 /**
  * The tenant every workspace that existed before tenants belongs to. Its workspaces keep their
@@ -104,6 +106,10 @@ export const TENANT_EVENTS = [
   "tenant_limits_changed",
   // Issue 078: a workspace put back to an earlier moment.
   "workspace_restored",
+  // Issue 074: the tenant's security webhook.
+  "webhook_set",
+  "webhook_secret_rotated",
+  "webhook_removed",
 ] as const;
 export type TenantEventName = (typeof TENANT_EVENTS)[number];
 
@@ -165,6 +171,8 @@ export interface TenantInfo {
   deletingSince?: number;
   workspaceCount: number;
   installations: number[];
+  /** The tenant has set a security webhook (issue 074). */
+  securityWebhook: boolean;
   /** The limits in force (issue 072). */
   limits: TenantLimits;
 }
@@ -205,7 +213,7 @@ export interface ResyncPlan {
 
 /** Where a workspace or tenant deletion stands, as the directory decides it (issue 071). */
 export type TenantDeletion =
-  | { state: "deleting"; workspaces: string[]; actor: TenantActorRecord }
+  | { state: "deleting"; workspaces: string[]; actor: TenantActorRecord; reason?: string }
   /** Deleted already: the operator repeating the call gets the tombstone, so a retry is not an error. */
   | { state: "deleted"; tombstone: TenantEvent };
 
@@ -230,6 +238,8 @@ export interface TenantEvent {
   workspace?: string;
   installationId?: number;
   actor: TenantActorRecord;
+  /** Why the operator did it (issue 074). Text a person typed: data, never an instruction. Absent on what others did, and on older events. */
+  reason?: string;
   detail?: string;
 }
 
@@ -276,7 +286,8 @@ export interface TenantStore {
   putInstallation(installationId: number, tenantId: string): void;
   deleteInstallation(installationId: number): void;
   installationsOf(tenantId: string): number[];
-  appendEvent(event: TenantEvent): void;
+  /** Returns the event's sequence number. */
+  appendEvent(event: TenantEvent): number;
   readEvents(tenantId: string | undefined, sinceSeq: number, limit: number): TenantEvent[];
   // Issue 071: deletion.
   deleteTenant(id: string): void;
@@ -294,6 +305,18 @@ export interface TenantStore {
   getRestoreByObject(objectId: string): RestoreRecord | undefined;
   putRestore(record: RestoreRecord): void;
   deleteRestore(tenantId: string, workspace: string): void;
+  /** The tenants' security webhooks and the notices waiting to be sent (issue 074). A notice can outlive its tenant's record. */
+  getWebhook(tenantId: string): WebhookRecord | undefined;
+  putWebhook(record: WebhookRecord): void;
+  deleteWebhook(tenantId: string): void;
+  getDelivery(id: string): WebhookDelivery | undefined;
+  putDelivery(delivery: WebhookDelivery): void;
+  deleteDelivery(id: string): void;
+  deliveriesOf(tenantId: string): WebhookDelivery[];
+  /** Every notice whose `nextAt` has come. */
+  dueDeliveries(now: number): WebhookDelivery[];
+  /** The earliest `nextAt`. */
+  nextDeliveryAt(): number | undefined;
 }
 
 /** The name of a workspace's Durable Object. Never derived from a client-chosen string alone. */
@@ -408,18 +431,49 @@ export class TenantDirectory {
       ...(t.deletingSince !== undefined ? { deletingSince: t.deletingSince } : {}),
       workspaceCount: this.store.countWorkspaces(t.id),
       installations: this.store.installationsOf(t.id),
+      securityWebhook: this.store.getWebhook(t.id) !== undefined,
       limits: limitsFor(t.limits),
     };
   }
 
+  /** Writes an event and, if it is one the tenant is told about, queues the notice in the same transaction (issue 074). */
+  private emit(event: TenantEvent): void {
+    const seq = this.store.appendEvent(event);
+    const hook = this.store.getWebhook(event.tenantId);
+    if (hook) this.queueNotice(hook, seq, event);
+  }
+
+  private queueNotice(hook: WebhookRecord, seq: number, event: TenantEvent): void {
+    if (!WEBHOOK_EVENTS.has(event.event)) return;
+    const { id, url, secret, secretIssuedAt, previousSecret, previousSecretExpiresAt } = hook;
+    const now = this.now();
+    const notice: WebhookDelivery = {
+      body: webhookBody(crypto.randomUUID(), seq, event),
+      target: { id, url, secret, secretIssuedAt, ...(previousSecret ? { previousSecret, previousSecretExpiresAt } : {}) },
+      operator: event.actor.role === "operator" || event.actor.role === "open",
+      createdAt: now,
+      attempts: 0,
+      nextAt: now,
+    };
+    this.store.putDelivery(notice);
+    // Over the bound the oldest notice goes, and one about the operator only if there is no other: nobody can push
+    // those out by making events of their own.
+    const waiting = this.store.deliveriesOf(event.tenantId).sort((a, b) => a.body.seq - b.body.seq);
+    if (waiting.length > WEBHOOK_LIMITS.maxQueued) this.giveUp(waiting.find((d) => !d.operator) ?? waiting[0], { error: "queue_full" });
+  }
+
   // ----- Tenant lifecycle: operator -----
+  //
+  // Every change here needs a reason (issue 074). It is checked after the caller, so nobody else learns the rule, and
+  // before anything else.
 
   /**
    * Creates a tenant with a one-time enrollment code (issue 070), already hashed by the adapter. The tenant has
    * no credential until it redeems the code, so the operator, who hands the code over, never holds one.
    */
-  createTenant(input: { id: unknown; label?: unknown; enrollment: { id: string; hash: string } }, by: TenantCaller): TenantInfo {
+  createTenant(input: { id: unknown; label?: unknown; reason: unknown; enrollment: { id: string; hash: string } }, by: TenantCaller): TenantInfo {
     this.requireOperator(by);
+    const reason = checkOperatorReason(input.reason);
     const id = checkTenantId(input.id);
     const label = checkLabel(input.label);
     return this.store.transaction(() => {
@@ -435,7 +489,7 @@ export class TenantDirectory {
         enrollment: { id: input.enrollment.id, hash: input.enrollment.hash, expiresAt: now + ENROLLMENT_TTL_MS },
       };
       this.store.putTenant(record);
-      this.store.appendEvent({ ts: now, event: "tenant_created", tenantId: id, actor: this.actorOf(by) });
+      this.emit({ ts: now, event: "tenant_created", tenantId: id, actor: this.actorOf(by), reason });
       return this.info(record);
     });
   }
@@ -444,8 +498,9 @@ export class TenantDirectory {
    * A new enrollment code for a tenant that has not enrolled, when the first expired unused. Operator. Refused
    * (409) once the tenant holds a credential: the operator can never replace or reset a tenant's credential.
    */
-  reissueEnrollment(tenantId: string, enrollment: { id: string; hash: string }, by: TenantCaller): TenantInfo {
+  reissueEnrollment(tenantId: string, enrollment: { id: string; hash: string }, by: TenantCaller, why: unknown): TenantInfo {
     this.requireOperator(by);
+    const reason = checkOperatorReason(why);
     return this.store.transaction(() => {
       const t = this.mustGet(tenantId);
       this.refuseWhileDeleting(t);
@@ -454,7 +509,7 @@ export class TenantDirectory {
       const now = this.now();
       const next: TenantRecord = { ...t, enrollment: { id: enrollment.id, hash: enrollment.hash, expiresAt: now + ENROLLMENT_TTL_MS } };
       this.store.putTenant(next);
-      this.store.appendEvent({ ts: now, event: "tenant_enrollment_issued", tenantId, actor: this.actorOf(by), detail: enrollment.id });
+      this.emit({ ts: now, event: "tenant_enrollment_issued", tenantId, actor: this.actorOf(by), reason, detail: enrollment.id });
       return this.info(next);
     });
   }
@@ -465,15 +520,16 @@ export class TenantDirectory {
   }
 
   /** Suspends or resumes a tenant. Idempotent: no change writes no event. */
-  setStatus(tenantId: string, status: TenantStatus, by: TenantCaller): TenantInfo {
+  setStatus(tenantId: string, status: TenantStatus, by: TenantCaller, why: unknown): TenantInfo {
     this.requireOperator(by);
+    const reason = checkOperatorReason(why);
     return this.store.transaction(() => {
       const t = this.mustGet(tenantId);
       this.refuseWhileDeleting(t);
       if (t.status !== status) {
         const next = { ...t, status };
         this.store.putTenant(next);
-        this.store.appendEvent({ ts: this.now(), event: status === "suspended" ? "tenant_suspended" : "tenant_resumed", tenantId, actor: this.actorOf(by) });
+        this.emit({ ts: this.now(), event: status === "suspended" ? "tenant_suspended" : "tenant_resumed", tenantId, actor: this.actorOf(by), reason });
         return this.info(next);
       }
       return this.info(t);
@@ -485,8 +541,9 @@ export class TenantDirectory {
    * to its default. All of it applies or none. A limit below what the tenant already has removes nothing: it only
    * refuses more. Idempotent: no change writes no event.
    */
-  setLimits(tenantId: string, changes: unknown, by: TenantCaller): TenantInfo {
+  setLimits(tenantId: string, changes: unknown, by: TenantCaller, why: unknown): TenantInfo {
     this.requireOperator(by);
+    const reason = checkOperatorReason(why);
     if (changes === null || typeof changes !== "object" || Array.isArray(changes) || Object.keys(changes).length === 0) {
       throw new TenantError("invalid_input", `Give at least one limit: ${LIMIT_NAMES.join(", ")}.`);
     }
@@ -510,7 +567,7 @@ export class TenantDirectory {
       const [was, now] = [limitsFor(t.limits), limitsFor(limits)];
       const changed = LIMIT_NAMES.filter((n) => was[n] !== now[n]).map((n) => `${n}: ${was[n]} -> ${now[n]}`);
       this.store.putTenant(next);
-      if (changed.length > 0) this.store.appendEvent({ ts: this.now(), event: "tenant_limits_changed", tenantId, actor: this.actorOf(by), detail: changed.join("; ") });
+      if (changed.length > 0) this.emit({ ts: this.now(), event: "tenant_limits_changed", tenantId, actor: this.actorOf(by), reason, detail: changed.join("; ") });
       return this.info(next);
     });
   }
@@ -532,14 +589,14 @@ export class TenantDirectory {
       const actor: TenantActorRecord = { role: "enrollment_code", tenantId, codeId: e.id };
       const refusal = e.usedAt !== undefined || t.credentialHash !== "" ? "already_used" : now >= e.expiresAt ? "expired" : undefined;
       if (refusal) {
-        this.store.appendEvent({ ts: now, event: "tenant_enrollment_refused", tenantId, actor, detail: refusal });
+        this.emit({ ts: now, event: "tenant_enrollment_refused", tenantId, actor, detail: refusal });
         return "refused";
       }
       const next: TenantRecord = { ...t, credentialHash, recoveryHash, credentialRotatedAt: now, enrolledAt: now, enrollment: { ...e, usedAt: now } };
       delete next.previousCredentialHash;
       delete next.previousCredentialExpiresAt;
       this.store.putTenant(next);
-      this.store.appendEvent({ ts: now, event: "tenant_enrolled", tenantId, actor });
+      this.emit({ ts: now, event: "tenant_enrolled", tenantId, actor });
       return this.info(next);
     });
     if (outcome === "refused") throw new TenantError("unauthorized", "Invalid, used or expired enrollment code.");
@@ -562,7 +619,7 @@ export class TenantDirectory {
       delete next.previousCredentialHash;
       delete next.previousCredentialExpiresAt;
       this.store.putTenant(next);
-      this.store.appendEvent({ ts: now, event: "tenant_credential_recovered", tenantId, actor: { role: "recovery_code", tenantId } });
+      this.emit({ ts: now, event: "tenant_credential_recovered", tenantId, actor: { role: "recovery_code", tenantId } });
       return this.info(next);
     });
   }
@@ -582,7 +639,7 @@ export class TenantDirectory {
       const now = this.now();
       const next: TenantRecord = { ...t, credentialHash, credentialRotatedAt: now, previousCredentialHash: t.credentialHash, previousCredentialExpiresAt: now + ROTATION_GRACE_MS };
       this.store.putTenant(next);
-      this.store.appendEvent({ ts: now, event: "tenant_credential_rotated", tenantId, actor: this.actorOf(by) });
+      this.emit({ ts: now, event: "tenant_credential_rotated", tenantId, actor: this.actorOf(by) });
       return this.info(next);
     });
   }
@@ -602,14 +659,15 @@ export class TenantDirectory {
       const now = this.now();
       const next: TenantRecord = { ...t, recoveryHash };
       this.store.putTenant(next);
-      this.store.appendEvent({ ts: now, event: "tenant_recovery_code_issued", tenantId, actor: this.actorOf(by) });
+      this.emit({ ts: now, event: "tenant_recovery_code_issued", tenantId, actor: this.actorOf(by) });
       return this.info(next);
     });
   }
 
   /** Binds a GitHub App installation to a tenant. Operator only: an installation id is guessable, so a tenant must not claim one. */
-  bindInstallation(tenantId: string, installationId: unknown, by: TenantCaller): TenantInfo {
+  bindInstallation(tenantId: string, installationId: unknown, by: TenantCaller, why: unknown): TenantInfo {
     this.requireOperator(by);
+    const reason = checkOperatorReason(why);
     const id = checkInstallation(installationId);
     return this.store.transaction(() => {
       const t = this.mustGet(tenantId);
@@ -620,20 +678,21 @@ export class TenantDirectory {
         if (this.store.installationsOf(tenantId).length >= MAX_INSTALLATIONS_PER_TENANT) throw new TenantError("tenant_limit", "Too many installations for this tenant.", "installations");
         this.store.putInstallation(id, tenantId);
         this.store.deletePendingInstallation(id); // bound: no longer waiting for the operator
-        this.store.appendEvent({ ts: this.now(), event: "installation_bound", tenantId, installationId: id, actor: this.actorOf(by) });
+        this.emit({ ts: this.now(), event: "installation_bound", tenantId, installationId: id, actor: this.actorOf(by), reason });
       }
       return this.info(t);
     });
   }
 
-  unbindInstallation(tenantId: string, installationId: unknown, by: TenantCaller): TenantInfo {
+  unbindInstallation(tenantId: string, installationId: unknown, by: TenantCaller, why: unknown): TenantInfo {
     this.requireOperator(by);
+    const reason = checkOperatorReason(why);
     const id = checkInstallation(installationId);
     return this.store.transaction(() => {
       const t = this.mustGet(tenantId);
       if (this.store.getInstallation(id) === tenantId) {
         this.store.deleteInstallation(id);
-        this.store.appendEvent({ ts: this.now(), event: "installation_unbound", tenantId, installationId: id, actor: this.actorOf(by) });
+        this.emit({ ts: this.now(), event: "installation_unbound", tenantId, installationId: id, actor: this.actorOf(by), reason });
       }
       return this.info(t);
     });
@@ -665,7 +724,7 @@ export class TenantDirectory {
       }
       const workspace = { tenantId, name: checked, createdAt: this.now() };
       this.store.putWorkspace(workspace);
-      this.store.appendEvent({ ts: workspace.createdAt, event: "workspace_created", tenantId, workspace: checked, actor: this.actorOf(by) });
+      this.emit({ ts: workspace.createdAt, event: "workspace_created", tenantId, workspace: checked, actor: this.actorOf(by) });
       return { workspace, created: true };
     });
   }
@@ -693,6 +752,147 @@ export class TenantDirectory {
     }
     const tombstone = this.store.latestEventSeq(tenantId, "tenant_deleted") ?? 0;
     return this.store.readEvents(tenantId, Math.max(since, tombstone), EVENT_READ_LIMIT);
+  }
+
+  // ----- Security webhook (issue 074): the tenant's administrator, with its current credential -----
+  //
+  // Never the operator: it is the operator's actions that the webhook reports. A change is itself reported, to the old
+  // address as well as the new one, so a stolen credential cannot silence the webhook quietly.
+
+  private requireWebhookAdmin(tenantId: string, by: TenantCaller): void {
+    if (by.role === "operator") throw new TenantError("forbidden", "Only the tenant's administrator may manage its security webhook.");
+    this.refuseWhileDeleting(this.requireTenantAdmin(tenantId, by, true));
+  }
+
+  /** What the tenant's administrator may see of its webhook. Undefined: none is set. */
+  webhook(tenantId: string, by: TenantCaller): WebhookInfo | undefined {
+    this.requireWebhookAdmin(tenantId, by);
+    const h = this.store.getWebhook(tenantId);
+    return h && this.webhookInfo(h);
+  }
+
+  private webhookInfo(h: WebhookRecord): WebhookInfo {
+    return {
+      host: probeHost(h.url),
+      setAt: h.setAt,
+      secretIssuedAt: h.secretIssuedAt,
+      ...(h.previousSecretExpiresAt !== undefined && this.now() < h.previousSecretExpiresAt ? { previousSecretExpiresAt: h.previousSecretExpiresAt } : {}),
+      pending: this.store.deliveriesOf(h.tenantId).length,
+      undelivered: h.undelivered,
+      ...(h.lastDeliveredAt !== undefined ? { lastDeliveredAt: h.lastDeliveredAt } : {}),
+      ...(h.lastFailure ? { lastFailure: h.lastFailure } : {}),
+    };
+  }
+
+  /**
+   * Sets or replaces the URL, under the rules for a probe's (checkProbeUrl). `newSecret` is used only if the tenant has
+   * no webhook yet; `issued` says whether it was, so the adapter shows it once. The new address gets a `webhook_set`
+   * notice at once, which also tests it.
+   */
+  setWebhook(tenantId: string, address: unknown, newSecret: string, by: TenantCaller, allowLocal = false): { webhook: WebhookInfo; issued: boolean } {
+    return this.store.transaction(() => {
+      this.requireWebhookAdmin(tenantId, by);
+      const url = checkProbeUrl(address, allowLocal);
+      const now = this.now();
+      const old = this.store.getWebhook(tenantId);
+      const event: TenantEvent = { ts: now, event: "webhook_set", tenantId, actor: this.actorOf(by) };
+      const seq = this.store.appendEvent(event);
+      if (old && old.url !== url) this.queueNotice(old, seq, event);
+      const { secret, secretIssuedAt, previousSecret, previousSecretExpiresAt } = old ?? { secret: newSecret, secretIssuedAt: now };
+      const next: WebhookRecord = {
+        id: crypto.randomUUID(), tenantId, url, setAt: now, undelivered: 0, secret, secretIssuedAt,
+        ...(previousSecret ? { previousSecret, previousSecretExpiresAt } : {}),
+      };
+      this.store.putWebhook(next);
+      this.queueNotice(next, seq, event);
+      return { webhook: this.webhookInfo(next), issued: !old };
+    });
+  }
+
+  /** A new signing secret. Deliveries are signed with the replaced one too for WEBHOOK_LIMITS.secretGraceMs. */
+  rotateWebhookSecret(tenantId: string, secret: string, by: TenantCaller): WebhookInfo {
+    return this.store.transaction(() => {
+      this.requireWebhookAdmin(tenantId, by);
+      const h = this.store.getWebhook(tenantId);
+      if (!h) throw new TenantError("not_found", "No security webhook is set.");
+      const now = this.now();
+      const next: WebhookRecord = { ...h, secret, secretIssuedAt: now, previousSecret: h.secret, previousSecretExpiresAt: now + WEBHOOK_LIMITS.secretGraceMs };
+      this.store.putWebhook(next);
+      this.emit({ ts: now, event: "webhook_secret_rotated", tenantId, actor: this.actorOf(by) });
+      return this.webhookInfo(next);
+    });
+  }
+
+  /** Removes the webhook. The old address is told, and still gets the notices that were waiting. False: none was set. */
+  removeWebhook(tenantId: string, by: TenantCaller): boolean {
+    return this.store.transaction(() => {
+      this.requireWebhookAdmin(tenantId, by);
+      if (!this.store.getWebhook(tenantId)) return false;
+      this.emit({ ts: this.now(), event: "webhook_removed", tenantId, actor: this.actorOf(by) });
+      this.store.deleteWebhook(tenantId);
+      return true;
+    });
+  }
+
+  // Delivery: used by the registry's alarm only (src/do/tenant-webhook.ts).
+
+  /**
+   * The next notice to send, or undefined. `busy`: tenants with a request on its way, which get no second one, so one
+   * slow endpoint cannot hold up the others. The attempt is counted and the retry planned here, before it is made.
+   */
+  takeDelivery(busy: ReadonlySet<string>): WebhookDelivery | undefined {
+    return this.store.transaction(() => {
+      const now = this.now();
+      for (const d of this.store.dueDeliveries(now).sort(deliveryOrder)) {
+        if (busy.has(d.body.tenantId)) continue;
+        // Out of attempts here means that the last one never reported back.
+        if (now - d.createdAt >= WEBHOOK_LIMITS.maxAgeMs || d.attempts > WEBHOOK_LIMITS.retryDelaysMs.length) {
+          this.giveUp(d, { error: "expired" });
+          continue;
+        }
+        const taken: WebhookDelivery = { ...d, attempts: d.attempts + 1, nextAt: now + (WEBHOOK_LIMITS.retryDelaysMs[d.attempts] ?? WEBHOOK_LIMITS.retryDelaysMs[0]) };
+        this.store.putDelivery(taken);
+        // The webhook as it is now, so a new secret signs at once; as it was, if the URL has changed or is gone.
+        const current = this.store.getWebhook(d.body.tenantId);
+        return current?.id === d.target.id ? { ...taken, target: current } : taken;
+      }
+      return undefined;
+    });
+  }
+
+  /** Records how an attempt went. `gave_up`: it will not be tried again. */
+  settleDelivery(id: string, outcome: DeliveryOutcome): "delivered" | "retry" | "gave_up" {
+    return this.store.transaction(() => {
+      const d = this.store.getDelivery(id);
+      if (!d) return outcome.ok ? "delivered" : "gave_up"; // dropped meanwhile, over the bound
+      if (outcome.ok) {
+        this.store.deleteDelivery(id);
+        this.noteOnWebhook(d, (h) => ({ ...h, lastDeliveredAt: this.now() }));
+        return "delivered";
+      }
+      const failure = { error: outcome.error, ...(outcome.status !== undefined ? { status: outcome.status } : {}) };
+      if (!outcome.retry || d.attempts > WEBHOOK_LIMITS.retryDelaysMs.length) {
+        this.giveUp(d, failure);
+        return "gave_up";
+      }
+      this.noteOnWebhook(d, (h) => ({ ...h, lastFailure: { at: this.now(), ...failure } }));
+      return "retry";
+    });
+  }
+
+  /** When the next notice is due, for the registry's alarm. */
+  nextDeliveryAt(): number | undefined {
+    return this.store.nextDeliveryAt();
+  }
+
+  private giveUp(d: WebhookDelivery, failure: Omit<NonNullable<WebhookRecord["lastFailure"]>, "at">): void {
+    this.store.deleteDelivery(d.body.id);
+    this.noteOnWebhook(d, (h) => ({ ...h, undelivered: h.undelivered + 1, lastFailure: { at: this.now(), ...failure } }));
+  }
+
+  private noteOnWebhook(d: WebhookDelivery, change: (h: WebhookRecord) => WebhookRecord): void {
+    const h = this.store.getWebhook(d.body.tenantId);
+    if (h?.id === d.target.id) this.store.putWebhook(change(h));
   }
 
   // ----- Deletion (issue 071) -----
@@ -736,7 +936,7 @@ export class TenantDirectory {
       if (!w || w.deletingSince === undefined) return false;
       this.store.deleteWorkspace(tenantId, name);
       this.store.deleteRestore(tenantId, name); // and with it the bookmark that could undo a restore
-      this.store.appendEvent({ ts: this.now(), event: "workspace_deleted", tenantId, workspace: name, actor });
+      this.emit({ ts: this.now(), event: "workspace_deleted", tenantId, workspace: name, actor });
       return true;
     });
   }
@@ -745,10 +945,12 @@ export class TenantDirectory {
    * Step 1 for a tenant: the operator (tenant lifecycle stays with the operator), or the tenant's administrator with
    * its current credential. Marks the tenant and every workspace deleting, once, with a `tenant_deletion_started`
    * event, and returns the workspaces to purge. The default tenant is refused. The operator repeating the call on a
-   * tenant already deleted gets its tombstone, so a retry whose reply was lost is not an error.
+   * tenant already deleted gets its tombstone, so a retry whose reply was lost is not an error. The operator says why
+   * on every call (issue 074); the tenant's own administrator need not.
    */
-  beginTenantDeletion(tenantId: string, by: TenantCaller): TenantDeletion {
+  beginTenantDeletion(tenantId: string, by: TenantCaller, why?: unknown): TenantDeletion {
     if (tenantId === DEFAULT_TENANT) throw new TenantError("forbidden", "The default tenant cannot be deleted.");
+    const because = this.isOperator(by) ? { reason: checkOperatorReason(why) } : {};
     return this.store.transaction((): TenantDeletion => {
       const existing = this.store.getTenant(tenantId);
       if (!existing && this.isOperator(by)) {
@@ -761,21 +963,21 @@ export class TenantDirectory {
       const actor = this.actorOf(by);
       if (t.deletingSince === undefined) {
         this.store.putTenant({ ...t, deletingSince: now });
-        this.store.appendEvent({ ts: now, event: "tenant_deletion_started", tenantId, actor });
+        this.emit({ ts: now, event: "tenant_deletion_started", tenantId, actor, ...because });
       }
       const workspaces = this.store.listWorkspaces(tenantId);
       for (const w of workspaces) if (w.deletingSince === undefined) this.store.putWorkspace({ ...w, deletingSince: now });
-      return { state: "deleting", workspaces: workspaces.map((w) => w.name), actor };
+      return { state: "deleting", workspaces: workspaces.map((w) => w.name), actor, ...because };
     });
   }
 
   /**
    * Step 3 for a tenant, after every workspace was purged and removed: unbinds its GitHub installations, removes
    * its record (and with it every credential, recovery and enrollment hash), deletes its events, and writes one
-   * `tenant_deleted` tombstone: ids, counts and the actor, never a secret or a hash. Refused (409) while a workspace
+   * `tenant_deleted` tombstone: ids, counts, the actor and the operator's reason, never a secret or a hash. Refused (409) while a workspace
    * record remains. Repeating it after it finished returns the tombstone. Used by the registry only.
    */
-  finishTenantDeletion(tenantId: string, actor: TenantActorRecord): TenantEvent {
+  finishTenantDeletion(tenantId: string, actor: TenantActorRecord, reason?: string): TenantEvent {
     return this.store.transaction(() => {
       const t = this.store.getTenant(tenantId);
       if (!t) {
@@ -796,9 +998,12 @@ export class TenantDirectory {
         event: "tenant_deleted",
         tenantId,
         actor,
+        ...(reason !== undefined ? { reason } : {}),
         detail: `workspaces purged: ${purged}; installations unbound: ${installations.length}; deletion began at ${t.deletingSince}`,
       };
-      this.store.appendEvent(tombstone);
+      this.emit(tombstone);
+      // Its webhook goes with it. Notices still waiting carry what they need, and go within WEBHOOK_LIMITS.maxAgeMs.
+      this.store.deleteWebhook(tenantId);
       return this.latestTombstone(tenantId) ?? tombstone;
     });
   }
@@ -909,12 +1114,13 @@ export class TenantDirectory {
       const finished: RestoreRecord = { ...rest, phase: "done", finishedAt: this.now(), ...done };
       this.store.putRestore(finished);
       const unreadable = carry?.unreadable ? `; damaged credential rows not checked: ${carry.unreadable}` : "";
-      this.store.appendEvent({
+      this.emit({
         ts: this.now(),
         event: "workspace_restored",
         tenantId: r.tenantId,
         workspace: r.workspace,
         actor: current.actor,
+        reason: current.reason,
         detail: `${describeTarget(current.target)}; restore ${current.id}; leases ended: ${done.leasesEnded}; fencing tokens continue above ${done.fence}${unreadable}; reason: ${current.reason}`,
       });
       return finished;
@@ -945,7 +1151,7 @@ export class TenantDirectory {
       const owner = this.store.getInstallation(id);
       if (owner === undefined) return {};
       this.store.deleteInstallation(id);
-      this.store.appendEvent({ ts: this.now(), event: "installation_deleted", tenantId: owner, installationId: id, actor: { role: "github" } });
+      this.emit({ ts: this.now(), event: "installation_deleted", tenantId: owner, installationId: id, actor: { role: "github" } });
       return { tenantId: owner };
     });
   }
@@ -1051,12 +1257,14 @@ export class MemoryTenantStore implements TenantStore {
   private installations = new Map<number, string>();
   private pending = new Map<number, PendingInstallation>();
   private restores = new Map<string, RestoreRecord>();
+  private webhooks = new Map<string, WebhookRecord>();
+  private deliveries = new Map<string, WebhookDelivery>();
   private events: TenantEvent[] = [];
   private seq = 0;
 
   transaction<T>(fn: () => T): T {
     // Snapshot and restore on a throw, so a failed change leaves nothing behind (as transactionSync does).
-    const snapshot = { t: new Map(this.tenants), w: new Map(this.workspaces), i: new Map(this.installations), p: new Map(this.pending), r: new Map(this.restores), e: this.events.slice(), s: this.seq };
+    const snapshot = { t: new Map(this.tenants), w: new Map(this.workspaces), i: new Map(this.installations), p: new Map(this.pending), r: new Map(this.restores), h: new Map(this.webhooks), d: new Map(this.deliveries), e: this.events.slice(), s: this.seq };
     try {
       return fn();
     } catch (err) {
@@ -1065,6 +1273,8 @@ export class MemoryTenantStore implements TenantStore {
       this.installations = snapshot.i;
       this.pending = snapshot.p;
       this.restores = snapshot.r;
+      this.webhooks = snapshot.h;
+      this.deliveries = snapshot.d;
       this.events = snapshot.e;
       this.seq = snapshot.s;
       throw err;
@@ -1082,7 +1292,7 @@ export class MemoryTenantStore implements TenantStore {
   deleteInstallation(installationId: number) { this.installations.delete(installationId); }
   installationsOf(tenantId: string) { return [...this.installations].filter(([, t]) => t === tenantId).map(([i]) => i).sort((a, b) => a - b); }
   // Sequence numbers are never reused, as with SQLite's AUTOINCREMENT, so a deleted event leaves a gap.
-  appendEvent(event: TenantEvent) { this.events.push({ ...event, seq: ++this.seq }); }
+  appendEvent(event: TenantEvent) { this.events.push({ ...event, seq: ++this.seq }); return this.seq; }
   readEvents(tenantId: string | undefined, sinceSeq: number, limit: number) {
     return this.events.filter((e) => (e.seq ?? 0) > sinceSeq && (tenantId === undefined || e.tenantId === tenantId)).slice(0, limit);
   }
@@ -1100,5 +1310,14 @@ export class MemoryTenantStore implements TenantStore {
   getRestoreByObject(objectId: string) { return [...this.restores.values()].find((r) => r.objectId === objectId); }
   putRestore(record: RestoreRecord) { this.restores.set(`${record.tenantId}\u0000${record.workspace}`, record); }
   deleteRestore(tenantId: string, workspace: string) { this.restores.delete(`${tenantId}\u0000${workspace}`); }
+  getWebhook(tenantId: string) { return this.webhooks.get(tenantId); }
+  putWebhook(record: WebhookRecord) { this.webhooks.set(record.tenantId, record); }
+  deleteWebhook(tenantId: string) { this.webhooks.delete(tenantId); }
+  getDelivery(id: string) { return this.deliveries.get(id); }
+  putDelivery(d: WebhookDelivery) { this.deliveries.set(d.body.id, d); }
+  deleteDelivery(id: string) { this.deliveries.delete(id); }
+  deliveriesOf(tenantId: string) { return [...this.deliveries.values()].filter((d) => d.body.tenantId === tenantId); }
+  dueDeliveries(now: number) { return [...this.deliveries.values()].filter((d) => d.nextAt <= now); }
+  nextDeliveryAt() { return this.deliveries.size ? Math.min(...[...this.deliveries.values()].map((d) => d.nextAt)) : undefined; }
   listPendingInstallations() { return [...this.pending.values()].sort((a, b) => a.installationId - b.installationId); }
 }

@@ -68,7 +68,7 @@ describe("OPTIONS, which a browser sends without a credential", () => {
   it("answers the same for every caller, whether or not the tenant and the workspace exist", async () => {
     const suspended = await makeTenant("asleep");
     await makeTenantCrew(suspended, "main");
-    expect((await send("POST", `/v1/tenants/${suspended.id}/suspend`, { auth: bearer(OPERATOR), body: {} })).status).toBe(200);
+    expect((await send("POST", `/v1/tenants/${suspended.id}/suspend`, { auth: bearer(OPERATOR), body: { reason: "red team" } })).status).toBe(200);
     const before = await w.main.snapshot();
     const expected = answer(await send("OPTIONS", "/mcp/no-such-tenant/no-such-workspace"));
     expect(expected.status).toBe(200);

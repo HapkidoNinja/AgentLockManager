@@ -25,7 +25,7 @@ async function call(method: string, path: string, body?: unknown, token?: string
 
 async function tenant() {
   const id = `open${++counter}x${Math.random().toString(36).slice(2, 6)}`;
-  const created = await call("POST", "/v1/tenants", { id });
+  const created = await call("POST", "/v1/tenants", { id, reason: "test" });
   expect(created.status).toBe(201);
   // Even in open mode creation hands out an enrollment code, never a credential (docs/issues/070).
   expect(created.body.credential).toBeUndefined();
@@ -81,10 +81,10 @@ describe("tenants in open mode", () => {
 
   it("refuse everything for a suspended tenant, and resume it", async () => {
     const a = await tenant();
-    expect((await call("POST", `/v1/tenants/${a.id}/suspend`)).status).toBe(200);
+    expect((await call("POST", `/v1/tenants/${a.id}/suspend`, { reason: "test" })).status).toBe(200);
     expect((await call("GET", `${a.base}/state`, undefined, a.agent.token)).status).toBe(403);
     expect((await call("GET", `${a.base}/state`)).status).toBe(403);
-    expect((await call("POST", `/v1/tenants/${a.id}/resume`)).status).toBe(200);
+    expect((await call("POST", `/v1/tenants/${a.id}/resume`, { reason: "test" })).status).toBe(200);
     expect((await call("GET", `${a.base}/state`, undefined, a.agent.token)).status).toBe(200);
   });
 
