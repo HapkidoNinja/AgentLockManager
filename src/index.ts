@@ -9,6 +9,7 @@ import { DEFAULT_TENANT } from "./core/tenancy";
 import { runScheduledCanary, type CanaryEnv } from "./ops/canary";
 import { forward, handleTenantRoute, routeToWorkspace, TENANT_WORKSPACE_ROUTE } from "./tenancy/gateway";
 import { limitClient, type LimitEnv } from "./tenancy/limits";
+import { handleRestoreRoute } from "./tenancy/restore";
 
 export { Coordinator, TenantRegistry };
 
@@ -24,6 +25,8 @@ export { Coordinator, TenantRegistry };
 //   POST /v1/tenants/<t>/enroll {code}  .../recover {recoveryCode}       whoever holds the code (docs/issues/070)
 //   POST /v1/tenants/<t>/rotate | recovery-code                          the tenant's administrator (never the operator)
 //   POST|GET /v1/tenants/<t>/workspaces {name}                           the tenant's administrator
+// Restore (docs/issues/078), served by handleRestoreRoute:
+//   POST /v1/tenants/<t>/workspaces/<ws>/restore {minutesAgo|at|undo, reason} | {resume}   operator
 // GitHub administration (docs/issues/076), served by handleGitHubRoute:
 //   POST /v1/tenants/<t>/github/resync                                   the tenant's administrator
 //   GET  /v1/github/installations/pending                                operator
@@ -102,6 +105,9 @@ const worker = {
 
     const github = await handleGitHubRoute(request, env);
     if (github) return github;
+
+    const restore = await handleRestoreRoute(request, env);
+    if (restore) return restore;
 
     // Tenant lifecycle (docs/issues/049).
     const tenantWorkspace = url.pathname.match(TENANT_WORKSPACE_ROUTE);

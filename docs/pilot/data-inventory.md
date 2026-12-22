@@ -47,6 +47,7 @@ The code sets no Durable Object jurisdiction or location, so it does not restric
 | W15 | `github_meta` (`watcher.ts:92`) | `cursor` (last ledger row read), `paths_nfc` (a flag) | No limit | Nothing |
 | W16 | Key-value entry `alm:tenant` (`coordinator.ts:562`) | `tenantId`, `suspended` | No limit | Nothing |
 | W17 | Alarm and dashboard sockets (`coordinator.ts:541`, `live.ts:35`) | The time of the next wake-up. For each open dashboard connection: `cursor`, and the kind and SHA-256 hash of its credential | The alarm until it fires; a connection's entry until it closes | Closing the dashboard |
+| W18 | Key-value entry `alm:restore` (`src/do/restore.ts`) | For the last restore: its id, whether it has taken effect, the number of leases it ended and the fencing token it continued from | No limit | The next restore |
 
 ## Registry
 
@@ -58,6 +59,7 @@ The code sets no Durable Object jurisdiction or location, so it does not restric
 | R4 | `events` (`tenant-sql-store.ts:11`, `tenancy.ts:164`) | `seq`, `ts`, `event`, `tenantId`, `workspace` (name), `installationId`, `actor` (`role`, `tenantId`, `codeId`), `detail` | **No age limit.** The names of deleted workspaces stay here until the tenant is deleted | Deleting the tenant, except its `tenant_deleted` row |
 | R5 | `events`, the `tenant_deleted` row (`tenancy.ts:680`) | Tenant id, time, who deleted it (`operator` or `tenant_admin`), and counts of workspaces and installations | **Indefinitely**, as the record of the deletion | Nothing |
 | R6 | `pending_installations` (`tenant-sql-store.ts:13`, `tenancy.ts:138`) | `installationId`, `account` (**GitHub account name**), `createdAt` | Empty today: nothing calls the code that writes it (issue 076) | Binding the installation, or GitHub reporting it removed. Deleting a tenant does not clear it |
+| R7 | `restores` (`tenant-sql-store.ts`, `src/core/restore.ts`) | The last restore of each workspace: id, tenant id, workspace name, Durable Object id, the moment restored to, `reason` (free text, written by the operator), `actor`, times, bookmarks, the number of leases ended and the highest fencing token. While it is unfinished, also the ids of revoked tokens and agents | Until the next restore of that workspace | Deleting the workspace or the tenant |
 
 ## Logs
 
@@ -70,11 +72,11 @@ The rows below are as reviewed in [issue 079](https://github.com/HapkidoNinja/Ag
 | L1 | `security_event` `tenant_refused` | Time, `source`, `reason`, the tenant id the request named, the tenant id that owns the workspace, the workspace's Durable Object id (a hash) | `coordinator.ts` (`checkTenant`, `purge`) |
 | L2 | `ops_event` `verify_result` (only when the check fails) | Time, number of violations, names of the rules broken | `coordinator.ts` (`GET verify`) |
 | L3 | `ops_event` `canary_result` (staging only), `canary_alert_failed` | Time, result, failed step, duration, target host; for an alert, error details | `canary.ts` |
-| L4 | Workspace errors (alarm, expiry, retention, contact, merge check notes) | Error details, retry count | `coordinator.ts` |
+| L4 | Workspace errors (alarm, expiry, retention, contact, merge check notes, restore) | Error details, retry count | `coordinator.ts`, `src/do/restore.ts` |
 | L5 | Probe gave no usable answer | Lease id, probe id, error code, HTTP status, attempts | `prober.ts` |
-| L6 | Registry errors, a failed rate limit check, `security_event` `github_signature_failures` | Error details; for a failed purge, whether it was refused and the rows left; a count of failures | `registry.ts`, `limits.ts` |
+| L6 | Registry errors, a restore that failed, a failed rate limit check, `security_event` `github_signature_failures` | Error details; for a failed purge, whether it was refused and the rows left; a count of failures | `registry.ts`, `src/do/restore.ts`, `limits.ts` |
 | L7 | Merge check errors and `ops_event` `merge_check_stuck` | GitHub's **repository id**, pull request number, installation id, failure count, error details | `watcher.ts` |
-| L8 | GitHub webhook, resync and installation lines, with `ops_event`s `github_resync` and `github_installation` | Tenant id, GitHub installation id and **repository id**, event and action, counts, error details | `webhook.ts`, `resync.ts` |
+| L8 | GitHub webhook, resync and installation lines, with `ops_event`s `github_resync` and `github_installation` | Tenant id, GitHub installation id and **repository id**, event and action, counts, error details | `webhook.ts`, `resync.ts`, `src/tenancy/restore.ts` |
 | L9 | Cloudflare's own record of each request ("invocation log"), on by default | Request URL path (so **tenant id and workspace name**, which can be owner.repo), method, status, request headers and connection data, which can include the caller's **IP address** and approximate location. An uncaught error's message and stack are logged with it. No request or response bodies. See below for what is masked | Platform, `wrangler.jsonc` |
 | L10 | Analytics Engine dataset `alm_canary` (staging only) | Target host, ok or fail, failed step, durations. No partner data | `canary.ts` |
 
@@ -113,7 +115,7 @@ L10 is not a log. Cloudflare keeps it for [three months](https://developers.clou
   - Recoverable history (X4), for up to 30 days. **Deletion is final only after that.** The same applies to rows removed by retention: a ledger row pruned at 30 days can stay recoverable for about 30 more. Cloudflare's page does not say what `deleteAll()` does to the history, so this inventory assumes that it stays recoverable.
   - The R5 row, indefinitely.
   - GitHub check runs (X1), and the App itself until you uninstall it.
+- **Restoring a workspace.** The operator can put a workspace that still exists back to an earlier moment within X4's 30 days ([runbook](../runbooks/restore.md)). Rows removed since that moment come back with it, and retention removes them again. A deleted workspace cannot be restored this way.
 - **Not possible today:**
   - Removing or correcting one person's data alone. A GitHub login in `meta` (W2) or a name in a token label (W3) goes only when the workspace is deleted.
   - Exporting everything in one step. The API returns state, tokens (without hashes), settings, probes, reachability and the ledger, 500 rows at a time.
-  - Restoring a workspace on request. The restore procedure is [issue 078](https://github.com/HapkidoNinja/AgentLockManager/issues/78), which is open.

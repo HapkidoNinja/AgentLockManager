@@ -134,6 +134,8 @@ export const LEDGER_EVENTS = [
   // Reachability (docs/issues/019): one row per transition, never per tick. Information only.
   "agent_dark",
   "agent_back",
+  // Point-in-time restore (docs/issues/078): the first row after the restored ones.
+  "workspace_restored",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 

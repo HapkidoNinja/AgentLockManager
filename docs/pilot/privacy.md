@@ -38,6 +38,7 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | W15 | Merge check bookkeeping: a ledger position and a flag | To avoid re-reading | Until the workspace is deleted |
 | W16 | Which tenant owns the workspace, and whether it is suspended | Isolation between tenants | Until the workspace is deleted |
 | W17 | The next wake-up time; for each open dashboard, its position and a hash of its credential | To expire leases and update dashboards | Until it fires, or the dashboard closes |
+| W18 | The last restore of the workspace: an id, whether it took effect, two counts | To finish a restore safely | Until the next restore |
 
 ## What we store about your organization's account
 
@@ -46,9 +47,10 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | R1 | Tenant id, label, status, dates, and hashes of your credential, the one it replaced, your recovery code and your enrollment code | To administer the account and authenticate you | Until the tenant is deleted |
 | R2 | Your workspaces' names (often **owner.repo**) and dates | To route requests | Until the workspace is deleted |
 | R3 | Your GitHub App installation id | To send your pull requests to your tenant only | Until unbound, or the tenant is deleted |
-| R4 | Account events: created, enrolled, suspended, rotated, workspaces created and deleted, and so on, with time and role of who acted | An audit trail you can read | Until the tenant is deleted, with no age limit |
+| R4 | Account events: created, enrolled, suspended, rotated, workspaces created, deleted and restored, and so on, with time and role of who acted | An audit trail you can read | Until the tenant is deleted, with no age limit |
 | R5 | One deletion record: tenant id, time, who deleted it (a role), counts | To show that the deletion happened | **Indefinitely** |
 | R6 | GitHub App installations not yet linked to a tenant: id, **GitHub account name**, date | To link an installation to the right tenant | Not used today |
+| R7 | The last restore of each workspace: its name, the moment restored to, the reason we gave, who did it (a role), times and technical markers | To finish or undo a restore safely | Until the next restore, or the workspace is deleted |
 
 ## Logs
 
@@ -101,6 +103,7 @@ We do not restrict which country the data is stored in. [Counsel: transfers.]
 You can delete a workspace or your whole tenant at any time, with your own credential. Requests stop being served at once and the stored data is removed. After that:
 
 - **For up to 30 days** the deleted data can still be recovered from Cloudflare's point-in-time history. After that nobody can recover it. This also applies to ledger rows removed when they reach their age limit, so a row can stay recoverable for about 30 days after it leaves the ledger.
+- **A workspace you have not deleted** can be put back by us to an earlier moment in those 30 days, for example after damage. Data removed since that moment returns, and you see the restore in your account events.
 - **For up to 7 days** log lines remain.
 - **Indefinitely**, one record remains that a tenant with your id was deleted (R5).
 - Results on GitHub remain until you remove them. Uninstall the GitHub App yourself.

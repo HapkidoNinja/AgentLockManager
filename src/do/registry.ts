@@ -20,6 +20,8 @@ import { sendAlert, type CanaryEnv } from "../ops/canary";
 import { errorFields, securityEvent } from "../ops/events";
 import { addSignatureFailure, MAX_SIGNATURE_FAILURES_PER_HOUR, type SignatureFailures } from "../ops/signature-failures";
 import type { Env } from "./coordinator";
+import type { RestoreRequest, RestoreState } from "../core/restore";
+import { runRestore, type RestoreReply } from "./restore";
 import { TenantSqlStore } from "./tenant-sql-store";
 
 /** The reply of every registry call: a value, or the refusal as an HTTP status and code. RPC does not keep error classes, so errors travel as values. */
@@ -278,6 +280,21 @@ export class TenantRegistry extends DurableObject<Env> {
     const started = fn().finally(() => this.running.delete(key));
     this.running.set(key, started);
     return started;
+  }
+
+  // ----- Restore (docs/issues/078): the steps are in src/do/restore.ts -----
+
+  /** Restores whose request is at work in this instance, by restore id. */
+  private readonly restoring = new Set<string>();
+
+  /** Puts one workspace back to an earlier moment, or finishes an interrupted restore. Operator. */
+  restoreWorkspace(tenantId: string, workspace: string, request: RestoreRequest, by: TenantCaller): Promise<RegistryReply<RestoreReply>> {
+    return this.run(() => runRestore(this.directory, this.env.COORDINATOR, this.restoring, tenantId, workspace, request, by));
+  }
+
+  /** A Coordinator asks this each time it starts, before it answers anyone: is a restore of it unfinished? */
+  restoreState(objectId: string): RestoreState | undefined {
+    return this.directory.restoreState(objectId, this.restoring);
   }
 
   // ----- GitHub installation lifecycle (docs/issues/071, docs/issues/076): called by the webhook and the resync -----

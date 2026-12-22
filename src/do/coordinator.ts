@@ -12,7 +12,8 @@ import { RESOLVE_CACHE_MS } from "../tenancy/limits";
 import { errorFields, opsEvent, securityEvent } from "../ops/events";
 import { runProbes } from "./prober";
 import type { TenantRegistry } from "./registry";
-import { SqlStore } from "./sql-store";
+import { WorkspaceRestore, type PrepareReply } from "./restore";
+import { SqlStore, WorkspaceFrozenError } from "./sql-store";
 
 export interface Env {
   COORDINATOR: DurableObjectNamespace<Coordinator>;
@@ -100,10 +101,21 @@ export class Coordinator extends DurableObject<Env> {
   private tenant?: TenantBinding;
   /** Set by a purge, in memory only: the Worker may still route to the deleted workspace for a few seconds (docs/issues/072). */
   private purged?: { tenantId: string; until: number };
+  /** Point-in-time restore (docs/issues/078): says when this workspace is stopped for one. */
+  private readonly restore: WorkspaceRestore;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.open();
+    this.restore = new WorkspaceRestore(ctx, env, {
+      store: () => this.store,
+      engine: () => this.engine,
+      github: () => this.github,
+      tenantId: () => this.tenant?.tenantId,
+      bind: (tenantId, suspended) => this.setBinding({ tenantId, suspended }),
+    });
+    // Nothing is answered, and no alarm runs, before the registry has said whether a restore is unfinished (docs/issues/078).
+    void ctx.blockConcurrencyWhile(() => this.restore.start());
   }
 
   /** Builds the in-memory state from storage: at start, and again after a purge has emptied it. */
@@ -123,6 +135,7 @@ export class Coordinator extends DurableObject<Env> {
     const key = `${request.method} ${route}`;
     const op = ROUTES[key];
     if (!op) return json({ error: "not_found" }, 404);
+    if (await this.restore.stopped()) return restoring();
     // Tenant isolation, second layer (docs/issues/049): this workspace belongs to one tenant, and a request
     // stamped with another is refused before anything is read. The Worker stamps it; a client cannot (it is stripped).
     const refusal = this.checkTenant(request.headers.get(TENANT_HEADER), "http");
@@ -144,6 +157,7 @@ export class Coordinator extends DurableObject<Env> {
       const text = request.method === "POST" ? await readBoundedText(request) : "";
       const minted = key === "POST agents" || key === "POST tokens" ? await mintToken() : key === "POST live/ticket" ? await mintToken(TICKET_PREFIX) : undefined;
       const operatorHash = await this.operatorHash();
+      if (this.store.frozen) return restoring(); // stopped for a restore while the request was being read
       // A dashboard ticket stands for the credential that asked for it, which is authenticated as it is now.
       if (key === "GET live" && credential.kind === "token") credential = this.liveTickets.redeem(credential.hash, Date.now()) ?? credential;
 
@@ -167,6 +181,7 @@ export class Coordinator extends DurableObject<Env> {
       switch (key) {
         case "GET live":
           if (replan) await this.afterCommit(operatorHash);
+          if (this.store.frozen) return restoring(); // the restore has closed the sockets already
           return acceptLiveSocket(this.ctx, request, this.engine, credential);
         case "POST live/ticket":
           return read({ ticket: minted!.token, ...this.liveTickets.issue(minted!.hash, credential, Date.now()) });
@@ -289,6 +304,7 @@ export class Coordinator extends DurableObject<Env> {
       if (err instanceof InputError) {
         return json({ error: err.code, field: err.field, message: err.message }, err.code === "payload_too_large" ? 413 : 400);
       }
+      if (err instanceof WorkspaceFrozenError) return restoring(); // stopped while the request was being read
       return json({ error: "bad_request", message: (err as Error).message }, 400);
     }
   }
@@ -303,6 +319,10 @@ export class Coordinator extends DurableObject<Env> {
    * GitHub failures are kept and retried with their own backoff.
    */
   async alarm(info?: AlarmInvocationInfo): Promise<void> {
+    if (await this.restore.stopped()) {
+      await this.ctx.storage.setAlarm(Date.now() + EXPIRY_RETRY_MS);
+      return;
+    }
     let failure: unknown;
     try {
       this.engine.expireStale();
@@ -348,6 +368,7 @@ export class Coordinator extends DurableObject<Env> {
    * `maxWatches` is that tenant's limit: "tenant_limit" when a new pull request does not fit (docs/issues/072).
    */
   async githubTrack(request: TrackRequest, tenantId: string = DEFAULT_TENANT, maxWatches?: number): Promise<boolean | "tenant_limit"> {
+    await this.refuseWhileStopped();
     if (!this.acceptsTenant(tenantId)) return false;
     if (!this.github.track(request, maxWatches)) return "tenant_limit";
     await this.afterCommit(await this.operatorHash());
@@ -356,6 +377,7 @@ export class Coordinator extends DurableObject<Env> {
 
   /** Stops watching a closed pull request. */
   async githubForget(repoId: number, number: number, tenantId: string = DEFAULT_TENANT): Promise<boolean> {
+    await this.refuseWhileStopped();
     if (!this.acceptsTenant(tenantId)) return false;
     this.github.forget(repoId, number);
     await this.afterCommit(await this.operatorHash());
@@ -368,6 +390,7 @@ export class Coordinator extends DurableObject<Env> {
    * tenant's are forgotten too. A workspace never used has none, and is left untouched.
    */
   async githubForgetInstallation(installationId: number, repoIds: number[] | undefined, tenantId: string = DEFAULT_TENANT): Promise<number | false> {
+    await this.refuseWhileStopped();
     if (!this.tenant) return 0;
     const refusal = this.checkTenant(tenantId === DEFAULT_TENANT ? null : tenantId, "rpc");
     if (refusal && !this.tenant.suspended) return false;
@@ -379,6 +402,7 @@ export class Coordinator extends DurableObject<Env> {
 
   /** Compares one repository's open pull requests, as GitHub lists them, with the watches (docs/issues/076). `maxWatches` is the tenant's limit (docs/issues/072). False for another tenant's workspace. */
   async githubResync(request: ResyncRequest, tenantId: string = DEFAULT_TENANT, maxWatches?: number): Promise<ResyncResult | false> {
+    await this.refuseWhileStopped();
     // Nothing open and never used: do not bring a default-tenant workspace into being for it.
     if (!this.tenant && tenantId === DEFAULT_TENANT && request.pulls.length === 0) return { tracked: 0, refreshed: 0, skipped: 0 };
     if (!this.acceptsTenant(tenantId)) return false;
@@ -486,6 +510,38 @@ export class Coordinator extends DurableObject<Env> {
     return rows;
   }
 
+  // Point-in-time restore (docs/issues/078). RPC only: the registry calls these in order for the operator
+  // (src/do/restore.ts). They are not HTTP routes, so no API client can reach them.
+
+  /** Stops the workspace and returns the bookmark to restore to and what must survive the restore. */
+  async prepareRestore(id: string, tenantId: string, from: { at: number } | { bookmark: string }): Promise<PrepareReply> {
+    return this.restore.prepare(id, tenantId, from);
+  }
+
+  /** Goes on as before: nothing was changed. */
+  async cancelRestore(id: string): Promise<void> {
+    this.restore.cancel(id);
+  }
+
+  /** Asks the platform to restore the storage when this object next starts. Returns the bookmark that undoes it. */
+  async armRestore(id: string, bookmark: string): Promise<string> {
+    return this.restore.arm(id, bookmark);
+  }
+
+  /** Restarts this object. The call itself always fails. */
+  async restartForRestore(id: string): Promise<void> {
+    this.restore.restart(id);
+  }
+
+  async restoreOutcome(id: string): Promise<{ leasesEnded: number; fence: number } | undefined> {
+    return this.restore.outcome(id);
+  }
+
+  /** A webhook delivery or a resync that arrives during a restore fails, so GitHub shows it failed; the hourly resync recovers it. */
+  private async refuseWhileStopped(): Promise<void> {
+    if (await this.restore.stopped()) throw new WorkspaceFrozenError();
+  }
+
   /** For RPC calls: whether this workspace belongs to `tenantId` and is not suspended. */
   private acceptsTenant(tenantId: string): boolean {
     return this.checkTenant(tenantId === DEFAULT_TENANT ? null : tenantId, "rpc") === undefined;
@@ -493,6 +549,7 @@ export class Coordinator extends DurableObject<Env> {
 
   // Live dashboard sockets (WebSocket Hibernation API). Handling lives in src/dashboard/live.ts.
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (await this.restore.stopped()) return this.restore.closeSockets();
     const operatorHash = await this.operatorHash();
     onLiveMessage(ws, message, this.engine, operatorHash, (p) => this.limiter.take(rateKey(p)).ok);
   }
@@ -519,6 +576,7 @@ export class Coordinator extends DurableObject<Env> {
    * and the next request or alarm sweeps it.
    */
   private async afterCommit(operatorHash: string | undefined): Promise<void> {
+    if (this.store.frozen) return; // stopped for a restore since the change committed: the restart plans the alarm
     let failed = false;
     try {
       this.engine.expireStale();
@@ -610,6 +668,11 @@ export class Coordinator extends DurableObject<Env> {
     if (plan.action === "set") await this.ctx.storage.setAlarm(plan.at);
     else if (plan.action === "delete") await this.ctx.storage.deleteAlarm();
   }
+}
+
+/** The workspace is stopped for a restore, or cannot yet tell whether one is unfinished (docs/issues/078). */
+function restoring(): Response {
+  return json({ error: "restoring", message: "The workspace is being restored. Retry in a few seconds. Afterwards, claim again: its leases have ended." }, 503, { "retry-after": "5" });
 }
 
 /** What a workspace remembers about its tenant. Written by the registry (bindTenant) or, for a pre-tenant workspace, on its first request. */

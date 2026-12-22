@@ -266,6 +266,20 @@ export class GitHubWatcher {
     this.sql.exec("UPDATE github_pulls SET mark = mark + 1 WHERE repo_id = ? AND number = ?", ref.repoId, ref.number);
   }
 
+  /**
+   * The workspace's storage was put back to an earlier moment (docs/issues/078), so what the watches say was posted
+   * may not be what GitHub shows. Every pull request is due to be fetched and its check posted again, whatever is
+   * decided, and one that cannot be is treated as a pass that must be replaced (issue 057), so no newer pass stands.
+   */
+  restored(): void {
+    for (const { repo_id, number } of this.sql.exec("SELECT repo_id, number FROM github_pulls").toArray() as { repo_id: number; number: number }[]) {
+      const row = this.read(repo_id, number)!;
+      const posted = row.watch.posted && { ...row.watch.posted, conclusion: undefined, verdict: undefined };
+      this.refetch({ ...row, watch: { ...row.watch, posted, force: true, alerted: undefined } }, row.watch.ref);
+    }
+    if (this.anyWatch()) this.setCursor(ledgerTail(this.engine, 0).maxSeq);
+  }
+
   // ----- Lease changes -----
 
   /**
@@ -401,8 +415,8 @@ export class GitHubWatcher {
   private async sync(row: Row, client: GitHubClient, tokens: Map<string, Promise<string>>): Promise<void> {
     const w = row.watch;
     const { ref } = w;
-    /** A check run was sent and GitHub's answer has not arrived: it may show that run without our knowing. */
-    let unanswered = false;
+    /** A check run was sent and its answer has not been stored: GitHub may show that run without our knowing. */
+    let unrecorded = false;
     try {
       const auth = await this.tokenFor(ref, client, tokens);
 
@@ -466,7 +480,7 @@ export class GitHubWatcher {
       /** Set when this run is the commit's first verdict, or a different one: it goes in the ledger. */
       let changed: MergeVerdict | undefined;
       if (w.force || !posted || posted.sha !== facts.headSha || posted.digest !== digest) {
-        unanswered = true;
+        unrecorded = true;
         const run = await client.createCheckRun(auth, ref.repo, {
           name: CHECK_NAME,
           head_sha: facts.headSha,
@@ -476,7 +490,6 @@ export class GitHubWatcher {
           external_id: ref.workspace,
           output: { title: rendered.title, summary: rendered.summary },
         });
-        unanswered = false;
         if (posted?.sha !== facts.headSha || posted.verdict !== verdict) changed = verdict;
         posted = { sha: facts.headSha, digest, checkRunId: run.id, conclusion: rendered.conclusion, verdict };
       }
@@ -519,8 +532,9 @@ export class GitHubWatcher {
         if (!current) return;
         const n = current.watch.failures + 1;
         const retryAt = this.now() + Math.min(BASE_BACKOFF_MS * 2 ** (n - 1), MAX_BACKOFF_MS);
-        // After an unanswered post `posted` may not be what GitHub shows, so the retry posts whatever it decides (issue 107).
-        const force = current.watch.force || unanswered;
+        // `posted` may then not be what GitHub shows, so the retry posts whatever it decides (issue 107). The answer can
+        // also arrive and not be stored: a workspace stopped for a restore records no verdict (issue 078).
+        const force = current.watch.force || unrecorded;
         this.write(ref.repoId, ref.number, { ...current.watch, force, failures: n, posted: unverified ?? current.watch.posted }, retryAt);
       });
     }
