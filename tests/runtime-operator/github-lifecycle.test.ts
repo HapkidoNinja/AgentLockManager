@@ -379,6 +379,49 @@ describe("resync", () => {
     expect(await numbers(t.stub)).toEqual([kept[1], left].sort());
   });
 
+  it("a pull request refused at the limit gets a failing check over its old pass, by delivery and from the cron, and a normal one when another closes (116)", async () => {
+    const t = await tenant();
+    await api("POST", `/v1/tenants/${t.id}/limits`, OPERATOR, { watchesPerWorkspace: 1 });
+    fake.setInstallation(REPO.installationId, [REPO_DATA]);
+    const event = (action: string, n: number, sha: string) =>
+      send("pull_request.opened", t.agent.id, (p) => {
+        p.action = action;
+        p.pull_request.number = p.number = n;
+        p.pull_request.head.sha = sha;
+        const state = action === "closed" ? "closed" : "open";
+        fake.setPull(REPO.fullName, n, { ...p.pull_request, state }, fixture("pulls.files"));
+      });
+    const titles = () => fake.runsFor(HEAD_SHA).map((r) => `${r.body.conclusion}: ${r.body.output.title}`);
+    const pass = "success: No conflicting leases";
+    const refused = "failure: Not checked: the workspace is at its watch limit";
+
+    await event("opened", 7, HEAD_SHA);
+    await settle(t.stub);
+    await event("closed", 7, HEAD_SHA);
+    await event("opened", 8, NEW_SHA);
+    expect(await event("reopened", 7, HEAD_SHA)).toMatchObject({ status: 429, body: { error: "tenant_limit", limit: "watchesPerWorkspace" } });
+    await settle(t.stub);
+    expect(titles()).toEqual([pass, refused]);
+    expect(fake.latest()!.body.output.summary).toContain("ask the operator to raise the limit (`watchesPerWorkspace`, at most 500)");
+
+    // Room for one again: the one that waited longest is watched, and no other.
+    expect((await event("opened", 9, "9".repeat(40))).status).toBe(429);
+    await event("closed", 8, NEW_SHA);
+    expect((await event("reopened", 8, NEW_SHA)).status).toBe(429);
+    await settle(t.stub);
+    expect(await numbers(t.stub)).toEqual([7]);
+    expect(titles()).toEqual([pass, refused, pass]);
+
+    // The same when the delivery that reopened it was lost.
+    await event("closed", 7, HEAD_SHA); // 9 takes the place
+    fake.setPull(REPO.fullName, 7, fixture("pulls.get", t.agent.id), fixture("pulls.files"));
+    await settle(t.stub);
+    await runCron(RESYNC_CRON, { GITHUB_REQUIRE_TENANT: "true" });
+    await settle(t.stub);
+    expect(await numbers(t.stub)).toEqual([9]);
+    expect(titles()).toEqual([pass, refused, pass, refused]);
+  });
+
   it("the default tenant's resync is the operator's, and does not exist in hosted mode", async () => {
     const stub = coordinator("default", WS);
     await futureClock(stub);

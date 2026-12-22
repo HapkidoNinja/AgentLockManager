@@ -93,7 +93,7 @@ A new tenant starts with these limits (issue 072; details in [design.md](design.
 | `workspaces` | 50 | 200 | Creating another answers `429 tenant_limit`. |
 | `agentsPerWorkspace` | 100 | 1000 | Registering another answers `429 tenant_limit`. Revoked agents do not count. |
 | `requestsPerMinute` | 6000 | 60000 | Requests to the tenant's workspaces, all agents together, answer `429 tenant_limit` for a while. Approximate. |
-| `watchesPerWorkspace` | 500 | 500 | The merge check does not take on another open pull request: its GitHub delivery answers `429 tenant_limit`, a resync counts it as `skipped`, and it gets no check. |
+| `watchesPerWorkspace` | 500 | 500 | The merge check does not take on another open pull request: its GitHub delivery answers `429 tenant_limit`, a resync counts it as `skipped`, and it gets a failing check that says why. It is checked once a watched one closes. |
 
 ```bash
 curl -X POST $T/limits -H "authorization: Bearer $API_TOKEN" -d '{"workspaces":20,"requestsPerMinute":3000}'

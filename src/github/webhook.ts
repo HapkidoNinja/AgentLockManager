@@ -247,7 +247,9 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
     const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(doNameFor(task.tenantId, workspace)));
     const accepted =
       task.kind === "forget"
-        ? await stub.githubForget(task.repoId, task.number, task.tenantId)
+        ? await (tenant?.maxWatches === undefined
+            ? stub.githubForget(task.repoId, task.number, task.tenantId)
+            : stub.githubForget(task.repoId, task.number, task.tenantId, tenant.maxWatches))
         : tenant?.maxWatches === undefined
           ? await stub.githubTrack(task.request, task.tenantId)
           : await stub.githubTrack(task.request, task.tenantId, tenant.maxWatches);
@@ -258,7 +260,7 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
       console.error("github: a workspace refused a delivery for a tenant it does not belong to", { tenant: task.tenantId });
     }
   }
-  // Shown in the App's Recent Deliveries. The pull request gets no check, so a required check stays pending: it fails closed.
+  // Shown in the App's Recent Deliveries. The Coordinator posts a failing check on the pull request that says the same (docs/issues/116).
   if (overLimit > 0) {
     return reply({ error: "tenant_limit", limit: "watchesPerWorkspace", message: "The workspace already watches the most open pull requests the tenant's limits allow. Close some, or ask the operator to raise the limit." }, 429);
   }
