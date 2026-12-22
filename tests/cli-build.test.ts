@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runCli } from "../src/client/cli";
 
 // docs/issues/081: the alm CLI ships as plain JavaScript. This compiles it exactly as
@@ -14,30 +14,33 @@ import { runCli } from "../src/client/cli";
 const pkg = JSON.parse(readFileSync("package.json", "utf8")) as { version: string };
 
 describe("built alm CLI", () => {
-  it("compiles to JavaScript that answers --version", () => {
-    const dir = mkdtempSync(join(tmpdir(), "alm-build-"));
-    try {
-      execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.build.json", "--outDir", join(dir, "dist")], { stdio: "pipe" });
-      writeFileSync(join(dir, "package.json"), JSON.stringify({ version: pkg.version, type: "module" }));
-      const bin = join(dir, "dist", "client", "bin.js");
-      expect(readFileSync(bin, "utf8").startsWith("#!/usr/bin/env node")).toBe(true);
-      for (const f of ["bin.js", "cli.js", "client.js"]) {
-        expect(readFileSync(join(dir, "dist", "client", f), "utf8")).not.toMatch(/from "\.[^"]*\.ts"/);
-      }
-      // --no-experimental-strip-types: prove the built file needs no TypeScript support.
-      const run = spawnSync(process.execPath, ["--no-experimental-strip-types", bin, "--version"], { encoding: "utf8" });
-      expect(run.status).toBe(0);
-      expect(run.stdout.trim()).toBe(pkg.version);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  let dir: string;
+  let bin: string;
+
+  // One build for every test here. 60 s: it runs the real TypeScript compiler, about 2 s alone and over 6 s on a busy machine.
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "alm-build-"));
+    execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.build.json", "--outDir", join(dir, "dist")], { stdio: "pipe" });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version: pkg.version, type: "module" }));
+    bin = join(dir, "dist", "client", "bin.js");
   }, 60_000);
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("compiles to JavaScript that answers --version", () => {
+    expect(readFileSync(bin, "utf8").startsWith("#!/usr/bin/env node")).toBe(true);
+    for (const f of ["bin.js", "cli.js", "client.js"]) {
+      expect(readFileSync(join(dir, "dist", "client", f), "utf8")).not.toMatch(/from "\.[^"]*\.ts"/);
+    }
+    // --no-experimental-strip-types: prove the built file needs no TypeScript support.
+    const run = spawnSync(process.execPath, ["--no-experimental-strip-types", bin, "--version"], { encoding: "utf8" });
+    expect(run.status).toBe(0);
+    expect(run.stdout.trim()).toBe(pkg.version);
+  });
 
   // docs/issues/082: the Claude Code hook must work from the built package, not only from sources.
   // A real `node dist/client/bin.js hook pretooluse` process, fed Claude Code's JSON on stdin,
   // against a local HTTP service that plays the heartbeat route.
   it("runs the PreToolUse hook from the built JavaScript: blocks outside a lease and when unreachable, passes under a lease", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "alm-hook-"));
     const leases: { key: string; mode: string }[] = [];
     const server = createServer((req, res) => {
       res.setHeader("content-type", "application/json");
@@ -50,9 +53,6 @@ describe("built alm CLI", () => {
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as AddressInfo).port;
     try {
-      execFileSync(process.execPath, ["node_modules/typescript/bin/tsc", "-p", "tsconfig.build.json", "--outDir", join(dir, "dist")], { stdio: "pipe" });
-      writeFileSync(join(dir, "package.json"), JSON.stringify({ version: pkg.version, type: "module" }));
-      const bin = join(dir, "dist", "client", "bin.js");
       // The path rules ship as JavaScript too.
       expect(readFileSync(join(dir, "dist", "core", "paths.js"), "utf8")).toContain("export function coversPath");
       const root = join(dir, "project");
@@ -84,9 +84,8 @@ describe("built alm CLI", () => {
       expect(down.stderr).toContain("did not answer");
     } finally {
       server.close();
-      rmSync(dir, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 20_000); // starts three real node processes in turn, each slow to start on a busy machine
 
   it("runCli prints the version it is given, without a URL or workspace", async () => {
     const out: string[] = [];

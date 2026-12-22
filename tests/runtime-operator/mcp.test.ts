@@ -2,6 +2,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 
 // Runs in the "runtime-operator" Vitest project (API_TOKEN bound). Drives the remote MCP
 // endpoint (docs/issues/003) with the official MCP client over Streamable HTTP, through the

@@ -58,8 +58,10 @@ describe("canonicalPath", () => {
     expect(canonicalPath("A/**/*?.Ts", INSENSITIVE)).toBe("a/**/*?.ts");
   });
 
-  it("is idempotent and keeps the code point count for every code point", () => {
-    for (let cp = 0; cp <= 0x10ffff; cp++) {
+  // Every code point there is, 1.1 million of them: one test per Unicode plane, because all 17 in one test
+  // take most of the default timeout on a busy machine.
+  it.each(Array.from({ length: 17 }, (_, plane) => plane))("is idempotent and keeps the code point count for every code point of plane %i", (plane) => {
+    for (let cp = plane * 0x10000; cp <= plane * 0x10000 + 0xffff; cp++) {
       if (cp >= 0xd800 && cp <= 0xdfff) continue;
       const c = String.fromCodePoint(cp);
       for (const opts of [SENSITIVE, INSENSITIVE]) {

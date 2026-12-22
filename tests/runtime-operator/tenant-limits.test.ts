@@ -117,7 +117,7 @@ describe("the limit per client address", () => {
     expect(counted.calls.resolve).toBeLessThan(120);
     // The tenant under attack still works from its own address.
     expect((await call("GET", `${a.base}/state`, { token: a.agent.token, ip: "198.51.100.8", env: counted.env })).status).toBe(200);
-  });
+  }, 20_000); // 2,000 real requests, the flood the acceptance line names: over 1 s alone and 2.4 s beside other builds
 
   it("comes before any registry call, on every kind of route", async () => {
     const t = await makeTenant();

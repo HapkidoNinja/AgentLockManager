@@ -2,6 +2,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { env } from "cloudflare:test";
 import { expect, it } from "vitest";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 
 // Batch claims and the key order (docs/issues/096), end to end: MCP and REST through the Worker
 // to a real Coordinator and its SQLite storage. Runs in the open-mode "runtime" project.

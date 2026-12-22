@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_REACHABILITY } from "../../src/core/reachability";
 import { SqlStore } from "../../src/do/sql-store";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 
 // Reachability (docs/issues/019) with an operator secret bound, as in a deployment: any request
 // an agent token authenticates is contact, reads included; admin and operator requests are not.

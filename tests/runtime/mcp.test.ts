@@ -2,6 +2,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { env } from "cloudflare:test";
 import { expect, it } from "vitest";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 
 // Runs in the "runtime" Vitest project: open local-development mode, no API_TOKEN.
 // Even here the MCP tools take no agent id, so acting as an agent needs an agent token.

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { runDoctor } from "../../src/client/doctor";
 import { runPreToolUseHook } from "../../src/client/hook";
 import worker from "../../src/index";
+import "../../src/mcp/server"; // loaded here, not inside the first test that calls /mcp (tests/mcp-preload.test.ts)
 
 // docs/issues/082 against the real Worker, Coordinator Durable Object and SQLite store, with the
 // operator secret and the GitHub App's secrets bound ("runtime-operator" project). `alm doctor`
