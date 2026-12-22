@@ -8,6 +8,7 @@ import { isHosted, isNotConfigured, isSecured } from "./core/config";
 import { DEFAULT_TENANT } from "./core/tenancy";
 import { runScheduledCanary, type CanaryEnv } from "./ops/canary";
 import { forward, handleTenantRoute, routeToWorkspace, TENANT_WORKSPACE_ROUTE } from "./tenancy/gateway";
+import { limitClient, type LimitEnv } from "./tenancy/limits";
 
 export { Coordinator, TenantRegistry };
 
@@ -19,7 +20,7 @@ export { Coordinator, TenantRegistry };
 // Tenant lifecycle, served by handleTenantRoute (docs/design.md, "Tenants"):
 //   POST /v1/tenants {id,label?} -> enrollment code   GET /v1/tenants    operator
 //   GET  /v1/tenants/<t>           GET .../events                        operator or the tenant's administrator
-//   POST /v1/tenants/<t>/suspend | resume | installations | installations/remove | enrollment   operator
+//   POST /v1/tenants/<t>/suspend | resume | installations | installations/remove | enrollment | limits   operator
 //   POST /v1/tenants/<t>/enroll {code}  .../recover {recoveryCode}       whoever holds the code (docs/issues/070)
 //   POST /v1/tenants/<t>/rotate | recovery-code                          the tenant's administrator (never the operator)
 //   POST|GET /v1/tenants/<t>/workspaces {name}                           the tenant's administrator
@@ -65,7 +66,7 @@ function isDefaultTenantPath(pathname: string): boolean {
 // Scheduled work, by cron (wrangler.jsonc): the hourly GitHub resync (docs/issues/076), in production and staging, and
 // the canary (docs/issues/075), whose cron exists only in `env.staging`.
 const worker = {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env & LimitEnv): Promise<Response> {
     // Live dashboard (docs/issues/006): serves /dashboard. A /live socket continues below and is
     // authorized in the Coordinator like GET state; this only moves its token into the header.
     const url = new URL(request.url);
@@ -76,6 +77,12 @@ const worker = {
     // Fail closed: no API_TOKEN and no ALLOW_OPEN_MODE=true means nothing else is served.
     if (isNotConfigured(env)) {
       return json({ error: "not_configured", message: "API_TOKEN is not set. Set it with `wrangler secret put API_TOKEN`; for local development only, set ALLOW_OPEN_MODE=true." }, 503);
+    }
+    // Per client address, before anything reaches the registry or a workspace (docs/issues/072). A GitHub delivery is
+    // not counted: all tenants' come from the same few addresses, and its signature is checked before the registry resolves anything.
+    if (url.pathname !== "/github/webhook") {
+      const limited = await limitClient(env, request);
+      if (limited) return limited;
     }
     // A hosted deployment does not offer the default tenant (docs/issues/069).
     if (isHosted(env) && isDefaultTenantPath(url.pathname)) return json({ error: "not_found" }, 404);
@@ -118,13 +125,13 @@ const worker = {
     if (!routed.ok) return routed.response;
     return forward(routed.routed, request, operation, url.search);
   },
-  async scheduled(controller: ScheduledController, env: Env & CanaryEnv, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env & LimitEnv & CanaryEnv, ctx: ExecutionContext): Promise<void> {
     if (controller.cron === RESYNC_CRON) {
       if (!isNotConfigured(env) && githubConfigured(env)) ctx.waitUntil(resyncAll(env, "cron"));
       return;
     }
     ctx.waitUntil(runScheduledCanary(env, (request) => worker.fetch(request, env)));
   },
-} satisfies ExportedHandler<Env & CanaryEnv>;
+} satisfies ExportedHandler<Env & LimitEnv & CanaryEnv>;
 
 export default worker;

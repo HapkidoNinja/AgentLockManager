@@ -26,16 +26,50 @@ export const DEFAULT_TENANT = "default";
 export const TENANT_HEADER = "x-alm-tenant";
 /** Set by the Worker when it has authenticated the tenant's administrator. Carries that tenant's id. */
 export const TENANT_ADMIN_HEADER = "x-alm-tenant-admin";
+/** Set by the Worker for a tenant's workspace: the most active agents it may have (docs/issues/072). */
+export const TENANT_AGENT_LIMIT_HEADER = "x-alm-tenant-agent-limit";
 
 export const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 export const WORKSPACE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
 /** Ids that cannot name a tenant: the default tenant, and words that appear in routes. */
 const RESERVED_TENANTS: ReadonlySet<string> = new Set([DEFAULT_TENANT, "operator", "tenants", "workspaces", "system", "admin"]);
 
-/** A fixed sanity bound on one tenant's workspaces. It is not a quota: per-tenant limits are deferred (issue 049). */
+/** The most workspaces the operator can allow one tenant. Each tenant's own limit is in its limits record (TENANT_LIMITS). */
 export const MAX_WORKSPACES_PER_TENANT = 200;
 export const MAX_INSTALLATIONS_PER_TENANT = 20;
 const EVENT_READ_LIMIT = 500;
+
+/**
+ * Each tenant's quotas (docs/issues/072): what a tenant gets unless the operator sets another value, and the most
+ * the operator can set. The least is 1; to stop a tenant altogether, suspend it.
+ */
+export const TENANT_LIMITS = {
+  workspaces: { default: 50, max: MAX_WORKSPACES_PER_TENANT },
+  /** Agents that are not revoked, in one workspace. */
+  agentsPerWorkspace: { default: 100, max: 1000 },
+  /** Requests to the tenant's workspaces, all together. Approximate, and counted per Cloudflare location. */
+  requestsPerMinute: { default: 6000, max: 60_000 },
+  /** Open pull requests the merge check watches in one workspace. The maximum is the watcher's own (MAX_WATCHES). */
+  watchesPerWorkspace: { default: 500, max: 500 },
+} as const;
+export type TenantLimitName = keyof typeof TENANT_LIMITS;
+export type TenantLimits = Record<TenantLimitName, number>;
+const LIMIT_NAMES = Object.keys(TENANT_LIMITS) as TenantLimitName[];
+
+/** The limits in force: the operator's values where set, the defaults elsewhere. */
+export function limitsFor(set: Partial<TenantLimits> = {}): TenantLimits {
+  return Object.fromEntries(LIMIT_NAMES.map((n) => [n, set[n] ?? TENANT_LIMITS[n].default])) as TenantLimits;
+}
+
+/**
+ * A new active agent is refused at the tenant's limit. The Coordinator calls this in the same synchronous step as
+ * the registration, so two registrations cannot both take the last place.
+ */
+export function checkAgentQuota(activeAgents: number, limit: number): void {
+  if (activeAgents >= limit) {
+    throw new TenantError("tenant_limit", `This workspace has the most active agents the tenant's limits allow (${limit}). Revoke one, or ask the operator to raise agentsPerWorkspace.`, "agentsPerWorkspace");
+  }
+}
 
 /** How long an enrollment code can be redeemed after it is issued (docs/issues/070). */
 export const ENROLLMENT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -65,6 +99,8 @@ export const TENANT_EVENTS = [
   "tenant_deletion_started",
   "tenant_deleted",
   "installation_deleted",
+  // Issue 072: the operator changed the tenant's limits.
+  "tenant_limits_changed",
 ] as const;
 export type TenantEventName = (typeof TENANT_EVENTS)[number];
 
@@ -103,6 +139,8 @@ export interface TenantRecord {
    * and only a repeat of the deletion, which finishes it, changes anything.
    */
   deletingSince?: number;
+  /** Limits the operator set (issue 072). Absent ones are the defaults in TENANT_LIMITS. */
+  limits?: Partial<TenantLimits>;
 }
 
 /** A tenant as listed: no credential, code or hash. */
@@ -124,6 +162,8 @@ export interface TenantInfo {
   deletingSince?: number;
   workspaceCount: number;
   installations: number[];
+  /** The limits in force (issue 072). */
+  limits: TenantLimits;
 }
 
 export interface WorkspaceRecord {
@@ -148,6 +188,16 @@ export interface InstallationBinding {
   tenantId: string;
   status: TenantStatus;
   workspaces: string[];
+  /** Most pull requests each of the workspaces may watch (issue 072). */
+  watchesPerWorkspace: number;
+}
+
+/** What a resync of one tenant covers (issue 076), and its watch limit per workspace (issue 072). */
+export interface ResyncPlan {
+  tenantId: string;
+  installations: number[];
+  workspaces: string[];
+  watchesPerWorkspace: number;
 }
 
 /** Where a workspace or tenant deletion stands, as the directory decides it (issue 071). */
@@ -189,10 +239,11 @@ export interface TenantEvent {
 export type TenantCaller = { role: "operator" } | { role: "open" } | { role: "tenant_admin"; tenantId: string; credentialHash: string };
 
 /** `unavailable`: a step outside the directory (purging a workspace's storage) failed; the same request finishes it. */
-export type TenantErrorCode = "unauthorized" | "forbidden" | "not_found" | "conflict" | "invalid_input" | "limit" | "unavailable";
+export type TenantErrorCode = "unauthorized" | "forbidden" | "not_found" | "conflict" | "invalid_input" | "tenant_limit" | "unavailable";
 
 export class TenantError extends Error {
-  constructor(readonly code: TenantErrorCode, message: string) {
+  /** `limit`: which limit a `tenant_limit` refusal is about. */
+  constructor(readonly code: TenantErrorCode, message: string, readonly limit?: TenantLimitName | "installations") {
     super(message);
     this.name = "TenantError";
   }
@@ -205,6 +256,8 @@ export interface Resolution {
   workspace: boolean;
   /** The presented credential is this tenant's administrator credential. */
   admin: boolean;
+  /** The tenant's limits (issue 072). Absent for an unknown tenant. */
+  limits?: TenantLimits;
 }
 
 export interface TenantStore {
@@ -347,6 +400,7 @@ export class TenantDirectory {
       ...(t.deletingSince !== undefined ? { deletingSince: t.deletingSince } : {}),
       workspaceCount: this.store.countWorkspaces(t.id),
       installations: this.store.installationsOf(t.id),
+      limits: limitsFor(t.limits),
     };
   }
 
@@ -415,6 +469,41 @@ export class TenantDirectory {
         return this.info(next);
       }
       return this.info(t);
+    });
+  }
+
+  /**
+   * Changes the tenant's limits (issue 072). Operator only. `changes` names the limits to change; `null` puts one back
+   * to its default. All of it applies or none. A limit below what the tenant already has removes nothing: it only
+   * refuses more. Idempotent: no change writes no event.
+   */
+  setLimits(tenantId: string, changes: unknown, by: TenantCaller): TenantInfo {
+    this.requireOperator(by);
+    if (changes === null || typeof changes !== "object" || Array.isArray(changes) || Object.keys(changes).length === 0) {
+      throw new TenantError("invalid_input", `Give at least one limit: ${LIMIT_NAMES.join(", ")}.`);
+    }
+    const entries = Object.entries(changes as Record<string, unknown>);
+    for (const [name, value] of entries) {
+      if (!Object.hasOwn(TENANT_LIMITS, name)) throw new TenantError("invalid_input", `Unknown limit. The limits are ${LIMIT_NAMES.join(", ")}.`);
+      const max = TENANT_LIMITS[name as TenantLimitName].max;
+      if (value !== null && (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > max)) {
+        throw new TenantError("invalid_input", `${name} must be a whole number from 1 to ${max}, or null for the default.`);
+      }
+    }
+    return this.store.transaction(() => {
+      const t = this.mustGet(tenantId);
+      this.refuseWhileDeleting(t);
+      const limits: Partial<TenantLimits> = { ...t.limits };
+      for (const [name, value] of entries as [TenantLimitName, number | null][]) {
+        if (value === null) delete limits[name];
+        else limits[name] = value;
+      }
+      const next: TenantRecord = { ...t, limits };
+      const [was, now] = [limitsFor(t.limits), limitsFor(limits)];
+      const changed = LIMIT_NAMES.filter((n) => was[n] !== now[n]).map((n) => `${n}: ${was[n]} -> ${now[n]}`);
+      this.store.putTenant(next);
+      if (changed.length > 0) this.store.appendEvent({ ts: this.now(), event: "tenant_limits_changed", tenantId, actor: this.actorOf(by), detail: changed.join("; ") });
+      return this.info(next);
     });
   }
 
@@ -520,7 +609,7 @@ export class TenantDirectory {
       const owner = this.store.getInstallation(id);
       if (owner !== undefined && owner !== tenantId) throw new TenantError("conflict", "That installation belongs to another tenant.");
       if (owner === undefined) {
-        if (this.store.installationsOf(tenantId).length >= MAX_INSTALLATIONS_PER_TENANT) throw new TenantError("limit", "Too many installations for this tenant.");
+        if (this.store.installationsOf(tenantId).length >= MAX_INSTALLATIONS_PER_TENANT) throw new TenantError("tenant_limit", "Too many installations for this tenant.", "installations");
         this.store.putInstallation(id, tenantId);
         this.store.deletePendingInstallation(id); // bound: no longer waiting for the operator
         this.store.appendEvent({ ts: this.now(), event: "installation_bound", tenantId, installationId: id, actor: this.actorOf(by) });
@@ -562,7 +651,10 @@ export class TenantDirectory {
         throw new TenantError("conflict", "That workspace is being deleted. Repeat its DELETE to finish, then create it again.");
       }
       if (existing) return { workspace: existing, created: false };
-      if (this.store.countWorkspaces(tenantId) >= MAX_WORKSPACES_PER_TENANT) throw new TenantError("limit", "This tenant has the most workspaces the service allows.");
+      const max = limitsFor(t.limits).workspaces;
+      if (this.store.countWorkspaces(tenantId) >= max) {
+        throw new TenantError("tenant_limit", `This tenant has the most workspaces its limits allow (${max}). Delete one, or ask the operator to raise the limit.`, "workspaces");
+      }
       const workspace = { tenantId, name: checked, createdAt: this.now() };
       this.store.putWorkspace(workspace);
       this.store.appendEvent({ ts: workspace.createdAt, event: "workspace_created", tenantId, workspace: checked, actor: this.actorOf(by) });
@@ -749,7 +841,7 @@ export class TenantDirectory {
   /** The tenant that owns an installation and every workspace it has, whatever the tenant's status. Undefined: no tenant owns it. */
   installationBinding(installationId: number): InstallationBinding | undefined {
     const bound = this.tenantForInstallation(installationId);
-    return bound ? { installationId, ...bound, workspaces: this.workspaceNames(bound.tenantId) } : undefined;
+    return bound ? { installationId, ...bound, workspaces: this.workspaceNames(bound.tenantId), watchesPerWorkspace: this.limitsOf(bound.tenantId).watchesPerWorkspace } : undefined;
   }
 
   /** Every installation a tenant owns, for the hourly resync (issue 076). */
@@ -758,12 +850,12 @@ export class TenantDirectory {
   }
 
   /** What a resync of one tenant covers (issue 076): its installations and workspaces. The tenant's administrator only. */
-  resyncPlan(tenantId: string, by: TenantCaller): { tenantId: string; installations: number[]; workspaces: string[] } {
+  resyncPlan(tenantId: string, by: TenantCaller): ResyncPlan {
     const t = this.requireTenantAdmin(tenantId, by);
     this.refuseWhileDeleting(t);
     if (t.status !== "active") throw new TenantError("forbidden", "The tenant is suspended.");
     const workspaces = this.store.listWorkspaces(tenantId).filter((w) => w.deletingSince === undefined);
-    return { tenantId, installations: this.store.installationsOf(tenantId), workspaces: workspaces.map((w) => w.name) };
+    return { tenantId, installations: this.store.installationsOf(tenantId), workspaces: workspaces.map((w) => w.name), watchesPerWorkspace: limitsFor(t.limits).watchesPerWorkspace };
   }
 
   // ----- Routing: used by the Worker only -----
@@ -781,6 +873,7 @@ export class TenantDirectory {
       tenant: t.status,
       workspace: this.hasWorkspace(tenantId, workspace),
       admin: this.credentialKind(t, credentialHash) !== undefined,
+      limits: limitsFor(t.limits),
     };
   }
 
@@ -789,6 +882,11 @@ export class TenantDirectory {
     const tenantId = this.store.getInstallation(installationId);
     const t = tenantId === undefined ? undefined : this.store.getTenant(tenantId);
     return t ? { tenantId: t.id, status: t.deletingSince !== undefined ? "suspended" : t.status } : undefined;
+  }
+
+  /** A tenant's limits, for the GitHub webhook. Used by the registry only. */
+  limitsOf(tenantId: string): TenantLimits {
+    return limitsFor(this.store.getTenant(tenantId)?.limits);
   }
 
   /** Whether a workspace belongs to a tenant and is not being deleted. For the GitHub mapping, which has no credential to present. */

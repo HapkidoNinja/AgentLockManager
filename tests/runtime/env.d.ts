@@ -1,5 +1,6 @@
 import type { Coordinator } from "../../src/do/coordinator";
 import type { TenantRegistry } from "../../src/do/registry";
+import type { RateLimitBinding } from "../../src/tenancy/limits";
 
 // Types the bindings that `env` from "cloudflare:test" exposes (see wrangler.jsonc).
 declare global {
@@ -7,6 +8,8 @@ declare global {
     interface Env {
       COORDINATOR: DurableObjectNamespace<Coordinator>;
       TENANTS: DurableObjectNamespace<TenantRegistry>;
+      CLIENT_RATE_LIMIT?: RateLimitBinding;
+      TENANT_RATE_LIMIT?: RateLimitBinding;
       API_TOKEN?: string;
       ALLOW_OPEN_MODE?: string;
       HOSTED_MODE?: string;

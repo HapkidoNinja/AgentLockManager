@@ -164,12 +164,17 @@ export class GitHubWatcher {
 
   // ----- Requests from the webhook handler -----
 
-  /** Records a pull request to check and makes it due now. */
-  track(req: TrackRequest): void {
+  /**
+   * Records a pull request to check and makes it due now. With `maxWatches` (a tenant's limit, docs/issues/072), a
+   * pull request not watched yet is refused at the limit: false, and nothing changes. Without it, the least recently
+   * requested one makes room.
+   */
+  track(req: TrackRequest, maxWatches?: number): boolean {
     const { repoId, number } = req.ref;
-    this.storage.transactionSync(() => {
+    return this.storage.transactionSync(() => {
       const current = this.read(repoId, number);
       if (!current) {
+        if (maxWatches !== undefined && this.countWatches() >= maxWatches) return false;
         if (!this.anyWatch()) this.setCursor(ledgerTail(this.engine, 0).maxSeq);
         this.evictForRoom();
       }
@@ -189,6 +194,7 @@ export class GitHubWatcher {
          ON CONFLICT (repo_id, number) DO UPDATE SET watch = excluded.watch, due_at = excluded.due_at, mark = excluded.mark, updated_at = excluded.updated_at`,
         repoId, number, JSON.stringify(watch), this.now(), (current?.mark ?? 0) + 1, this.now(),
       );
+      return true;
     });
   }
 
@@ -215,7 +221,7 @@ export class GitHubWatcher {
    * is made due to be fetched again. The list itself decides nothing (issue 057): no watch is removed and no check
    * is posted because of it, and a failing watch keeps its count. Never evicts a watch to make room.
    */
-  resync({ repo, pulls, complete, detailsUrl }: ResyncRequest): ResyncResult {
+  resync({ repo, pulls, complete, detailsUrl }: ResyncRequest, maxWatches: number = MAX_WATCHES): ResyncResult {
     return this.storage.transactionSync(() => {
       const result: ResyncResult = { tracked: 0, refreshed: 0, skipped: 0 };
       const listed = new Set<number>();
@@ -224,11 +230,11 @@ export class GitHubWatcher {
         const ref: PullRef = { ...repo, number: facts.number };
         const row = this.read(repo.repoId, facts.number);
         if (!row) {
-          if (this.countWatches() >= MAX_WATCHES) {
+          // At the tenant's limit (docs/issues/072) it is refused, as from a webhook. Nothing makes room for a list.
+          if (this.countWatches() >= MAX_WATCHES || !this.track({ ref, detailsUrl }, maxWatches)) {
             result.skipped++;
             continue;
           }
-          this.track({ ref, detailsUrl });
           result.tracked++;
           continue;
         }

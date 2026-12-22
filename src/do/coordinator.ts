@@ -6,7 +6,8 @@ import { verifyStore } from "../core/invariants";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
 import type { ResyncRequest, ResyncResult } from "../github/resync";
 import { GitHubWatcher, type TrackRequest } from "../github/watcher";
-import { DEFAULT_TENANT, TENANT_ADMIN_HEADER, TENANT_HEADER, tenantOfDoName } from "../core/tenancy";
+import { checkAgentQuota, DEFAULT_TENANT, limitsFor, TENANT_ADMIN_HEADER, TENANT_AGENT_LIMIT_HEADER, TENANT_HEADER, TenantError, tenantOfDoName } from "../core/tenancy";
+import { RESOLVE_CACHE_MS } from "../tenancy/limits";
 import { opsEvent, securityEvent } from "../ops/events";
 import { runProbes } from "./prober";
 import type { TenantRegistry } from "./registry";
@@ -93,6 +94,8 @@ export class Coordinator extends DurableObject<Env> {
   private github!: GitHubWatcher;
   /** The tenant that owns this workspace (docs/issues/049), kept in storage so it survives eviction. Unset until the first request or bindTenant. */
   private tenant?: TenantBinding;
+  /** Set by a purge, in memory only: the Worker may still route to the deleted workspace for a few seconds (docs/issues/072). */
+  private purged?: { tenantId: string; until: number };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -201,6 +204,11 @@ export class Coordinator extends DurableObject<Env> {
           result = this.engine.defineResource(body as any, principal);
           break;
         case "POST agents": {
+          // The tenant's limit (docs/issues/072), stamped by the Worker. Still synchronous, so the count cannot go stale.
+          if (this.tenant && this.tenant.tenantId !== DEFAULT_TENANT) {
+            const limit = Number(request.headers.get(TENANT_AGENT_LIMIT_HEADER) ?? limitsFor().agentsPerWorkspace);
+            checkAgentQuota(this.store.listAgents().filter((a) => a.revokedAt === undefined).length, limit);
+          }
           const { agent, token } = this.engine.enrollAgent(body.name, body.meta, minted!.hash, body.label, principal, body.expiresInSeconds);
           result = { ...agent, token: minted!.token, tokenId: token.id, expiresAt: token.expiresAt };
           break;
@@ -266,6 +274,9 @@ export class Coordinator extends DurableObject<Env> {
       if (err instanceof AccessError) {
         return json({ error: err.code, message: err.message }, err.code === "unauthorized" ? 401 : 403);
       }
+      if (err instanceof TenantError && err.code === "tenant_limit") {
+        return json({ error: err.code, limit: err.limit, message: err.message }, 429);
+      }
       if (err instanceof InputError) {
         return json({ error: err.code, field: err.field, message: err.message }, err.code === "payload_too_large" ? 413 : 400);
       }
@@ -324,10 +335,11 @@ export class Coordinator extends DurableObject<Env> {
   /**
    * Records a pull request to check. The check run is posted from the alarm. `tenantId` is the tenant
    * the Worker resolved for the installation; a workspace of another tenant refuses it (docs/issues/049).
+   * `maxWatches` is that tenant's limit: "tenant_limit" when a new pull request does not fit (docs/issues/072).
    */
-  async githubTrack(request: TrackRequest, tenantId: string = DEFAULT_TENANT): Promise<boolean> {
+  async githubTrack(request: TrackRequest, tenantId: string = DEFAULT_TENANT, maxWatches?: number): Promise<boolean | "tenant_limit"> {
     if (!this.acceptsTenant(tenantId)) return false;
-    this.github.track(request);
+    if (!this.github.track(request, maxWatches)) return "tenant_limit";
     await this.afterCommit(await this.operatorHash());
     return true;
   }
@@ -355,12 +367,12 @@ export class Coordinator extends DurableObject<Env> {
     return forgotten;
   }
 
-  /** Compares one repository's open pull requests, as GitHub lists them, with the watches (docs/issues/076). False for another tenant's workspace. */
-  async githubResync(request: ResyncRequest, tenantId: string = DEFAULT_TENANT): Promise<ResyncResult | false> {
+  /** Compares one repository's open pull requests, as GitHub lists them, with the watches (docs/issues/076). `maxWatches` is the tenant's limit (docs/issues/072). False for another tenant's workspace. */
+  async githubResync(request: ResyncRequest, tenantId: string = DEFAULT_TENANT, maxWatches?: number): Promise<ResyncResult | false> {
     // Nothing open and never used: do not bring a default-tenant workspace into being for it.
     if (!this.tenant && tenantId === DEFAULT_TENANT && request.pulls.length === 0) return { tracked: 0, refreshed: 0, skipped: 0 };
     if (!this.acceptsTenant(tenantId)) return false;
-    const result = this.github.resync(request);
+    const result = this.github.resync(request, maxWatches);
     await this.afterCommit(await this.operatorHash());
     return result;
   }
@@ -415,6 +427,8 @@ export class Coordinator extends DurableObject<Env> {
     };
     if (!this.nameAgrees(wanted)) return refuse("name_mismatch");
     if (!this.tenant) {
+      // Just deleted, and the Worker's cached route has not run out: an unknown token's answer, not a routing fault.
+      if (this.purged?.tenantId === wanted && Date.now() < this.purged.until) return json({ error: "unauthorized", message: "Invalid or revoked token." }, 401);
       if (wanted !== DEFAULT_TENANT) return refuse("unbound_workspace");
       this.setBinding({ tenantId: DEFAULT_TENANT, suspended: false });
     } else if (this.tenant.tenantId !== wanted) {
@@ -447,6 +461,7 @@ export class Coordinator extends DurableObject<Env> {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.open();
+    this.purged = { tenantId, until: Date.now() + 2 * RESOLVE_CACHE_MS };
     // The registry's workspace_deleted event is the record of the purge; the reply carries the proof.
     return { purged: true, rows: this.storedRows() };
   }

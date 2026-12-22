@@ -24,6 +24,15 @@ const GITHUB_TEST_BINDINGS = {
   TEST_GITHUB_APP_PUBLIC_KEY: appKeys.publicKey,
 };
 
+/**
+ * The rate limiting bindings (docs/issues/072) with room to spare: every test request comes without a client address,
+ * so all of them share one bucket. Tests of the limits hand the Worker their own bindings, or a tenant a low limit.
+ */
+const RATE_LIMITS = {
+  CLIENT_RATE_LIMIT: { namespace_id: "7201", simple: { limit: 1_000_000, period: 10 as const } },
+  TENANT_RATE_LIMIT: { namespace_id: "7202", simple: { limit: 600_000, period: 60 as const } },
+};
+
 // Three projects: pure-logic tests run in Node; runtime tests run inside workerd with a
 // real Durable Object and SQLite storage, once in open mode (no API_TOKEN) and once with
 // an operator secret bound.
@@ -38,7 +47,7 @@ export default defineConfig({
           cloudflareTest({
             wrangler: { configPath: "./wrangler.jsonc" },
             // ALLOW_OPEN_MODE: without a secret the service fails closed, so this project opts in to open mode (docs/issues/069).
-            miniflare: { compatibilityFlags: ["nodejs_compat"], bindings: { ALLOW_OPEN_MODE: "true" } }, // test runner needs node:* modules
+            miniflare: { compatibilityFlags: ["nodejs_compat"], ratelimits: RATE_LIMITS, bindings: { ALLOW_OPEN_MODE: "true" } }, // test runner needs node:* modules
           }),
         ],
         test: { name: "runtime", include: ["tests/runtime/**/*.test.ts"] },
@@ -50,7 +59,7 @@ export default defineConfig({
         plugins: [
           cloudflareTest({
             wrangler: { configPath: "./wrangler.jsonc" },
-            miniflare: { compatibilityFlags: ["nodejs_compat"], bindings: { API_TOKEN: OPERATOR_TOKEN, ...GITHUB_TEST_BINDINGS } },
+            miniflare: { compatibilityFlags: ["nodejs_compat"], ratelimits: RATE_LIMITS, bindings: { API_TOKEN: OPERATOR_TOKEN, ...GITHUB_TEST_BINDINGS } },
           }),
         ],
         test: { name: "runtime-operator", include: ["tests/runtime-operator/**/*.test.ts"] },

@@ -356,6 +356,29 @@ describe("resync", () => {
     expect(await numbers(t.stub)).toEqual([7]);
   });
 
+  it("stops at the tenant's watch limit (072), on request and from the cron, exactly where a webhook does", async () => {
+    const t = await tenant();
+    expect((await api("POST", `/v1/tenants/${t.id}/limits`, OPERATOR, { watchesPerWorkspace: 2 })).status).toBe(200);
+    fake.setInstallation(REPO.installationId, [REPO_DATA]);
+    for (const n of [8, 9]) fake.setPull(REPO.fullName, n, { ...fixture("pulls.get", t.agent.id), number: n }, fixture("pulls.files"));
+    const open = (n: number) => send("pull_request.opened", t.agent.id, (p) => void (p.pull_request.number = p.number = n));
+
+    // Three are open and two fit. The third is reported, not failed, and pushes nobody out.
+    expect(await resync(t)).toMatchObject({ status: 200, body: { ok: true, openPulls: 3, tracked: 2, skipped: 1, failures: 0 } });
+    const kept = await numbers(t.stub);
+    expect(kept).toHaveLength(2);
+    const left = [7, 8, 9].find((n) => !kept.includes(n))!;
+    expect(await open(left)).toMatchObject({ status: 429, body: { error: "tenant_limit", limit: "watchesPerWorkspace" } });
+    await runCron(RESYNC_CRON, { GITHUB_REQUIRE_TENANT: "true" });
+    expect(await numbers(t.stub)).toEqual(kept);
+
+    // Room again: the next hourly run takes it on.
+    await t.stub.githubForget(REPO.id, kept[0], t.id);
+    fake.setPull(REPO.fullName, kept[0], { ...fixture("pulls.get", t.agent.id), number: kept[0], state: "closed" }, fixture("pulls.files"));
+    await runCron(RESYNC_CRON, { GITHUB_REQUIRE_TENANT: "true" });
+    expect(await numbers(t.stub)).toEqual([kept[1], left].sort());
+  });
+
   it("the default tenant's resync is the operator's, and does not exist in hosted mode", async () => {
     const stub = coordinator("default", WS);
     await futureClock(stub);

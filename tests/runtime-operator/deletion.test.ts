@@ -1,5 +1,5 @@
 import { env, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { hashToken } from "../../src/core/engine";
 import worker from "../../src/index";
 import { frames } from "../runtime/live-frames";
@@ -16,6 +16,11 @@ import { frames } from "../runtime/live-frames";
 const OPERATOR = env.API_TOKEN as string;
 const ORIGIN = "https://example.test";
 let counter = 0;
+
+// The first /mcp request loads the MCP SDK, which can outlast a test's 5 s on a busy machine (see tests/runtime/limits.test.ts).
+beforeAll(async () => {
+  await import("../../src/mcp/server");
+}, 60_000);
 
 interface Reply {
   status: number;

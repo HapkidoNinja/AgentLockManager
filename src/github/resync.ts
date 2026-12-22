@@ -12,7 +12,7 @@
 // No Cloudflare runtime imports: unit tests can run this in Node with fake namespaces.
 
 import { requiresTenant } from "../core/config";
-import { DEFAULT_TENANT, doNameFor, type InstallationBinding } from "../core/tenancy";
+import { DEFAULT_TENANT, doNameFor, type InstallationBinding, type ResyncPlan } from "../core/tenancy";
 import type { Env } from "../do/coordinator";
 import { opsEvent } from "../ops/events";
 import { registry } from "../tenancy/gateway";
@@ -68,8 +68,15 @@ function mapRepo(env: Env, fullName: string, owned: ReadonlySet<string> | undefi
   return mapped.workspace;
 }
 
+/** Who an installation is resynced for: a tenant with its workspaces and watch limit (docs/issues/072), or the default tenant, which has neither. */
+interface Owner {
+  tenantId: string;
+  workspaces?: ReadonlySet<string>;
+  maxWatches?: number;
+}
+
 /** Resyncs one installation. Never throws: a failure is counted and logged, and the rest goes on. */
-async function resyncInstallation(env: Env, client: GitHubClient, installationId: number, tenantId: string, owned: ReadonlySet<string> | undefined, origin: string | undefined, sum: ResyncSummary): Promise<void> {
+async function resyncInstallation(env: Env, client: GitHubClient, installationId: number, { tenantId, workspaces: owned, maxWatches }: Owner, origin: string | undefined, sum: ResyncSummary): Promise<void> {
   sum.installations++;
   let token: string;
   let repos;
@@ -96,6 +103,7 @@ async function resyncInstallation(env: Env, client: GitHubClient, installationId
           ...(origin?.startsWith("https://") ? { detailsUrl: `${origin}${dashboard}` } : {}),
         },
         tenantId,
+        maxWatches,
       );
       if (result === false) throw new Error("the workspace refused the tenant");
       sum.repositories++;
@@ -116,11 +124,11 @@ function report(trigger: "cron" | "request", tenantId: string | undefined, sum: 
 }
 
 /** Resyncs one tenant's installations, on its administrator's request. */
-export async function resyncTenant(env: Env, plan: { tenantId: string; installations: number[]; workspaces: string[] }, origin: string): Promise<ResyncSummary> {
+export async function resyncTenant(env: Env, plan: ResyncPlan, origin: string): Promise<ResyncSummary> {
   const sum = emptySummary();
   const client = clientFor(env);
-  const owned = new Set(plan.workspaces);
-  for (const id of plan.installations) await resyncInstallation(env, client, id, plan.tenantId, owned, origin, sum);
+  const owner: Owner = { tenantId: plan.tenantId, workspaces: new Set(plan.workspaces), maxWatches: plan.watchesPerWorkspace };
+  for (const id of plan.installations) await resyncInstallation(env, client, id, owner, origin, sum);
   return report("request", plan.tenantId, sum);
 }
 
@@ -143,9 +151,9 @@ export async function resyncAll(env: Env, trigger: "cron" | "request", opts: { o
       if (installation.suspended_at) continue; // GitHub gives no token for it
       if (owner) {
         if (opts.only === "default" || owner.status !== "active") continue;
-        await resyncInstallation(env, client, installation.id, owner.tenantId, new Set(owner.workspaces), opts.origin, sum);
+        await resyncInstallation(env, client, installation.id, { tenantId: owner.tenantId, workspaces: new Set(owner.workspaces), maxWatches: owner.watchesPerWorkspace }, opts.origin, sum);
       } else if (!requiresTenant(env)) {
-        await resyncInstallation(env, client, installation.id, DEFAULT_TENANT, undefined, opts.origin, sum);
+        await resyncInstallation(env, client, installation.id, { tenantId: DEFAULT_TENANT }, opts.origin, sum);
       }
     }
   } catch (err) {
