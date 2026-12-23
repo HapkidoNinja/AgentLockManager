@@ -100,4 +100,6 @@ export interface PruneResult {
   nonces: number;
   /** True if eligible rows remain, so the next run should follow at once. */
   more: boolean;
+  /** Set when open pull requests lost token history to its fixed limit (docs/issues/129): their checks must run again. */
+  historyDropped?: true;
 }

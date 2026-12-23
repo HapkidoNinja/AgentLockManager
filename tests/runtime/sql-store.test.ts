@@ -13,6 +13,7 @@ import { pathNormalizationSuite } from "../path-normalization.suite";
 import { probeSuite } from "../probe.suite";
 import { reachabilitySuite } from "../reachability.suite";
 import { retentionSuite } from "../retention.suite";
+import { tokenHistorySuite } from "../token-history.suite";
 
 let counter = 0;
 
@@ -85,6 +86,12 @@ describe("lease mode in the ledger over SqlStore", () =>
 
 describe("batch claims over SqlStore", () =>
   batchClaimSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("token history over SqlStore", () =>
+  tokenHistorySuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

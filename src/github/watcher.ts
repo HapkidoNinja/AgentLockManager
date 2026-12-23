@@ -28,6 +28,7 @@
 import type { CoordinationEngine } from "../core/engine";
 import { mergeVerdict, type MergeVerdict } from "../core/metrics";
 import { ALL_PATHS, canonicalPath, coversPath, isPathKey, parseFilePath, parsePathKey, type PathPattern } from "../core/paths";
+import type { WatchedChanges } from "../core/token-history";
 import type { LedgerEvent } from "../core/types";
 import { ledgerTail } from "../dashboard/live";
 import { sendAlert } from "../ops/canary";
@@ -63,6 +64,8 @@ interface Watch {
   id?: string;
   ref: PullRef;
   facts?: PullFacts;
+  /** What the last known facts declared, kept while `facts` are fetched again: retention still needs it (docs/issues/129). */
+  declared?: Declared;
   /** The changed files listed for a head SHA. The paths themselves are in github_pull_files. */
   files?: { sha: string; count: number; complete: boolean };
   detailsUrl?: string;
@@ -73,6 +76,11 @@ interface Watch {
   failures: number;
   /** An alert went out for the present run of failures (docs/issues/076). Cleared by a success. */
   alerted?: boolean;
+}
+
+interface Declared {
+  agentId: string;
+  fences: PullFacts["fences"];
 }
 
 interface Row {
@@ -156,6 +164,13 @@ function agentIdOf(facts: PullFacts): string | undefined {
   return facts.agent.source === "branch" || facts.agent.source === "trailer" ? facts.agent.agentId : undefined;
 }
 
+/** The agent a watched pull request names, and its fences: as last known, if they are being fetched again. */
+function declaredBy(watch: Watch): Declared | undefined {
+  if (!watch.facts?.agent) return watch.declared;
+  const agentId = agentIdOf(watch.facts);
+  return agentId === undefined ? undefined : { agentId, fences: watch.facts.fences ?? [] };
+}
+
 /** Whether a watch still describes the pull request GitHub lists. The list has no count of changed files, so that is not compared. */
 function sameFacts(a: PullFacts, b: PullFacts): boolean {
   const key = (f: PullFacts) => JSON.stringify([f.state, f.headSha, f.headRef, f.author, f.agent, f.fences]);
@@ -234,6 +249,7 @@ export class GitHubWatcher {
         id: current ? current.watch.id : crypto.randomUUID(),
         ref: req.ref,
         facts: req.facts,
+        declared: current && !req.facts ? declaredBy(current.watch) : undefined,
         // Listed again on every request: the base branch, and so the diff, may have changed.
         files: undefined,
         detailsUrl: req.detailsUrl ?? current?.watch.detailsUrl ?? refused?.refusal.detailsUrl,
@@ -332,7 +348,7 @@ export class GitHubWatcher {
 
   /** Makes a watch due now and drops what is known of its pull request, so the next sync asks GitHub. */
   private refetch(row: Row, ref: PullRef): void {
-    this.write(ref.repoId, ref.number, { ...row.watch, ref, facts: undefined, files: undefined }, this.now());
+    this.write(ref.repoId, ref.number, { ...row.watch, ref, facts: undefined, declared: declaredBy(row.watch), files: undefined }, this.now());
     // A sync already under way must not mark it settled with what it read before.
     this.sql.exec("UPDATE github_pulls SET mark = mark + 1 WHERE repo_id = ? AND number = ?", ref.repoId, ref.number);
   }
@@ -497,29 +513,18 @@ export class GitHubWatcher {
     const keys = new Set(events.filter((e) => LEASE_EVENTS.has(e.event) && e.key && isPathKey(e.key)).map((e) => e.key!));
     if (keys.size === 0) return;
     const affected = new Map<string, [number, number]>();
-    // The same normalization the engine uses (issue 037), so a lease change finds every file it covers.
-    const opts = this.engine.pathOptions();
-    const insensitive = opts.case === "insensitive";
     type FileRow = { repo_id: number; number: number; path: string };
     let all: FileRow[] | undefined;
     const allRows = () => (all ??= this.sql.exec("SELECT repo_id, number, path FROM github_pull_files").toArray() as FileRow[]);
     for (const key of keys) {
-      const parsed = parsePathKey(key, opts);
-      const pattern: PathPattern = parsed.ok ? parsed.pattern : ALL_PATHS;
-      const prefix = pattern.literalPrefix.join("/");
-      // Stored paths are NFC, so in a case-sensitive workspace only files under the key's literal
-      // prefix can be covered ('/' + 1 is '0'). Case-folded names need every row.
-      const rows =
-        prefix === "" || insensitive
-          ? allRows()
-          : (this.sql
-              .exec("SELECT repo_id, number, path FROM github_pull_files WHERE path = ? OR (path >= ? AND path < ?)", prefix, `${prefix}/`, `${prefix}0`)
-              .toArray() as FileRow[]);
+      const { covers, range } = this.keyFiles(key);
+      const rows = range
+        ? (this.sql.exec("SELECT repo_id, number, path FROM github_pull_files WHERE path = ? OR (path >= ? AND path < ?)", ...range).toArray() as FileRow[])
+        : allRows();
       for (const r of rows) {
         const id = `${r.repo_id}#${r.number}`;
         if (affected.has(id)) continue;
-        const file = parseFilePath(r.path, opts);
-        if (file.ok && coversPath(pattern, file.segments)) affected.set(id, [r.repo_id, r.number]);
+        if (covers(r.path)) affected.set(id, [r.repo_id, r.number]);
       }
     }
     for (const [repoId, number] of affected.values()) {
@@ -530,6 +535,53 @@ export class GitHubWatcher {
         this.now(), repoId, number,
       );
     }
+  }
+
+  /** Makes every watch due: the history its answer comes from was built, or cut to its limit (docs/issues/129). */
+  recheckAll(): void {
+    this.sql.exec("UPDATE github_pulls SET mark = mark + 1, due_at = COALESCE(due_at, ?)", this.now());
+  }
+
+  /** What the watched pull requests need of the token history (docs/issues/129), for retention. */
+  watchedChanges(): WatchedChanges {
+    const fences: WatchedChanges["fences"] = [];
+    const pulls = new Map<string, { repo_id: number; number: number }[]>();
+    for (const r of this.sql.exec("SELECT repo_id, number, watch FROM github_pulls").toArray() as { repo_id: number; number: number; watch: string }[]) {
+      const declared = declaredBy(JSON.parse(r.watch) as Watch);
+      if (!declared) continue;
+      const { agentId } = declared;
+      for (const f of declared.fences) fences.push({ agentId, fencingToken: f.fencingToken });
+      pulls.set(agentId, [...(pulls.get(agentId) ?? []), { repo_id: r.repo_id, number: r.number }]);
+    }
+    const covers = (agentId: string, key: string): boolean => {
+      const own = pulls.get(agentId);
+      if (!own) return false;
+      const { covers: covered, range } = this.keyFiles(key);
+      return own.some(({ repo_id, number }) => {
+        const rows = range
+          ? this.sql.exec("SELECT path FROM github_pull_files WHERE repo_id = ? AND number = ? AND (path = ? OR (path >= ? AND path < ?))", repo_id, number, ...range)
+          : this.sql.exec("SELECT path FROM github_pull_files WHERE repo_id = ? AND number = ?", repo_id, number);
+        return (rows.toArray() as { path: string }[]).some((r) => covered(r.path));
+      });
+    };
+    return { fences, covers };
+  }
+
+  /**
+   * Which stored files a path key covers, with the normalization the engine uses (issue 037). Stored paths are NFC, so in a
+   * case-sensitive workspace only files under the key's literal prefix can be covered: `range` bounds them ('/' + 1 is '0').
+   * Case-folded names need every row.
+   */
+  private keyFiles(key: string): { covers: (path: string) => boolean; range?: [string, string, string] } {
+    const opts = this.engine.pathOptions();
+    const parsed = parsePathKey(key, opts);
+    const pattern: PathPattern = parsed.ok ? parsed.pattern : ALL_PATHS;
+    const prefix = pattern.literalPrefix.join("/");
+    const covers = (path: string) => {
+      const file = parseFilePath(path, opts);
+      return file.ok && coversPath(pattern, file.segments);
+    };
+    return prefix === "" || opts.case === "insensitive" ? { covers } : { covers, range: [prefix, `${prefix}/`, `${prefix}0`] };
   }
 
   /** When the next watch or refused pull request is due, for the object's alarm. */

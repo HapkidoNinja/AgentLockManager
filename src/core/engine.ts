@@ -58,6 +58,19 @@ import {
   type ReachabilityPolicy,
 } from "./reachability";
 import {
+  filesByPrefix,
+  historyComplete,
+  historyFloor,
+  nextHistoryPrune,
+  noteRestored,
+  pruneHistory,
+  recordRow,
+  resetHistoryPause,
+  spanPrefix,
+  type GrantSpan,
+  type WatchedChanges,
+} from "./token-history";
+import {
   checkProbePrefix,
   checkProbeRetries,
   checkProbeTimeout,
@@ -91,6 +104,7 @@ import {
   type ClaimResult,
   type EscalationResult,
   type FenceCheck,
+  type FenceProblem,
   type FenceValidation,
   type EngineConfig,
   type Actor,
@@ -105,11 +119,13 @@ import {
   type MergeGateMode,
   type MergeGateResult,
   type MetricsReport,
+  type NeedsToken,
   type ReachabilityState,
   type ReachabilityView,
   type ResourceSpec,
   type SettingsResult,
   type TakeoverResult,
+  type TokenHistory,
   type TokenInfo,
   type TokenRecord,
   type TokenRole,
@@ -496,6 +512,15 @@ function validateFences(fences: unknown): { key: string; fencingToken: number }[
   });
 }
 
+/** One change, as the fence rules need it: its files, and every agent's leases that may have covered them. */
+interface ChangeFiles {
+  paths: string[];
+  segments: string[][];
+  /** The files under each prefix a covering key can have (token-history.ts). */
+  byPrefix: Map<string, number[]>;
+  spans: GrantSpan[];
+}
+
 /** The earlier of two optional times. */
 function earliest(a: number | undefined, b: number | undefined): number | undefined {
   if (a === undefined) return b;
@@ -550,7 +575,9 @@ export class CoordinationEngine {
     }
     const row: LedgerEvent = { ...event, detail: clampDetail(event.detail), ts: this.now() };
     if (row.actor === undefined) delete row.actor;
-    this.store.appendLedger(row);
+    const seq = this.store.appendLedger(row);
+    // Every grant and end is a row, so the token history follows from the rows, in their transaction (docs/issues/129).
+    recordRow(this.store, { ...row, seq });
   }
 
   /**
@@ -884,6 +911,7 @@ export class CoordinationEngine {
       const last = this.store.ledgerBounds()?.maxSeq ?? 0;
       const leases = this.store.allLeases();
       const fence = leases.reduce((max, l) => Math.max(max, l.fencingToken), carry.fence);
+      noteRestored(this.store, fence);
       this.store.raiseFencingFloor(fence);
       this.store.raiseLedgerFloor(carry.ledgerSeq);
       // The verifier reads this range to explain the gap, and nothing from "; reason: " on: that is a person's text.
@@ -1632,8 +1660,9 @@ export class CoordinationEngine {
   /**
    * Checks a change to files (a pull request) against live path leases. Applying a change is
    * a write, so it conflicts with another agent's lease in either mode on any path it touches.
-   * The change's own agent, when recognised, is never blocked by its own leases. Fences the
-   * change declares must still be live and held by that agent. Read-only.
+   * The change's own agent, when recognised, is never blocked by its own leases, but every changed
+   * file it has leased needs a declared fence that passes (docs/issues/129, checkFence). While the token history that
+   * shows this is not complete, no change of a recognised agent passes. Read-only.
    */
   checkChange(req: ChangeCheckRequest): ChangeCheckResult {
     const paths = validateChangePaths(req.paths);
@@ -1670,18 +1699,26 @@ export class CoordinationEngine {
       });
     }
 
-    const fenceChecks = fences.map((f) => this.checkFence(f, own));
+    // Then neither its fences nor the files it has leased can be judged, so nothing is said about them.
+    const buildingHistory = own !== undefined && !historyComplete(this.store);
+    const byPrefix = own === undefined || buildingHistory ? new Map<string, number[]>() : filesByPrefix(paths);
+    if (!byPrefix) throw new InputError("paths", "The changed paths are too deep to check.");
+    const change: ChangeFiles = { paths, segments, byPrefix, spans: this.store.grantSpansAt([...byPrefix.keys()]) };
+    const fenceChecks = buildingHistory ? [] : fences.map((f) => this.checkFence(f, own, change));
+    const needsToken = own === undefined || buildingHistory ? [] : this.unprovenFiles(own, change, coveredByOwn, fenceChecks);
     const gate = headSha === undefined ? undefined : this.checkGate(headSha, own);
     const gateOk = this.mergeGate !== "required" || gate?.status === "passed";
     const escalation = this.changeEscalation(own);
     return {
-      ok: blocking.length === 0 && fenceChecks.every((f) => f.valid) && gateOk && !escalation?.blocks,
+      ok: !buildingHistory && blocking.length === 0 && fenceChecks.every((f) => f.valid) && needsToken.length === 0 && gateOk && !escalation?.blocks,
       checkedAt: this.now(),
       actor,
       blocking,
       ownPaths: coveredByOwn.size,
       unleasedPaths: paths.length - coveredByAny.size,
       fences: fenceChecks,
+      ...(needsToken.length > 0 ? { needsToken } : {}),
+      ...(buildingHistory ? { buildingHistory } : {}),
       ...(gate ? { gate } : {}),
       ...(escalation ? { escalation } : {}),
     };
@@ -1771,18 +1808,106 @@ export class CoordinationEngine {
     return { status, ...named };
   }
 
-  /** A declared fence is valid when a live lease on exactly that key has that token and belongs to `own`. */
-  private checkFence(f: { key: string; fencingToken: number }, own: string | undefined): FenceCheck {
-    const live = this.liveLeases(this.leasesOnKey(f.key));
-    const match = live.find((l) => l.fencingToken === f.fencingToken);
-    const newest = live.reduce<number | undefined>((max, l) => (max === undefined || l.fencingToken > max ? l.fencingToken : max), undefined);
+  /**
+   * What became of a token (docs/issues/129): one indexed read, whatever its key, escalations included. A lease past
+   * its TTL reads as expired before a sweep removes it. A pending escalation has no token yet, so no record.
+   */
+  tokenHistory(fencingToken: number): TokenHistory {
+    const r = this.store.getFenceRecord(fencingToken);
+    if (!r) return { status: "no_record", fencingToken };
+    const { key, agentId, leaseId, mode, grantedAt, supersededBy } = r;
+    let status: Exclude<TokenHistory["status"], "no_record"> = r.ended ?? "live";
+    let endedAt = r.endedAt;
+    if (status === "live") {
+      const lease = this.store.getLease(leaseId);
+      if (!lease || lease.fencingToken !== fencingToken) status = "unrecorded";
+      else if (leaseDueAt(lease) <= this.now()) [status, endedAt] = ["expired", leaseDueAt(lease)];
+    }
+    return {
+      status, fencingToken, key, agentId, leaseId,
+      ...(mode !== undefined ? { mode } : {}),
+      ...(grantedAt !== undefined ? { grantedAt } : {}),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      ...(supersededBy !== undefined ? { supersededBy } : {}),
+    };
+  }
+
+  /** The files a key covers, of `among` (by index). An escalation covers every file; any other key that is not a path covers none. */
+  private filesUnder(key: string, change: ChangeFiles, among: number[] = change.byPrefix.get(spanPrefix(key)) ?? []): number[] {
+    if (key === ESCALATION_KEY) return among;
+    if (!isPathKey(key) || among.length === 0) return [];
+    const pattern = this.pathPattern(key);
+    return among.filter((i) => coversPath(pattern, change.segments[i]));
+  }
+
+  /** One declared fence: whether it passes (judgeFence), and the key's newest live token when it does not. */
+  private checkFence(f: { key: string; fencingToken: number }, own: string | undefined, change: ChangeFiles): FenceCheck {
+    const r: FenceCheck = own === undefined ? { ...f, valid: false, problem: "no_agent" } : this.judgeFence(f, own, change);
+    if (r.valid || r.problem === "not_yours") return r;
+    const newest = this.liveLeases(this.leasesOnKey(f.key)).reduce((max, l) => Math.max(max, l.fencingToken), 0);
+    return newest > 0 && newest !== f.fencingToken ? { ...r, currentToken: newest } : r;
+  }
+
+  /**
+   * Judges one fence, for the change's recognised agent (docs/issues/129). It passes while it is the live token of
+   * that agent's lease on exactly that key, and after the agent released that lease itself, until another agent is granted
+   * a lease that could write on a changed file the key covers. Every other end refuses it, and so does history that is gone.
+   */
+  private judgeFence(f: { key: string; fencingToken: number }, own: string, change: ChangeFiles): FenceCheck {
     const base = { key: f.key, fencingToken: f.fencingToken };
-    const current = newest !== undefined && newest !== f.fencingToken ? { currentToken: newest } : {};
-    if (own === undefined) return { ...base, valid: false, problem: "no_agent", ...current };
-    if (match && match.agentId === own) return { ...base, valid: true };
-    if (match) return { ...base, valid: false, problem: "not_yours" };
-    if (newest !== undefined && newest > f.fencingToken) return { ...base, valid: false, problem: "superseded", ...current };
-    return { ...base, valid: false, problem: "not_held", ...current };
+    const refuse = (problem: FenceProblem, more: Partial<FenceCheck> = {}): FenceCheck => ({ ...base, valid: false, problem, ...more });
+    const t = this.tokenHistory(f.fencingToken);
+    if (t.status === "no_record") return refuse("no_record");
+    if (t.agentId !== own) return refuse("not_yours");
+    if (!this.sameKey(t.key, f.key)) return refuse("wrong_key");
+    const files = this.filesUnder(f.key, change);
+    const covers = files.map((i) => change.paths[i]);
+    // Only a lease known to be exclusive gives authority to change a file. The token's own outcome is judged all the same.
+    const readOnly = t.mode === "exclusive" || covers.length === 0 ? {} : { readOnly: { mode: t.mode ?? ("unknown" as const), paths: covers } };
+    if (t.status === "live") return { ...base, valid: true, ...readOnly };
+    if (t.status === "superseded") return refuse("superseded", t.supersededBy === undefined ? {} : { currentToken: t.supersededBy });
+    if (t.status === "unrecorded") return refuse("history_incomplete");
+    if (t.status !== "released") return refuse(t.status);
+
+    const later: NonNullable<FenceCheck["later"]> = [];
+    for (const s of change.spans) {
+      if (s.agentId === own || s.lastExclusive === undefined || s.lastExclusive <= f.fencingToken) continue;
+      const under = this.filesUnder(s.key, change, files);
+      if (under.length > 0) later.push({ key: s.key, agentId: s.agentId, fencingToken: s.lastExclusive, paths: under.map((i) => change.paths[i]) });
+    }
+    if (later.length > 0) return refuse("needs_revalidation", { later: later.sort((a, b) => a.fencingToken - b.fencingToken) });
+    if (f.fencingToken < historyFloor(this.store)) return refuse("history_incomplete");
+    return { ...base, valid: true, released: true, ...readOnly };
+  }
+
+  /**
+   * The changed files that `own` has leased, in any mode and however the lease ended, and that no passing fence of an
+   * exclusive lease covers. An escalation it held says nothing about these files, so it asks for no token.
+   */
+  private unprovenFiles(own: string, change: ChangeFiles, liveOwn: Set<number>, fences: FenceCheck[]): NeedsToken[] {
+    const leased = new Set(liveOwn);
+    const mine = change.spans.filter((s) => s.agentId === own && isPathKey(s.key));
+    const filesOf = new Map(mine.map((s) => [s, this.filesUnder(s.key, change)]));
+    for (const files of filesOf.values()) for (const i of files) leased.add(i);
+    if (leased.size === 0) return [];
+    const reason = new Map<number, NeedsToken["reason"]>();
+    for (const f of fences) {
+      const why = !f.valid ? "refused" : f.readOnly ? "read_only" : undefined;
+      for (const i of this.filesUnder(f.key, change)) {
+        if (why === undefined) leased.delete(i);
+        else if (why === "read_only" || !reason.has(i)) reason.set(i, why);
+      }
+    }
+    // For each file, the newest token of this agent that would pass, if it has one.
+    const use = new Map<number, NonNullable<NeedsToken["use"]>>();
+    for (const [s, files] of filesOf) {
+      if (s.lastExclusive === undefined || !files.some((i) => leased.has(i))) continue;
+      const candidate = { key: s.key, fencingToken: s.lastExclusive };
+      const r = this.judgeFence(candidate, own, change);
+      if (!r.valid || r.readOnly) continue;
+      for (const i of files) if ((use.get(i)?.fencingToken ?? 0) < candidate.fencingToken) use.set(i, candidate);
+    }
+    return [...leased].sort((a, b) => a - b).map((i) => ({ path: change.paths[i], reason: reason.get(i) ?? "missing", ...(use.has(i) ? { use: use.get(i) } : {}) }));
   }
 
   /** The workspace's settings (docs/design.md, Path resources, Merge check and Retention). */
@@ -1845,6 +1970,7 @@ export class CoordinationEngine {
             this.store.putSetting(RETENTION_SETTING, JSON.stringify(nextRetention));
             this.log({ event: "settings_changed", detail: `retention: ${changes.join("; ")}`, actor: this.actorFor(by) });
             this.store.putMeta(PRUNE_NOT_BEFORE, 0); // a tighter policy takes effect at once
+            resetHistoryPause(this.store);
             note("updated");
           }
           reply.retention = nextRetention;
@@ -2014,10 +2140,13 @@ export class CoordinationEngine {
    * They wait until they are no longer needed. A run that deleted ledger rows writes one `ledger_pruned` summary row,
    * unless it only deleted earlier summaries, so an idle workspace settles instead of cycling.
    *
+   * The token history (docs/issues/129) follows the same limits, apart from what live leases and the pull requests in
+   * `watched` still need (pruneHistory).
+   *
    * It also deletes the pilot metrics' day counts past their own age limit (docs/issues/112), whatever the ledger's
    * limits are. That writes no row: a row would be counted, start a new day and so never let the workspace settle.
    */
-  pruneRetention(opts: { unreadFrom?: number; keepGateShas?: ReadonlySet<string> } = {}): PruneResult {
+  pruneRetention(opts: { unreadFrom?: number; keepGateShas?: ReadonlySet<string>; watched?: WatchedChanges } = {}): PruneResult {
     // The alarm is a wake-up, not evidence: it may fire for a lease or a merge check, or early.
     const dueAt = this.nextPruneAt();
     if (dueAt === undefined || dueAt > this.now()) return { ledgerRows: 0, nonces: 0, more: false };
@@ -2074,9 +2203,13 @@ export class CoordinationEngine {
           }
         }
       }
-      more = more || nonces >= PRUNE_BATCH || counted.more;
+      const history = pruneHistory(this.store, t, {
+        capLine: bounds && policy.ledgerMaxRows !== null ? bounds.maxSeq + 1 - policy.ledgerMaxRows : -Infinity,
+        ageLine: policy.ledgerMaxAgeMs === null ? -Infinity : t - policy.ledgerMaxAgeMs,
+      }, opts.watched);
+      more = more || nonces >= PRUNE_BATCH || counted.more || history.more;
       this.store.putMeta(PRUNE_NOT_BEFORE, t + (more ? PRUNE_CONTINUE_MS : PRUNE_INTERVAL_MS));
-      return { ledgerRows: doomed.length, nonces, more };
+      return { ledgerRows: doomed.length, nonces, more, ...(history.dropped ? { historyDropped: true } : {}) };
     });
   }
 
@@ -2106,6 +2239,8 @@ export class CoordinationEngine {
     }
     const oldestNonce = this.store.oldestNonceAt();
     if (oldestNonce !== undefined) soonest(oldestNonce + policy.nonceWindowMs + 1);
+    const history = nextHistoryPrune(this.store, t, policy.ledgerMaxAgeMs, bounds && policy.ledgerMaxRows !== null ? bounds.maxSeq + 1 - policy.ledgerMaxRows : -Infinity);
+    if (history !== undefined) soonest(history);
     const metricsExpiry = nextMetricsExpiry(this.store);
     if (metricsExpiry !== undefined) soonest(metricsExpiry);
     if (due === undefined) return undefined;

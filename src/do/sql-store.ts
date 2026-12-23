@@ -1,4 +1,5 @@
 import type { Store } from "../core/store";
+import { spanPrefix, type FenceRecord, type GrantSpan } from "../core/token-history";
 import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "../core/types";
 
 // Store backed by a Durable Object's SQLite storage. transaction() uses
@@ -29,6 +30,11 @@ CREATE TABLE IF NOT EXISTS probes (prefix TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS contacts (agent_id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, via TEXT NOT NULL, dark_since INTEGER);
 CREATE INDEX IF NOT EXISTS contacts_reachable ON contacts(last_at) WHERE dark_since IS NULL;
+CREATE TABLE IF NOT EXISTS token_history (token INTEGER PRIMARY KEY, lease_id TEXT NOT NULL, ended TEXT, seq INTEGER NOT NULL, record TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS token_history_open ON token_history(lease_id) WHERE ended IS NULL;
+CREATE INDEX IF NOT EXISTS token_history_seq ON token_history(seq, token);
+CREATE TABLE IF NOT EXISTS lease_spans (prefix TEXT NOT NULL, key TEXT NOT NULL, agent_id TEXT NOT NULL, seq INTEGER NOT NULL, span TEXT NOT NULL, PRIMARY KEY (prefix, key, agent_id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS lease_spans_seq ON lease_spans(seq, key, agent_id);
 `;
 
 /** A change was refused because the workspace is stopped for a restore (docs/issues/078). The API answers 503. */
@@ -157,6 +163,7 @@ export class SqlStore implements Store {
     );
     return Number(this.rows<{ value: number }>("SELECT value FROM counters WHERE name = 'fence'")[0].value);
   }
+  lastFencingToken() { return this.getMeta("fence") ?? 0; }
   raiseFencingFloor(floor: number) {
     this.storage.sql.exec("INSERT INTO counters (name, value) VALUES ('fence', ?) ON CONFLICT(name) DO UPDATE SET value = MAX(value, excluded.value)", floor);
   }
@@ -203,7 +210,58 @@ export class SqlStore implements Store {
 
   appendLedger(event: LedgerEvent) {
     const { ts, event: name, ...rest } = event;
-    this.storage.sql.exec("INSERT INTO ledger (ts, event, body) VALUES (?, ?, ?)", ts, name, JSON.stringify(rest));
+    return Number(this.rows<{ seq: number }>("INSERT INTO ledger (ts, event, body) VALUES (?, ?, ?) RETURNING seq", ts, name, JSON.stringify(rest))[0].seq);
+  }
+
+  // Token history (docs/issues/129).
+  private fenceRecords(query: string, ...bindings: unknown[]): FenceRecord[] {
+    return this.rows<{ record: string }>(query, ...bindings).map((r) => JSON.parse(r.record) as FenceRecord);
+  }
+  getFenceRecord(token: number) { return this.fenceRecords("SELECT record FROM token_history WHERE token = ?", token)[0]; }
+  putFenceRecord(r: FenceRecord) {
+    this.storage.sql.exec(
+      "INSERT OR REPLACE INTO token_history (token, lease_id, ended, seq, record) VALUES (?, ?, ?, ?, ?)",
+      r.token, r.leaseId, r.ended ?? null, r.seq, JSON.stringify(r),
+    );
+  }
+  openFenceRecord(leaseId: string) {
+    return this.fenceRecords("SELECT record FROM token_history WHERE lease_id = ? AND ended IS NULL", leaseId)[0];
+  }
+  deleteFenceRecords(tokens: number[]) {
+    for (const t of tokens) this.storage.sql.exec("DELETE FROM token_history WHERE token = ?", t);
+  }
+  listFenceRecords(after: FenceRecord | undefined, limit: number) {
+    return this.fenceRecords("SELECT record FROM token_history WHERE (seq, token) > (?, ?) ORDER BY seq, token LIMIT ?", after?.seq ?? -1, after?.token ?? 0, limit);
+  }
+
+  private grantSpans(query: string, ...bindings: unknown[]): GrantSpan[] {
+    return this.rows<{ span: string }>(query, ...bindings).map((r) => JSON.parse(r.span) as GrantSpan);
+  }
+  getGrantSpan(key: string, agentId: string) {
+    return this.grantSpans("SELECT span FROM lease_spans WHERE prefix = ? AND key = ? AND agent_id = ?", spanPrefix(key), key, agentId)[0];
+  }
+  putGrantSpan(s: GrantSpan) {
+    this.storage.sql.exec(
+      "INSERT OR REPLACE INTO lease_spans (prefix, key, agent_id, seq, span) VALUES (?, ?, ?, ?, ?)",
+      s.prefix, s.key, s.agentId, s.seq, JSON.stringify(s),
+    );
+  }
+  deleteGrantSpans(spans: GrantSpan[]) {
+    for (const s of spans) this.storage.sql.exec("DELETE FROM lease_spans WHERE prefix = ? AND key = ? AND agent_id = ?", s.prefix, s.key, s.agentId);
+  }
+  listGrantSpans(after: GrantSpan | undefined, limit: number) {
+    return this.grantSpans(
+      "SELECT span FROM lease_spans WHERE (seq, key, agent_id) > (?, ?, ?) ORDER BY seq, key, agent_id LIMIT ?",
+      after?.seq ?? -1, after?.key ?? "", after?.agentId ?? "", limit,
+    );
+  }
+  grantSpansAt(prefixes: string[]) {
+    const out: GrantSpan[] = [];
+    for (let i = 0; i < prefixes.length; i += 50) {
+      const chunk = prefixes.slice(i, i + 50);
+      out.push(...this.grantSpans(`SELECT span FROM lease_spans WHERE prefix IN (${chunk.map(() => "?").join(",")})`, ...chunk));
+    }
+    return out;
   }
   raiseLedgerFloor(floor: number) {
     if (floor <= (this.ledgerBounds()?.maxSeq ?? 0)) return;

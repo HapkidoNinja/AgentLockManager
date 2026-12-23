@@ -121,8 +121,8 @@ export function changeCheckSuite(
 
     it("never blocks a recognised agent on its own leases", () => {
       const a = agent("a");
-      claim(a, "path:src/");
-      const r = engine.checkChange({ agentId: a, paths: ["src/a.ts", "src/b/c.ts", "lib/x.ts"] });
+      const own = claim(a, "path:src/");
+      const r = engine.checkChange({ agentId: a, paths: ["src/a.ts", "src/b/c.ts", "lib/x.ts"], fences: [{ key: own.key, fencingToken: own.fencingToken }] });
       expect(r).toMatchObject({ ok: true, blocking: [], ownPaths: 2, unleasedPaths: 1 });
     });
 
@@ -185,8 +185,8 @@ export function changeCheckSuite(
 
       it("with the setting on, a change naming an unbound agent is blocked by that agent's own leases", () => {
         const plain = agent("plain");
-        claim(plain, "path:src/");
-        const check = () => engine.checkChange({ agentId: plain, identity: github("anyone"), paths: ["src/a.ts"] });
+        const own = claim(plain, "path:src/");
+        const check = () => engine.checkChange({ agentId: plain, identity: github("anyone"), paths: ["src/a.ts"], fences: [{ key: own.key, fencingToken: own.fencingToken }] });
         expect(check()).toMatchObject({ ok: true, actor: { status: "recognised" }, ownPaths: 1 });
 
         engine.updateSettings({ requireGithubBinding: true });
@@ -203,9 +203,10 @@ export function changeCheckSuite(
 
       it("with the setting on, recognises a bound agent only when the author matches its meta.github", () => {
         const a = agent("a", { github: "Agent-Bot[bot]" });
-        claim(a, "path:src/");
+        const own = claim(a, "path:src/");
+        const fences = [{ key: own.key, fencingToken: own.fencingToken }];
         engine.updateSettings({ requireGithubBinding: true });
-        expect(engine.checkChange({ agentId: a, identity: github("agent-bot[bot]"), paths: ["src/a.ts"] })).toMatchObject({ ok: true, actor: { status: "recognised" } });
+        expect(engine.checkChange({ agentId: a, identity: github("agent-bot[bot]"), paths: ["src/a.ts"], fences })).toMatchObject({ ok: true, actor: { status: "recognised" } });
         expect(engine.checkChange({ agentId: a, identity: github("someone-else"), paths: ["src/a.ts"] })).toMatchObject({ ok: false, actor: { status: "identity_mismatch" } });
         // No author to check, or an author from another provider: not proven.
         expect(engine.checkChange({ agentId: a, paths: ["src/a.ts"] })).toMatchObject({ ok: false, actor: { status: "identity_mismatch" } });
@@ -314,15 +315,15 @@ export function changeCheckSuite(
         expect(r.blocking).toEqual([]);
       });
 
-      it("rejects a token whose lease was released or expired", () => {
+      it("accepts a token whose lease its agent released, and rejects one that expired (docs/issues/129)", () => {
         const a = agent("a");
         const lease = claim(a, "path:src/", { ttlMs: MIN });
         engine.release(a, lease.id);
         const fence = { key: "path:src/", fencingToken: lease.fencingToken };
-        expect(engine.checkChange({ agentId: a, paths: [], fences: [fence] }).fences[0]).toEqual({ ...fence, valid: false, problem: "not_held" });
+        expect(engine.checkChange({ agentId: a, paths: [], fences: [fence] }).fences[0]).toEqual({ ...fence, valid: true, released: true });
         const again = claim(a, "path:lib/", { ttlMs: MIN });
         clock += MIN;
-        expect(engine.checkChange({ agentId: a, paths: [], fences: [{ key: "path:lib/", fencingToken: again.fencingToken }] }).fences[0].problem).toBe("not_held");
+        expect(engine.checkChange({ agentId: a, paths: [], fences: [{ key: "path:lib/", fencingToken: again.fencingToken }] }).fences[0].problem).toBe("expired");
       });
 
       it("rejects another agent's token, and any token without a recognised agent", () => {

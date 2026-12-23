@@ -16,11 +16,15 @@ describe("what a merge check verdict counts as", () => {
   it("is blocked only when leases are why it failed", () => {
     expect(mergeVerdict(result({ ok: true }))).toBe("passed");
     expect(mergeVerdict(result({ blocking: [holder] }))).toBe("blocked");
-    expect(mergeVerdict(result({ fences: [{ key: "k", fencingToken: 1, valid: false, problem: "not_held" }] }))).toBe("blocked");
+    expect(mergeVerdict(result({ fences: [{ key: "k", fencingToken: 1, valid: false, problem: "expired" }] }))).toBe("blocked");
+    expect(mergeVerdict(result({ needsToken: [{ path: "a", reason: "missing" }] }))).toBe("blocked");
     expect(mergeVerdict(result({ escalation: { blocks: true } as ChangeCheckResult["escalation"] }))).toBe("blocked");
     // A pending escalation blocks nothing, and a gate is not a lease.
     expect(mergeVerdict(result({ escalation: { blocks: false } as ChangeCheckResult["escalation"] }))).toBe("failed");
     expect(mergeVerdict(result({ gate: { sha: "a", required: true, status: "failed", results: [] } }))).toBe("failed");
+    // Nor is a lease history that is still being built, unless a lease blocks as well.
+    expect(mergeVerdict(result({ buildingHistory: true }))).toBe("failed");
+    expect(mergeVerdict(result({ buildingHistory: true, blocking: [holder] }))).toBe("blocked");
     expect(mergeVerdict(undefined)).toBe("failed");
   });
 });

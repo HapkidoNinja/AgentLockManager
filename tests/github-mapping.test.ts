@@ -39,8 +39,28 @@ describe("fenceClaims", () => {
     ]);
   });
 
+  it("allows spaces in a key: the token is the last number on the line (docs/issues/129)", () => {
+    expect(fenceClaims("ALM-Fence: path:docs/release notes 2/plan v3.md 41\r\n\tALM-Fence:\tpath:a b/\t 7 \r\nALM-Fence:path:c 8")).toEqual([
+      { key: "path:docs/release notes 2/plan v3.md", fencingToken: 41 },
+      { key: "path:a b/", fencingToken: 7 },
+      { key: "path:c", fencingToken: 8 },
+    ]);
+  });
+
+  it("reads a very long line in linear time (docs/issues/129)", () => {
+    const n = 2_000_000;
+    for (const filler of [" ", "\t", "1", "a ", "1 ", " 1", "ALM-Fence: "]) {
+      const text = filler.repeat(Math.floor(n / filler.length));
+      const started = performance.now();
+      fenceClaims(`ALM-Fence: ${text}x`);
+      fenceClaims(`${text}ALM-Fence: a 1`);
+      expect(fenceClaims(`ALM-Fence: k${text} 5`).map((f) => f.fencingToken)).toEqual([5]);
+      expect(performance.now() - started).toBeLessThan(2_000); // quadratic would take minutes
+    }
+  });
+
   it("ignores malformed lines and caps the count", () => {
-    expect(fenceClaims("ALM-Fence: path:src/\nALM-Fence: path:src/ -1\nALM-Fence: path:src/ 1.5\nALM-Fence: a b 3")).toEqual([]);
+    expect(fenceClaims("ALM-Fence: path:src/\nALM-Fence: path:src/ -1\nALM-Fence: path:src/ 1.5\nALM-Fence: 7\nALM-Fence: a 1234567890123456")).toEqual([]);
     expect(fenceClaims(null)).toEqual([]);
     const many = Array.from({ length: 150 }, (_, i) => `ALM-Fence: k${i} ${i}`).join("\n");
     expect(fenceClaims(many)).toHaveLength(100);

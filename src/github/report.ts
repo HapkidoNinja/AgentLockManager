@@ -5,8 +5,9 @@
 // renders no links, images, HTML or @mentions, so that text cannot format the page, ping
 // anyone or pose as the service. It is data, never instructions (design rule 9).
 
-import { visibleText } from "../core/limits";
-import type { ChangeCheckResult, ChangeEscalation, FenceCheck, GateCheck } from "../core/types";
+import { LIMITS, visibleText } from "../core/limits";
+import { parsePathKey } from "../core/paths";
+import type { ChangeCheckResult, ChangeEscalation, FenceCheck, GateCheck, NeedsToken } from "../core/types";
 import type { PullFacts } from "./mapping";
 
 export interface CheckInput {
@@ -33,6 +34,10 @@ export interface RenderedCheck {
 
 const MAX_HOLDERS = 50;
 const MAX_PATHS_PER_HOLDER = 10;
+/** Files named in "Files that need a token". The rest are counted. */
+const MAX_NEEDS = 100;
+/** Later grants named for one token. The rest are counted. */
+const MAX_LATER = 5;
 const MAX_SUMMARY = 60_000;
 const TEXT_LIMIT = 200;
 
@@ -94,19 +99,92 @@ function agentLine(facts: PullFacts, result: ChangeCheckResult | undefined): str
   }
 }
 
+/** The description line that declares a token, whole: it is there to be copied. */
+function trailer(key: string, token: number | string): string {
+  return code(`ALM-Fence: ${key} ${token}`, LIMITS.key + 40);
+}
+
+function shownPaths(paths: string[]): string {
+  const more = paths.length > MAX_PATHS_PER_HOLDER ? ` and ${paths.length - MAX_PATHS_PER_HOLDER} more` : "";
+  return paths.slice(0, MAX_PATHS_PER_HOLDER).map((p) => code(p)).join(", ") + more;
+}
+
+/** One declared token: how ALM's record of it stands, and what to do about it (docs/issues/129). */
 function fenceLine(f: FenceCheck): string {
   const head = `${code(f.key)} token ${f.fencingToken}: `;
-  if (f.valid) return `${head}valid, held by this agent.`;
+  const again = "Claim the files again with an exclusive lease, review the change against what is there now, and declare the new token instead.";
+  if (f.valid) {
+    const ok = f.released
+      ? "valid. This agent released the lease, and no other agent was granted a lease that could write on these files since."
+      : "valid, held by this agent.";
+    if (!f.readOnly) return head + ok;
+    const why = f.readOnly.mode === "shared" ? "It is from a shared lease" : "The mode of its lease is not known";
+    return `${head}${ok} ${why}, so it does not cover changes: ${plural(f.readOnly.paths.length, "changed file")} under it (${shownPaths(f.readOnly.paths)}) must have a token from an exclusive lease.`;
+  }
   switch (f.problem) {
     case "superseded":
-      return `${head}**stale.** The lease was granted again or taken over since; the current token is ${f.currentToken}. Work made under the old token may conflict with what happened in between.`;
+      return `${head}**stale.** The lease was granted again or taken over since${f.currentToken !== undefined ? `; the current token is ${f.currentToken}` : ""}. Work made under the old token may conflict with what happened in between. Review the change. If this agent holds the newer lease, declare its token instead; if not, claim the files again.`;
     case "not_yours":
-      return `${head}**invalid.** That lease belongs to another agent.`;
-    case "no_agent":
-      return `${head}**not verified.** The pull request has no recognised agent to hold it.`;
+      return `${head}**invalid.** That lease belongs to another agent. Declare a token that was issued to this pull request's agent.`;
+    case "wrong_key":
+      return `${head}**wrong key.** This token was issued to this agent for another key. Write the key exactly as it was claimed.`;
+    case "no_record":
+      return `${head}**no record.** This workspace has no record of that token: it was never issued here, or its history is no longer kept. Check the number and the workspace. If both are right: ${again}`;
+    case "expired":
+      return `${head}**expired.** The lease ended without being released, so another agent may have worked on these files. ${again}`;
+    case "revoked":
+      return `${head}**revoked.** The lease ended because the agent's access was revoked. ${again}`;
+    case "restored":
+      return `${head}**ended by a restore.** The workspace was put back to an earlier moment, which ended every lease. ${again}`;
+    case "needs_revalidation": {
+      const later = (f.later ?? []).slice(0, MAX_LATER).map((l) => `${code(l.key)} to ${code(l.agentId)} (token ${l.fencingToken}, covers ${shownPaths(l.paths)})`);
+      const more = (f.later?.length ?? 0) > MAX_LATER ? ` and ${f.later!.length - MAX_LATER} more` : "";
+      return `${head}**needs revalidation.** This agent released the lease, and ALM then granted ${later.join("; ")}${more}. ${again}`;
+    }
+    case "history_incomplete":
+      return `${head}**history incomplete.** ALM no longer has the full record of what happened after this token, so it cannot show that nobody else was granted these files. ${again}`;
     default:
-      return `${head}**stale.** No live lease on that key has this token (released or expired)${f.currentToken !== undefined ? `; the current token is ${f.currentToken}` : ""}.`;
+      return `${head}**not verified.** The pull request has no recognised agent to hold it.`;
   }
+}
+
+const NEED_REASONS: Record<NeedsToken["reason"], string> = {
+  missing: "No declared token covers",
+  refused: "The declared token does not pass for",
+  read_only: "The declared token is not from a lease known to be exclusive, so it does not cover changes to",
+};
+
+/** The changed files this agent has leased and that no passing token covers, with the line to add for each. */
+function needLines(needs: NeedsToken[]): string[] {
+  const lines = [
+    "### Files that need a token",
+    "",
+    "This pull request's agent has leased these files, so each needs a passing token of an exclusive lease that covers it. Add the line to the pull request's description; the check then runs again.",
+    "",
+  ];
+  const groups = new Map<string, NeedsToken[]>();
+  for (const n of needs.slice(0, MAX_NEEDS)) {
+    const id = n.use ? `${n.use.fencingToken} ${n.reason}` : n.path;
+    groups.set(id, [...(groups.get(id) ?? []), n]);
+  }
+  for (const files of groups.values()) {
+    const { reason, use, path } = files[0];
+    const what = `- ${NEED_REASONS[reason]} ${files.map((n) => code(n.path)).join(", ")}.`;
+    if (use) {
+      lines.push(`${what} Add: ${trailer(use.key, use.fencingToken)}`);
+      continue;
+    }
+    // A file name can hold characters that mean something else in a key.
+    const key = `path:${path}`;
+    const parsed = parsePathKey(key);
+    const claimable = key.length <= LIMITS.key && parsed.ok && parsed.pattern.literalPrefix.length === parsed.pattern.segments.length;
+    lines.push(
+      `${what} No token of this agent would pass: claim ${claimable ? code(key, LIMITS.key) : "a directory above it"} with an exclusive lease, review the file, then add: ${trailer(claimable ? key : "<lease key>", "<new token>")}`,
+    );
+  }
+  if (needs.length > MAX_NEEDS) lines.push(`- and ${plural(needs.length - MAX_NEEDS, "more file")}`);
+  lines.push("");
+  return lines;
 }
 
 const GATE_TITLES: Record<GateCheck["status"], string> = {
@@ -214,6 +292,12 @@ export function renderRefused(workspace: string, most: number, limit?: number): 
   };
 }
 
+/** Nobody can mend this but the service, so it asks the author for nothing (docs/issues/129). */
+const BUILDING_HISTORY = {
+  title: "Lease history is still being built",
+  text: "ALM is still building its lease history: this check fails for now, will run again by itself, and the author has nothing to fix for this.",
+};
+
 export function renderCheck(input: CheckInput): RenderedCheck {
   const { facts, files, workspace } = input;
   const lines: string[] = [];
@@ -231,6 +315,7 @@ export function renderCheck(input: CheckInput): RenderedCheck {
 
   const result = input.outcome.result;
   const staleFences = result.fences.filter((f) => !f.valid);
+  const needs = result.needsToken ?? [];
   const blocked = result.blocking.length > 0;
   const complete = files.complete;
   const conclusion = result.ok && complete ? "success" : "failure";
@@ -239,18 +324,26 @@ export function renderCheck(input: CheckInput): RenderedCheck {
   const escalation = result.escalation;
   const escalated = escalation?.blocks === true;
 
+  const building = result.buildingHistory === true;
+
   let title: string;
-  if (escalated) title = "Blocked: workspace escalated by another agent";
+  if (building) title = BUILDING_HISTORY.title;
+  else if (escalated) title = "Blocked: workspace escalated by another agent";
   else if (blocked) title = `Blocked: ${plural(result.blocking.length, "lease")} held by other agents`;
   else if (staleFences.length) title = `Stale fencing ${staleFences.length === 1 ? "token" : "tokens"}`;
+  else if (needs.length) title = `Fencing token needed for ${plural(needs.length, "changed file")}`;
   else if (!complete) title = "Too many files to check";
   else if (gateBlocks) title = GATE_TITLES[gate.status];
   else if (gate?.required) title = "No conflicting leases, gate passed";
   else title = "No conflicting leases";
-  if (escalated && blocked) title += `; ${plural(result.blocking.length, "lease")} held by other agents`;
+  if (building && escalated) title += "; workspace escalated by another agent";
+  if ((building || escalated) && blocked) title += `; ${plural(result.blocking.length, "lease")} held by other agents`;
   if (blocked && staleFences.length) title += ", stale fencing token";
-  if ((escalated || blocked || staleFences.length || !complete) && gateBlocks) title += `; ${GATE_TITLES[gate.status].toLowerCase()}`;
+  else if (blocked && needs.length) title += ", fencing token needed";
+  if (building && !complete) title += "; too many files to check";
+  if ((building || escalated || blocked || staleFences.length || needs.length || !complete) && gateBlocks) title += `; ${GATE_TITLES[gate.status].toLowerCase()}`;
 
+  if (building) lines.push(BUILDING_HISTORY.text, "");
   lines.push(`Checked ${plural(files.count, "changed file")} against the live leases of workspace ${code(workspace)}.`, "");
   if (input.liveLeases === 0) {
     lines.push(
@@ -279,9 +372,7 @@ export function renderCheck(input: CheckInput): RenderedCheck {
       const eta = iso(l.etaAt);
       times.push(eta ? `ETA ${eta}` : "no ETA given");
       lines.push(`  - Granted ${iso(l.grantedAt)}, ${times.join(", ")}`);
-      const shown = h.paths.slice(0, MAX_PATHS_PER_HOLDER).map((p) => code(p)).join(", ");
-      const more = h.paths.length > MAX_PATHS_PER_HOLDER ? ` and ${h.paths.length - MAX_PATHS_PER_HOLDER} more` : "";
-      lines.push(`  - Covers ${plural(h.paths.length, "changed file")}: ${shown}${more}`);
+      lines.push(`  - Covers ${plural(h.paths.length, "changed file")}: ${shownPaths(h.paths)}`);
     }
     if (result.blocking.length > MAX_HOLDERS) lines.push(`- and ${result.blocking.length - MAX_HOLDERS} more leases`);
     lines.push("", "Wait for these leases to be released or to expire, or coordinate with their holders. This check updates itself when they change.", "");
@@ -292,6 +383,7 @@ export function renderCheck(input: CheckInput): RenderedCheck {
     for (const f of result.fences) lines.push(`- ${fenceLine(f)}`);
     lines.push("");
   }
+  if (needs.length) lines.push(...needLines(needs));
 
   // A workspace that does not require the gate sees it only once someone records a result.
   const showGate = gate !== undefined && (gate.required || gate.results.length > 0);
@@ -316,7 +408,10 @@ export function renderCheck(input: CheckInput): RenderedCheck {
       actor: result.actor.status,
       agentId: result.actor.agentId,
       blocking: result.blocking.map((h) => [h.lease.id, h.lease.fencingToken, h.paths.length]),
-      fences: result.fences.map((f) => [f.key, f.fencingToken, f.valid, f.problem ?? null, f.currentToken ?? null]),
+      fences: result.fences.map((f) => [f.key, f.fencingToken, f.valid, f.problem ?? null, f.currentToken ?? null, ...(f.later ?? []).map((l) => l.fencingToken), ...(f.readOnly ? [f.readOnly.mode] : [])]),
+      // Only when there are any, so a decision from before docs/issues/129 that still stands is not posted again.
+      ...(needs.length ? { needsToken: needs.map((n) => [n.path, n.reason, n.use?.fencingToken ?? null]) } : {}),
+      ...(building ? { buildingHistory: true } : {}),
       ownPaths: result.ownPaths,
       unleasedPaths: result.unleasedPaths,
       // Who reported what, not when: a repeated result posts nothing new.

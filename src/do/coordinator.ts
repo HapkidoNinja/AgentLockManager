@@ -3,6 +3,7 @@ import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken,
 import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { verifyStore } from "../core/invariants";
+import { historyComplete, replayLedger } from "../core/token-history";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { LiveTickets, TICKET_PREFIX } from "../dashboard/tickets";
 import type { ResyncRequest, ResyncResult } from "../github/resync";
@@ -103,6 +104,8 @@ export class Coordinator extends DurableObject<Env> {
   private purged?: { tenantId: string; until: number };
   /** Point-in-time restore (docs/issues/078): says when this workspace is stopped for one. */
   private readonly restore: WorkspaceRestore;
+  /** When the alarm may next try to complete the token history, if it still is not. In memory: opening the object tries too. */
+  private historyRetryAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -115,7 +118,10 @@ export class Coordinator extends DurableObject<Env> {
       bind: (tenantId, suspended) => this.setBinding({ tenantId, suspended }),
     });
     // Nothing is answered, and no alarm runs, before the registry has said whether a restore is unfinished (docs/issues/078).
-    void ctx.blockConcurrencyWhile(() => this.restore.start());
+    void ctx.blockConcurrencyWhile(async () => {
+      await this.restore.start();
+      await this.planHistoryRetry();
+    });
   }
 
   /** Builds the in-memory state from storage: at start, and again after a purge has emptied it. */
@@ -125,8 +131,46 @@ export class Coordinator extends DurableObject<Env> {
     this.tenant = this.ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
     if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
     this.github = new GitHubWatcher(this.ctx.storage, this.engine, this.env, {}, this.ctx.id.name);
+    this.buildTokenHistory();
     this.limiter = new RateLimiter();
     this.liveTickets = new LiveTickets();
+  }
+
+  /**
+   * A workspace from before docs/issues/129 gets its token history from its ledger, once, and its merge checks run again
+   * with it. All or nothing, so an interrupted run starts from the beginning. After a fault the workspace works without
+   * it: leases are not affected, and the merge check fails every change of a recognised agent. The alarm tries again
+   * every HISTORY_RETRY_MS until it succeeds, and so does the next open.
+   */
+  private buildTokenHistory(): void {
+    this.historyRetryAt = Date.now() + HISTORY_RETRY_MS;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        if (replayLedger(this.store)) this.github.recheckAll();
+      });
+    } catch (err) {
+      console.error("lease history: building it from the ledger failed, will retry", errorFields(err));
+    }
+  }
+
+  /** When the alarm is next to try again, or undefined once the history is complete. A fault here must not stop the alarm from being armed. */
+  private nextHistoryRetryAt(): number | undefined {
+    try {
+      return historyComplete(this.store) ? undefined : this.historyRetryAt;
+    } catch (err) {
+      console.error("planning the lease history build failed", errorFields(err));
+      return undefined;
+    }
+  }
+
+  /** After an open whose build failed: nothing else may happen in the workspace to arm the alarm. Never throws: the object must start. */
+  private async planHistoryRetry(): Promise<void> {
+    if (this.nextHistoryRetryAt() === undefined) return;
+    try {
+      await this.armAlarm(await this.ctx.storage.getAlarm(), false);
+    } catch (err) {
+      console.error("arming the alarm for the lease history failed", errorFields(err));
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -315,8 +359,9 @@ export class Coordinator extends DurableObject<Env> {
    * past its cursor. The alarm is re-armed even when expiry throws; then the error is logged
    * and rethrown so the platform retries, with the re-armed alarm as a backstop.
    * It also records agents that have gone dark (docs/issues/019), which never touches a lease,
-   * and posts the merge checks that are due (docs/issues/007). Posting never throws:
-   * GitHub failures are kept and retried with their own backoff.
+   * tries again to complete the token history if it is not (docs/issues/129), and posts the merge
+   * checks that are due (docs/issues/007). Posting never throws: GitHub failures are kept and
+   * retried with their own backoff.
    */
   async alarm(info?: AlarmInvocationInfo): Promise<void> {
     if (await this.restore.stopped()) {
@@ -336,6 +381,8 @@ export class Coordinator extends DurableObject<Env> {
       failure ??= err; // the backstop alarm then holds the retry off, so a persistent fault cannot spin
       console.error("alarm: recording dark agents failed, will retry", { retryCount: info?.retryCount ?? 0, ...errorFields(err) });
     }
+    const retryAt = this.nextHistoryRetryAt();
+    if (retryAt !== undefined && retryAt <= Date.now()) this.buildTokenHistory(); // before pruning, which deletes rows it reads
     this.noteLeaseChanges(); // an expiry can unblock a pull request
     this.pruneRetention(); // after the cursor is current, so unread rows stay
     // Inside the handler the alarm that fired is cleared on success, so always write the plan.
@@ -601,7 +648,12 @@ export class Coordinator extends DurableObject<Env> {
    */
   private pruneRetention(): void {
     try {
-      this.engine.pruneRetention({ unreadFrom: this.github.unreadFrom(), keepGateShas: this.github.watchedHeadShas() });
+      const { historyDropped } = this.engine.pruneRetention({
+        unreadFrom: this.github.unreadFrom(),
+        keepGateShas: this.github.watchedHeadShas(),
+        watched: this.github.watchedChanges(),
+      });
+      if (historyDropped) this.github.recheckAll();
     } catch (err) {
       console.error("alarm: retention pruning failed", errorFields(err));
       try {
@@ -646,8 +698,8 @@ export class Coordinator extends DurableObject<Env> {
   }
 
   /**
-   * Applies the engine's alarm plan, brought forward to the next due merge check if that is
-   * sooner (docs/issues/007). An alarm already set early enough is kept. The plan is computed
+   * Applies the engine's alarm plan, brought forward to the next due merge check, retention work or
+   * token history build if that is sooner (docs/issues/007). An alarm already set early enough is kept. The plan is computed
    * after the last await, so it sees every commit so far. `githubNotBefore` holds merge checks
    * back after a failed post.
    */
@@ -655,8 +707,9 @@ export class Coordinator extends DurableObject<Env> {
     const plan = this.engine.planAlarm(current, { afterFailure });
     let due = this.github.nextDueAt();
     if (due !== undefined && githubNotBefore !== undefined) due = Math.max(due, githubNotBefore);
-    const prune = this.nextPruneAt();
-    if (prune !== undefined && (due === undefined || prune < due)) due = prune;
+    for (const other of [this.nextPruneAt(), this.nextHistoryRetryAt()]) {
+      if (other !== undefined && (due === undefined || other < due)) due = other;
+    }
     if (due !== undefined) {
       // When the object wakes for leases if nothing more is written.
       const wake = plan.action === "set" ? plan.at : plan.action === "keep" && typeof current === "number" ? current : undefined;
@@ -683,6 +736,9 @@ interface TenantBinding {
 }
 
 const TENANT_KEY = "alm:tenant";
+
+/** How long after a failed build of the token history the alarm tries again (docs/issues/129). */
+const HISTORY_RETRY_MS = 5 * 60_000;
 
 function closeSuspended(ws: WebSocket): void {
   closeSocket(ws, "tenant suspended");

@@ -48,13 +48,13 @@ export type MergeVerdict = "passed" | "blocked" | "failed";
 
 /**
  * `blocked` means leases blocked the change: another agent's live lease or escalation covers it,
- * or a fencing token it declares no longer holds. Any other refusal (the gate, an input the engine
- * refused) is `failed`. No result at all means the check could not be run.
+ * a fencing token it declares does not pass, or a file it changes needs one. Any other refusal (the
+ * gate, an input the engine refused, a token history not built yet) is `failed`. No result at all means the check could not be run.
  */
 export function mergeVerdict(result: ChangeCheckResult | undefined): MergeVerdict {
   if (!result) return "failed";
   if (result.ok) return "passed";
-  return result.blocking.length > 0 || result.escalation?.blocks || result.fences.some((f) => !f.valid) ? "blocked" : "failed";
+  return result.blocking.length > 0 || result.escalation?.blocks || result.fences.some((f) => !f.valid) || result.needsToken ? "blocked" : "failed";
 }
 
 interface DayBucket {

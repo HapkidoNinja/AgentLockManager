@@ -1,10 +1,11 @@
+import { MemoryHistory, type FenceRecord, type GrantSpan, type HistoryStore } from "./token-history";
 import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "./types";
 
 /**
  * Persistence used by the engine. Every engine operation runs inside transaction(),
  * so a state change and its ledger entry commit together or not at all.
  */
-export interface Store {
+export interface Store extends HistoryStore {
   transaction<T>(fn: () => T): T;
 
   getResource(key: string): ResourceSpec | undefined;
@@ -39,6 +40,8 @@ export interface Store {
   deleteLease(id: string): void;
 
   nextFencingToken(): number;
+  /** The highest token issued so far, 0 if none. */
+  lastFencingToken(): number;
   /** Makes every later fencing token higher than `floor` (docs/issues/078). Never lowers the counter. */
   raiseFencingFloor(floor: number): void;
 
@@ -65,7 +68,8 @@ export interface Store {
   /** The stamp of the oldest nonce result, if there are any. */
   oldestNonceAt(): number | undefined;
 
-  appendLedger(event: LedgerEvent): void;
+  /** Returns the row's sequence number. */
+  appendLedger(event: LedgerEvent): number;
   readLedger(sinceSeq?: number, limit?: number): LedgerEvent[];
   /** Makes every later ledger row's sequence number higher than `floor` (docs/issues/078). Never lowers it. */
   raiseLedgerFloor(floor: number): void;
@@ -103,6 +107,7 @@ export class MemoryStore implements Store {
   private probeSecret: string | undefined;
   private gates = new Map<string, GateRecord>();
   private contacts = new Map<string, AgentContact>();
+  private history = new MemoryHistory();
 
   transaction<T>(fn: () => T): T {
     const snapshot = this.snapshot();
@@ -130,6 +135,7 @@ export class MemoryStore implements Store {
       probeSecret: this.probeSecret,
       gates: new Map(this.gates),
       contacts: new Map(this.contacts),
+      history: this.history.clone(),
     };
   }
 
@@ -148,6 +154,7 @@ export class MemoryStore implements Store {
     this.probeSecret = s.probeSecret;
     this.gates = s.gates;
     this.contacts = s.contacts;
+    this.history = s.history;
   }
 
   getResource(key: string) { return this.resources.get(key); }
@@ -182,6 +189,7 @@ export class MemoryStore implements Store {
   deleteLease(id: string) { this.leases.delete(id); }
 
   nextFencingToken() { return ++this.fence; }
+  lastFencingToken() { return this.fence; }
   raiseFencingFloor(floor: number) { this.fence = Math.max(this.fence, floor); }
 
   getSetting(name: string) { return this.settings.get(name); }
@@ -215,7 +223,22 @@ export class MemoryStore implements Store {
     return oldest;
   }
 
-  appendLedger(event: LedgerEvent) { this.ledger.push({ ...event, seq: ++this.lastSeq }); }
+  // Token history (docs/issues/129).
+  getFenceRecord(token: number) { return this.history.getFenceRecord(token); }
+  putFenceRecord(record: FenceRecord) { this.history.putFenceRecord(record); }
+  openFenceRecord(leaseId: string) { return this.history.openFenceRecord(leaseId); }
+  deleteFenceRecords(tokens: number[]) { this.history.deleteFenceRecords(tokens); }
+  listFenceRecords(after: FenceRecord | undefined, limit: number) { return this.history.listFenceRecords(after, limit); }
+  getGrantSpan(key: string, agentId: string) { return this.history.getGrantSpan(key, agentId); }
+  putGrantSpan(span: GrantSpan) { this.history.putGrantSpan(span); }
+  deleteGrantSpans(spans: GrantSpan[]) { this.history.deleteGrantSpans(spans); }
+  listGrantSpans(after: GrantSpan | undefined, limit: number) { return this.history.listGrantSpans(after, limit); }
+  grantSpansAt(prefixes: string[]) { return this.history.grantSpansAt(prefixes); }
+
+  appendLedger(event: LedgerEvent) {
+    this.ledger.push({ ...event, seq: ++this.lastSeq });
+    return this.lastSeq;
+  }
   raiseLedgerFloor(floor: number) { this.lastSeq = Math.max(this.lastSeq, floor); }
   readLedger(sinceSeq = 0, limit = 500) { return this.ledger.filter((e) => (e.seq ?? 0) > sinceSeq).slice(0, limit); }
 
