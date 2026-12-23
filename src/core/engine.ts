@@ -895,7 +895,7 @@ export class CoordinationEngine {
       });
       for (const l of leases) {
         this.store.deleteLease(l.id);
-        this.log({ event: "release", agentId: l.agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "workspace restored", actor });
+        this.log({ event: "release", agentId: l.agentId, key: l.key, mode: l.mode, leaseId: l.id, fencingToken: l.fencingToken, detail: "workspace restored", actor });
         this.logEscalationEnd(l, "workspace restored", actor);
       }
       for (const { id, revokedAt } of carry.revokedTokens) {
@@ -939,7 +939,7 @@ export class CoordinationEngine {
     const leases = this.store.leasesForAgent(agentId);
     for (const l of leases) {
       this.store.deleteLease(l.id);
-      this.log({ event: "release", agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked", actor });
+      this.log({ event: "release", agentId, key: l.key, mode: l.mode, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked", actor });
       this.logEscalationEnd(l, "revoked", actor);
     }
     return leases;
@@ -1103,7 +1103,7 @@ export class CoordinationEngine {
     if (!this.isActiveAgent(req.agentId)) return { result: { status: "unknown_agent", agentId: req.agentId } };
     const deny = (result: ClaimResult, detail: string, leaseId?: string) => ({
       result,
-      denial: { event: "claim_denied" as const, agentId: req.agentId, key: req.key, ...(leaseId !== undefined ? { leaseId } : {}), detail },
+      denial: { event: "claim_denied" as const, agentId: req.agentId, key: req.key, mode, ...(leaseId !== undefined ? { leaseId } : {}), detail },
     });
 
     const resolved = this.resolveClaimKey(req.key);
@@ -1169,8 +1169,8 @@ export class CoordinationEngine {
       purpose: req.purpose,
     };
     this.store.putLease(lease);
-    this.log({ event: "claim_granted", agentId: req.agentId, key: lease.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
-    if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: lease.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
+    this.log({ event: "claim_granted", agentId: req.agentId, key: lease.key, mode: lease.mode, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
+    if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: lease.key, mode: lease.mode, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
     return { result: { status: "granted", lease } };
   }
 
@@ -1198,7 +1198,7 @@ export class CoordinationEngine {
       const lease = this.store.getLease(leaseId);
       if (!lease || lease.agentId !== agentId) return false;
       this.store.deleteLease(leaseId);
-      this.log({ event: "release", agentId, key: lease.key, leaseId, fencingToken: lease.fencingToken });
+      this.log({ event: "release", agentId, key: lease.key, mode: lease.mode, leaseId, fencingToken: lease.fencingToken });
       this.logEscalationEnd(lease, "released");
       return true;
     });
@@ -1491,7 +1491,9 @@ export class CoordinationEngine {
     };
     this.store.deleteLease(lease.id);
     this.store.putLease(next);
-    this.log({ event: "takeover", agentId: req.agentId, key: lease.key, leaseId: next.id, fencingToken: next.fencingToken, detail: `from ${lease.agentId}`, probe });
+    // The row names the new lease; `previous` names the one it ended, which gets no row of its own.
+    const previous = { leaseId: lease.id, fencingToken: lease.fencingToken };
+    this.log({ event: "takeover", agentId: req.agentId, key: lease.key, mode: next.mode, leaseId: next.id, fencingToken: next.fencingToken, previous, detail: `from ${lease.agentId}`, probe });
     return { status: "granted", lease: next, previousHolder: lease.agentId, probe };
   }
 
@@ -1565,7 +1567,7 @@ export class CoordinationEngine {
     const lapsed = this.store.allLeases().filter((l) => !(leaseDueAt(l) > t));
     for (const l of lapsed) {
       this.store.deleteLease(l.id);
-      this.log({ event: "expire", agentId: l.agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken });
+      this.log({ event: "expire", agentId: l.agentId, key: l.key, mode: l.mode, leaseId: l.id, fencingToken: l.fencingToken });
       this.logEscalationEnd(l, "expired");
     }
     return lapsed;

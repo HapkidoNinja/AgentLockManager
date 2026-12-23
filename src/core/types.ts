@@ -161,8 +161,16 @@ export interface LedgerEvent {
   event: LedgerEventName;
   agentId?: string;
   key?: string;
+  /**
+   * Shared or exclusive (docs/issues/128): the lease's mode on `claim_granted`, `upgrade` (the new one),
+   * `takeover`, `release` and `expire`, and the mode asked for on `claim_denied`. Absent on other rows
+   * and on rows written before this field, where it is unknown and must not be guessed.
+   */
+  mode?: LeaseMode;
   leaseId?: string;
   fencingToken?: number;
+  /** On `takeover`: the lease it ended. The row's own `leaseId` and `fencingToken` name the new one. */
+  previous?: { leaseId: string; fencingToken: number };
   detail?: string;
   /**
    * The credential that caused the row, on administrative actions (token, agent, resource,

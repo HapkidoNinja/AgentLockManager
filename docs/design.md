@@ -367,6 +367,29 @@ The rules live in the engine (`leaseDueAt`, `expireStale`, `planAlarm`). The Dur
 - **Fencing.** Tokens come from a stored counter that expiry never touches, so they keep increasing across expiry, takeover and eviction, whatever the clocks do.
 - `GET state` returns `nextExpiryAt`: when the earliest live lease lapses, or nothing if no lease can lapse.
 
+## Lease history in the ledger
+
+Issue 128. The row that stores a lease is deleted when the lease ends, so what its history must show is written to the ledger as it happens. Each value is taken from the lease or the request itself, in the same transaction as the state change (invariant 7), never from a resource definition or a current setting. So changing a resource's allowed modes later changes nothing in earlier rows.
+
+Every row about one lease's grant or end carries `agentId`, `key` (as it was claimed), `leaseId`, `fencingToken`, `ts` and `seq`, and these two fields:
+
+- **`mode`** (`shared` or `exclusive`): on `claim_granted`, `upgrade` (the new mode), `takeover`, `release` and `expire`, however the row comes about (single and batch claims, sweeps, revocations, restore). On `claim_denied` it is the mode that was *asked for* (`exclusive` when the request named none), single and batch, also where the row names a lease already held (`upgrade_conflict`). A denial has no fencing token, and a `leaseId` only in that case.
+- **`previous`** (`{ leaseId, fencingToken }`): on `takeover`, the lease it ended. The row's own `leaseId` and `fencingToken` name the new lease.
+
+A re-claim, upgrade or downgrade does not end a lease: it keeps the lease id, gets a new fencing token and writes a new `claim_granted` with the mode it now has. A lease ends once, and the ledger alone says how:
+
+| How it ended | Row that records it |
+|---|---|
+| The agent released it | `release`, no `detail` |
+| Revocation of the agent or of its last token | `release`, `detail` `revoked` |
+| The workspace was [restored](#restore) | `release`, `detail` `workspace restored` |
+| It lapsed | `expire` |
+| Another agent took it over | `takeover`, naming it in `previous`; it has no `release` or `expire` row |
+
+**A missing `mode` or `previous` means unknown.** Rows written before issue 128 have neither and are left as they are: nothing is backfilled, and no reader may guess one. The dashboard ledger's "Mode" column says `unknown` on such a lease row and is empty on rows that carry no mode by design (`heartbeat`, `takeover_denied`, the `escalation_*` rows and the administrative ones). The row body is stored as JSON, so no storage migration was needed. The API, MCP and the client return rows whole, and the metrics and verify accept rows with or without the fields.
+
+The history lasts as long as the ledger does ([Retention](#retention)).
+
 ## Retention
 
 Without limits the ledger gets a row for every transition, heartbeats included (about 1,440 a day for each agent that heartbeats once a minute), and the nonce table a row for every claim, takeover and escalation request. Retention bounds both. The rules and the policy live in the engine (`src/core/retention.ts`, `pruneRetention`, `nextPruneAt`). The Durable Object stores the policy, passes in what only it knows, and schedules the work from its alarm.

@@ -64,6 +64,26 @@ describe("dashboard page script", () => {
     expect(title(null)).toBe("");
   });
 
+  it("shows each lease row's mode in the ledger, and unknown for a row written without one (issue 128)", async () => {
+    const { html } = await servedPage();
+    expect(html).toContain("<th>Resource</th><th>Mode</th>");
+    // Both spans over the ledger table match its header.
+    const columns = html.match(/<thead><tr>(<th[^>]*>Seq<[\s\S]*?)<\/tr><\/thead>/)![1].match(/<th\b/g)!.length;
+    expect(html).toContain(`<tbody id="ledger"><tr><td colspan="${columns}"`);
+    const body = inlineScripts(html).map((s) => s.body).join("\n");
+    expect(body).toContain(`["No events yet."]); td.colSpan = ${columns};`);
+    expect(body).toContain('el("td", "", [modeText(e)])');
+
+    const text = new Function(`${body.match(/function modeText\(e\) \{[\s\S]*?\n  \}/)![0]}; return modeText;`)() as (e: unknown) => string;
+    for (const event of ["claim_granted", "claim_denied", "upgrade", "takeover", "release", "expire"]) {
+      expect(text({ event, mode: "shared" }), event).toBe("shared");
+      expect(text({ event, mode: "exclusive" }), event).toBe("exclusive");
+      expect(text({ event }), event).toBe("unknown");
+    }
+    expect(text({ event: "heartbeat" })).toBe("");
+    expect(text({ event: "resource_defined" })).toBe("");
+  });
+
   it("has the escalation banner (docs/issues/017), hidden until an escalation lease arrives, and renders it as text", async () => {
     const { html } = await servedPage();
     expect(html).toMatch(/<section id="escalation" class="escalation" hidden>/);
