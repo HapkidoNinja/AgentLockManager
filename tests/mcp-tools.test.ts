@@ -23,7 +23,7 @@ function translate(name: string, args: unknown): CoordinatorCall {
 describe("MCP tool definitions", () => {
   it("exposes the coordination tools from issue 003, plus ledger", () => {
     expect(TOOLS.map((t) => t.name).sort()).toEqual(
-      ["claim", "claim_batch", "define_resource", "escalate", "heartbeat", "ledger", "reachability", "record_gate", "register", "release", "sort_keys", "state", "takeover", "validate_fence", "who_holds"].sort(),
+      ["claim", "claim_batch", "define_resource", "escalate", "heartbeat", "ledger", "reachability", "record_gate", "register", "release", "report_refused_write", "sort_keys", "state", "takeover", "validate_fence", "who_holds"].sort(),
     );
   });
 
@@ -289,6 +289,21 @@ describe("Coordinator reply -> tool result", () => {
     expect(r.structuredContent).toEqual(ok);
     const stale = { key: "path:src/a.ts", fencingToken: 3, valid: false, problem: "superseded", currentToken: 7 };
     expect((toToolResult(def("validate_fence"), {}, { status: 200, body: stale }).content[0] as { text: string }).text).toMatch(/^validate_fence: invalid\n/);
+  });
+});
+
+describe("report_refused_write (docs/issues/130)", () => {
+  const args = { key: "migrations", fencingToken: 41, reason: "stale_token" };
+  it("posts the report with a nonce, and null for no token", () => {
+    expect(translate("report_refused_write", args)).toMatchObject({ method: "POST", path: "write-refused", body: { ...args, nonce: expect.any(String) } });
+    expect(translate("report_refused_write", { ...args, fencingToken: null, reason: "missing_token", attemptedBy: "a1", nonce: "mine" }).body).toEqual({
+      key: "migrations", fencingToken: null, reason: "missing_token", attemptedBy: "a1", nonce: "mine",
+    });
+  });
+  it("refuses an unknown field instead of dropping it, a missing token, and a reason or nonce that is free text", () => {
+    for (const bad of [{ ...args, diff: "+ x" }, { ...args, detail: "x" }, { key: "migrations", reason: "stale_token" }, { ...args, reason: "because" }, { ...args, nonce: "two words" }]) {
+      expect(() => translate("report_refused_write", bad), JSON.stringify(bad)).toThrow();
+    }
   });
 });
 

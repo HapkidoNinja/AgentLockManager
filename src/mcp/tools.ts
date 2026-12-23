@@ -14,6 +14,8 @@ import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/serv
 import { z } from "zod";
 import { MAX_BATCH_KEYS } from "../core/engine";
 import { LIMITS } from "../core/limits";
+import { REFUSAL_LIMITS } from "../core/refusals";
+import { REFUSAL_REASONS } from "../core/types";
 import { containsQuoted, DATA_RULE, quoteUntrusted } from "../core/untrusted";
 
 export { DATA_RULE, quoteUntrusted, type QuotedText } from "../core/untrusted";
@@ -359,6 +361,34 @@ export const TOOLS = [
     }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     toCall: ({ sha, status, detail }) => ({ method: "POST", path: "gates", body: { sha, status, detail } }),
+  }),
+
+  tool({
+    name: "report_refused_write",
+    title: "Report a refused write",
+    description:
+      "For a resource (or its guard) that refused a write because of its fencing token: records that, so people can see it on the dashboard. " +
+      "It is evidence only: it never changes a lease, and it does not count as contact. Report the token exactly as the writer presented it, or null if it presented none. " +
+      "The service sets the time and looks up whose token it was. It answers with its own `finding` about the token and a `confidence`: `verified` (you are a trusted resource and its records show the token was not valid), " +
+      "`trusted_unconfirmed`, or `unverified` (any other agent). There is no field for content: never put file contents, diffs or messages in a key.",
+    // Strict: an unknown field is refused, not dropped (docs/issues/130).
+    inputSchema: z.strictObject({
+      key: resourceKey,
+      fencingToken: z.number().int().min(0).nullable().describe("The fencing token the writer presented, or null if it presented none."),
+      reason: z.enum(REFUSAL_REASONS).describe("Why you refused the write."),
+      attemptedBy: z.string().min(1).max(LIMITS.id).optional().describe("Optional. The id of the agent that tried, if you know it. Used only when the service cannot tell from the token, and shown as your claim."),
+      nonce: z
+        .string()
+        .regex(new RegExp(`^[A-Za-z0-9._:-]{1,${REFUSAL_LIMITS.nonce}}$`))
+        .optional()
+        .describe("Optional. Generated for you if omitted. Reuse the same nonce only to retry a call whose result you did not receive."),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    toCall: ({ key, fencingToken, reason, attemptedBy, nonce: given }, ctx) => ({
+      method: "POST",
+      path: "write-refused",
+      body: { key, fencingToken, reason, attemptedBy, nonce: given ?? ctx.newNonce() },
+    }),
   }),
 
   tool({

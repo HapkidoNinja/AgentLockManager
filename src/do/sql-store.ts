@@ -1,6 +1,7 @@
+import { isTrustedReport } from "../core/refusals";
 import type { Store } from "../core/store";
 import { spanPrefix, type FenceRecord, type GrantSpan } from "../core/token-history";
-import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "../core/types";
+import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, RefusedWrite, ResourceSpec, TokenRecord } from "../core/types";
 
 // Store backed by a Durable Object's SQLite storage. transaction() uses
 // transactionSync, so the engine's state change and its ledger line commit together.
@@ -35,6 +36,9 @@ CREATE INDEX IF NOT EXISTS token_history_open ON token_history(lease_id) WHERE e
 CREATE INDEX IF NOT EXISTS token_history_seq ON token_history(seq, token);
 CREATE TABLE IF NOT EXISTS lease_spans (prefix TEXT NOT NULL, key TEXT NOT NULL, agent_id TEXT NOT NULL, seq INTEGER NOT NULL, span TEXT NOT NULL, PRIMARY KEY (prefix, key, agent_id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS lease_spans_seq ON lease_spans(seq, key, agent_id);
+CREATE TABLE IF NOT EXISTS write_refusals (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, reporter TEXT NOT NULL, nonce TEXT NOT NULL, trusted INTEGER NOT NULL, report TEXT NOT NULL, UNIQUE (reporter, nonce));
+CREATE INDEX IF NOT EXISTS write_refusals_ts ON write_refusals(ts);
+CREATE INDEX IF NOT EXISTS write_refusals_kept ON write_refusals(trusted, seq);
 `;
 
 /** A change was refused because the workspace is stopped for a restore (docs/issues/078). The API answers 503. */
@@ -263,6 +267,38 @@ export class SqlStore implements Store {
     }
     return out;
   }
+
+  // Refused writes (docs/issues/130).
+  private refusals(query: string, ...bindings: unknown[]): RefusedWrite[] {
+    return this.rows<{ seq: number; report: string }>(query, ...bindings).map((r) => ({ seq: Number(r.seq), ...JSON.parse(r.report) }) as RefusedWrite);
+  }
+  refusalByNonce(reporter: string, nonce: string) {
+    return this.refusals("SELECT seq, report FROM write_refusals WHERE reporter = ? AND nonce = ?", reporter, nonce)[0];
+  }
+  addRefusal(report: Omit<RefusedWrite, "seq">, nonce: string): RefusedWrite {
+    const { seq } = this.rows<{ seq: number }>(
+      "INSERT INTO write_refusals (ts, reporter, nonce, trusted, report) VALUES (?, ?, ?, ?, ?) RETURNING seq",
+      report.reportedAt, report.enforcementPoint, nonce, isTrustedReport(report) ? 1 : 0, JSON.stringify(report),
+    )[0];
+    return { seq: Number(seq), ...report };
+  }
+  listRefusals(since: number, limit: number, before: number = Number.MAX_SAFE_INTEGER) {
+    return this.refusals("SELECT seq, report FROM write_refusals WHERE seq < ? AND ts > ? ORDER BY seq DESC LIMIT ?", before, since, limit);
+  }
+  capRefusals(trusted: boolean, keep: number) {
+    const kind = trusted ? 1 : 0;
+    this.storage.sql.exec(
+      "DELETE FROM write_refusals WHERE trusted = ? AND seq <= (SELECT seq FROM write_refusals WHERE trusted = ? ORDER BY seq DESC LIMIT 1 OFFSET ?)", kind, kind, keep,
+    );
+  }
+  deleteRefusalsUpTo(line: number) {
+    return this.rows("DELETE FROM write_refusals WHERE ts <= ? RETURNING 1", line).length;
+  }
+  oldestRefusalAt() {
+    const v = this.rows<{ ts: number | null }>("SELECT MIN(ts) AS ts FROM write_refusals")[0]?.ts;
+    return v === null || v === undefined ? undefined : Number(v);
+  }
+
   raiseLedgerFloor(floor: number) {
     if (floor <= (this.ledgerBounds()?.maxSeq ?? 0)) return;
     // AUTOINCREMENT remembers the highest number ever used, even by a row that is gone.

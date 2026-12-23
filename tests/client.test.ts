@@ -273,6 +273,25 @@ describe("reachability (docs/issues/019)", () => {
   });
 });
 
+describe("refused writes (docs/issues/130)", () => {
+  const receipt = { id: "r1", reportedAt: 5, finding: "superseded", confidence: "verified" };
+
+  it("reports with a nonce that a retry repeats", async () => {
+    const m = mock((_c, n) => (n === 1 ? reply({}, 503) : reply(receipt)));
+    await expect(client(m).reportRefusedWrite({ key: "migrations", fencingToken: 41, reason: "stale_token" })).resolves.toEqual(receipt);
+    expect(m.calls.map((c) => [c.method, c.path, c.body])).toEqual(Array(2).fill(["POST", "write-refused", { key: "migrations", fencingToken: 41, reason: "stale_token", nonce: "nonce-1" }]));
+    await client(m).reportRefusedWrite({ key: "migrations", fencingToken: null, reason: "missing_token", attemptedBy: "a1", nonce: "mine" });
+    expect(m.calls[2].body).toEqual({ key: "migrations", fencingToken: null, reason: "missing_token", attemptedBy: "a1", nonce: "mine" });
+  });
+
+  it("reads the reports, a page at a time", async () => {
+    const m = mock(() => reply({ reports: [] }));
+    await client(m).refusedWrites();
+    await client(m).refusedWrites({ limit: 10, before: 7 });
+    expect(m.calls.map((c) => [c.method, c.path])).toEqual([["GET", "write-refused"], ["GET", "write-refused?limit=10&before=7"]]);
+  });
+});
+
 describe("fence", () => {
   const valid = { key: "path:src/api/user.ts", fencingToken: 7, valid: true, lease: { id: "L1", key: "path:src/api/", agentId: "a1", mode: "exclusive", fencingToken: 7 } };
 

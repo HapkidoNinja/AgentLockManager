@@ -12,6 +12,7 @@ import { ledgerModeSuite } from "../ledger-mode.suite";
 import { pathNormalizationSuite } from "../path-normalization.suite";
 import { probeSuite } from "../probe.suite";
 import { reachabilitySuite } from "../reachability.suite";
+import { refusalSuite } from "../refusal.suite";
 import { retentionSuite } from "../retention.suite";
 import { tokenHistorySuite } from "../token-history.suite";
 
@@ -50,6 +51,12 @@ describe("fence validation over SqlStore", () =>
 
 describe("probes over SqlStore", () =>
   probeSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("refused writes over SqlStore", () =>
+  refusalSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

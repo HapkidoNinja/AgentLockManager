@@ -225,6 +225,8 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | GET | `holders?key=<key>` | live leases on the key, or on any path key overlapping it | any |
 | GET | `reachability[?agentId=<id>]` | `{ serverTime, quietAfterMs, darkAfterMs, agents }`: each agent's `state` (`active`, `quiet`, `dark` or `unseen`), last contact and live leases. Information only | any |
 | POST | `fence` | `{ key, fencingToken }`: may a write to `key` go ahead? Valid when a live lease with that token covers the key, a covering path lease included | any |
+| POST | `write-refused` | `{ key, fencingToken, reason, attemptedBy?, nonce }`: a resource reports a write it refused, with the token presented or `null`. Changes no lease. Unknown fields are refused. Returns `{ id, reportedAt, finding, confidence, contradicted? }` | agent |
+| GET | `write-refused?before=<seq>&limit=<n>` | those reports, newest first, with the lease that was current: `{ reports, nextBefore? }` | any |
 | GET | `live` | WebSocket upgrade: a snapshot, then ledger events and state after each commit | any |
 
 Send `Authorization: Bearer <token>`. Agent routes take the agent from the token; an `agentId` in the body is optional and must match. Failures are `401 unauthorized`, `403 forbidden` or `403 agent_mismatch`.

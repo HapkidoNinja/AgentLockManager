@@ -83,6 +83,17 @@ function preflight(request: Request): Promise<Response> {
   return createMcpHandler(() => buildMcpServer(nothing), { route: new URL(request.url).pathname }).fetch(request);
 }
 
+/** Whether a JSON-RPC body, one message or a batch, calls `report_refused_write`. Any other tool called with it is contact by itself. */
+function reportsRefusedWrite(text: string | undefined): boolean {
+  if (!text?.includes("tools/call")) return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return (Array.isArray(parsed) ? parsed : [parsed]).some((m) => m?.method === "tools/call" && m.params?.name === "report_refused_write");
+  } catch {
+    return false; // not JSON: the MCP handler says so
+  }
+}
+
 /**
  * Serves one MCP request for `workspace`. The bearer token is checked before the MCP exchange,
  * so a bad token gets HTTP 401 (what MCP clients expect) instead of a session whose every tool fails.
@@ -100,26 +111,34 @@ export async function serveMcp(request: Request, env: Env, workspace: string, te
   // MCP clients expect the challenge header on a 401, which the REST routes do not send.
   if (!route.ok) return route.response.status === 401 ? unauthorized("Invalid or revoked token.") : route.response;
   const send = coordinatorSender(route.routed);
+
+  // Bound the JSON-RPC body before the MCP handler reads it (docs/issues/011). One that is too large is answered after the token check.
+  let text: string | undefined;
+  let tooLarge: InputError | undefined;
+  if (request.body && request.method === "POST") {
+    try {
+      text = await readBoundedText(request, LIMITS.bodyBytes);
+    } catch (err) {
+      if (!(err instanceof InputError)) throw err;
+      tooLarge = err;
+    }
+  }
+
   if (authorization) {
     // Any valid principal may read the ledger. Reading past its end changes nothing and
     // returns nothing, so it checks the token in the Coordinator at the cost of one lookup.
-    const probe = await send({ method: "GET", path: `ledger?since=${Number.MAX_SAFE_INTEGER}` });
+    // That read is contact, which a report of a refused write must not be (docs/issues/130). So a report's token is
+    // checked by its own route, with a body that is refused once the token has passed, and stores nothing.
+    const probe = await send(
+      reportsRefusedWrite(text) ? { method: "POST", path: "write-refused", body: {} } : { method: "GET", path: `ledger?since=${Number.MAX_SAFE_INTEGER}` },
+    );
     if (probe.status === 401) return unauthorized("Invalid or revoked token.");
     // Rate limits (docs/issues/011) are the Coordinator's; an exhausted caller gets HTTP 429 here.
     if (probe.status === 429) return tooManyRequests(probe.body);
   }
 
-  // Bound the JSON-RPC body before the MCP handler reads it (docs/issues/011).
-  if (request.body && request.method === "POST") {
-    let text: string;
-    try {
-      text = await readBoundedText(request, LIMITS.bodyBytes);
-    } catch (err) {
-      if (err instanceof InputError) return jsonError(413, err.code, err.message);
-      throw err;
-    }
-    request = new Request(request, { body: text });
-  }
+  if (tooLarge) return jsonError(413, tooLarge.code, tooLarge.message);
+  if (text !== undefined) request = new Request(request, { body: text });
 
   const handler = createMcpHandler(() => buildMcpServer(send), { route: new URL(request.url).pathname });
   return handler.fetch(request);

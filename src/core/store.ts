@@ -1,11 +1,12 @@
+import { MemoryRefusals, type RefusalStore } from "./refusals";
 import { MemoryHistory, type FenceRecord, type GrantSpan, type HistoryStore } from "./token-history";
-import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, ResourceSpec, TokenRecord } from "./types";
+import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, RefusedWrite, ResourceSpec, TokenRecord } from "./types";
 
 /**
  * Persistence used by the engine. Every engine operation runs inside transaction(),
  * so a state change and its ledger entry commit together or not at all.
  */
-export interface Store extends HistoryStore {
+export interface Store extends HistoryStore, RefusalStore {
   transaction<T>(fn: () => T): T;
 
   getResource(key: string): ResourceSpec | undefined;
@@ -108,6 +109,7 @@ export class MemoryStore implements Store {
   private gates = new Map<string, GateRecord>();
   private contacts = new Map<string, AgentContact>();
   private history = new MemoryHistory();
+  private refusals = new MemoryRefusals();
 
   transaction<T>(fn: () => T): T {
     const snapshot = this.snapshot();
@@ -136,6 +138,7 @@ export class MemoryStore implements Store {
       gates: new Map(this.gates),
       contacts: new Map(this.contacts),
       history: this.history.clone(),
+      refusals: this.refusals.clone(),
     };
   }
 
@@ -155,6 +158,7 @@ export class MemoryStore implements Store {
     this.gates = s.gates;
     this.contacts = s.contacts;
     this.history = s.history;
+    this.refusals = s.refusals;
   }
 
   getResource(key: string) { return this.resources.get(key); }
@@ -234,6 +238,14 @@ export class MemoryStore implements Store {
   deleteGrantSpans(spans: GrantSpan[]) { this.history.deleteGrantSpans(spans); }
   listGrantSpans(after: GrantSpan | undefined, limit: number) { return this.history.listGrantSpans(after, limit); }
   grantSpansAt(prefixes: string[]) { return this.history.grantSpansAt(prefixes); }
+
+  // Refused writes (docs/issues/130).
+  refusalByNonce(reporter: string, nonce: string) { return this.refusals.refusalByNonce(reporter, nonce); }
+  addRefusal(report: Omit<RefusedWrite, "seq">, nonce: string) { return this.refusals.addRefusal(report, nonce); }
+  listRefusals(since: number, limit: number, before?: number) { return this.refusals.listRefusals(since, limit, before); }
+  capRefusals(trusted: boolean, keep: number) { this.refusals.capRefusals(trusted, keep); }
+  deleteRefusalsUpTo(line: number) { return this.refusals.deleteRefusalsUpTo(line); }
+  oldestRefusalAt() { return this.refusals.oldestRefusalAt(); }
 
   appendLedger(event: LedgerEvent) {
     this.ledger.push({ ...event, seq: ++this.lastSeq });

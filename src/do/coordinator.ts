@@ -1,10 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Credential, type Operation, type Principal } from "../core/engine";
 import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
+import type { RefusedWrite } from "../core/types";
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { verifyStore } from "../core/invariants";
 import { historyComplete, replayLedger } from "../core/token-history";
-import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
+import { acceptLiveSocket, broadcastLedger, broadcastRefusal, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { LiveTickets, TICKET_PREFIX } from "../dashboard/tickets";
 import type { ResyncRequest, ResyncResult } from "../github/resync";
 import { GitHubWatcher, type TrackRequest } from "../github/watcher";
@@ -80,6 +81,9 @@ export const ROUTES: Record<string, Operation> = {
   "POST probes/remove": "manage_probes",
   "POST probes/secret": "manage_probes",
   "POST gates": "record_gate", // a gate result for a commit (docs/issues/018): agent token
+  // Refused writes (docs/issues/130): a resource reports one with its agent token. Reading them shows the current lease, so it is a read like GET state.
+  "POST write-refused": "report_refusal",
+  "GET write-refused": "read",
 };
 
 /**
@@ -106,6 +110,8 @@ export class Coordinator extends DurableObject<Env> {
   private readonly restore: WorkspaceRestore;
   /** When the alarm may next try to complete the token history, if it still is not. In memory: opening the object tries too. */
   private historyRetryAt = 0;
+  /** After a fault in deleting old reports of refused writes: not again before this. In memory, so that it cannot spin the alarm. */
+  private refusalRetryAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -354,6 +360,15 @@ export class Coordinator extends DurableObject<Env> {
           requireFields({ ...body, agentId }, ["agentId", "sha", "status"]);
           result = this.engine.recordGate(agentId!, body, principal);
           break;
+        case "POST write-refused": {
+          requireFields({ agentId }, ["agentId"]);
+          // No lease changed, so nothing is swept or re-planned as after a commit: the ledger stays as it is.
+          const { receipt, report } = this.engine.reportRefusedWrite(agentId!, body);
+          if (report) await this.afterReport(report, operatorHash);
+          return reply(receipt);
+        }
+        case "GET write-refused":
+          return read(this.engine.refusedWrites({ before: url.searchParams.get("before"), limit: url.searchParams.get("limit") }));
       }
       await this.afterCommit(operatorHash);
       return reply(result);
@@ -405,6 +420,7 @@ export class Coordinator extends DurableObject<Env> {
     if (retryAt !== undefined && retryAt <= Date.now()) this.buildTokenHistory(); // before pruning, which deletes rows it reads
     this.noteLeaseChanges(); // an expiry can unblock a pull request
     this.pruneRetention(); // after the cursor is current, so unread rows stay
+    this.pruneRefusedWrites();
     // Inside the handler the alarm that fired is cleared on success, so always write the plan.
     await this.armAlarm(undefined, failure !== undefined);
     // Sockets are re-checked against the operator secret as it is now (docs/issues/011).
@@ -684,6 +700,40 @@ export class Coordinator extends DurableObject<Env> {
     }
   }
 
+  /** After a new report of a refused write (docs/issues/130): plan its deletion, and show it. It is stored already, so a fault is only logged. */
+  private async afterReport(report: RefusedWrite, operatorHash: string | undefined): Promise<void> {
+    try {
+      const due = this.nextRefusalPruneAt();
+      const current = await this.ctx.storage.getAlarm();
+      if (this.store.frozen) return; // stopped for a restore meanwhile
+      if (due !== undefined && (current === null || due < current)) await this.ctx.storage.setAlarm(due);
+    } catch (err) {
+      console.error("arming the alarm after a refused write report failed", errorFields(err));
+    }
+    broadcastRefusal(this.ctx, this.engine, operatorHash, report);
+  }
+
+  /** Deletes reports of refused writes past their age, from the alarm. Logged, never thrown. */
+  private pruneRefusedWrites(): void {
+    try {
+      this.engine.pruneRefusedWrites();
+    } catch (err) {
+      this.refusalRetryAt = Date.now() + EXPIRY_RETRY_MS;
+      console.error("alarm: deleting old refused write reports failed", errorFields(err));
+    }
+  }
+
+  /** When the oldest report is due to go, or undefined. A fault here must not stop the alarm from being armed. */
+  private nextRefusalPruneAt(): number | undefined {
+    try {
+      const at = this.engine.nextRefusalPruneAt();
+      return at === undefined ? undefined : Math.max(at, this.refusalRetryAt);
+    } catch (err) {
+      console.error("planning the deletion of refused write reports failed", errorFields(err));
+      return undefined;
+    }
+  }
+
   /**
    * Records an authenticated agent request as contact (docs/issues/019). Synchronous, so it runs in
    * the same step as authentication. True when the agent was unseen or dark until now, so the alarm
@@ -718,8 +768,8 @@ export class Coordinator extends DurableObject<Env> {
   }
 
   /**
-   * Applies the engine's alarm plan, brought forward to the next due merge check, retention work or
-   * token history build if that is sooner (docs/issues/007). An alarm already set early enough is kept. The plan is computed
+   * Applies the engine's alarm plan, brought forward to the next due merge check, retention work (of the ledger or of
+   * the reports of refused writes) or token history build if that is sooner (docs/issues/007). An alarm already set early enough is kept. The plan is computed
    * after the last await, so it sees every commit so far. `githubNotBefore` holds merge checks
    * back after a failed post.
    */
@@ -727,7 +777,7 @@ export class Coordinator extends DurableObject<Env> {
     const plan = this.engine.planAlarm(current, { afterFailure });
     let due = this.github.nextDueAt();
     if (due !== undefined && githubNotBefore !== undefined) due = Math.max(due, githubNotBefore);
-    for (const other of [this.nextPruneAt(), this.nextHistoryRetryAt()]) {
+    for (const other of [this.nextPruneAt(), this.nextRefusalPruneAt(), this.nextHistoryRetryAt()]) {
       if (other !== undefined && (due === undefined || other < due)) due = other;
     }
     if (due !== undefined) {
