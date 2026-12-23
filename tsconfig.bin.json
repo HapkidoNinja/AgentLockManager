@@ -9,7 +9,8 @@
   },
   "include": [
     "src/client/bin.ts",
-    "examples/demo/alm-demo.ts"
+    "examples/demo/alm-demo.ts",
+    "examples/partner-demo/*.ts"
   ],
   "exclude": []
 }

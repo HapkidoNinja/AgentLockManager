@@ -52,7 +52,9 @@ GitHub webhook ──────▶ Worker (signature check) ─RPC─▶ │
 
 ## Demo
 
-See [docs/demo.md](docs/demo.md).
+`npm ci`, then `npm run demo:partner`: an agent freezes halfway through a deployment, loses ownership of staging, and is refused when it wakes up after another agent has taken over. It runs on your machine, with no account or deployment ([script](docs/partner-demo.md)).
+
+For three agents on two machines, with takeover and the GitHub merge check, see [docs/demo.md](docs/demo.md).
 
 ## Quick start
 
