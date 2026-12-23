@@ -16,8 +16,9 @@ export const CHECK_NAME = "Agent Lock Manager";
 const BRANCH = /^alm\/([A-Za-z0-9._-]{1,128})(?:\/.*)?$/s;
 /** A description line `ALM-Agent: <agent id>` names the agent. */
 const AGENT_TRAILER = /^[ \t]*ALM-Agent:[ \t]*(\S+)[ \t]*$/gim;
-/** A description line `ALM-Fence: <lease key> <fencing token>` declares a fence. */
-const FENCE_TRAILER = /^[ \t]*ALM-Fence:[ \t]*(\S+)[ \t]+(\d{1,15})[ \t]*$/gim;
+const FENCE_TRAILER = "alm-fence:";
+/** Digits a token may have, so it stays an exact number. */
+const MAX_TOKEN_DIGITS = 15;
 const AGENT_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const MAX_FENCES = 100;
 
@@ -66,14 +67,31 @@ export function agentClaim(headRef: string, body: string | null | undefined): Ag
   return { source, agentId };
 }
 
+/**
+ * One description line `ALM-Fence: <lease key> <fencing token>`: the token is the last number on the line, and the key is
+ * all that comes before it, so it may contain spaces. Anything else is not a fence. Reads each character a fixed number of times.
+ */
+function fenceLine(line: string): { key: string; fencingToken: number } | undefined {
+  const text = line.trim();
+  if (text.slice(0, FENCE_TRAILER.length).toLowerCase() !== FENCE_TRAILER) return undefined;
+  let start = text.length;
+  while (start > 0 && text[start - 1] >= "0" && text[start - 1] <= "9") start--;
+  const digits = text.length - start;
+  if (digits === 0 || digits > MAX_TOKEN_DIGITS || (text[start - 1] !== " " && text[start - 1] !== "\t")) return undefined;
+  const key = text.slice(FENCE_TRAILER.length, start).trim();
+  return key === "" ? undefined : { key, fencingToken: Number(text.slice(start)) };
+}
+
 export function fenceClaims(body: string | null | undefined): { key: string; fencingToken: number }[] {
   const out: { key: string; fencingToken: number }[] = [];
   const seen = new Set<string>();
-  for (const m of (body ?? "").matchAll(FENCE_TRAILER)) {
-    const id = `${m[1]}\u0000${m[2]}`;
+  for (const line of (body ?? "").split(/[\r\n]/)) {
+    const fence = fenceLine(line);
+    if (!fence) continue;
+    const id = `${fence.key}\u0000${fence.fencingToken}`;
     if (seen.has(id)) continue;
     seen.add(id);
-    out.push({ key: m[1], fencingToken: Number(m[2]) });
+    out.push(fence);
     if (out.length === MAX_FENCES) break;
   }
   return out;

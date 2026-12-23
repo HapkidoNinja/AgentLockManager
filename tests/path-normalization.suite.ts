@@ -109,6 +109,14 @@ export function pathNormalizationSuite(
     const own = engine.checkChange({ agentId: a, paths: ["SRC/api.ts"], fences: [{ key: "path:SRC/API.TS", fencingToken: engine.state().leases[0].fencingToken }] });
     expect(own.ok).toBe(true);
     expect(own.ownPaths).toBe(1);
+    // So do the rules for a missing token and for later grants (docs/issues/129).
+    expect(engine.checkChange({ agentId: a, paths: ["SRC/api.ts"] })).toMatchObject({ ok: false, needsToken: [{ path: "SRC/api.ts" }] });
+    const released = granted(a, "path:src/Api.ts");
+    engine.release(a, released.id);
+    const after = () => engine.checkChange({ agentId: a, paths: ["src/API.ts"], fences: [{ key: "path:SRC/API.ts", fencingToken: released.fencingToken }] });
+    expect(after().ok).toBe(true);
+    engine.release(b, granted(b, "path:SRC/").id);
+    expect(after()).toMatchObject({ ok: false, fences: [{ problem: "needs_revalidation" }] });
     // Ranking uses the folded order: 'a/' < 'B/' even though 'B' < 'a' as bytes.
     const c = agent("c");
     granted(c, "path:a/");

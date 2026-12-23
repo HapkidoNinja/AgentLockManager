@@ -123,6 +123,11 @@ async function settle(stub: DurableObjectStub) {
   for (let i = 0; i < 3; i++) await runDurableObjectAlarm(stub);
 }
 
+/** Adds the `ALM-Fence:` line of a lease to a delivered pull request's description. */
+const declaring = (lease: { key: string; fencingToken: number }) => (p: any) => {
+  p.pull_request.body += `\nALM-Fence: ${lease.key} ${lease.fencingToken}\n`;
+};
+
 describe("GitHub merge check, end to end", () => {
   it("fails while another agent holds an overlapping lease and passes once it is released", async () => {
     const { a, b, stub } = await setup();
@@ -354,14 +359,16 @@ describe("GitHub merge check, end to end", () => {
 
   it("does not exempt the agent's own leases when the author is not the agent's GitHub account", async () => {
     const { a, stub } = await setup();
-    await rest("claim", a.token, { key: "path:src/", nonce: "a-1" });
+    const own = await rest("claim", a.token, { key: "path:src/", nonce: "a-1" });
+    const declare = declaring(own.lease);
 
-    await send("pull_request.opened", a.id);
+    await send("pull_request.opened", a.id, declare);
     await settle(stub);
     expect(fake.latest()!.body.output).toMatchObject({ title: "No conflicting leases" });
     expect(fake.latest()!.body.output.summary).toContain("2 files covered by this agent's leases, 2 files by no lease.");
 
     await send("pull_request.opened", a.id, (p) => {
+      declare(p);
       p.action = "edited";
       p.pull_request.user.login = "someone-else";
     });
@@ -375,9 +382,9 @@ describe("GitHub merge check, end to end", () => {
     await useFutureClock(stub);
     try {
       fake.setPull(REPO.fullName, 7, fixture("pulls.get", b.id), fixture("pulls.files"));
-      await rest("claim", b.token, { key: "path:src/", nonce: "b-1" });
+      const own = await rest("claim", b.token, { key: "path:src/", nonce: "b-1" });
       // Off (the default): agent-b has no meta.github, so it is recognised whoever authored the pull request.
-      await send("pull_request.opened", b.id);
+      await send("pull_request.opened", b.id, declaring(own.lease));
       await settle(stub);
       expect(fake.latest()!.body).toMatchObject({ conclusion: "success", output: { title: "No conflicting leases" } });
 
@@ -406,8 +413,8 @@ describe("GitHub merge check, end to end", () => {
     await useFutureClock(stub);
     try {
       await rest("settings", admin, { requireGithubBinding: true });
-      await rest("claim", a.token, { key: "path:src/", nonce: "a-1" });
-      await send("pull_request.opened", a.id);
+      const own = await rest("claim", a.token, { key: "path:src/", nonce: "a-1" });
+      await send("pull_request.opened", a.id, declaring(own.lease));
       await settle(stub);
       expect(fake.latest()!.body).toMatchObject({ conclusion: "success", output: { title: "No conflicting leases" } });
       await send("pull_request.opened", a.id, (p) => {
@@ -438,6 +445,73 @@ describe("GitHub merge check, end to end", () => {
     await settle(stub);
     expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "Stale fencing token" } });
     expect(fake.latest()!.body.output.summary).toContain(`the current token is ${second.lease.fencingToken}`);
+  });
+
+  it("fails without a fencing token and names the line to add, then follows the declared one through release and a later grant (docs/issues/129)", async () => {
+    const { a, b, stub } = await setup();
+    const own = (await rest("claim", a.token, { key: "path:src/", nonce: "a-1" })).lease;
+    const line = `ALM-Fence: path:src/ ${own.fencingToken}`;
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "Fencing token needed for 2 changed files" } });
+    expect(fake.latest()!.body.output.summary).toContain(`- No declared token covers \`src/api/client.ts\`, \`src/api/retry.ts\`. Add: \`${line}\``);
+
+    // The description is edited to hold that line.
+    const edited = (p: any) => {
+      p.action = "edited";
+      p.pull_request.body += `\n${line}\n`;
+    };
+    await send("pull_request.opened", a.id, edited);
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("success");
+
+    // A proper release keeps it passing.
+    await rest("release", a.token, { leaseId: own.id });
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("success");
+    expect(fake.latest()!.body.output.summary).toContain(`- \`path:src/\` token ${own.fencingToken}: valid. This agent released the lease`);
+
+    // Another agent's exclusive lease blocks it, and leaves it failing until the owner revalidates.
+    const theirs = (await rest("claim", b.token, { key: "path:src/api/client.ts", nonce: "b-1" })).lease;
+    await settle(stub);
+    expect(fake.latest()!.body.output.title).toBe("Blocked: 1 lease held by other agents, stale fencing token");
+    await rest("release", b.token, { leaseId: theirs.id });
+    await settle(stub);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "Stale fencing token" } });
+    expect(fake.latest()!.body.output.summary).toContain(
+      `token ${own.fencingToken}: **needs revalidation.** This agent released the lease, and ALM then granted \`path:src/api/client.ts\` to \`${b.id}\` (token ${theirs.fencingToken}, covers \`src/api/client.ts\`)`,
+    );
+
+    // Leaving the line out does not help.
+    await send("pull_request.opened", a.id, (p) => void (p.action = "edited"));
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("failure");
+
+    const again = (await rest("claim", a.token, { key: "path:src/", nonce: "a-2" })).lease;
+    await send("pull_request.opened", a.id, (p) => {
+      p.action = "edited";
+      declaring(again)(p);
+    });
+    await settle(stub);
+    expect(fake.latest()!.body.conclusion).toBe("success");
+  });
+
+  it("keeps the history a watched pull request needs, also while it is being fetched again (docs/issues/129)", async () => {
+    const { a, b, stub } = await setup();
+    const own = (await rest("claim", a.token, { key: "path:src/api/", nonce: "a-1" })).lease;
+    await send("pull_request.opened", a.id, declaring(own));
+    await settle(stub);
+    const needs = () =>
+      runInDurableObject(stub, (instance) => {
+        const { fences, covers } = (instance as any).github.watchedChanges();
+        return [fences, covers(a.id, "path:src/api/"), covers(a.id, "path:src/**/*.ts"), covers(a.id, "path:assets/"), covers(a.id, "path:src/ap"), covers(b.id, "path:src/api/")];
+      });
+    const expected = [[{ agentId: a.id, fencingToken: own.fencingToken }], true, true, false, false, false];
+    expect(await needs()).toEqual(expected);
+    // A re-run request carries no facts: until GitHub answers, what was declared last still counts.
+    await send("check_suite.rerequested", a.id);
+    expect(await needs()).toEqual(expected);
+    await settle(stub); // nothing left due for the next test
   });
 
   it("re-runs on request, fetching the pull request from the API", async () => {

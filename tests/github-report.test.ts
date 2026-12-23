@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChangeCheckResult } from "../src/core/types";
-import type { PullFacts } from "../src/github/mapping";
+import { fenceClaims, type PullFacts } from "../src/github/mapping";
 import { CHECK_DATA_RULE, code, renderCheck, renderRefused, renderUnverified, type CheckInput } from "../src/github/report";
 
 // Check run text for the merge check (docs/issues/007): what it says, and that text from
@@ -126,9 +126,68 @@ describe("renderCheck", () => {
     expect(r.title).toBe("Stale fencing token");
     expect(r.summary).toContain("- `path:src/` token 4: **stale.** The lease was granted again or taken over since; the current token is 8.");
     expect(r.summary).toContain("- `migrations` token 2: valid, held by this agent.");
-    const both = render(result({ ok: false, blocking: [holder("p")], fences: [{ key: "k", fencingToken: 1, valid: false, problem: "not_held" }] }));
+    const both = render(result({ ok: false, blocking: [holder("p")], fences: [{ key: "k", fencingToken: 1, valid: false, problem: "expired" }] }));
     expect(both.title).toBe("Blocked: 1 lease held by other agents, stale fencing token");
-    expect(both.summary).toContain("No live lease on that key has this token (released or expired).");
+    expect(both.summary).toContain("- `k` token 1: **expired.** The lease ended without being released");
+  });
+
+  describe("declared tokens and files that need one (docs/issues/129)", () => {
+    const fenceText = (f: Partial<ChangeCheckResult["fences"][number]>) =>
+      render(result({ ok: false, fences: [{ key: "path:src/", fencingToken: 4, valid: false, ...f }] })).summary.split("\n").find((l) => l.startsWith("- `path:src/` token 4: "))!;
+
+    it("says for each outcome what it is and what to do, in different words", () => {
+      const problems = ["no_agent", "no_record", "not_yours", "wrong_key", "expired", "revoked", "restored", "superseded", "needs_revalidation", "history_incomplete"] as const;
+      const later = [{ key: "path:src/a.ts", agentId: "agent-b", fencingToken: 9, paths: ["src/a.ts"] }];
+      const texts = problems.map((problem) => fenceText({ problem, later }));
+      const heads = texts.map((t) => t.match(/\*\*(.+?)\*\*/)![1]);
+      expect(heads).toEqual(["not verified.", "no record.", "invalid.", "wrong key.", "expired.", "revoked.", "ended by a restore.", "stale.", "needs revalidation.", "history incomplete."]);
+      for (const p of ["no_record", "expired", "revoked", "restored", "needs_revalidation", "history_incomplete"] as const) {
+        expect(fenceText({ problem: p, later })).toContain("Claim the files again with an exclusive lease, review the change against what is there now, and declare the new token instead.");
+      }
+      expect(fenceText({ problem: "needs_revalidation", later })).toContain("ALM then granted `path:src/a.ts` to `agent-b` (token 9, covers `src/a.ts`)");
+      expect(fenceText({ valid: true, released: true })).toContain("valid. This agent released the lease");
+    });
+
+    it("says that a token from a shared lease, or of unknown mode, does not cover the changed files", () => {
+      const shared = fenceText({ valid: true, readOnly: { mode: "shared", paths: ["src/a.ts"] } });
+      expect(shared).toContain("It is from a shared lease, so it does not cover changes: 1 changed file under it (`src/a.ts`) must have a token from an exclusive lease.");
+      expect(fenceText({ valid: true, readOnly: { mode: "unknown", paths: ["src/a.ts"] } })).toContain("The mode of its lease is not known, so");
+    });
+
+    it("names each file that needs a token, and the exact line to add", () => {
+      const long = `path:${"deep directory/".repeat(60)}`; // spaces, and longer than other text is shown
+      const r = render(result({
+        ok: false,
+        needsToken: [
+          { path: "src/a.ts", reason: "missing", use: { key: "path:src/", fencingToken: 12 } },
+          { path: "src/b.ts", reason: "missing", use: { key: "path:src/", fencingToken: 12 } },
+          { path: "long.ts", reason: "refused", use: { key: long, fencingToken: 13 } },
+          { path: "lib/c d.ts", reason: "read_only" },
+          { path: "odd/[id].ts", reason: "missing" },
+        ],
+      }));
+      expect(r).toMatchObject({ conclusion: "failure", title: "Fencing token needed for 5 changed files" });
+      expect(r.summary).toContain("- No declared token covers `src/a.ts`, `src/b.ts`. Add: `ALM-Fence: path:src/ 12`");
+      expect(r.summary).toContain(`- The declared token does not pass for \`long.ts\`. Add: \`ALM-Fence: ${long} 13\``);
+      expect(r.summary).toContain("claim `path:lib/c d.ts` with an exclusive lease, review the file, then add: `ALM-Fence: path:lib/c d.ts <new token>`");
+      expect(r.summary).toContain("`odd/[id].ts`. No token of this agent would pass: claim a directory above it with an exclusive lease"); // not a valid key
+      const line = r.summary.match(/`(ALM-Fence: path:deep[^`]*)`/)![1];
+      expect(fenceClaims(line)).toEqual([{ key: long, fencingToken: 13 }]); // what it says to add is what it reads
+      expect(render(result({ ok: false, blocking: [holder("p")], needsToken: [{ path: "a", reason: "missing" }] })).title).toBe("Blocked: 1 lease held by other agents, fencing token needed");
+    });
+
+    it("lists a bounded number of files, and stays data", () => {
+      const needsToken = Array.from({ length: 250 }, (_, i) => ({ path: `f${i}](http://x) **b**`, reason: "missing" as const }));
+      const r = render(result({ ok: false, needsToken }));
+      expect(r.summary).toContain("- and 150 more files");
+      expect(r.summary.replace(/`[^`]*`/g, "")).not.toContain("http://x");
+    });
+
+    it("leaves a decision without them as it was, so nothing is posted again for it", () => {
+      expect(render(result()).decision).not.toHaveProperty("needsToken");
+      const a = render(result({ fences: [{ key: "k", fencingToken: 1, valid: true }] })).decision;
+      expect((a as { fences: unknown }).fences).toEqual([["k", 1, true, null, null]]);
+    });
   });
 
   it("fails when GitHub could not list every changed file", () => {

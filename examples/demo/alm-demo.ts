@@ -280,6 +280,9 @@ async function main(argv: string[]): Promise<number> {
       out("# From a clone of the repository on machine 1, with a clean working tree:");
       for (const line of plan.commands) out(line);
       out("");
+      out("# Once the other agent has released the file, in the window of the agent that opened the pull request: claim it again and declare the new token:");
+      for (const line of plan.revalidate) out(line);
+      out("");
       out("# Afterwards (closes the pull request without merging and deletes the branch):");
       for (const line of plan.cleanup) out(line);
       return 0;

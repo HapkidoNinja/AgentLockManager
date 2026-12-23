@@ -254,6 +254,8 @@ Revocation is immediate, everywhere: the token's next CLI command fails with `un
 
 To let a pull request past its own author's leases, name the agent: branch `alm/<agent id>/<anything>`, or a line `ALM-Agent: <agent id>` in the description. Without either, every lease on a changed file blocks it, the author's own agent's included.
 
+A named agent also declares its leases: one line `ALM-Fence: <lease key> <fencing token>` for each, with the token `alm claim` printed. Every changed file it has leased needs one, and the check run lists the lines to add. The token still passes after the agent releases the lease, unless another agent was granted the file since ([github-app.md](github-app.md#what-the-check-does), "Fencing").
+
 ## 7. Developer: install the CLI
 
 ```bash
@@ -354,6 +356,7 @@ Watch leases on the dashboard: `$ALM_URL/dashboard/<tenant>/<workspace>`, with a
 2. As the first developer, open a pull request from a branch `alm/<first agent id>/test` that changes `README.md`.
 3. The **Agent Lock Manager** check fails within seconds and names the second agent.
 4. Release the second agent's lease. A new check run passes.
+5. As the first developer, `alm claim path:README.md --ttl 30m`. The check fails and names the line to add. Add it to the description, and the check passes. It still passes after you release the lease.
 
 If nothing appears, see [Troubleshooting](#troubleshooting).
 

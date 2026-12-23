@@ -3,6 +3,7 @@ import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken,
 import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { verifyStore } from "../core/invariants";
+import { replayLedger } from "../core/token-history";
 import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { LiveTickets, TICKET_PREFIX } from "../dashboard/tickets";
 import type { ResyncRequest, ResyncResult } from "../github/resync";
@@ -125,8 +126,24 @@ export class Coordinator extends DurableObject<Env> {
     this.tenant = this.ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
     if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
     this.github = new GitHubWatcher(this.ctx.storage, this.engine, this.env, {}, this.ctx.id.name);
+    this.buildTokenHistory();
     this.limiter = new RateLimiter();
     this.liveTickets = new LiveTickets();
+  }
+
+  /**
+   * A workspace from before docs/issues/129 gets its token history from its ledger, once, and its merge checks run again
+   * with it. All or nothing, so an interrupted run starts again at the next open. After a fault the workspace works
+   * without it: leases are not affected, and declared tokens are refused until a later open succeeds.
+   */
+  private buildTokenHistory(): void {
+    try {
+      this.ctx.storage.transactionSync(() => {
+        if (replayLedger(this.store)) this.github.recheckAll();
+      });
+    } catch (err) {
+      console.error("lease history: building it from the ledger failed", errorFields(err));
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -601,7 +618,12 @@ export class Coordinator extends DurableObject<Env> {
    */
   private pruneRetention(): void {
     try {
-      this.engine.pruneRetention({ unreadFrom: this.github.unreadFrom(), keepGateShas: this.github.watchedHeadShas() });
+      const { historyDropped } = this.engine.pruneRetention({
+        unreadFrom: this.github.unreadFrom(),
+        keepGateShas: this.github.watchedHeadShas(),
+        watched: this.github.watchedChanges(),
+      });
+      if (historyDropped) this.github.recheckAll();
     } catch (err) {
       console.error("alarm: retention pruning failed", errorFields(err));
       try {

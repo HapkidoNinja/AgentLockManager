@@ -279,7 +279,7 @@ export interface ChangeCheckRequest {
   identity?: { provider: string; login: string };
   /** Repository-relative file paths, read literally (a `*` in a file name is not a glob). */
   paths: string[];
-  /** Fencing tokens the change says it was made under: the key of each lease and its token. */
+  /** Fencing tokens the change declares: the key of each lease and its token. */
   fences?: { key: string; fencingToken: number }[];
   /** The exact commit the change would merge, for the gate (issue 018). */
   headSha?: string;
@@ -307,24 +307,86 @@ export interface ChangeHolder {
   paths: string[];
 }
 
+/** Why a declared token is refused (docs/issues/129), from ALM's own record of it. Each is an outcome of its own. */
 export type FenceProblem =
   /** The change names no recognised agent, so it cannot hold a lease. */
   | "no_agent"
-  /** A live lease on the key has this token but belongs to another agent. */
+  /** ALM has no record of this token: it was never issued, or its history is gone. */
+  | "no_record"
+  /** It was issued to another agent. */
   | "not_yours"
-  /** The key's lease was re-granted or taken over since: a newer token is live. */
+  /** It was issued to this agent, for another key. */
+  | "wrong_key"
+  /** Its lease expired. */
+  | "expired"
+  /** Its lease ended because the agent's credentials were revoked. */
+  | "revoked"
+  /** Its lease ended because the workspace was restored to an earlier moment. */
+  | "restored"
+  /** Its lease was taken over, or claimed again while held, which gave it a newer token. */
   | "superseded"
-  /** No live lease on the key has this token: released or expired. */
-  | "not_held";
+  /** Released by the agent, but another agent was granted a changed file it covers since (`later`). */
+  | "needs_revalidation"
+  /** Released by the agent, or its end was never recorded, and ALM cannot show everything that happened since. */
+  | "history_incomplete";
 
 export interface FenceCheck {
   key: string;
   fencingToken: number;
   valid: boolean;
   problem?: FenceProblem;
-  /** The newest live token on the key, when one exists and differs. */
+  /** The newest live token on the key, when one exists and differs. On `superseded`, else the token that replaced this one. */
   currentToken?: number;
+  /** On a valid token: the agent has released its lease, and nothing since stands in the way. */
+  released?: true;
+  /** On `needs_revalidation`: other agents' newest grants since that could write, and the changed files they and this key cover. */
+  later?: { key: string; agentId: string; fencingToken: number; paths: string[] }[];
+  /**
+   * Set when this token's key covers changed files that the token itself cannot: a shared lease covers reading, not
+   * changing, and a token of unknown mode is not known to be exclusive. Those files need another token (`needsToken`).
+   */
+  readOnly?: { mode: "shared" | "unknown"; paths: string[] };
 }
+
+/**
+ * A changed file the change's own agent has leased, by ALM's records, and that no passing declared token covers
+ * (docs/issues/129). The change fails until one does.
+ */
+export interface NeedsToken {
+  path: string;
+  /**
+   *  - missing: no declared token's key covers it.
+   *  - refused: one does, and it does not pass.
+   *  - read_only: one does and passes, but its lease was shared, or its mode is unknown.
+   */
+  reason: "missing" | "refused" | "read_only";
+  /** A token of this agent that would pass and cover the file, if there is one. Without it, the agent must claim the file again. */
+  use?: { key: string; fencingToken: number };
+}
+
+/** What became of a token (CoordinationEngine.tokenHistory, docs/issues/129). */
+export type TokenHistory =
+  /** Never issued, or its history is gone. */
+  | { status: "no_record"; fencingToken: number }
+  | {
+      /**
+       * `live`: its lease's current token. `released`: by the agent itself. `expired`: also a lease past its TTL
+       * that no sweep has removed yet. `superseded`: by a re-claim or a takeover. `unrecorded`: over, but nothing
+       * says how (a takeover from before issue 128).
+       */
+      status: "live" | "released" | "expired" | "revoked" | "restored" | "superseded" | "unrecorded";
+      fencingToken: number;
+      /** The key as it was claimed. */
+      key: string;
+      agentId: string;
+      leaseId: string;
+      /** Absent: unknown (docs/issues/128). */
+      mode?: LeaseMode;
+      /** Absent when the row of the grant was gone before the history was built. */
+      grantedAt?: number;
+      endedAt?: number;
+      supersededBy?: number;
+    };
 
 /**
  * The answer to CoordinationEngine.fence: may a write to `key` go ahead under `fencingToken`?
@@ -353,8 +415,8 @@ export interface FenceValidation {
 
 export interface ChangeCheckResult {
   /**
-   * True when no other agent's live lease covers a changed path, every declared fence is valid,
-   * and, if the workspace's `mergeGate` is `required`, the gate for `headSha` passed.
+   * True when no other agent's live lease covers a changed path, every declared fence is valid, every
+   * changed path the change's own agent leased has a passing fence, and, if the workspace's `mergeGate` is `required`, the gate for `headSha` passed.
    */
   ok: boolean;
   /** Service time of the check. */
@@ -367,6 +429,8 @@ export interface ChangeCheckResult {
   /** Changed paths no live lease covers. */
   unleasedPaths: number;
   fences: FenceCheck[];
+  /** Changed paths that need a passing token, in input order. Absent when none does. */
+  needsToken?: NeedsToken[];
   /** The green gate for `headSha` (issue 018). Absent when the request gave no `headSha`. */
   gate?: GateCheck;
   /** The live workspace escalation (issue 017), if any. Absent when there is none. */

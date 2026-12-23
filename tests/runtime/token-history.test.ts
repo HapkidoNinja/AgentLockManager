@@ -1,0 +1,128 @@
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { CoordinationEngine } from "../../src/core/engine";
+import { HISTORY_FLOOR, REPLAY_ROWS } from "../../src/core/token-history";
+import type { LedgerEvent } from "../../src/core/types";
+import { SqlStore } from "../../src/do/sql-store";
+
+// The token history of a workspace from before docs/issues/129, built when its Durable Object opens, in the Workers runtime.
+
+const HOUR = 3_600_000;
+let counter = 0;
+
+/** An object with `pairs` leases granted and released in its ledger, one lease held, and no history, as an older version leaves it. */
+async function oldWorkspace(pairs: number) {
+  const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(`history-${++counter}`));
+  const inObject = <R>(fn: (instance: any, state: DurableObjectState) => R | Promise<R>) => runInDurableObject(stub, fn);
+  const agents = await inObject((instance) => ["a", "b"].map((name) => instance.engine.registerAgent(name).id as string));
+  const held = await inObject((instance) => {
+    const engine = instance.engine as CoordinationEngine;
+    const r = engine.claim({ agentId: agents[0], key: "path:held/", nonce: "held", ttlMs: HOUR });
+    if (r.status !== "granted") throw new Error(r.status);
+    return r.lease;
+  });
+  await inObject((_i, state) => {
+    const sql = state.storage.sql;
+    state.storage.transactionSync(() => {
+      const at = Date.now();
+      for (let n = 1; n <= pairs; n++) {
+        const token = held.fencingToken + n;
+        // Directories of 50 files, 5,000 files in all, so keys are claimed again and again, as in real use.
+        const row = { agentId: agents[n % 2], key: `path:src/dir${n % 100}/file${n % 5000}.ts`, mode: "exclusive", leaseId: crypto.randomUUID(), fencingToken: token };
+        for (const event of ["claim_granted", "release"]) sql.exec("INSERT INTO ledger (ts, event, body) VALUES (?, ?, ?)", at, event, JSON.stringify(row));
+      }
+      sql.exec("UPDATE counters SET value = ? WHERE name = 'fence'", held.fencingToken + pairs);
+      forget(sql);
+    });
+  });
+  return { stub, inObject, agents, held };
+}
+
+function forget(sql: SqlStorage): void {
+  sql.exec("DELETE FROM token_history");
+  sql.exec("DELETE FROM lease_spans");
+  sql.exec("DELETE FROM counters WHERE name = ?", HISTORY_FLOOR);
+}
+
+const count = (state: DurableObjectState, table: string) => Number(state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).one().n);
+
+describe("token history of an existing workspace (docs/issues/129)", () => {
+  it("is built when the object opens, from as many ledger rows as it reads at most", async () => {
+    const pairs = REPLAY_ROWS / 2;
+    const { stub, inObject, held } = await oldWorkspace(pairs);
+    // An object that opens without this to do, for comparison. The clock inside does not move during synchronous work, so both are timed from outside.
+    const time = async (open: () => Promise<unknown>) => {
+      const started = performance.now();
+      await open();
+      return performance.now() - started;
+    };
+    await evictDurableObject(stub);
+    const building = await time(() => inObject(() => undefined));
+    await evictDurableObject(stub);
+    const plain = await time(() => inObject(() => undefined));
+    console.info(`history of ${REPLAY_ROWS} ledger rows: opened in ${Math.round(building)} ms, ${Math.round(plain)} ms without it`);
+    // About 2 s on a desktop machine. The bound only catches a change of scale, on any machine.
+    expect(building - plain).toBeLessThan(20_000);
+    const built = await inObject((instance, state) => ({
+      records: count(state, "token_history"),
+      spans: count(state, "lease_spans"),
+      last: instance.engine.tokenHistory(held.fencingToken + pairs).status,
+      held: instance.engine.tokenHistory(held.fencingToken),
+    }));
+    // The held lease's grant is older than the rows it reads, so its record comes from the lease itself.
+    expect(built).toMatchObject({ records: pairs + 1, last: "released", held: { status: "live", key: "path:held/", leaseId: held.id } });
+    expect(built.spans).toBe(5_001);
+  }, 120_000);
+
+  it("runs again after an interruption, which leaves nothing behind", async () => {
+    const { stub, inObject, held } = await oldWorkspace(500);
+    // The build fails part of the way, as if the object had been stopped in it.
+    await inObject((_i, state) => void state.storage.sql.exec(`CREATE TRIGGER stop BEFORE INSERT ON token_history WHEN NEW.token = ${held.fencingToken + 300} BEGIN SELECT RAISE(ABORT, 'stopped'); END`));
+    await evictDurableObject(stub);
+    const half = await inObject((instance, state) => {
+      const engine = instance.engine as CoordinationEngine;
+      const seen = { records: count(state, "token_history"), spans: count(state, "lease_spans"), floor: new SqlStore(state.storage).getMeta(HISTORY_FLOOR), token: engine.tokenHistory(held.fencingToken).status };
+      // Leases work meanwhile, and a declared token is refused.
+      expect(engine.release(held.agentId, held.id)).toBe(true);
+      expect(engine.checkChange({ agentId: held.agentId, paths: ["held/x"], fences: [{ key: held.key, fencingToken: held.fencingToken }] })).toMatchObject({ ok: false, fences: [{ problem: "no_record" }] });
+      state.storage.sql.exec("DROP TRIGGER stop");
+      return seen;
+    });
+    expect(half).toEqual({ records: 0, spans: 0, floor: undefined, token: "no_record" });
+    await evictDurableObject(stub);
+    const after = await inObject((instance, state) => ({ records: count(state, "token_history"), token: instance.engine.tokenHistory(held.fencingToken).status }));
+    expect(after).toEqual({ records: 501, token: "released" }); // with the release that happened in between
+  });
+
+  it("makes every watched pull request due once, so its check is judged with the history", async () => {
+    const { stub, inObject } = await oldWorkspace(5);
+    const mark = () => inObject((_i, state) => state.storage.sql.exec("SELECT mark, due_at FROM github_pulls").toArray() as { mark: number; due_at: number | null }[]);
+    await inObject((instance, state) => {
+      instance.github.track({ ref: { workspace: "w", repoId: 1, repo: "o/r", installationId: 2, number: 3 } });
+      state.storage.sql.exec("UPDATE github_pulls SET due_at = NULL, mark = 1");
+      forget(state.storage.sql);
+    });
+    await evictDurableObject(stub);
+    expect(await mark()).toEqual([{ mark: 2, due_at: expect.any(Number) }]);
+    await inObject((_i, state) => void state.storage.sql.exec("UPDATE github_pulls SET due_at = NULL"));
+    await evictDurableObject(stub);
+    expect(await mark()).toEqual([{ mark: 2, due_at: null }]);
+  });
+
+  it("answers a check without scanning the ledger or the history", async () => {
+    const { inObject, stub, held } = await oldWorkspace(20_000);
+    await evictDurableObject(stub);
+    const read = await inObject((_i, state) => {
+      const store = new SqlStore(state.storage);
+      let rows = 0;
+      const sql = state.storage.sql;
+      const counting = { exec: (q: string, ...b: unknown[]) => { const c = sql.exec(q, ...(b as SqlStorageValue[])); const all = c.toArray(); rows += c.rowsRead; return { toArray: () => all, one: () => all[0] }; } };
+      (store as unknown as { storage: unknown }).storage = { sql: counting, transactionSync: (f: () => unknown) => f() };
+      const engine = new CoordinationEngine(store);
+      const r = engine.checkChange({ agentId: held.agentId, paths: ["src/dir1/file1.ts", "held/x", "README.md"], fences: [{ key: held.key, fencingToken: held.fencingToken }] });
+      expect(r.fences[0].valid).toBe(true);
+      return rows;
+    });
+    expect(read).toBeLessThan(200);
+  });
+});
