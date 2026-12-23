@@ -50,6 +50,8 @@ export { Coordinator, TenantRegistry };
 //   POST probes/remove { prefix }                                  admin, operator
 //   POST probes/secret  -> a new probe secret, once                 admin, operator
 //   POST gates      { sha, status, detail? }  gate result (018)     agent
+//   POST write-refused { key, fencingToken|null, reason, attemptedBy?, nonce }  a write a resource refused (130)  agent
+//   GET  write-refused?before=<seq>&limit=<n>  those reports, newest first, with the current lease  any
 //   GET  settings                                                   any
 //   POST settings   { pathCase } | { mergeGate }                    admin, operator
 //   GET  state                                                      any

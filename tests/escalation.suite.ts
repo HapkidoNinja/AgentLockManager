@@ -301,7 +301,7 @@ export function escalationSuite(
       const [a, e] = [agent("a"), agent("e")];
       const la = granted(claim(a, "path:docs/"));
       const p = lease(escalate(e));
-      const pending = engine.checkChange({ agentId: a, paths: ["docs/x.md"] });
+      const pending = engine.checkChange({ agentId: a, paths: ["docs/x.md"], fences: [{ key: la.key, fencingToken: la.fencingToken }] });
       expect(pending.ok).toBe(true);
       expect(pending.escalation).toEqual({
         lease: { id: p.id, agentId: e, fencingToken: 0, grantedAt: p.grantedAt, heartbeatAt: p.heartbeatAt, etaAt: undefined, purpose: p.purpose, state: "pending", requestedAt: p.grantedAt },

@@ -58,6 +58,28 @@ import {
   type ReachabilityPolicy,
 } from "./reachability";
 import {
+  checkPageNumber,
+  checkRefusal,
+  NOT_VALID,
+  REFUSAL_LIMITS,
+  refusalAgeLine,
+  refusalPruneAt,
+  TRUSTED_RESOURCE_META,
+} from "./refusals";
+import {
+  filesByPrefix,
+  historyComplete,
+  historyFloor,
+  nextHistoryPrune,
+  noteRestored,
+  pruneHistory,
+  recordRow,
+  resetHistoryPause,
+  spanPrefix,
+  type GrantSpan,
+  type WatchedChanges,
+} from "./token-history";
+import {
   checkProbePrefix,
   checkProbeRetries,
   checkProbeTimeout,
@@ -91,6 +113,7 @@ import {
   type ClaimResult,
   type EscalationResult,
   type FenceCheck,
+  type FenceProblem,
   type FenceValidation,
   type EngineConfig,
   type Actor,
@@ -105,11 +128,18 @@ import {
   type MergeGateMode,
   type MergeGateResult,
   type MetricsReport,
+  type NeedsToken,
   type ReachabilityState,
   type ReachabilityView,
+  type RefusalConfidence,
+  type RefusedWrite,
+  type RefusedWritePage,
+  type RefusedWriteReceipt,
   type ResourceSpec,
   type SettingsResult,
   type TakeoverResult,
+  type TokenFinding,
+  type TokenHistory,
   type TokenInfo,
   type TokenRecord,
   type TokenRole,
@@ -241,10 +271,12 @@ export type Operation =
   | "manage_probes"
   | "record_gate"
   | "escalate"
+  /** Report a write that a resource refused (docs/issues/130). */
+  | "report_refusal"
   /** The pilot metrics (docs/issues/087): admins only, not agents. */
   | "read_metrics";
 
-const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate", "escalate"]);
+const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate", "escalate", "report_refusal"]);
 
 /** A bearer credential, reduced to what can be checked synchronously inside a transaction. */
 export type Credential =
@@ -496,6 +528,20 @@ function validateFences(fences: unknown): { key: string; fencingToken: number }[
   });
 }
 
+/** The reporter's answer: never which lease is current, nor whose the token was. */
+function receiptOf({ id, reportedAt, finding, confidence, contradicted }: RefusedWrite): RefusedWriteReceipt {
+  return { id, reportedAt, finding, confidence, ...(contradicted ? { contradicted } : {}) };
+}
+
+/** One change, as the fence rules need it: its files, and every agent's leases that may have covered them. */
+interface ChangeFiles {
+  paths: string[];
+  segments: string[][];
+  /** The files under each prefix a covering key can have (token-history.ts). */
+  byPrefix: Map<string, number[]>;
+  spans: GrantSpan[];
+}
+
 /** The earlier of two optional times. */
 function earliest(a: number | undefined, b: number | undefined): number | undefined {
   if (a === undefined) return b;
@@ -550,7 +596,9 @@ export class CoordinationEngine {
     }
     const row: LedgerEvent = { ...event, detail: clampDetail(event.detail), ts: this.now() };
     if (row.actor === undefined) delete row.actor;
-    this.store.appendLedger(row);
+    const seq = this.store.appendLedger(row);
+    // Every grant and end is a row, so the token history follows from the rows, in their transaction (docs/issues/129).
+    recordRow(this.store, { ...row, seq });
   }
 
   /**
@@ -884,6 +932,7 @@ export class CoordinationEngine {
       const last = this.store.ledgerBounds()?.maxSeq ?? 0;
       const leases = this.store.allLeases();
       const fence = leases.reduce((max, l) => Math.max(max, l.fencingToken), carry.fence);
+      noteRestored(this.store, fence);
       this.store.raiseFencingFloor(fence);
       this.store.raiseLedgerFloor(carry.ledgerSeq);
       // The verifier reads this range to explain the gap, and nothing from "; reason: " on: that is a person's text.
@@ -895,7 +944,7 @@ export class CoordinationEngine {
       });
       for (const l of leases) {
         this.store.deleteLease(l.id);
-        this.log({ event: "release", agentId: l.agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "workspace restored", actor });
+        this.log({ event: "release", agentId: l.agentId, key: l.key, mode: l.mode, leaseId: l.id, fencingToken: l.fencingToken, detail: "workspace restored", actor });
         this.logEscalationEnd(l, "workspace restored", actor);
       }
       for (const { id, revokedAt } of carry.revokedTokens) {
@@ -939,7 +988,7 @@ export class CoordinationEngine {
     const leases = this.store.leasesForAgent(agentId);
     for (const l of leases) {
       this.store.deleteLease(l.id);
-      this.log({ event: "release", agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked", actor });
+      this.log({ event: "release", agentId, key: l.key, mode: l.mode, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked", actor });
       this.logEscalationEnd(l, "revoked", actor);
     }
     return leases;
@@ -1103,7 +1152,7 @@ export class CoordinationEngine {
     if (!this.isActiveAgent(req.agentId)) return { result: { status: "unknown_agent", agentId: req.agentId } };
     const deny = (result: ClaimResult, detail: string, leaseId?: string) => ({
       result,
-      denial: { event: "claim_denied" as const, agentId: req.agentId, key: req.key, ...(leaseId !== undefined ? { leaseId } : {}), detail },
+      denial: { event: "claim_denied" as const, agentId: req.agentId, key: req.key, mode, ...(leaseId !== undefined ? { leaseId } : {}), detail },
     });
 
     const resolved = this.resolveClaimKey(req.key);
@@ -1169,8 +1218,8 @@ export class CoordinationEngine {
       purpose: req.purpose,
     };
     this.store.putLease(lease);
-    this.log({ event: "claim_granted", agentId: req.agentId, key: lease.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
-    if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: lease.key, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
+    this.log({ event: "claim_granted", agentId: req.agentId, key: lease.key, mode: lease.mode, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
+    if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: lease.key, mode: lease.mode, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
     return { result: { status: "granted", lease } };
   }
 
@@ -1198,7 +1247,7 @@ export class CoordinationEngine {
       const lease = this.store.getLease(leaseId);
       if (!lease || lease.agentId !== agentId) return false;
       this.store.deleteLease(leaseId);
-      this.log({ event: "release", agentId, key: lease.key, leaseId, fencingToken: lease.fencingToken });
+      this.log({ event: "release", agentId, key: lease.key, mode: lease.mode, leaseId, fencingToken: lease.fencingToken });
       this.logEscalationEnd(lease, "released");
       return true;
     });
@@ -1491,7 +1540,9 @@ export class CoordinationEngine {
     };
     this.store.deleteLease(lease.id);
     this.store.putLease(next);
-    this.log({ event: "takeover", agentId: req.agentId, key: lease.key, leaseId: next.id, fencingToken: next.fencingToken, detail: `from ${lease.agentId}`, probe });
+    // The row names the new lease; `previous` names the one it ended, which gets no row of its own.
+    const previous = { leaseId: lease.id, fencingToken: lease.fencingToken };
+    this.log({ event: "takeover", agentId: req.agentId, key: lease.key, mode: next.mode, leaseId: next.id, fencingToken: next.fencingToken, previous, detail: `from ${lease.agentId}`, probe });
     return { status: "granted", lease: next, previousHolder: lease.agentId, probe };
   }
 
@@ -1565,7 +1616,7 @@ export class CoordinationEngine {
     const lapsed = this.store.allLeases().filter((l) => !(leaseDueAt(l) > t));
     for (const l of lapsed) {
       this.store.deleteLease(l.id);
-      this.log({ event: "expire", agentId: l.agentId, key: l.key, leaseId: l.id, fencingToken: l.fencingToken });
+      this.log({ event: "expire", agentId: l.agentId, key: l.key, mode: l.mode, leaseId: l.id, fencingToken: l.fencingToken });
       this.logEscalationEnd(l, "expired");
     }
     return lapsed;
@@ -1594,10 +1645,7 @@ export class CoordinationEngine {
       if (!parsed.ok) throw new InputError("key", `Invalid path key: ${parsed.reason}.`);
       path = parsed.pattern;
     }
-    // An active escalation (issue 017) covers every key. A pending one has no token and covers nothing.
-    const live = this.liveLeases(this.overlappingLeases(key, path)).filter((l) => !isEscalation(l));
-    const escalation = this.liveEscalation();
-    if (escalation?.escalation?.state === "active") live.push(escalation);
+    const live = this.liveOver(key, path);
     const match = live.find((l) => l.fencingToken === fencingToken);
     const newest = live.reduce<number | undefined>((max, l) => (max === undefined || l.fencingToken > max ? l.fencingToken : max), undefined);
     const base = { key, fencingToken };
@@ -1609,6 +1657,15 @@ export class CoordinationEngine {
     }
     if (newest !== undefined && newest > fencingToken) return { ...base, valid: false, problem: "superseded", ...current };
     return { ...base, valid: false, problem: "not_held", ...current };
+  }
+
+  /** Every live lease that can say something about a write to `key`. */
+  private liveOver(key: string, path: PathPattern | undefined): Lease[] {
+    // An active escalation (issue 017) covers every key. A pending one has no token and covers nothing.
+    const live = this.liveLeases(this.overlappingLeases(key, path)).filter((l) => !isEscalation(l));
+    const escalation = this.liveEscalation();
+    if (escalation?.escalation?.state === "active") live.push(escalation);
+    return live;
   }
 
   /**
@@ -1630,8 +1687,9 @@ export class CoordinationEngine {
   /**
    * Checks a change to files (a pull request) against live path leases. Applying a change is
    * a write, so it conflicts with another agent's lease in either mode on any path it touches.
-   * The change's own agent, when recognised, is never blocked by its own leases. Fences the
-   * change declares must still be live and held by that agent. Read-only.
+   * The change's own agent, when recognised, is never blocked by its own leases, but every changed
+   * file it has leased needs a declared fence that passes (docs/issues/129, checkFence). While the token history that
+   * shows this is not complete, no change of a recognised agent passes. Read-only.
    */
   checkChange(req: ChangeCheckRequest): ChangeCheckResult {
     const paths = validateChangePaths(req.paths);
@@ -1668,18 +1726,26 @@ export class CoordinationEngine {
       });
     }
 
-    const fenceChecks = fences.map((f) => this.checkFence(f, own));
+    // Then neither its fences nor the files it has leased can be judged, so nothing is said about them.
+    const buildingHistory = own !== undefined && !historyComplete(this.store);
+    const byPrefix = own === undefined || buildingHistory ? new Map<string, number[]>() : filesByPrefix(paths);
+    if (!byPrefix) throw new InputError("paths", "The changed paths are too deep to check.");
+    const change: ChangeFiles = { paths, segments, byPrefix, spans: this.store.grantSpansAt([...byPrefix.keys()]) };
+    const fenceChecks = buildingHistory ? [] : fences.map((f) => this.checkFence(f, own, change));
+    const needsToken = own === undefined || buildingHistory ? [] : this.unprovenFiles(own, change, coveredByOwn, fenceChecks);
     const gate = headSha === undefined ? undefined : this.checkGate(headSha, own);
     const gateOk = this.mergeGate !== "required" || gate?.status === "passed";
     const escalation = this.changeEscalation(own);
     return {
-      ok: blocking.length === 0 && fenceChecks.every((f) => f.valid) && gateOk && !escalation?.blocks,
+      ok: !buildingHistory && blocking.length === 0 && fenceChecks.every((f) => f.valid) && needsToken.length === 0 && gateOk && !escalation?.blocks,
       checkedAt: this.now(),
       actor,
       blocking,
       ownPaths: coveredByOwn.size,
       unleasedPaths: paths.length - coveredByAny.size,
       fences: fenceChecks,
+      ...(needsToken.length > 0 ? { needsToken } : {}),
+      ...(buildingHistory ? { buildingHistory } : {}),
       ...(gate ? { gate } : {}),
       ...(escalation ? { escalation } : {}),
     };
@@ -1751,6 +1817,88 @@ export class CoordinationEngine {
     });
   }
 
+  // ----- Refused writes (docs/issues/130) -----
+  //
+  // What a resource reports when it refuses a write. A report is evidence for people: it writes no ledger row and no
+  // state, and nothing here is read by a claim, a fence, a merge check or a metric.
+
+  /**
+   * Records a report from `agentId`, the resource its token belongs to. ALM sets the time, the event id, the finding and
+   * the confidence. A repeated nonce gets the first answer for as long as that report is kept, and records nothing.
+   * `report` is what readers of the workspace see, when it is new: it names the current lease, which the reporter's
+   * answer (`receipt`) never does. Leases are not swept: one past its TTL reads as expired all the same (invariant 3).
+   */
+  reportRefusedWrite(agentId: string, input: Record<string, unknown>): { receipt: RefusedWriteReceipt; report?: RefusedWrite } {
+    agentId = checkId("agentId", agentId);
+    const { key, fencingToken, reason, attemptedBy: named, nonce } = checkRefusal(input);
+    return this.store.transaction(() => {
+      const reporter = this.store.getAgent(agentId);
+      if (!reporter || reporter.revokedAt !== undefined) throw new Error(`Unknown or revoked agent '${agentId}'.`);
+      const t = this.now();
+      this.store.deleteRefusalsUpTo(refusalAgeLine(t));
+      const prior = this.store.refusalByNonce(agentId, nonce);
+      if (prior) return { receipt: receiptOf(prior) };
+
+      // Only names this workspace knows are stored, so neither field can carry text of the reporter's own, except in a path.
+      const target = this.resolveClaimKey(key);
+      if (!target.ok) throw new InputError("key", target.result.status === "invalid_key" ? `Invalid key: ${target.result.reason}.` : "key must be a path key or a defined resource.");
+      if (named !== undefined && !this.store.getAgent(named)) throw new InputError("attemptedBy", "attemptedBy must be the id of an agent registered in this workspace.");
+
+      const { finding, issued } = this.findToken(key, target.path, fencingToken);
+      const trusted = reporter.meta?.resource === TRUSTED_RESOURCE_META;
+      const confidence: RefusalConfidence = !trusted ? "unverified" : NOT_VALID.has(finding) ? "verified" : "trusted_unconfirmed";
+      // `other` may be about anything, such as a lease that is only shared, so a valid token does not contradict it.
+      const contradicted = trusted && finding === "valid" && reason !== "other";
+      const attemptedBy = issued ? { agentId: issued.agentId, source: "alm" as const } : named !== undefined ? { agentId: named, source: "reporter" as const } : undefined;
+      const current = this.liveOver(key, target.path).reduce<Lease | undefined>((max, l) => (!max || l.fencingToken > max.fencingToken ? l : max), undefined);
+      const report = this.store.addRefusal(
+        {
+          id: this.newId(), reportedAt: t, key, enforcementPoint: agentId, fencingToken, reason, finding, confidence,
+          ...(contradicted ? { contradicted } : {}),
+          ...(issued ? { leaseId: issued.leaseId } : {}),
+          ...(attemptedBy ? { attemptedBy } : {}),
+          ...(current ? { currentLeaseId: current.id } : {}),
+        },
+        nonce,
+      );
+      this.store.capRefusals(trusted, trusted ? REFUSAL_LIMITS.keepTrusted : REFUSAL_LIMITS.keepOthers);
+      return { receipt: receiptOf(report), report };
+    });
+  }
+
+  /** What the token history (docs/issues/129) and the live leases say about a presented token, for `key`, now. */
+  private findToken(key: string, path: PathPattern | undefined, fencingToken: number | null): { finding: TokenFinding; issued?: { agentId: string; leaseId: string } } {
+    if (fencingToken === null) return { finding: "none_presented" };
+    if (!historyComplete(this.store)) return { finding: "history_incomplete" }; // a real token can have no record then
+    const t = this.tokenHistory(fencingToken);
+    if (t.status === "no_record") return { finding: "no_record" };
+    const issued = { agentId: t.agentId, leaseId: t.leaseId };
+    const related = t.key === ESCALATION_KEY || (path ? isPathKey(t.key) && pathsOverlap(this.pathPattern(t.key), path) : t.key === key);
+    if (!related) return { finding: "other_key", issued };
+    if (t.status !== "live") return { finding: t.status, issued };
+    return { finding: this.validateFence(key, fencingToken) ? "valid" : "not_covering", issued };
+  }
+
+  /** The reports, newest first. They name the current lease, so only who may read the live leases may read them. */
+  refusedWrites(opts: { before?: unknown; limit?: unknown } = {}): RefusedWritePage {
+    const before = checkPageNumber("before", opts.before, Number.MAX_SAFE_INTEGER);
+    const limit = checkPageNumber("limit", opts.limit, REFUSAL_LIMITS.maxPage) ?? REFUSAL_LIMITS.page;
+    const reports = this.store.listRefusals(refusalAgeLine(this.now()), limit, before);
+    return { reports, ...(reports.length === limit ? { nextBefore: reports[reports.length - 1].seq } : {}) };
+  }
+
+  /** Deletes reports past their age limit. Call it from the alarm. Returns how many. */
+  pruneRefusedWrites(): number {
+    const due = this.nextRefusalPruneAt();
+    if (due === undefined || due > this.now()) return 0;
+    return this.store.transaction(() => this.store.deleteRefusalsUpTo(refusalAgeLine(this.now())));
+  }
+
+  /** When pruneRefusedWrites next has something to do, or undefined. One indexed read. */
+  nextRefusalPruneAt(): number | undefined {
+    return refusalPruneAt(this.store.oldestRefusalAt());
+  }
+
   private resolveActor(agentId: string | undefined, identity: ChangeCheckRequest["identity"]): ChangeCheckResult["actor"] {
     if (agentId === undefined || agentId === "") return { status: "none" };
     const agent = this.store.getAgent(String(agentId));
@@ -1769,18 +1917,106 @@ export class CoordinationEngine {
     return { status, ...named };
   }
 
-  /** A declared fence is valid when a live lease on exactly that key has that token and belongs to `own`. */
-  private checkFence(f: { key: string; fencingToken: number }, own: string | undefined): FenceCheck {
-    const live = this.liveLeases(this.leasesOnKey(f.key));
-    const match = live.find((l) => l.fencingToken === f.fencingToken);
-    const newest = live.reduce<number | undefined>((max, l) => (max === undefined || l.fencingToken > max ? l.fencingToken : max), undefined);
+  /**
+   * What became of a token (docs/issues/129): one indexed read, whatever its key, escalations included. A lease past
+   * its TTL reads as expired before a sweep removes it. A pending escalation has no token yet, so no record.
+   */
+  tokenHistory(fencingToken: number): TokenHistory {
+    const r = this.store.getFenceRecord(fencingToken);
+    if (!r) return { status: "no_record", fencingToken };
+    const { key, agentId, leaseId, mode, grantedAt, supersededBy } = r;
+    let status: Exclude<TokenHistory["status"], "no_record"> = r.ended ?? "live";
+    let endedAt = r.endedAt;
+    if (status === "live") {
+      const lease = this.store.getLease(leaseId);
+      if (!lease || lease.fencingToken !== fencingToken) status = "unrecorded";
+      else if (leaseDueAt(lease) <= this.now()) [status, endedAt] = ["expired", leaseDueAt(lease)];
+    }
+    return {
+      status, fencingToken, key, agentId, leaseId,
+      ...(mode !== undefined ? { mode } : {}),
+      ...(grantedAt !== undefined ? { grantedAt } : {}),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      ...(supersededBy !== undefined ? { supersededBy } : {}),
+    };
+  }
+
+  /** The files a key covers, of `among` (by index). An escalation covers every file; any other key that is not a path covers none. */
+  private filesUnder(key: string, change: ChangeFiles, among: number[] = change.byPrefix.get(spanPrefix(key)) ?? []): number[] {
+    if (key === ESCALATION_KEY) return among;
+    if (!isPathKey(key) || among.length === 0) return [];
+    const pattern = this.pathPattern(key);
+    return among.filter((i) => coversPath(pattern, change.segments[i]));
+  }
+
+  /** One declared fence: whether it passes (judgeFence), and the key's newest live token when it does not. */
+  private checkFence(f: { key: string; fencingToken: number }, own: string | undefined, change: ChangeFiles): FenceCheck {
+    const r: FenceCheck = own === undefined ? { ...f, valid: false, problem: "no_agent" } : this.judgeFence(f, own, change);
+    if (r.valid || r.problem === "not_yours") return r;
+    const newest = this.liveLeases(this.leasesOnKey(f.key)).reduce((max, l) => Math.max(max, l.fencingToken), 0);
+    return newest > 0 && newest !== f.fencingToken ? { ...r, currentToken: newest } : r;
+  }
+
+  /**
+   * Judges one fence, for the change's recognised agent (docs/issues/129). It passes while it is the live token of
+   * that agent's lease on exactly that key, and after the agent released that lease itself, until another agent is granted
+   * a lease that could write on a changed file the key covers. Every other end refuses it, and so does history that is gone.
+   */
+  private judgeFence(f: { key: string; fencingToken: number }, own: string, change: ChangeFiles): FenceCheck {
     const base = { key: f.key, fencingToken: f.fencingToken };
-    const current = newest !== undefined && newest !== f.fencingToken ? { currentToken: newest } : {};
-    if (own === undefined) return { ...base, valid: false, problem: "no_agent", ...current };
-    if (match && match.agentId === own) return { ...base, valid: true };
-    if (match) return { ...base, valid: false, problem: "not_yours" };
-    if (newest !== undefined && newest > f.fencingToken) return { ...base, valid: false, problem: "superseded", ...current };
-    return { ...base, valid: false, problem: "not_held", ...current };
+    const refuse = (problem: FenceProblem, more: Partial<FenceCheck> = {}): FenceCheck => ({ ...base, valid: false, problem, ...more });
+    const t = this.tokenHistory(f.fencingToken);
+    if (t.status === "no_record") return refuse("no_record");
+    if (t.agentId !== own) return refuse("not_yours");
+    if (!this.sameKey(t.key, f.key)) return refuse("wrong_key");
+    const files = this.filesUnder(f.key, change);
+    const covers = files.map((i) => change.paths[i]);
+    // Only a lease known to be exclusive gives authority to change a file. The token's own outcome is judged all the same.
+    const readOnly = t.mode === "exclusive" || covers.length === 0 ? {} : { readOnly: { mode: t.mode ?? ("unknown" as const), paths: covers } };
+    if (t.status === "live") return { ...base, valid: true, ...readOnly };
+    if (t.status === "superseded") return refuse("superseded", t.supersededBy === undefined ? {} : { currentToken: t.supersededBy });
+    if (t.status === "unrecorded") return refuse("history_incomplete");
+    if (t.status !== "released") return refuse(t.status);
+
+    const later: NonNullable<FenceCheck["later"]> = [];
+    for (const s of change.spans) {
+      if (s.agentId === own || s.lastExclusive === undefined || s.lastExclusive <= f.fencingToken) continue;
+      const under = this.filesUnder(s.key, change, files);
+      if (under.length > 0) later.push({ key: s.key, agentId: s.agentId, fencingToken: s.lastExclusive, paths: under.map((i) => change.paths[i]) });
+    }
+    if (later.length > 0) return refuse("needs_revalidation", { later: later.sort((a, b) => a.fencingToken - b.fencingToken) });
+    if (f.fencingToken < historyFloor(this.store)) return refuse("history_incomplete");
+    return { ...base, valid: true, released: true, ...readOnly };
+  }
+
+  /**
+   * The changed files that `own` has leased, in any mode and however the lease ended, and that no passing fence of an
+   * exclusive lease covers. An escalation it held says nothing about these files, so it asks for no token.
+   */
+  private unprovenFiles(own: string, change: ChangeFiles, liveOwn: Set<number>, fences: FenceCheck[]): NeedsToken[] {
+    const leased = new Set(liveOwn);
+    const mine = change.spans.filter((s) => s.agentId === own && isPathKey(s.key));
+    const filesOf = new Map(mine.map((s) => [s, this.filesUnder(s.key, change)]));
+    for (const files of filesOf.values()) for (const i of files) leased.add(i);
+    if (leased.size === 0) return [];
+    const reason = new Map<number, NeedsToken["reason"]>();
+    for (const f of fences) {
+      const why = !f.valid ? "refused" : f.readOnly ? "read_only" : undefined;
+      for (const i of this.filesUnder(f.key, change)) {
+        if (why === undefined) leased.delete(i);
+        else if (why === "read_only" || !reason.has(i)) reason.set(i, why);
+      }
+    }
+    // For each file, the newest token of this agent that would pass, if it has one.
+    const use = new Map<number, NonNullable<NeedsToken["use"]>>();
+    for (const [s, files] of filesOf) {
+      if (s.lastExclusive === undefined || !files.some((i) => leased.has(i))) continue;
+      const candidate = { key: s.key, fencingToken: s.lastExclusive };
+      const r = this.judgeFence(candidate, own, change);
+      if (!r.valid || r.readOnly) continue;
+      for (const i of files) if ((use.get(i)?.fencingToken ?? 0) < candidate.fencingToken) use.set(i, candidate);
+    }
+    return [...leased].sort((a, b) => a - b).map((i) => ({ path: change.paths[i], reason: reason.get(i) ?? "missing", ...(use.has(i) ? { use: use.get(i) } : {}) }));
   }
 
   /** The workspace's settings (docs/design.md, Path resources, Merge check and Retention). */
@@ -1843,6 +2079,7 @@ export class CoordinationEngine {
             this.store.putSetting(RETENTION_SETTING, JSON.stringify(nextRetention));
             this.log({ event: "settings_changed", detail: `retention: ${changes.join("; ")}`, actor: this.actorFor(by) });
             this.store.putMeta(PRUNE_NOT_BEFORE, 0); // a tighter policy takes effect at once
+            resetHistoryPause(this.store);
             note("updated");
           }
           reply.retention = nextRetention;
@@ -2012,10 +2249,13 @@ export class CoordinationEngine {
    * They wait until they are no longer needed. A run that deleted ledger rows writes one `ledger_pruned` summary row,
    * unless it only deleted earlier summaries, so an idle workspace settles instead of cycling.
    *
+   * The token history (docs/issues/129) follows the same limits, apart from what live leases and the pull requests in
+   * `watched` still need (pruneHistory).
+   *
    * It also deletes the pilot metrics' day counts past their own age limit (docs/issues/112), whatever the ledger's
    * limits are. That writes no row: a row would be counted, start a new day and so never let the workspace settle.
    */
-  pruneRetention(opts: { unreadFrom?: number; keepGateShas?: ReadonlySet<string> } = {}): PruneResult {
+  pruneRetention(opts: { unreadFrom?: number; keepGateShas?: ReadonlySet<string>; watched?: WatchedChanges } = {}): PruneResult {
     // The alarm is a wake-up, not evidence: it may fire for a lease or a merge check, or early.
     const dueAt = this.nextPruneAt();
     if (dueAt === undefined || dueAt > this.now()) return { ledgerRows: 0, nonces: 0, more: false };
@@ -2072,9 +2312,13 @@ export class CoordinationEngine {
           }
         }
       }
-      more = more || nonces >= PRUNE_BATCH || counted.more;
+      const history = pruneHistory(this.store, t, {
+        capLine: bounds && policy.ledgerMaxRows !== null ? bounds.maxSeq + 1 - policy.ledgerMaxRows : -Infinity,
+        ageLine: policy.ledgerMaxAgeMs === null ? -Infinity : t - policy.ledgerMaxAgeMs,
+      }, opts.watched);
+      more = more || nonces >= PRUNE_BATCH || counted.more || history.more;
       this.store.putMeta(PRUNE_NOT_BEFORE, t + (more ? PRUNE_CONTINUE_MS : PRUNE_INTERVAL_MS));
-      return { ledgerRows: doomed.length, nonces, more };
+      return { ledgerRows: doomed.length, nonces, more, ...(history.dropped ? { historyDropped: true } : {}) };
     });
   }
 
@@ -2104,6 +2348,8 @@ export class CoordinationEngine {
     }
     const oldestNonce = this.store.oldestNonceAt();
     if (oldestNonce !== undefined) soonest(oldestNonce + policy.nonceWindowMs + 1);
+    const history = nextHistoryPrune(this.store, t, policy.ledgerMaxAgeMs, bounds && policy.ledgerMaxRows !== null ? bounds.maxSeq + 1 - policy.ledgerMaxRows : -Infinity);
+    if (history !== undefined) soonest(history);
     const metricsExpiry = nextMetricsExpiry(this.store);
     if (metricsExpiry !== undefined) soonest(metricsExpiry);
     if (due === undefined) return undefined;
@@ -2130,6 +2376,8 @@ export class CoordinationEngine {
    */
   recordContact(agentId: unknown, via: Operation): { recorded: boolean; reachable: boolean; back: boolean } {
     const none = { recorded: false, reachable: false, back: false };
+    // A report of a refused write is not contact (docs/issues/130): it must leave the ledger and the metrics as they were.
+    if (via === "report_refusal") return none;
     if (typeof agentId !== "string" || agentId === "") return none;
     const t = this.now();
     const seen = this.store.getContact(agentId);

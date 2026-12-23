@@ -1,5 +1,5 @@
 import { compareOrder, type CoordinationEngine, type Credential, type Principal } from "../core/engine";
-import type { LedgerEvent, ReachabilityView } from "../core/types";
+import type { LedgerEvent, ReachabilityView, RefusedWrite } from "../core/types";
 import { quoteUntrusted } from "../core/untrusted";
 
 // Live dashboard stream (docs/issues/006), run inside the Coordinator Durable Object.
@@ -28,6 +28,8 @@ export const LIVE_PROTOCOL = "alm.v1";
 
 /** Ledger events sent with the first snapshot. */
 const SNAPSHOT_TAIL = 200;
+/** Reports of refused writes sent with a snapshot (docs/issues/130). */
+const SNAPSHOT_REFUSALS = 50;
 const READ_BATCH = 500;
 /** Largest client frame we bother to look at. The only valid one is "resync". */
 const MAX_CLIENT_FRAME = 64;
@@ -44,8 +46,11 @@ export const CLOSE_REVOKED = 1008;
 
 /** A frame as built, before agent text is wrapped for sending (see `send`). */
 export type LiveFrame =
-  | ({ type: "snapshot"; events: LedgerEvent[] } & View)
-  | ({ type: "events"; events: LedgerEvent[] } & View);
+  /** `refusals`: the newest reports of refused writes, newest first (docs/issues/130). */
+  | ({ type: "snapshot"; events: LedgerEvent[]; refusals: RefusedWrite[] } & View)
+  | ({ type: "events"; events: LedgerEvent[] } & View)
+  /** One new report. It writes no ledger row, so it has a frame of its own. */
+  | { type: "refusal"; serverTime: number; refusal: RefusedWrite };
 
 interface View {
   /** The service clock at send time, so the page can show ages without trusting its own clock. */
@@ -82,12 +87,7 @@ export function acceptLiveSocket(ctx: DurableObjectState, request: Request, engi
  * Call after each committed transaction. Cheap when nobody is watching.
  */
 export function broadcastLedger(ctx: DurableObjectState, engine: CoordinationEngine, operatorHash: string | undefined): void {
-  const sockets: { ws: WebSocket; a: Attachment }[] = [];
-  for (const ws of ctx.getWebSockets()) {
-    const a = attachmentOf(ws);
-    if (a && mayRead(engine, a.credential, operatorHash)) sockets.push({ ws, a });
-    else closeRevoked(ws);
-  }
+  const sockets = readers(ctx, engine, operatorHash);
   if (sockets.length === 0) return;
 
   const events = readSince(engine, Math.min(...sockets.map((s) => s.a.cursor)));
@@ -105,6 +105,28 @@ export function broadcastLedger(ctx: DurableObjectState, engine: CoordinationEng
       // The socket is closing. webSocketClose will run for it.
     }
   }
+}
+
+/** Sends one new report of a refused write (docs/issues/130) to every socket that may read the workspace. The cursor is the ledger's, so it stays. */
+export function broadcastRefusal(ctx: DurableObjectState, engine: CoordinationEngine, operatorHash: string | undefined, refusal: RefusedWrite): void {
+  for (const { ws } of readers(ctx, engine, operatorHash)) {
+    try {
+      send(ws, { type: "refusal", serverTime: Date.now(), refusal });
+    } catch {
+      // The socket is closing. webSocketClose will run for it.
+    }
+  }
+}
+
+/** The open sockets whose credential still grants read access. The others are closed. */
+function readers(ctx: DurableObjectState, engine: CoordinationEngine, operatorHash: string | undefined): { ws: WebSocket; a: Attachment }[] {
+  const sockets: { ws: WebSocket; a: Attachment }[] = [];
+  for (const ws of ctx.getWebSockets()) {
+    const a = attachmentOf(ws);
+    if (a && mayRead(engine, a.credential, operatorHash)) sockets.push({ ws, a });
+    else closeRevoked(ws);
+  }
+  return sockets;
 }
 
 /**
@@ -138,7 +160,7 @@ export function onLiveClose(ws: WebSocket, code: number, reason: string): void {
 function sendSnapshot(ws: WebSocket, engine: CoordinationEngine, credential: Credential): void {
   const { events, maxSeq } = ledgerTail(engine, SNAPSHOT_TAIL);
   ws.serializeAttachment({ cursor: maxSeq, credential } satisfies Attachment);
-  send(ws, { type: "snapshot", events, ...currentView(engine) });
+  send(ws, { type: "snapshot", events, refusals: engine.refusedWrites({ limit: SNAPSHOT_REFUSALS }).reports, ...currentView(engine) });
 }
 
 /** Sends a frame with agent-written text wrapped as untrusted data. */

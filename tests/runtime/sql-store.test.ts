@@ -8,10 +8,13 @@ import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
 import { escalationSuite } from "../escalation.suite";
 import { fenceSuite } from "../fence.suite";
+import { ledgerModeSuite } from "../ledger-mode.suite";
 import { pathNormalizationSuite } from "../path-normalization.suite";
 import { probeSuite } from "../probe.suite";
 import { reachabilitySuite } from "../reachability.suite";
+import { refusalSuite } from "../refusal.suite";
 import { retentionSuite } from "../retention.suite";
+import { tokenHistorySuite } from "../token-history.suite";
 
 let counter = 0;
 
@@ -52,6 +55,12 @@ describe("probes over SqlStore", () =>
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));
 
+describe("refused writes over SqlStore", () =>
+  refusalSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
 describe("retention over SqlStore", () =>
   retentionSuite(
     () => new SqlStore(current),
@@ -76,8 +85,20 @@ describe("reachability over SqlStore", () =>
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));
 
+describe("lease mode in the ledger over SqlStore", () =>
+  ledgerModeSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
 describe("batch claims over SqlStore", () =>
   batchClaimSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("token history over SqlStore", () =>
+  tokenHistorySuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

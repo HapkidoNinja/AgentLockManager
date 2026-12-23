@@ -1,9 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Credential, type Operation, type Principal } from "../core/engine";
 import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
+import type { RefusedWrite } from "../core/types";
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { verifyStore } from "../core/invariants";
-import { acceptLiveSocket, broadcastLedger, onLiveClose, onLiveMessage } from "../dashboard/live";
+import { historyComplete, replayLedger } from "../core/token-history";
+import { acceptLiveSocket, broadcastLedger, broadcastRefusal, onLiveClose, onLiveMessage } from "../dashboard/live";
 import { LiveTickets, TICKET_PREFIX } from "../dashboard/tickets";
 import type { ResyncRequest, ResyncResult } from "../github/resync";
 import { GitHubWatcher, type TrackRequest } from "../github/watcher";
@@ -79,6 +81,9 @@ export const ROUTES: Record<string, Operation> = {
   "POST probes/remove": "manage_probes",
   "POST probes/secret": "manage_probes",
   "POST gates": "record_gate", // a gate result for a commit (docs/issues/018): agent token
+  // Refused writes (docs/issues/130): a resource reports one with its agent token. Reading them shows the current lease, so it is a read like GET state.
+  "POST write-refused": "report_refusal",
+  "GET write-refused": "read",
 };
 
 /**
@@ -103,6 +108,10 @@ export class Coordinator extends DurableObject<Env> {
   private purged?: { tenantId: string; until: number };
   /** Point-in-time restore (docs/issues/078): says when this workspace is stopped for one. */
   private readonly restore: WorkspaceRestore;
+  /** When the alarm may next try to complete the token history, if it still is not. In memory: opening the object tries too. */
+  private historyRetryAt = 0;
+  /** After a fault in deleting old reports of refused writes: not again before this. In memory, so that it cannot spin the alarm. */
+  private refusalRetryAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -115,7 +124,10 @@ export class Coordinator extends DurableObject<Env> {
       bind: (tenantId, suspended) => this.setBinding({ tenantId, suspended }),
     });
     // Nothing is answered, and no alarm runs, before the registry has said whether a restore is unfinished (docs/issues/078).
-    void ctx.blockConcurrencyWhile(() => this.restore.start());
+    void ctx.blockConcurrencyWhile(async () => {
+      await this.restore.start();
+      await this.planHistoryRetry();
+    });
   }
 
   /** Builds the in-memory state from storage: at start, and again after a purge has emptied it. */
@@ -125,8 +137,66 @@ export class Coordinator extends DurableObject<Env> {
     this.tenant = this.ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
     if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
     this.github = new GitHubWatcher(this.ctx.storage, this.engine, this.env, {}, this.ctx.id.name);
+    this.buildTokenHistory();
     this.limiter = new RateLimiter();
     this.liveTickets = new LiveTickets();
+  }
+
+  /**
+   * A workspace from before docs/issues/129 gets its token history from its ledger, once, and its merge checks run again
+   * with it. All or nothing, so an interrupted run starts from the beginning. After a fault the workspace works without
+   * it: leases are not affected, and the merge check fails every change of a recognised agent. The alarm tries again
+   * every HISTORY_RETRY_MS until it succeeds, and so does the next open. The first failure in a row makes every merge
+   * check run again too, so that no pass posted before it stays up.
+   */
+  private buildTokenHistory(): void {
+    this.historyRetryAt = Date.now() + HISTORY_RETRY_MS;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        if (replayLedger(this.store)) this.github.recheckAll();
+        if (this.store.getMeta(BUILD_FAILED)) this.store.putMeta(BUILD_FAILED, 0);
+      });
+    } catch (err) {
+      console.error("lease history: building it from the ledger failed, will retry", errorFields(err));
+      this.recheckAfterFailedBuild();
+    }
+  }
+
+  /**
+   * Once for each run of failures. The marker is stored, because an idle object is reopened for every attempt, and in one
+   * transaction with the recheck, so one that fails is made up for at the next failed attempt. Never throws: the object
+   * must open, and the alarm must be armed.
+   */
+  private recheckAfterFailedBuild(): void {
+    try {
+      this.ctx.storage.transactionSync(() => {
+        if (this.store.getMeta(BUILD_FAILED)) return;
+        this.github.recheckAll();
+        this.store.putMeta(BUILD_FAILED, 1);
+      });
+    } catch (err) {
+      console.error("lease history: checking pull requests again after the failed build failed", errorFields(err));
+    }
+  }
+
+  /** When the alarm is next to try again, or undefined once the history is complete. A fault here must not stop the alarm from being armed. */
+  private nextHistoryRetryAt(): number | undefined {
+    try {
+      return historyComplete(this.store) ? undefined : this.historyRetryAt;
+    } catch (err) {
+      console.error("planning the lease history build failed", errorFields(err));
+      return undefined;
+    }
+  }
+
+  /** After an open whose build failed: nothing else may happen in the workspace to arm the alarm. Never throws: the object must start. */
+  private async planHistoryRetry(): Promise<void> {
+    if (this.nextHistoryRetryAt() === undefined) return;
+    try {
+      await this.armAlarm(await this.ctx.storage.getAlarm(), false);
+    } catch (err) {
+      console.error("arming the alarm for the lease history failed", errorFields(err));
+    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -290,6 +360,15 @@ export class Coordinator extends DurableObject<Env> {
           requireFields({ ...body, agentId }, ["agentId", "sha", "status"]);
           result = this.engine.recordGate(agentId!, body, principal);
           break;
+        case "POST write-refused": {
+          requireFields({ agentId }, ["agentId"]);
+          // No lease changed, so nothing is swept or re-planned as after a commit: the ledger stays as it is.
+          const { receipt, report } = this.engine.reportRefusedWrite(agentId!, body);
+          if (report) await this.afterReport(report, operatorHash);
+          return reply(receipt);
+        }
+        case "GET write-refused":
+          return read(this.engine.refusedWrites({ before: url.searchParams.get("before"), limit: url.searchParams.get("limit") }));
       }
       await this.afterCommit(operatorHash);
       return reply(result);
@@ -315,8 +394,9 @@ export class Coordinator extends DurableObject<Env> {
    * past its cursor. The alarm is re-armed even when expiry throws; then the error is logged
    * and rethrown so the platform retries, with the re-armed alarm as a backstop.
    * It also records agents that have gone dark (docs/issues/019), which never touches a lease,
-   * and posts the merge checks that are due (docs/issues/007). Posting never throws:
-   * GitHub failures are kept and retried with their own backoff.
+   * tries again to complete the token history if it is not (docs/issues/129), and posts the merge
+   * checks that are due (docs/issues/007). Posting never throws: GitHub failures are kept and
+   * retried with their own backoff.
    */
   async alarm(info?: AlarmInvocationInfo): Promise<void> {
     if (await this.restore.stopped()) {
@@ -336,8 +416,11 @@ export class Coordinator extends DurableObject<Env> {
       failure ??= err; // the backstop alarm then holds the retry off, so a persistent fault cannot spin
       console.error("alarm: recording dark agents failed, will retry", { retryCount: info?.retryCount ?? 0, ...errorFields(err) });
     }
+    const retryAt = this.nextHistoryRetryAt();
+    if (retryAt !== undefined && retryAt <= Date.now()) this.buildTokenHistory(); // before pruning, which deletes rows it reads
     this.noteLeaseChanges(); // an expiry can unblock a pull request
     this.pruneRetention(); // after the cursor is current, so unread rows stay
+    this.pruneRefusedWrites();
     // Inside the handler the alarm that fired is cleared on success, so always write the plan.
     await this.armAlarm(undefined, failure !== undefined);
     // Sockets are re-checked against the operator secret as it is now (docs/issues/011).
@@ -601,7 +684,12 @@ export class Coordinator extends DurableObject<Env> {
    */
   private pruneRetention(): void {
     try {
-      this.engine.pruneRetention({ unreadFrom: this.github.unreadFrom(), keepGateShas: this.github.watchedHeadShas() });
+      const { historyDropped } = this.engine.pruneRetention({
+        unreadFrom: this.github.unreadFrom(),
+        keepGateShas: this.github.watchedHeadShas(),
+        watched: this.github.watchedChanges(),
+      });
+      if (historyDropped) this.github.recheckAll();
     } catch (err) {
       console.error("alarm: retention pruning failed", errorFields(err));
       try {
@@ -609,6 +697,40 @@ export class Coordinator extends DurableObject<Env> {
       } catch {
         // The alarm still re-arms; a persistent fault shows in the log.
       }
+    }
+  }
+
+  /** After a new report of a refused write (docs/issues/130): plan its deletion, and show it. It is stored already, so a fault is only logged. */
+  private async afterReport(report: RefusedWrite, operatorHash: string | undefined): Promise<void> {
+    try {
+      const due = this.nextRefusalPruneAt();
+      const current = await this.ctx.storage.getAlarm();
+      if (this.store.frozen) return; // stopped for a restore meanwhile
+      if (due !== undefined && (current === null || due < current)) await this.ctx.storage.setAlarm(due);
+    } catch (err) {
+      console.error("arming the alarm after a refused write report failed", errorFields(err));
+    }
+    broadcastRefusal(this.ctx, this.engine, operatorHash, report);
+  }
+
+  /** Deletes reports of refused writes past their age, from the alarm. Logged, never thrown. */
+  private pruneRefusedWrites(): void {
+    try {
+      this.engine.pruneRefusedWrites();
+    } catch (err) {
+      this.refusalRetryAt = Date.now() + EXPIRY_RETRY_MS;
+      console.error("alarm: deleting old refused write reports failed", errorFields(err));
+    }
+  }
+
+  /** When the oldest report is due to go, or undefined. A fault here must not stop the alarm from being armed. */
+  private nextRefusalPruneAt(): number | undefined {
+    try {
+      const at = this.engine.nextRefusalPruneAt();
+      return at === undefined ? undefined : Math.max(at, this.refusalRetryAt);
+    } catch (err) {
+      console.error("planning the deletion of refused write reports failed", errorFields(err));
+      return undefined;
     }
   }
 
@@ -646,8 +768,8 @@ export class Coordinator extends DurableObject<Env> {
   }
 
   /**
-   * Applies the engine's alarm plan, brought forward to the next due merge check if that is
-   * sooner (docs/issues/007). An alarm already set early enough is kept. The plan is computed
+   * Applies the engine's alarm plan, brought forward to the next due merge check, retention work (of the ledger or of
+   * the reports of refused writes) or token history build if that is sooner (docs/issues/007). An alarm already set early enough is kept. The plan is computed
    * after the last await, so it sees every commit so far. `githubNotBefore` holds merge checks
    * back after a failed post.
    */
@@ -655,8 +777,9 @@ export class Coordinator extends DurableObject<Env> {
     const plan = this.engine.planAlarm(current, { afterFailure });
     let due = this.github.nextDueAt();
     if (due !== undefined && githubNotBefore !== undefined) due = Math.max(due, githubNotBefore);
-    const prune = this.nextPruneAt();
-    if (prune !== undefined && (due === undefined || prune < due)) due = prune;
+    for (const other of [this.nextPruneAt(), this.nextRefusalPruneAt(), this.nextHistoryRetryAt()]) {
+      if (other !== undefined && (due === undefined || other < due)) due = other;
+    }
     if (due !== undefined) {
       // When the object wakes for leases if nothing more is written.
       const wake = plan.action === "set" ? plan.at : plan.action === "keep" && typeof current === "number" ? current : undefined;
@@ -683,6 +806,11 @@ interface TenantBinding {
 }
 
 const TENANT_KEY = "alm:tenant";
+
+/** How long after a failed build of the token history the alarm tries again (docs/issues/129). */
+const HISTORY_RETRY_MS = 5 * 60_000;
+/** Meta: 1 from the first failed build of the token history until one succeeds. */
+const BUILD_FAILED = "token_history_failed";
 
 function closeSuspended(ws: WebSocket): void {
   closeSocket(ws, "tenant suspended");

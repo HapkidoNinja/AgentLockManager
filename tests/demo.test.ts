@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { LedgerEvent } from "../src/core/types";
-import { agentClaim } from "../src/github/mapping";
+import { agentClaim, fenceClaims } from "../src/github/mapping";
 import {
   AGENTS,
   DEFAULT_WORKSPACE,
@@ -354,6 +354,13 @@ describe("beat 6 pull request", () => {
     expect(agentClaim(plan.branch, plan.body)).toEqual({ source: "branch", agentId: "a-1" });
     expect(plan.commands.join("\n")).toContain("examples\\demo\\sandbox\\notes.md");
     expect(plan.commands.some((c) => c.startsWith("gh pr create") && c.includes("ALM-Agent: a-1"))).toBe(true);
+    // After the other agent's lease: a new token, declared in a line the merge check reads.
+    const [claimed, edit, release] = plan.revalidate;
+    expect(claimed).toContain(`alm claim path:${SANDBOX_FILE} `);
+    const edited = edit.match(/--body "([^"]*)"/)![1].split("`n").join("\n").replace("$t", "57");
+    expect(edited.startsWith(plan.body)).toBe(true);
+    expect(fenceClaims(edited)).toEqual([{ key: `path:${SANDBOX_FILE}`, fencingToken: 57 }]);
+    expect(release).toBe("alm-demo release-mine");
     expect(plan.cleanup).toEqual([`gh pr close ${plan.branch} --delete-branch`]);
     expect(() => mergeCheckPlan(STATE, "mallory", "1")).toThrow(/Unknown demo agent/);
     expect(() => mergeCheckPlan(STATE, "laptop-alpha", "1; rm")).toThrow(/stamp/);

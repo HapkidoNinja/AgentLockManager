@@ -105,6 +105,8 @@ const OPS: [string, string, unknown?][] = [
   ["POST", "probes/remove", { prefix: "res:" }],
   ["POST", "probes/secret", {}],
   ["POST", "gates", { sha: "a".repeat(40), status: "passed" }],
+  ["POST", "write-refused", { key: "res:a", fencingToken: 1, reason: "stale_token", nonce: "cross-5" }],
+  ["GET", "write-refused"],
   ["POST", "escalate", { reason: "cross-tenant attempt", nonce: "cross-3" }],
   ["GET", "reachability"],
   ["GET", "reachability?agentId=someone"],

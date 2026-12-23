@@ -208,9 +208,9 @@ describe("demo harness against the Worker", () => {
     // because setup bound alpha to the login that authors it; after the release the change passes.
     const held = await bravo.claim(fileKey, { ttlMs: 600_000, purpose: "demo: rewriting the sandbox notes" });
     if (held.status !== "granted") throw new Error(`beat 6 claim: ${held.status}`);
-    const check = () =>
+    const check = (fences?: { key: string; fencingToken: number }[]) =>
       inObject(ws, (instance) =>
-        instance.engine.checkChange({ agentId: id["laptop-alpha"], identity: { provider: "github", login: "Demo-Login" }, paths: [SANDBOX_FILE] }),
+        instance.engine.checkChange({ agentId: id["laptop-alpha"], identity: { provider: "github", login: "Demo-Login" }, paths: [SANDBOX_FILE], fences }),
       );
     const red = await check();
     expect(red).toMatchObject({ ok: false, actor: { status: "recognised", agentName: "laptop-alpha" }, blocking: [{ lease: { agentId: id["laptop-bravo"], key: fileKey } }] });
@@ -221,8 +221,17 @@ describe("demo harness against the Worker", () => {
     );
     expect(imposter.actor.status).toBe("identity_mismatch");
     await bravo.release(held.lease.id);
-    expect(await check()).toMatchObject({ ok: true, blocking: [] });
+    // Alpha leased the file in beat 3, and bravo since: it needs a new token, which passes also after a release (docs/issues/129).
+    const old = { key: fileKey, fencingToken: t2.lease.fencingToken };
+    expect(await check()).toMatchObject({ ok: false, blocking: [], needsToken: [{ path: SANDBOX_FILE, reason: "missing" }] });
+    expect(await check([old])).toMatchObject({ ok: false, fences: [{ problem: "needs_revalidation" }] });
     expect(await verify("6")).toMatchObject({ ok: true, summary: expect.stringMatching(/ended \(release\)/) });
+    const again = await alpha.claim(fileKey);
+    if (again.status !== "granted") throw new Error(`beat 6 claim: ${again.status}`);
+    const line = [{ key: fileKey, fencingToken: again.lease.fencingToken }];
+    expect(await check(line)).toMatchObject({ ok: true, blocking: [] });
+    await alpha.release(again.lease.id);
+    expect(await check(line)).toMatchObject({ ok: true, blocking: [] });
 
     expect((await admin.state()).leases).toEqual([]);
 

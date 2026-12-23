@@ -376,11 +376,21 @@ The branch `alm/<alpha id>/...` and the `ALM-Agent:` line both name laptop-alpha
 
 - **On the pull request**, within seconds the **Agent Lock Manager** check fails. Its details name the holder, laptop-bravo (name and id), the lease key `path:examples/demo/sandbox/notes.md`, its mode, fencing token, purpose, grant time and last heartbeat, and the changed file under it. Merging is blocked, because the check is required.
 - Window B: press **Ctrl-C**. It prints `alm: interrupted; lease released`.
-- Within seconds a new check run passes, and the pull request can merge. The dashboard shows the `release`.
+- Within seconds a new check run is posted. It no longer names bravo's lease, but it still fails: alpha leased this file in beat 3 and bravo has held it since, so the pull request needs a new token. The check says so and names the file. The dashboard shows the `release`.
 
 ```powershell
 alm-demo verify 6
 ```
+
+In window A, alpha claims the file again and adds the line the check asks for (`merge-pr` printed these commands too). In a real pull request, review the file after claiming it, before declaring the token:
+
+```powershell
+$t = ((alm claim path:examples/demo/sandbox/notes.md --ttl 10m --purpose "demo: revalidate the pull request" | Out-String) | ConvertFrom-Json).lease.fencingToken
+gh pr edit alm/<alpha id>/demo-merge-check-<stamp> --body "Demo of the Agent Lock Manager merge check (docs/demo.md, beat 6). Close without merging.`n`nALM-Agent: <alpha id>`nALM-Fence: path:examples/demo/sandbox/notes.md $t"
+alm-demo release-mine
+```
+
+Within seconds the check passes, and the pull request can merge. It still passes after `release-mine`, because alpha released the lease itself and nobody else was granted the file since.
 
 Close the pull request without merging and delete its branch (the command `merge-pr` printed):
 

@@ -5,7 +5,10 @@ import { changeCheckSuite } from "./change-check.suite";
 import { engineSuite } from "./engine.suite";
 import { escalationSuite } from "./escalation.suite";
 import { fenceSuite } from "./fence.suite";
+import { ledgerModeSuite } from "./ledger-mode.suite";
 import { probeSuite } from "./probe.suite";
+import { refusalSuite } from "./refusal.suite";
+import { tokenHistorySuite } from "./token-history.suite";
 
 describe("engine over MemoryStore", () => engineSuite(() => new MemoryStore()));
 describe("overlap queries over MemoryStore", () => changeCheckSuite(() => new MemoryStore()));
@@ -13,3 +16,6 @@ describe("fence validation over MemoryStore", () => fenceSuite(() => new MemoryS
 describe("probes over MemoryStore", () => probeSuite(() => new MemoryStore()));
 describe("escalation over MemoryStore", () => escalationSuite(() => new MemoryStore()));
 describe("batch claims over MemoryStore", () => batchClaimSuite(() => new MemoryStore()));
+describe("lease mode in the ledger over MemoryStore", () => ledgerModeSuite(() => new MemoryStore()));
+describe("refused writes over MemoryStore", () => refusalSuite(() => new MemoryStore()));
+describe("token history over MemoryStore", () => tokenHistorySuite(() => new MemoryStore()));

@@ -13,9 +13,9 @@
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, ResourceSpec, TakeoverResult };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -311,7 +311,23 @@ export class AlmClient {
     return this.request<EscalationResult>("POST", "escalate", { reason, ...rest, nonce: nonce ?? this.nonce() }, signal);
   }
 
+  /**
+   * Reports a write that this resource refused (`POST write-refused`, docs/design.md "Refused writes"). Give the token as
+   * the writer presented it, or null if it presented none. The service sets the time and says what it found about the
+   * token. It is evidence only: no lease changes. A retry with the same `nonce` is recorded once.
+   */
+  reportRefusedWrite(report: RefusedWriteInput & { nonce?: string }, signal?: AbortSignal): Promise<RefusedWriteReceipt> {
+    const { nonce, ...rest } = report;
+    return this.request<RefusedWriteReceipt>("POST", "write-refused", { ...rest, nonce: nonce ?? this.nonce() }, signal);
+  }
+
   // ----- Reads (any valid token) -----
+
+  /** Reports of refused writes, newest first (`GET write-refused`). For older ones, pass `nextBefore` as `before`. */
+  refusedWrites(options: { before?: number; limit?: number } = {}, signal?: AbortSignal): Promise<RefusedWritePage> {
+    const query = Object.entries(options).filter(([, v]) => v !== undefined).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join("&");
+    return this.request("GET", query ? `write-refused?${query}` : "write-refused", undefined, signal);
+  }
 
   /**
    * `nextExpiryAt`: when the earliest live lease lapses, on the service clock (absent if none).

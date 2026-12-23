@@ -376,7 +376,9 @@ export function verifyMergeCheckLease(events: LedgerEvent[], key: string): BeatR
   const excerpt = end ? [grant, end] : [grant];
   return {
     ok: true,
-    summary: end ? `${grant.agentId}'s lease on ${key} ended (${end.event}); the check should now pass.` : `${grant.agentId} holds ${key}; the check on a pull request changing it should fail.`,
+    summary: end
+      ? `${grant.agentId}'s lease on ${key} ended (${end.event}); the check should pass once the pull request's agent claims the file again and declares its new token.`
+      : `${grant.agentId} holds ${key}; the check on a pull request changing it should fail.`,
     excerpt,
   };
 }
@@ -471,6 +473,8 @@ export interface MergeCheckPlan {
   body: string;
   /** PowerShell lines for the owner to run from a clone of the repository. */
   commands: string[];
+  /** Once the blocking lease has ended, in the agent's window: claim the file again and declare the new token. */
+  revalidate: string[];
   cleanup: string[];
 }
 
@@ -478,6 +482,9 @@ export interface MergeCheckPlan {
  * The pull request for the merge check beat, opened as `agent`. It names the agent twice (branch
  * `alm/<id>/...` and an `ALM-Agent:` line, which agree) and edits SANDBOX_FILE. Opening it is
  * the owner's step: this only produces the commands.
+ *
+ * The agent has leased the file before (beat 3), and another agent since, so its pull request passes
+ * only with a new token (docs/issues/129).
  */
 export function mergeCheckPlan(state: DemoState, agentName: string, stamp: string): MergeCheckPlan {
   const agent = findAgent(state, agentName);
@@ -502,6 +509,11 @@ export function mergeCheckPlan(state: DemoState, agentName: string, stamp: strin
       `git push -u origin ${branch}`,
       `gh pr create --base main --head ${branch} --title "${title}" --body "${body.split("\n").join("`n")}"`,
       "git switch main",
+    ],
+    revalidate: [
+      `$t = ((alm claim path:${SANDBOX_FILE} --ttl 10m --purpose "demo: revalidate the pull request" | Out-String) | ConvertFrom-Json).lease.fencingToken`,
+      `gh pr edit ${branch} --body "${[...body.split("\n"), `ALM-Fence: path:${SANDBOX_FILE} $t`].join("`n")}"`,
+      "alm-demo release-mine",
     ],
     cleanup: [`gh pr close ${branch} --delete-branch`],
   };

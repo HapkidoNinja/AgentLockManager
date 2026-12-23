@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { NOT_VALID } from "../src/core/refusals";
+import { REFUSAL_REASONS } from "../src/core/types";
 import { routeDashboard } from "../src/dashboard/route";
 
 /**
@@ -17,6 +19,40 @@ async function servedPage(path = "/dashboard/demo"): Promise<{ html: string; csp
 
 function inlineScripts(html: string): { attrs: string; body: string }[] {
   return [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)].map((m) => ({ attrs: m[1], body: m[2] }));
+}
+
+/** Runs the page's whole script over a DOM that only holds text, and hands it frames as its socket would. */
+function runPage(html: string) {
+  class FakeNode {
+    children: FakeNode[] = [];
+    text = "";
+    [key: string]: unknown;
+    append(...nodes: FakeNode[]) { this.children.push(...nodes); }
+    replaceChildren(...nodes: FakeNode[]) { this.children = nodes; this.text = ""; }
+    addEventListener() {}
+    get firstChild() { return this.children[0]; }
+    get textContent(): string { return this.text + this.children.map((c) => c.textContent).join(""); }
+    set textContent(t: string) { this.children = []; this.text = t; }
+  }
+  const byId = new Map<string, FakeNode>();
+  const text = (t: string) => Object.assign(new FakeNode(), { text: t });
+  const document = {
+    hidden: true,
+    getElementById: (id: string) => byId.get(id) ?? byId.set(id, new FakeNode()).get(id)!,
+    createElement: () => new FakeNode(),
+    createTextNode: text,
+  };
+  const sockets: { onmessage?: (m: { data: string }) => void }[] = [];
+  class FakeSocket { constructor() { sockets.push(this); } }
+  const scope = {
+    document, Node: FakeNode, WebSocket: FakeSocket, location: { pathname: "/dashboard/demo", protocol: "https:", host: "alm.example.com" },
+    history: {}, sessionStorage: { getItem: () => null }, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {}, fetch: () => new Promise(() => {}),
+  };
+  new Function(...Object.keys(scope), inlineScripts(html).map((s) => s.body).join("\n"))(...Object.values(scope));
+  return {
+    frame: (f: unknown) => sockets[0].onmessage!({ data: JSON.stringify(f) }),
+    rows: (id: string) => byId.get(id)!.children.map((tr) => tr.children.map((td) => td.textContent)),
+  };
 }
 
 describe("dashboard page script", () => {
@@ -62,6 +98,26 @@ describe("dashboard page script", () => {
     expect(text(undefined)).toBe("");
     expect(title({ role: "agent", tokenId: "t1", agentId: "a1", label: "runner" })).toBe("agent, token t1, agent a1, label runner");
     expect(title(null)).toBe("");
+  });
+
+  it("shows each lease row's mode in the ledger, and unknown for a row written without one (issue 128)", async () => {
+    const { html } = await servedPage();
+    expect(html).toContain("<th>Resource</th><th>Mode</th>");
+    // Both spans over the ledger table match its header.
+    const columns = html.match(/<thead><tr>(<th[^>]*>Seq<[\s\S]*?)<\/tr><\/thead>/)![1].match(/<th\b/g)!.length;
+    expect(html).toContain(`<tbody id="ledger"><tr><td colspan="${columns}"`);
+    const body = inlineScripts(html).map((s) => s.body).join("\n");
+    expect(body).toContain(`["No events yet."]); td.colSpan = ${columns};`);
+    expect(body).toContain('el("td", "", [modeText(e)])');
+
+    const text = new Function(`${body.match(/function modeText\(e\) \{[\s\S]*?\n  \}/)![0]}; return modeText;`)() as (e: unknown) => string;
+    for (const event of ["claim_granted", "claim_denied", "upgrade", "takeover", "release", "expire"]) {
+      expect(text({ event, mode: "shared" }), event).toBe("shared");
+      expect(text({ event, mode: "exclusive" }), event).toBe("exclusive");
+      expect(text({ event }), event).toBe("unknown");
+    }
+    expect(text({ event: "heartbeat" })).toBe("");
+    expect(text({ event: "resource_defined" })).toBe("");
   });
 
   it("has the escalation banner (docs/issues/017), hidden until an escalation lease arrives, and renders it as text", async () => {
@@ -110,6 +166,46 @@ describe("dashboard page script", () => {
     expect(script).not.toContain("bearer.");
     const uses = script.split("\n").filter((l) => /WebSocket\(|"\/live"/.test(l));
     expect(uses.join()).not.toMatch(/\btoken\b/);
+  });
+
+  it("shows a refused write with who, what, why, by whom and how sure ALM is, all as text (issue 130)", async () => {
+    const { html } = await servedPage();
+    const columns = html.match(/<thead><tr>(<th>Reported<[\s\S]*?)<\/tr><\/thead>/)![1].match(/<th\b/g)!.length;
+    expect(html).toContain(`<tbody id="refusals"><tr><td colspan="${columns}"`);
+    const page = runPage(html);
+    const base = { type: "snapshot", serverTime: Date.now(), resources: [], leases: [], events: [] };
+    const reachability = { quietAfterMs: 1, darkAfterMs: 2, agents: [["w1", "writer"], ["d1", "orders db"]].map(([agentId, name]) => ({ agentId, name: { untrusted_text: name }, state: "unseen", leases: [] })) };
+    page.frame({ ...base, reachability, refusals: [] });
+    expect(page.rows("refusals")).toEqual([["No refused writes reported."]]);
+
+    const refusal = { seq: 1, id: "e1", reportedAt: Date.now(), key: "path:src/<b>x</b>.ts", enforcementPoint: "d1", fencingToken: 41, reason: "stale_token", finding: "superseded", confidence: "verified", leaseId: "old", attemptedBy: { agentId: "w1", source: "alm" }, currentLeaseId: "lease-now" };
+    page.frame({ type: "refusal", serverTime: Date.now(), refusal });
+    expect(page.rows("refusals")[0].slice(1)).toEqual(["writer (w1)", "path:src/<b>x</b>.ts", "stale token", "fence #41: a newer token had replaced it", "orders db (d1)", "Verified by ALM", "lease-no"]);
+
+    // The newest is first. What only the reporter says, and what ALM does not know, is marked.
+    page.frame({ type: "refusal", serverTime: Date.now(), refusal: { ...refusal, seq: 2, confidence: "unverified", finding: "history_incomplete", attemptedBy: { agentId: "w1", source: "reporter" }, currentLeaseId: undefined } });
+    page.frame({ type: "refusal", serverTime: Date.now(), refusal: { ...refusal, seq: 3, confidence: "trusted_unconfirmed", finding: "valid", contradicted: true } });
+    page.frame({ type: "refusal", serverTime: Date.now(), refusal: { ...refusal, seq: 4, confidence: "trusted_unconfirmed", finding: "none_presented", reason: "missing_token", fencingToken: null, attemptedBy: undefined } });
+    const [none, contradicted, unverified, first] = page.rows("refusals");
+    expect(none.slice(1, 7)).toEqual(["unknown", "path:src/<b>x</b>.ts", "no token", "no token was presented", "orders db (d1)", "Reported by a trusted resource, not confirmed by ALM"]);
+    expect(contradicted[6]).toBe("Reported by a trusted resource, contradicted by ALM's records");
+    expect(contradicted[4]).toBe("fence #41: the token was valid for this resource");
+    expect(unverified.slice(1)).toEqual(["writer (w1) (named by the reporter)", "path:src/<b>x</b>.ts", "stale token", "fence #41: ALM's token history is not complete, so it cannot tell", "orders db (d1)", "Reported by an agent, unverified", "none"]);
+    expect(first[6]).toBe("Verified by ALM");
+
+    // A frame about leases leaves the list, and a new snapshot replaces it.
+    page.frame({ ...base, type: "events", reachability });
+    expect(page.rows("refusals")).toHaveLength(4);
+    page.frame({ ...base, reachability, refusals: [refusal] });
+    expect(page.rows("refusals")).toHaveLength(1);
+  });
+
+  it("has words for every reason and finding the service can send (issue 130)", async () => {
+    const body = inlineScripts((await servedPage()).html).map((s) => s.body).join("\n");
+    const fn = (name: string) => new Function(`${body.match(new RegExp(`function ${name}\\(r\\) \\{[\\s\\S]*?\\n  \\}`))![0]}; return ${name};`)() as (r: unknown) => string;
+    for (const reason of REFUSAL_REASONS.filter((r) => r !== "other")) expect(fn("reasonText")({ reason }), reason).not.toBe(reason);
+    for (const finding of [...NOT_VALID, "valid", "no_record", "history_incomplete", "none_presented"]) expect(fn("findingText")({ finding }), finding).not.toBe(finding);
+    expect(fn("findingText")({ finding: "unrecorded" })).toBe("its lease is over, and ALM does not know how it ended");
   });
 
   it("catches a broken string literal (the check itself works)", () => {

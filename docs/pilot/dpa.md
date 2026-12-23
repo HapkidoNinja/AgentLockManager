@@ -75,8 +75,8 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 | GitHub logins of pull request authors | W13 | While the pull request is open, or longer if GitHub's notice of its closing is missed |
 | GitHub account names, alone or in repository and workspace names | W13, W19, R2, R4, R6, R7, L9, X5 | As the inventory says for each row |
 | Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, R1, R4, R5, R7, R10 | As the inventory says for each row |
-| Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12 | W9: 30 days by default. W7: 90 days. W5: 24 hours by default. W12: until revoked |
-| Personal data in branch names and file paths | W4, W5, W7, W9, W13, W14 | As the inventory says for each row |
+| Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12, W20 | W9: 30 days by default. W20: 30 days. W7: 90 days. W5: 24 hours by default. W12: until revoked |
+| Personal data in branch names and file paths | W4, W5, W7, W9, W13, W14, W20 | As the inventory says for each row |
 | IP address, approximate location, client details | L9; the IP address alone also in M5 | L9: at most 7 days. M5: not stored; counted over 10-second periods |
 | Pull request descriptions and diffs | M1, M2 | Not stored; in memory while handled |
 

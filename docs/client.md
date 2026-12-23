@@ -46,6 +46,19 @@ const result = await alm.withLease(
   const check = await alm.fence(pathKey("src/api/user.ts"), fencingToken);
   if (!check.valid) throw new Error(`stale write: ${check.problem}`);
   ```
+- **Reporting a refused write (issue 130).** A resource that refuses a write can say so, and people see it on the dashboard. `reportRefusedWrite({ key, fencingToken, reason, attemptedBy?, nonce? })` calls `POST write-refused` with the resource's **own** agent token. Give the token as the writer presented it, or `null` if it presented none. `reason` is `missing_token`, `expired_lease`, `stale_token`, `conflicting_exclusive_lease` or `other`. The service sets the time and answers `{ id, reportedAt, finding, confidence, contradicted? }`: what its records say about the token, and how far it can confirm the report ([design.md](design.md#refused-writes)). A report changes no lease, and is not contact. A nonce is generated, and a retry with the same one is recorded once.
+  ```ts
+  // In the resource, for each write it receives with `presented`, the writer's token (or null):
+  const check = presented === null ? null : await alm.fence(key, presented);
+  if (!check?.valid) {
+    const reason = presented === null ? "missing_token" : check?.problem === "superseded" ? "stale_token" : "other";
+    await alm.reportRefusedWrite({ key, fencingToken: presented, reason }).catch(() => {}); // refuse the write even if the report fails
+    throw new Error("write refused");
+  }
+  ```
+  - **There is no field for content.** An unknown field is refused, and a key must not carry content either: name the file or resource, never what was being written.
+  - **Trusted resources.** Reports are `unverified` unless an admin registered the resource as trusted: `registerAgent("orders-db", { resource: "trusted" })`. It cannot be added to an agent later. Even `verified` is about the token: ALM did not see the write.
+  - **Reading them.** `refusedWrites({ limit?, before? })` calls `GET write-refused` and returns `{ reports, nextBefore? }`, newest first, at most 500 at a time (default 100). Each names the lease that was current when the report arrived. The reply to the reporter never does.
 - **Path keys.** `pathKey("src/api/")` returns `path:src/api/`; any key is passed through unchanged, and the service validates it and decides overlap ([design.md](design.md#path-resources)).
 - **Several keys at once (issue 096).** `claimBatch(keys, options)` calls `POST claim/batch`. Give the keys in any order: the service sorts them into its [acquisition order](#acquisition-order) and grants all or none. `granted` carries `leases`, one per key in acquisition order, each with its own fencing token. A refusal is the single-claim result for the first key that failed (`conflict` with `holders`, `rank_violation`, `unknown_resource`, ...) plus `failedKey` and `order`. Nothing new is held and leases you already held are unchanged, so retry the whole batch. Keys you already hold are refreshed, as `claim` does; anything else you hold must sort before the batch. One `mode`, `ttlMs` and `purpose` apply to every key, at most 100 keys. `sortKeys(keys)` calls `POST sort` and returns `{ order, invalid }`: the keys in acquisition order, each once with its rank, and the keys that cannot be claimed. Both use the service's comparator: the client never compares keys itself.
   ```ts
@@ -144,6 +157,8 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm agents [<agentId>]` | Prints JSON: which agents are active, quiet, dark or unseen, their last contact and live leases. |
 | `alm metrics [--days N]` | Prints the [pilot metrics](pilot/metrics.md) as JSON: per calendar week and in total, for the last `N` UTC days (default 7, at most 90). Needs an admin token in `ALM_TOKEN`; an agent token is refused (exit `1`). |
 | `alm fence [<key> [<token>]]` | Asks whether a write to `<key>` may go ahead under `<token>`. Prints the result as JSON. Exits `0` when valid, `6` when refused, with the reason on stderr. |
+| `alm report-refused <key> --reason <code> (--fencing-token N \| --no-token) [--attempted-by agentId] [--nonce id]` | For a resource that refused a write: reports it, with the token the writer presented. Prints what the service found as JSON. `ALM_FENCING_TOKEN` is not used, because it is this process's own token. |
+| `alm refused-writes [--limit N] [--before SEQ]` | Prints the reports as JSON, newest first. |
 | `alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] -- <command...>` | Escalates the whole workspace for a destructive operation (hold no other lease), waits up to `--wait` for other agents' leases to drain, runs the command once the escalation is active, then releases it. The command also sees `ALM_ESCALATION=1`, and its `ALM_FENCING_TOKEN` is valid for writes to every key. Giving up releases the pending escalation and exits `3`. |
 | `alm escalate --reason text [--ttl 5m]` | One attempt, no command. Prints the result (`granted` or `pending`, exit `0`; a refusal, exit `3`). Release the escalation's lease when done. |
 | `alm doctor [--json]` | Checks the whole setup and claims and releases a canary key. One line per check; exits `1` if any check fails. See [alm doctor](#alm-doctor). |
