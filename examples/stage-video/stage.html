@@ -33,6 +33,7 @@ html,body{height:100%;background:#000;overflow:hidden}
 #slab .say{font-weight:700}
 #slab .parts{display:flex;font-weight:700}
 #lease{position:absolute;left:0;right:0;bottom:0;background:rgba(12,14,17,.28)}
+.agent .term{transform-origin:0 0}
 #lease i{position:absolute;left:0;top:0;bottom:0;background:#0c0e11}
 #refused{position:absolute;left:0;right:0;bottom:0;background:var(--bad);color:#fff;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;transform-origin:50% 100%}
 #refused b{font:900 188px/1 var(--sans);letter-spacing:-.045em;white-space:nowrap}
@@ -41,14 +42,15 @@ html,body{height:100%;background:#000;overflow:hidden}
 #evidence{left:32px;top:88px;width:1856px;border-radius:10px;overflow:hidden}
 #evidence iframe{border:0;position:absolute;left:0;top:0;transform-origin:0 0}
 #ring{position:absolute;border:6px solid var(--bad);border-radius:8px}
-#evtag{left:36px;font:800 84px/1.12 var(--sans);letter-spacing:-.035em;color:var(--ink)}
-#evtag small{display:block;font:600 21px/1 var(--sans);letter-spacing:0;color:var(--dim);margin-top:34px}
+#evtag,#evnote{left:36px;font:700 34px/1.2 var(--sans);color:var(--ink);white-space:nowrap}
+#evnote{font-weight:600;font-size:30px;color:var(--dim)}
 #open canvas{position:absolute;left:0;top:0}
 #open,#close{left:0;top:0;width:1920px;height:1080px}
 .line{position:absolute;left:120px;right:120px;font:800 92px/1.06 var(--sans);letter-spacing:-.035em;text-wrap:balance}
 #close{display:flex;flex-direction:column;justify-content:center;padding:0 150px;background:var(--bg)}
 #close p{font:800 88px/1.1 var(--sans);letter-spacing:-.035em;text-wrap:balance}
-#close div{font:800 40px/1 var(--sans);margin-top:70px;color:var(--a)}
+#close div{font:700 44px/1 var(--sans);margin-top:80px;color:var(--dim)}
+#close div b{color:var(--a);font-weight:800;margin-right:36px}
 #start{left:50%;bottom:36px;transform:translateX(-50%);font:800 34px/1 var(--sans);padding:24px 44px;border:0;border-radius:10px;background:var(--ink);color:#0c0e11;cursor:pointer}
 #start:disabled{opacity:.35;cursor:default}
 #start:focus-visible{outline:5px solid var(--b);outline-offset:4px}
@@ -64,10 +66,10 @@ html,body{height:100%;background:#000;overflow:hidden}
     <div id="lease"><i></i></div>
     <div id="refused"><b>WRITE REFUSED</b><span></span></div></section>
   <div id="slabtag" class="tag"></div>
-  <section id="evidence"><iframe title="ALM's dashboard" width="1000" height="2400" style="transform:scale(1.856)"></iframe><div id="ring"></div></section>
-  <div id="evtag"></div>
+  <section id="evidence"><iframe title="ALM's dashboard" width="1160" height="2400"></iframe><div id="ring"></div></section>
+  <div id="evtag"></div><div id="evnote"></div>
   <section id="open"><canvas width="1920" height="1080"></canvas><div class="line" id="l0"></div><div class="tag" id="opentag" style="position:absolute;left:36px;top:1032px">Illustration</div></section>
-  <section id="close"><p>An agent that has lost ownership must never be allowed to act as though it still owns the resource.</p><div>Agent Lock Manager</div></section>
+  <section id="close"><p>A protected resource that checks the token can refuse an agent that has lost ownership.</p><div><b>Agent Lock Manager</b>Coordination. Fencing. Observability.</div></section>
   <div id="note" hidden></div><button id="start" hidden>Start the take</button>
 </div>
 <script src="/xterm.js"></script><script src="/stage.js"></script></body></html>

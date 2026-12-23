@@ -60,20 +60,49 @@ function stateAt(r) {
   return s;
 }
 
+// ---- the score: the narration sets the pace ----
+/** Each line's length in seconds, by id. The picture waits for the voice, whoever reads it. */
+let voice = {};
+let T = {}; // when things happen, in film time
+/** When a phrase of a line is said, estimated from its place in the text. */
+const said = (id, phrase) => {
+  const l = voice[id], i = phrase ? l.text.indexOf(phrase) : 0;
+  if (i < 0) throw new Error(`"${phrase}" is not in ${id}`);
+  return l.at + (l.seconds * i) / l.text.length;
+};
+function score(lines) {
+  voice = Object.fromEntries(lines.map((l) => [l.id.slice(0, 2), { ...l }]));
+  let t = 0;
+  const say = (n, pause) => ((voice[n].at = t + pause), (t = voice[n].at + voice[n].seconds));
+  say("01", 0.8); say("02", 0.5);
+  T.risk = t + 0.3; say("03", 0.6); say("04", 0.5);
+  T.name = t + 0.5; say("05", 0.9);
+  T.proof = t + 0.4; say("06", 1.8);
+  T.staging = said("06", "with token");
+  T.freeze = t + 0.7; say("07", 0.8); say("08", 2.2);
+  T.expiry = t; say("09", 0.7);
+  T.wake = t + 0.3; say("10", 0.6);
+  T.refused = t + 0.5; say("11", 0.5 + SILENCE);
+  T.evidence = t + 0.7; say("12", 1.2); say("13", 0.6);
+  T.close = t + 0.6; say("14", 1.1);
+  T.end = t + 3;
+}
+const SILENCE = 2.4; // nobody speaks over the refusal
+
 // ---- film time to recording time ----
-const PITCH = 45; // the spoken opening, word for word (README.md). "Watch what happens." ends it
 function edit() {
   const f = facts();
+  const held = f.releaseB - 200;
   const cuts = [
-    [0, 34.6, 0, 0, "open"],
-    [34.6, PITCH, 0, f.asksB + 700, "proof"],
-    [PITCH, 51, f.asksB + 700, f.freeze, "staging"],
-    [51, 60.5, f.freeze, f.grantB - 200, "staging"],
-    [60.5, 66.5, f.grantB - 200, f.wake, "staging"],
-    [66.5, 69.5, f.wake, f.refused, "conflict"],
-    [69.5, 80, f.refused, f.releaseB - 200, "conflict"],
-    [80, 91, f.releaseB - 200, f.releaseB - 200, "evidence"],
-    [91, 98, f.releaseB - 200, f.releaseB - 200, "close"],
+    [0, T.proof, 0, 0, "open"],
+    [T.proof, T.staging, Math.max(0, f.grantA - 5000), f.asksB + 700, "proof"],
+    [T.staging, T.freeze, f.asksB + 700, f.freeze, "staging"],
+    [T.freeze, T.expiry, f.freeze, f.grantB, "staging"],
+    [T.expiry, T.wake, f.grantB, f.wake, "staging"],
+    [T.wake, T.refused, f.wake, f.refused, "conflict"],
+    [T.refused, T.evidence, f.refused, held, "conflict"],
+    [T.evidence, T.close, held, held, "evidence"],
+    [T.close, T.end, held, held, "close"],
   ];
   return cuts.map(([v0, v1, r0, r1, scene]) => ({ v0, v1, r0, r1, scene }));
 }
@@ -81,26 +110,48 @@ function edit() {
 // ---- layout ----
 const S = 1856;
 const SCENES = {
-  //         terminals: top, height   slab: top, height   dimming of B, slab content height, refused band
+  // terminals: top, height; slab: top, height
   setup: { ty: 76, th: 880, sy: 1100, sh: 600 },
   proof: { ty: 76, th: 700, sy: 796, sh: 220 },
-  staging: { ty: 76, th: 340, sy: 436, sh: 580 },
-  conflict: { ty: 76, th: 372, sy: 468, sh: 548 },
+  staging: { ty: 76, th: 380, sy: 476, sh: 540 },
+  conflict: { ty: 76, th: 410, sy: 506, sh: 510 },
 };
 const box = (el, x, y, w, h) => {
   el.style.left = x + "px"; el.style.top = y + "px"; el.style.width = w + "px"; el.style.height = h + "px";
 };
 
-/** Terminal output ends above Claude Code's input box: the box, tips and status line are chrome. */
-function contentEnd(t) {
-  const b = t.buffer.active;
+/**
+ * The rows worth showing, as [first, end). Claude Code's banner, input box, tips and status line are
+ * chrome (and the banner names the account's plan), so its conversation is all that is left. Before
+ * it has a task there is only the empty input box.
+ */
+function content(who, brief, lines) {
+  const t = terms[who], b = t.buffer.active;
   const text = (y) => (b.getLine(b.baseY + y) ? b.getLine(b.baseY + y).translateToString(true) : "");
-  let end = t.rows;
+  let first = 0, end = t.rows;
   const rules = [];
   for (let y = t.rows - 1; y >= 0 && rules.length < 2; y--) if (/^\s*[╭╰]?─{20,}/.test(text(y))) rules.push(y);
-  if (rules.length === 2 && rules[0] - rules[1] < 8) end = rules[1];
-  while (end > 1 && !text(end - 1).trim()) end--;
-  return end;
+  const boxed = rules.length === 2 && rules[0] - rules[1] < 8;
+  if (take.agents[who] === "claude-code") {
+    let task = 0;
+    while (task < t.rows && !/^\s*[>❯]\s*You are Agent/.test(text(task))) task++;
+    const typing = boxed && task > rules[1];
+    if (typing || task === t.rows) {
+      if (boxed) return [rules[1], rules[0] + 1];
+    } else first = task;
+    // In the small panels the task has been read, so its work comes first, and at the end its own report.
+    if (brief && first === task) {
+      const dots = [];
+      for (let y = task; y < t.rows; y++) if (/^\s*●/.test(text(y))) dots.push(y);
+      const done = Array.from({ length: t.rows - task }, (_, i) => text(task + i)).some((l) => /^\s*✻ \S+ for \d/.test(l));
+      while (first < t.rows - 1 && text(first).trim()) first++;
+      first++;
+      if (done && dots.length) return [dots.at(-1), Math.min(dots.at(-1) + lines, boxed ? rules[1] : t.rows)];
+    }
+  }
+  if (boxed) end = rules[1];
+  while (end > first + 1 && !text(end - 1).trim()) end--;
+  return [first, end];
 }
 
 function drawAgents(L, r, f, scene) {
@@ -110,16 +161,21 @@ function drawAgents(L, r, f, scene) {
   };
   ["A", "B"].forEach((who, i) => {
     const el = $(who);
-    box(el, 32 + i * 944, L.ty, 912, L.th);
+    // The agent the story is about gets the wider panel and larger type. The other one is cropped, not shrunk.
+    const w = 912 + (i ? -268 : 268) * L.focus;
+    const zoom = Math.max(1, (w - 48) / (912 - 48));
+    box(el, i ? 1888 - w : 32, L.ty, w, L.th);
     el.querySelector("footer").textContent = caption[who];
     const t = terms[who];
     const viewH = L.th - 66 - 74 - 6;
+    const cell = (el.querySelector(".xterm-screen").offsetHeight / t.rows || LINE) * zoom;
     // Whole lines only, and the newest ones: the window crops the terminal, it never shrinks it.
-    const lines = Math.floor(viewH / LINE);
-    const end = scene === "setup" ? t.rows : contentEnd(t);
-    const cell = el.querySelector(".xterm-screen").offsetHeight / t.rows || LINE;
+    const lines = Math.floor(viewH / cell);
+    const [first, end] = scene === "setup" ? [0, t.rows] : content(who, scene !== "proof", lines);
     el.querySelector(".view").style.bottom = 74 + (viewH - lines * cell) + "px";
-    el.querySelector(".term").style.top = -Math.max(0, end - lines) * cell + "px";
+    el.querySelector(".term").style.clipPath = `inset(0 0 ${Math.max(0, t.rows - end) * LINE}px 0)`; // nothing below the content either
+    el.querySelector(".term").style.top = -Math.max(first, end - lines) * cell + "px";
+    el.querySelector(".term").style.transform = zoom > 1 ? `scale(${zoom})` : "";
   });
   $("B").style.opacity = 1 - 0.4 * L.conflict;
 }
@@ -173,7 +229,7 @@ function drawSlab(L, v, r, f, wipe) {
 }
 
 // ---- ALM's dashboard, as captured ----
-const DASH_SCALE = 1.856;
+const DASH_W = 1160;
 let dash = null;
 function loadDashboard(d) {
   dash = { ready: false };
@@ -195,30 +251,56 @@ function loadDashboard(d) {
   frame.srcdoc = d.html.replace("<head>", "<head>" + stub);
   return ready.then(() => {
     const doc = frame.contentDocument;
-    const row = doc.querySelector("#refusals tr").getBoundingClientRect();
-    const section = doc.getElementById("refusals").closest("section").getBoundingClientRect();
-    dash = { ready: true, row, section, cells: [...doc.querySelectorAll("#refusals tr:first-child td")].map((c) => c.innerText.trim()) };
+    const row = doc.querySelector("#refusals tr");
+    const rect = (e) => e.getBoundingClientRect();
+    dash = { ready: true, row: rect(row), head: rect(row.closest("table").tHead), cells: [...row.children].map(rect) };
   });
 }
-function drawEvidence(t) {
+/** Where the narration is, as columns of the dashboard's own row. */
+function pointers() {
+  return [
+    [said("12", "the resource"), 2],
+    [said("12", "the requesting"), 1],
+    [said("12", "the stale"), 3],
+    [said("12", "the reason"), 4],
+    [said("13"), 5],
+    [said("13", "ALM"), 6],
+  ];
+}
+function drawEvidence(v) {
   if (!dash || !dash.ready) return;
-  const k = DASH_SCALE;
-  const pan = ease((t - 1.6) / 1.6);
-  const y = lerp(0, dash.section.top * k - 24, pan);
-  $("evidence").style.height = lerp(960, (dash.row.bottom - dash.section.top) * k + 60, pan) + "px";
-  $("evidence").querySelector("iframe").style.top = -y + "px";
-  const on = out3((t - 3.6) / 0.4);
-  const ring = $("ring");
-  box(ring, dash.row.left * k - 8, dash.row.top * k - y - 8, dash.row.width * k + 16, dash.row.height * k + 16);
-  ring.style.opacity = on;
-  // In large type, the words of the row itself.
-  const [, who, , why, found] = dash.cells;
-  $("evtag").style.opacity = on;
-  $("evtag").style.top = 88 + (dash.row.bottom - dash.section.top) * k + 60 + 84 + "px";
-  $("evtag").replaceChildren(
-    ...[`${who.replace(/\s*\(.*/s, "")}, ${why} ${found.match(/#\d+/)}.`, `${found.replace(/^fence #\d+: i/, "I").split("\n")[0]}. ${dash.cells[6].replace(/\s+/g, " ")}.`].map((x) => Object.assign(document.createElement("div"), { textContent: x })),
-    Object.assign(document.createElement("small"), { textContent: "ALM's dashboard, with the data it streamed during this run. \"Verified\" is about the token: ALM did not see the write itself." }),
-  );
+  const { row, head, cells } = dash;
+  const W = 1856, full = W / DASH_W;
+  const near = W / (cells[4].right - cells[1].left + 24); // who, what, why and what ALM found fill the width
+  const zoom = ease((v - T.evidence - 1.1) / 1.5);
+  const pan = ease((v - said("13") + 0.7) / 0.9);
+  const k = lerp(full, near, zoom);
+  const x = lerp(0, lerp(cells[1].left - 12, Math.min(DASH_W - W / near, cells[6].right + 40 - W / near), pan), zoom);
+  const y = lerp(0, head.top - 6, zoom);
+  const h = lerp(960, (row.bottom - head.top + 14) * near, zoom);
+  const top = lerp(88, 540 - h / 2, zoom);
+  box($("evidence"), 32, top, W, h);
+  const frame = $("evidence").querySelector("iframe").style;
+  frame.transform = `scale(${k})`;
+  frame.left = -x * k + "px";
+  frame.top = -y * k + "px";
+  // The ring moves along the row with the voice.
+  const steps = pointers();
+  let i = steps.length - 1;
+  while (i > 0 && v < steps[i][0]) i--;
+  const m = ease((v - steps[i][0]) / 0.35);
+  const to = cells[steps[i][1]], from = i ? cells[steps[i - 1][1]] : to;
+  const edge = (side) => lerp(from[side], to[side], m);
+  const pad = 2;
+  box($("ring"), (edge("left") - x + pad) * k, (row.top - y + pad) * k, (edge("right") - edge("left") - 2 * pad) * k, (row.height - 2 * pad) * k);
+  $("ring").style.opacity = out3((v - steps[0][0]) / 0.3);
+  const above = $("evtag"), below = $("evnote");
+  above.textContent = "ALM’s dashboard, with the data it streamed during this run";
+  above.style.top = top - 62 + "px";
+  above.style.opacity = clamp((v - T.evidence - 2.3) / 0.5);
+  below.style.opacity = clamp((v - said("13", "ALM")) / 0.4);
+  below.textContent = "“Verified” is about the token: ALM’s records confirm it was no longer valid. ALM did not see the write itself.";
+  below.style.top = top + h + 34 + "px";
 }
 
 // ---- the opening: an illustration ----
@@ -227,18 +309,8 @@ const rand = (i) => { const x = Math.sin(i * 127.1 + 11.7) * 43758.5453; return 
 const FIELDS = ["Software", "Infrastructure", "Data", "Business operations"];
 const FLEET = Array.from({ length: 96 }, (_, i) => {
   const col = i % 4, row = Math.floor(i / 4);
-  return { col, x: 150 + col * 425 + (row % 6) * 58, y: 590 + Math.floor(row / 6) * 74, on: 0.5 + 6 * Math.pow(rand(i), 0.7), aim: Math.floor(rand(i + 500) * 4) };
+  return { col, x: 150 + col * 425 + (row % 6) * 58, y: 590 + Math.floor(row / 6) * 74, on: Math.pow(rand(i), 0.7), aim: Math.floor(rand(i + 500) * 4) };
 });
-const LINES = [
-  [0.2, 7.9, "AI agents are moving beyond assistants."],
-  [8.1, 13.2, "The more agents you run, the more likely they are to collide."],
-  [13.5, 16.6, "Two agents. One resource."],
-  [16.8, 18.6, "One can lose ownership."],
-  [18.8, 20.1, "Another can take over."],
-  [20.3, 23.0, "The first carries on, unaware."],
-  [23.3, 26.1, "That’s a reliability problem."],
-  [26.5, 34.6, "Agent Lock Manager"],
-];
 function pill(x, y, w, h, c, a = 1) {
   cx.globalAlpha = a; cx.fillStyle = c; cx.beginPath(); cx.roundRect(x - w / 2, y - h / 2, w, h, Math.min(w, h) * 0.28); cx.fill(); cx.globalAlpha = 1;
 }
@@ -248,57 +320,76 @@ function label(t, x, y, size, c, align = "center", a = 1) {
 function wire(x0, y0, x1, y1, c, w, a, p = 1) {
   cx.globalAlpha = a; cx.strokeStyle = c; cx.lineWidth = w; cx.beginPath(); cx.moveTo(x0, y0); cx.lineTo(lerp(x0, x1, p), lerp(y0, y1, p)); cx.stroke(); cx.globalAlpha = 1;
 }
+/** Short titles that name the picture. The voice does the explaining. */
+const titles = () => [
+  [0.2, voice["02"].at - 0.1, "From assistants to fleets"],
+  [voice["02"].at, T.risk, "Shared resources, no coordination"],
+  [T.risk + 0.1, T.name, "Two agents, one resource"],
+  [T.name + 0.1, Infinity, "Agent Lock Manager"],
+];
 function drawOpen(t) {
   cx.clearRect(0, 0, 1920, 1080);
-  const l = LINES.find((x) => t >= x[0] && t < x[1]);
+  const l = titles().find((x) => t >= x[0] && t < x[1]);
   const el = $("l0");
   el.textContent = l ? l[2] : "";
   if (l) {
-    const k = out3((t - l[0]) / 0.45), g = clamp((l[1] - t) / 0.2);
-    el.style.opacity = Math.min(k, l[1] === 34.6 ? 1 : g);
+    const k = out3((t - l[0]) / 0.45);
+    el.style.opacity = Math.min(k, clamp((l[1] - t) / 0.2));
     el.style.top = 120 + (1 - k) * 26 + "px";
-    el.style.fontSize = l[2] === "Agent Lock Manager" ? "168px" : l[2].length > 50 ? "92px" : "112px";
+    el.style.fontSize = l[1] === Infinity ? "168px" : "104px";
   }
-  if (t < 13.4) {
-    // a fleet, field by field, then what it reaches for
-    const gone = clamp((13.4 - t) / 0.3), reach = ease((t - 8) / 1.4);
-    const goals = [420, 780, 1140, 1500].map((x) => [x, 520]);
+  if (t < T.risk) {
+    // a fleet, field by field as the voice names them, then what it reaches for
+    const share = said("02", "share the same");
+    const gone = clamp((T.risk - t) / 0.3), reach = ease((t - share + 0.6) / 1.2);
+    const goals = [420, 780, 1140, 1500].map((x) => [x, 440]);
     const names = ["Staging", "Main database", "Release pipeline", "Billing"];
     FLEET.forEach((n, i) => {
-      const k = out3((t - n.on) / 0.4) * gone;
+      const k = out3((t - 0.6 - n.on * voice["01"].seconds * 0.8) / 0.4) * gone;
       if (!k) return;
       const y = n.y + 60 * reach;
       const [gx, gy] = goals[n.aim];
-      const mine = i % 3 === 0;
-      if (reach > 0 && mine) wire(n.x, y, gx, gy, COLOR.bad, 2.5, 0.75 * gone * reach, ease((t - 8.2 - rand(i + 9) * 2.2) / 0.7));
-      const hit = mine && t > 9.2 + rand(i + 9) * 2.2;
-      pill(n.x, y, 40 * k, 40 * k, hit ? COLOR.bad : i % 2 ? COLOR.B : COLOR.A, gone);
+      const mine = i % 3 === 0, go = share + rand(i + 9) * 2.4;
+      if (mine) wire(n.x, y, gx, gy, COLOR.bad, 2.5, 0.75 * gone * reach, ease((t - go) / 0.7));
+      pill(n.x, y, 40 * k, 40 * k, mine && t > go + 0.6 ? COLOR.bad : i % 2 ? COLOR.B : COLOR.A, gone);
     });
-    FIELDS.forEach((n, i) => label(n, 130 + i * 425, 528, 32, "#f3f1ec", "left", out3((t - 3 - i * 0.55) / 0.5) * (1 - reach) * gone));
+    FIELDS.forEach((n, i) => label(n, 130 + i * 425, 528, 32, "#f3f1ec", "left", out3((t - said("01", n.toLowerCase())) / 0.4) * (1 - reach) * gone));
     if (reach > 0) names.forEach((n, i) => { pill(goals[i][0], goals[i][1], 330, 86, "#f3f1ec", reach * gone); label(n, goals[i][0], goals[i][1] + 2, 34, "#0c0e11", "center", reach * gone); });
-  } else if (t < 26.3) {
+  } else if (t < T.name) {
     // two agents, one resource: the whole problem in one picture
-    const inn = out3((t - 13.4) / 0.6), gone = clamp((26.3 - t) / 0.3), a = inn * gone;
-    const X = [330, 1590], Y = 760, own = ease((t - 18.8) / 0.6), lost = ease((t - 16.8) / 0.6);
+    const inn = out3((t - T.risk) / 0.6), gone = clamp((T.name - t) / 0.3), a = inn * gone;
+    const unaware = said("03", "and the first");
+    const X = [330, 1590], Y = 640, own = ease((t - said("03", "another can")) / 0.6), lost = ease((t - said("03", "One agent") - 0.5) / 0.6);
     wire(X[0] + 130, Y, 700, Y, COLOR.A, 16, a * (1 - lost), 1);
     wire(X[1] - 130, Y, 1220, Y, COLOR.B, 16, a * own, own);
-    if (t > 20.3) {
-      const p = ((t - 20.3) % 0.9) / 0.9;
+    if (t > unaware) {
+      const p = ((t - unaware) % 0.9) / 0.9;
       for (let i = 0; i < 4; i++) { const q = (i + p) / 4; pill(lerp(X[0] + 140, 690, q), Y, 40, 12, COLOR.A, a); }
     }
     pill(960, Y, 520, 250, "#3a414b", a);
     pill(960, Y, 520, 250, COLOR.A, a * (1 - lost));
     pill(960, Y, 520, 250, COLOR.B, a * own);
-    label("Staging", 960, Y - 34, 74, lost > 0.5 && own < 0.5 ? "#f3f1ec" : "#0c0e11", "center", a);
-    label(own > 0.5 ? "owned by B" : lost > 0.5 ? "no owner" : "owned by A", 960, Y + 46, 40, lost > 0.5 && own < 0.5 ? "#f3f1ec" : "#0c0e11", "center", a);
+    const ink = lost > 0.5 && own < 0.5 ? "#f3f1ec" : "#0c0e11";
+    label("Staging", 960, Y - 34, 74, ink, "center", a);
+    label(own > 0.5 ? "owned by B" : lost > 0.5 ? "no owner" : "owned by A", 960, Y + 46, 40, ink, "center", a);
     [["A", COLOR.A], ["B", COLOR.B]].forEach(([n, c], i) => { pill(X[i], Y, 220, 220, c, a); label(n, X[i], Y + 6, 130, "#0c0e11", "center", a); });
-    if (t > 20.3) label("“I own staging.”", X[0], Y + 170, 44, COLOR.A, "center", out3((t - 20.5) / 0.4) * gone);
+    if (t > unaware) label("“I own staging.”", X[0], Y + 170, 44, COLOR.A, "center", out3((t - unaware) / 0.4) * gone);
   } else {
-    const k = [27.4, 29.4, 31.4].map((x) => out3((t - x) / 0.5));
-    ["Manages ownership of shared resources", "Hands over when an owner goes silent", "Lets a resource refuse a former owner"].forEach((s, i) => {
-      pill(136, 560 + i * 120, 30, 30, [COLOR.A, COLOR.B, COLOR.bad][i], k[i]);
-      label(s, 186, 562 + i * 120, 62, "#f3f1ec", "left", k[i]);
-    });
+    // the product in one picture, the same one the demo uses: an owner and a number that only rises
+    const inn = out3((t - T.name - 0.5) / 0.6), next = ease((t - said("05", "When ownership") - 1) / 0.8), a = inn;
+    const x0 = 120, y0 = 470, w = 1680, h = 330;
+    const face = (c, who, token) => {
+      cx.fillStyle = c; cx.globalAlpha = a; cx.beginPath(); cx.roundRect(x0, y0, w, h, 10); cx.fill();
+      label("Shared resource", x0 + 48, y0 + 62, 42, "#0c0e11", "left", a);
+      label(`Agent ${who}`, x0 + 44, y0 + 200, 150, "#0c0e11", "left", a);
+      label(token, x0 + w - 48, y0 + 178, 270, "#0c0e11", "right", a);
+    };
+    face(COLOR.A, "A", "#7");
+    if (next > 0) {
+      cx.save(); cx.beginPath(); cx.rect(x0 + w * (1 - next), y0, w * next, h); cx.clip();
+      face(COLOR.B, "B", "#8");
+      cx.restore();
+    }
   }
 }
 
@@ -309,21 +400,24 @@ function draw(v, r, scene, since, prev, speed) {
   const from = SCENES[prev] ? prev : scene;
   $("open").hidden = scene !== "open";
   $("close").hidden = scene !== "close";
-  $("evidence").hidden = $("evtag").hidden = scene !== "evidence";
+  $("evidence").hidden = $("evtag").hidden = $("evnote").hidden = scene !== "evidence";
   for (const id of ["A", "B", "slab", "slabtag"]) $(id).hidden = !stage;
   $("bar").hidden = scene === "open" || scene === "close";
   $("clock").textContent = scene === "evidence" ? "" : `run ${(Math.max(0, r) / 1000).toFixed(1).padStart(4, "0")} s${speed && Math.abs(speed - 1) > 0.15 ? `  shown at ${speed.toFixed(1)}×` : ""}`;
   if (scene === "open") drawOpen(v);
-  if (scene === "evidence") drawEvidence(v - since);
+  if (scene === "evidence") drawEvidence(v);
   if (scene === "close") {
-    const k = out3((v - since) / 0.7);
-    $("close").firstElementChild.style.opacity = k;
-    $("close").lastElementChild.style.opacity = out3((v - since - 1.6) / 0.7);
+    $("close").firstElementChild.style.opacity = out3((v - since) / 0.7);
+    $("close").lastElementChild.style.opacity = out3((v - since - 1.4) / 0.7);
   }
   if (!stage) return;
   const k = ease((v - since) / 0.9);
   const L = {};
   for (const p of ["ty", "th", "sy", "sh"]) L[p] = lerp(SCENES[from][p], SCENES[scene][p], k);
+  const side = scene === "setup" || scene === "proof" ? 0 : scene === "conflict" || r < f.grantB ? 1 : -1;
+  const moves = (draw.moves ??= [[-9, 0]]);
+  if (moves.at(-1)[1] !== side) moves.push([v, side]);
+  L.focus = lerp(moves.at(-2)?.[1] ?? 0, side, ease((v - moves.at(-1)[0]) / 0.9));
   L.conflict = scene === "conflict" ? k : 0;
   L.hit = draw.hit ?? Infinity; // film time of the refusal
   if (r >= f.refused && draw.hit === undefined) L.hit = draw.hit = v;
@@ -346,15 +440,19 @@ function feed(r) {
 
 // ---- the film: film.mjs calls these ----
 window.film = {
-  async load(t) {
+  /** `lines`: narration.json, each line with the length of its recording in `seconds`. */
+  async load(t, lines) {
     setup(t);
     take.events = t.events;
+    score(lines);
     this.cuts = edit();
-    draw.hit = this.cuts[6].v0;
-    draw.took = this.cuts[4].v0 + (0.2 * (this.cuts[4].v1 - this.cuts[4].v0) * 1000) / (this.cuts[4].r1 - this.cuts[4].r0);
+    // Fixed here, not found while drawing, so that a page can start filming anywhere.
+    draw.hit = T.refused;
+    draw.took = T.expiry;
+    this.moves = [[-9, 0], [T.staging, 1], [T.expiry, -1], [T.wake, 1]];
     await document.fonts.ready;
     if (t.dashboard) await loadDashboard(t.dashboard);
-    return this.cuts.at(-1).v1;
+    return { seconds: T.end, marks: T, lines: Object.values(voice).sort((a, b) => a.at - b.at) };
   },
   async frame(v) {
     const i = Math.max(0, this.cuts.findIndex((c) => v < c.v1));
@@ -362,6 +460,7 @@ window.film = {
     const r = lerp(c.r0, c.r1, (v - c.v0) / (c.v1 - c.v0));
     let j = i;
     while (j > 0 && this.cuts[j - 1].scene === c.scene) j--;
+    draw.moves = this.moves.filter(([at]) => at <= v);
     await feed(r);
     draw(v, r, c.scene, this.cuts[j].v0, j ? this.cuts[j - 1].scene : c.scene, (c.r1 - c.r0) / 1000 / (c.v1 - c.v0));
     await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));

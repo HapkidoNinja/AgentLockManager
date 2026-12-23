@@ -1,0 +1,16 @@
+[
+  { "id": "01-fleets", "text": "AI agents are moving beyond assistants. Organizations are beginning to run fleets of agents, working in parallel across software, infrastructure, data, and business operations." },
+  { "id": "02-shared", "text": "But these agents increasingly share the same resources. And they don't automatically coordinate who gets to act." },
+  { "id": "03-risk", "text": "When two agents believe they own the same resource, things can go wrong. One agent can lose ownership, another can take over, and the first can continue operating without knowing anything has changed." },
+  { "id": "04-reliability", "text": "That's a reliability problem." },
+  { "id": "05-alm", "text": "Agent Lock Manager coordinates ownership of shared resources across agents. When ownership changes, it gives the new owner a higher fencing token." },
+  { "id": "06-a-owns", "text": "Here, Agent A acquires staging with token 41 and begins a deployment.", "say": "Here, Agent eigh acquires staging with token 41 and begins a deployment." },
+  { "id": "07-a-stops", "text": "Then it stops responding." },
+  { "id": "08-expires", "text": "Its lease expires." },
+  { "id": "09-b-owns", "text": "Agent B acquires staging. The new token is 42. Agent B is now the current owner." },
+  { "id": "10-a-wakes", "text": "But Agent A doesn't know that. It resumes its deployment and tries to write using token 41.", "say": "But Agent eigh doesn't know that. It resumes its deployment and tries to write using token 41." },
+  { "id": "11-rejected", "text": "Staging rejects the write. The token is out of date." },
+  { "id": "12-record", "text": "And here's the event recorded in Agent Lock Manager: the resource, the requesting agent, the stale token, and the reason for refusal." },
+  { "id": "13-roles", "text": "The resource enforced the check. ALM coordinated ownership and provides the evidence.", "say": "The resource enforced the check. A.L.M. coordinated ownership and provides the evidence." },
+  { "id": "14-close", "text": "As autonomous agents scale, coordination isn't optional. It's infrastructure." }
+]

@@ -1,12 +1,12 @@
 # The video: an agent that lost ownership wakes up
 
-This folder records the [partner demo](../../docs/partner-demo.md)'s main scene with two real coding agents, and turns the recording into a video. The spoken opening is the one in the presenter script, word for word.
+This folder records the [partner demo](../../docs/partner-demo.md)'s main scene with two real coding agents, and turns the recording into a video with narration. The narration is the video's own (`narration.json`). The live demo keeps the pitch in its presenter script.
 
 | Command | What it does |
 |---|---|
 | `npm run take` | Opens the stage in your browser and records one take with two Claude Code sessions, signed in as you |
 | `npm run rehearse` | The same with scripted stand-ins. Their panels say "Scripted stand-in" |
-| `npm run film -- take.json` | Renders a take as a 1920×1080 video. Needs ffmpeg and Playwright with Chromium |
+| `npm run film -- take.json --voice folder` | Renders a take as a 1920×1080 video with sound, and an `.srt` file with captions. Needs ffmpeg and Playwright with Chromium |
 
 Run `npm ci` in the repository and in this folder first. Its two dependencies stay out of the product's own `package.json`.
 
@@ -28,6 +28,7 @@ Run `npm ci` in the repository and in this folder first. Its two dependencies st
 | The red band | Staging's own refusal of Agent A's write, checked in the same transaction as the write |
 | The dashboard | ALM's own page with the data its live stream sent during the take. Its clock stands still at that moment |
 | Everything before the terminals, and the closing line | Illustration |
+| The voice | Synthetic, unless a person's recording replaced it |
 
 Say these things if anyone asks:
 
@@ -37,29 +38,35 @@ Say these things if anyone asks:
 - **Agent B has no number while it waits.** ALM issues a token when it grants the lease.
 - **The film changes the pace, not the order.** The clock at the top right shows the run's own time and how fast it is shown.
 - **"Verified by ALM" is about the token.** ALM did not see the write.
+- **Claude Code's banner, input box and status line are cropped away.** They are not part of what the agent does, and the banner names the account's plan. In the small panels the task is cropped too, and at the end the agent's own report is shown from its first line.
+- **The film claims what the demo proves:** a protected resource that checks the token can refuse a write with a stale one. A resource that does not check it is not protected.
 
 ## Shot plan
 
-| Film | Picture | Voice |
-|---|---|---|
-| 0:00 | A fleet appears, field by field | "AI agents are moving beyond assistants..." |
-| 0:08 | Its lines cross on four shared resources | "But there's a problem..." |
-| 0:13 | Two agents, one resource, ownership moves | "Two agents can act on the same resource..." |
-| 0:23 | One line | "That's not just a coordination problem..." |
-| 0:26 | The name, and what it does | "Agent Lock Manager provides..." |
-| 0:35 | Both agent sessions, large. Agent A takes #41 | "Let's show you what that looks like..." to "Watch what happens." |
-| 0:45 | The terminals shrink to their last lines, staging takes over the screen: Agent A, #41 | "Agent A owns staging. Agent B has to wait." |
-| 0:51 | Agent A stalls. The lease bar drains | "Agent A has stopped. Nobody cleans up. Its lease runs out." |
-| 1:00 | Agent B's color sweeps across: #42 | "Agent B is the new owner, with a higher token." |
-| 1:06 | Agent A wakes up, still with #41 | "Agent A doesn't know any of this. It carries on." |
-| 1:09 | **WRITE REFUSED, STALE TOKEN #41** | Say nothing for two seconds. Then: "That was staging, refusing an owner it no longer recognizes." |
-| 1:20 | ALM's dashboard, down to the refused write | "And here is the record: who tried, with which token, and why it was refused." |
-| 1:31 | The closing line | "An agent that has lost ownership must never be allowed to act as though it still owns the resource." |
+The narration sets the pace: every scene starts and ends with its lines, so the times below shift a little with another voice.
 
-The film has no sound. The times of the opening assume that it takes 45 seconds to say (`PITCH` and `LINES` in `stage.js`).
+| Film | Picture | Lines |
+|---|---|---|
+| 0:00 | A fleet appears, then its lines cross on four shared resources | 01, 02 |
+| 0:18 | Two agents, one resource. Ownership moves, and the first agent carries on | 03, 04 |
+| 0:32 | The name, and one resource whose owner and number change | 05 |
+| 0:42 | Both agent sessions. Agent A takes #41 | 06 |
+| 0:45 | Staging takes over the screen. Agent A stalls and its lease drains | 07, 08 |
+| 0:54 | Agent B's color sweeps across: #42. A soft sound | 09 |
+| 1:00 | Agent A wakes up, still with #41 | 10 |
+| 1:07 | **WRITE REFUSED, STALE TOKEN #41.** One impact, then more than two seconds of silence | 11 comes after it |
+| 1:13 | ALM's dashboard, then its refused-write row, column by column | 12, 13 |
+| 1:28 | The closing line | 14 |
+
+## The voice and the sound
+
+`voice.py` makes the narration with a synthetic British voice. Its head says what it needs. To use a person's recording, put one file per line in a folder, named after the line (`01-fleets.wav` to `14-close.wav`; `.m4a` and `.mp3` work too), and pass it as `--voice`. The picture follows the recording.
+
+`sound.mjs` makes the bed, the handover sound and the impact, so there is nothing to license. The bed stops before the refusal.
 
 ## The files
 
 - `stage.ts` directs and records. `stage-deploy.ts` is the command the agents run. `stand-in.mjs` is the rehearsal's agent.
-- `stage.html` and `stage.js` draw the picture, live and for the film. `film.mjs` films it.
+- `stage.html` and `stage.js` draw the picture, live and for the film. `film.mjs` films it, and `sound.mjs` mixes the sound.
+- `narration.json` is the script. Where a voice would misread a line, `say` spells it out.
 - The service, staging and its token check are the partner demo's own (`../partner-demo/`).
