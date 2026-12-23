@@ -27,40 +27,57 @@ You need a clone, Node 22.18 or newer, and `npm ci` done.
 
 | Time | Part | On screen |
 |---|---|---|
-| 0:00 | The question, and the failure without ALM | Staging ends up as a mix of two releases |
+| 0:00 | The opening | The terminal, waiting for the first Enter |
 | 0:45 | 1. Agent A takes ownership and starts deploying | Agent B is refused, and told who owns staging |
-| 1:30 | 2. Agent A freezes, Agent B takes over | The lease expires, and a new owner has a higher token |
-| 2:15 | 3. Agent A wakes up | **Staging refuses the old token** |
-| 3:15 | 4. The record | Owner, expiry, new owner and refusal on one page, then the refusal on ALM's dashboard |
-| 4:15 | Our own history, and their resource | Real counts, then a lock on what they name |
+| 1:20 | 2. Agent A freezes, Agent B takes over | The lease expires, and a new owner has a higher token |
+| 2:00 | 3. Agent A wakes up | **Staging refuses the old token** |
+| 2:50 | 4. The record | Owner, expiry, new owner and refusal on one page, then the refusal on ALM's dashboard |
+| 3:45 | 5. The same sequence without ALM | Staging ends up as a mix of two releases |
+| 4:10 | Our own history, and their resource | Real counts, then a lock on what they name |
 
-The times are a plan. Nobody has timed it with a presenter yet.
+The opening takes 45 seconds to say. The other times are a plan. Nobody has timed the whole demo with a presenter yet.
 
-**0:00 The question.** Read it out:
+**0:00 The opening.** Say it word for word:
 
-> "What happens when an AI agent freezes halfway through a deployment, loses its lock, and wakes up after another agent has taken control?"
+> AI agents are moving beyond assistants. Organizations are beginning to deploy fleets of autonomous agents, working in parallel across software, infrastructure, data, and business operations.
+>
+> But there's a problem: the more agents you run, the more likely they are to collide.
+>
+> Two agents can act on the same resource, each believing they have control. One can lose ownership, another can take over, and the first can continue operating without realizing its authority has expired.
+>
+> That's not just a coordination problem. It's a reliability problem.
+>
+> Agent Lock Manager provides coordination infrastructure for autonomous agents. It manages ownership of shared resources and helps ensure that agents cannot act on authority that has been superseded.
+>
+> Let's show you what that looks like.
+>
+> We're going to have one agent lose ownership, another take over, and then wake the first agent up and let it try to act.
+>
+> Watch what happens.
 
-Press Enter for the failure, and keep it short. "Agent A froze, Agent B deployed, Agent A woke up and carried on. Staging is now a mix that nobody deployed. Neither agent saw an error."
+Press Enter on "Watch what happens."
 
-**0:45 Ownership.** "Same agents, now with ALM. Agent A owns staging and has a token. Agent B asks, is refused, and knows who to wait for."
+**0:45 Ownership.** "The shared resource is a staging environment. Agent A owns it and has a token. Agent B asks, is refused, and knows who to wait for."
 
-**1:30 Expiry.** "Agent A has stopped completely. Nothing was released and nobody cleans up. Without a heartbeat its lease runs out, and Agent B becomes the owner with a higher token."
+**1:20 Expiry.** "Agent A has stopped completely. Nothing was released and nobody cleans up. Without a heartbeat its lease runs out, and Agent B becomes the owner with a higher token."
 
-**2:15 The late write. Slow down here.** "Agent A does not know any of this. It carries on exactly where it stopped, with its old token." Wait for the red line.
+**2:00 The late write. Slow down here.** "Agent A does not know any of this. It carries on exactly where it stopped, with its old token." Wait for the red line.
 
 > "Lease expiration transfers ownership. Fencing prevents former owners from acting on it."
 
 Then say who refused: "That was staging, not our service. It compared the two tokens inside the same transaction as the write. Checking the lock first and writing afterwards leaves a gap, and an agent can freeze in that gap."
 
-**3:15 The record.** Point at the timeline, top to bottom: owner, expiry, new owner, refusal. "This is the answer to who changed staging, and why the other one could not."
+**2:50 The record.** Point at the timeline, top to bottom: owner, expiry, new owner, refusal. "This is the answer to who changed staging, and why the other one could not."
 
 Then switch to ALM's dashboard, **Refused writes**. Staging reported the refusal, and ALM adds what its own records say: the token was Agent A's, its lease had expired, and so the report is **Verified by ALM**. "One place to see every refused write, from every resource that reports them."
 
-**4:15 Ours and theirs.** Give the numbers from our own history. Then ask **"What do your agents fight over?"**, type the answer, and it becomes a lock both agents ask for. Close with the sentence at the top of this page, and offer a pilot around that one resource.
+**3:45 Without ALM. Keep it short.** "Here is the same sequence with nothing in the way. Agent A froze, Agent B deployed, Agent A woke up and carried on. Staging is now a mix that nobody deployed, and neither agent saw an error."
+
+**4:10 Ours and theirs.** Give the numbers from our own history. Then ask **"What do your agents fight over?"**, type the answer, and it becomes a lock both agents ask for. Close with the sentence at the top of this page, and offer a pilot around that one resource.
 
 ## With real coding agents
 
-`npm run demo:partner -- --present --live` adds a part after the opening. It prints settings for two terminals and one task to give to both agents, for example Claude Code in one and Codex in the other. They run the same deploy command, one is refused, and the ledger shows what happened.
+`npm run demo:partner -- --present --live` adds a part after the run without ALM, so allow a few more minutes. It prints settings for two terminals and one task to give to both agents, for example Claude Code in one and Codex in the other. They run the same deploy command, one is refused, and the ledger shows what happened.
 
 The freeze always uses the scripted agents, because it has to happen at the right moment. **Rehearse the live part with your own agents first.** It has been tested by running the commands by hand, not yet with an agent. If it misbehaves, leave out `--live`.
 

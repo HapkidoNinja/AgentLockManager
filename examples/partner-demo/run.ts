@@ -3,7 +3,7 @@
 // ownership of staging, and wakes up after another agent has taken over.
 //   npm run demo:partner                          runs straight through; exits 0 only if every check passes
 //   npm run demo:partner -- --present             waits for Enter before each part and keeps the audit page open
-//   npm run demo:partner -- --present --live      adds a part where two real coding agents compete for staging
+//   npm run demo:partner -- --present --live      adds a part near the end where two real coding agents compete for staging
 
 import { fork, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -110,13 +110,17 @@ async function demo({ present, live }: DemoArgs, port: number, dir: string, clea
   }
   const staging = new Staging(join(dir, "staging.db"));
   cleanup.push(() => staging.close());
-  /** The page shows ownership after this ledger row, so the live part does not run into the next one. */
+  /** The page shows ownership after this ledger row, so each story starts with an empty page. */
   let pageFrom = 0;
   const audit = async () => {
     const [all, state] = await Promise.all([readLedger(operator), operator.state()]);
     const ledger = all.filter((e) => (e.seq ?? 0) > pageFrom);
     const holder = state.leases.find((l) => l.key === STAGING_KEY);
     return { owner: holder ? `${names[holder.agentId]} (token ${holder.fencingToken})` : "nobody", components: staging.components(), rows: auditRows(ledger, staging.log(), names) };
+  };
+  const freshPage = async (fenced: boolean) => {
+    pageFrom = (await readLedger(operator)).at(-1)?.seq ?? 0;
+    staging.reset(fenced);
   };
   const stagingPort = await freePort();
   const stagingUrl = `http://127.0.0.1:${stagingPort}`;
@@ -149,42 +153,6 @@ async function demo({ present, live }: DemoArgs, port: number, dir: string, clea
     out(`  Staging, as one timeline:  ${stagingUrl}/`);
     out(`  ALM's dashboard:           ${service.url}/dashboard/${WORKSPACE}`);
     out(`  The dashboard's token:     ${viewer.token}   (this run only, this machine only)`);
-  }
-
-  out(`\n${paint("1", "What happens when an AI agent freezes halfway through a deployment, loses its lock,\nand wakes up after another agent has taken control?")}`);
-
-  // The failure, briefly
-  await part("Without ALM");
-  staging.reset(false);
-  const thaw0 = join(dir, "thaw-0");
-  const a0 = start(A, ["release-a", "--without-alm"], { DEMO_THAW_FILE: thaw0 });
-  await a0.line("database");
-  a0.freeze();
-  say(A, "freezes halfway through");
-  await start(B, ["release-b", "--without-alm"]).done;
-  writeFileSync(thaw0, "");
-  await a0.done;
-  out();
-  shows();
-  const mixed = new Set(Object.values(staging.components())).size > 1;
-  out();
-  check(mixed, "Staging is a mix of two releases that nobody deployed, and neither agent saw an error.");
-  staging.reset(true);
-
-  // Real agents, for the normal workflow
-  if (live && rl) {
-    await part("Two real agents, one staging environment");
-    printLiveSetup(settings);
-    const since = (await readLedger(operator)).at(-1)?.seq ?? 0;
-    await enter("when both agents have finished ");
-    const rows = (await readLedger(operator)).filter((e) => (e.seq ?? 0) > since);
-    const s = keyStats(rows, STAGING_KEY);
-    const pairs = COMPONENTS.map((n) => staging.components()[n]);
-    out(`\n  The ledger shows ${s.granted} deployments granted and ${s.refused} attempts refused. At most one agent held staging: ${s.overlaps === 0 ? "yes" : "NO"}.`);
-    if (s.granted > 0) check(s.overlaps === 0 && new Set(pairs).size === 1, "Staging holds one complete release.");
-    // Start the next part with an empty page.
-    pageFrom = (await readLedger(operator)).at(-1)?.seq ?? 0;
-    staging.reset(true);
   }
 
   // 1. Ownership
@@ -240,6 +208,37 @@ async function demo({ present, live }: DemoArgs, port: number, dir: string, clea
   const s = keyStats(ledger, STAGING_KEY);
   check(s.overlaps === 0 && s.tokensRise, "Staging never had two owners, and every new owner got a higher token.");
   check(((await response.json()) as { ok?: boolean }).ok === true, "The service's own invariant check found nothing wrong.");
+
+  // 5. The contrast, once the point is made
+  await part("5. The same sequence without ALM");
+  await freshPage(false);
+  const thaw0 = join(dir, "thaw-0");
+  const a0 = start(A, ["release-a", "--without-alm"], { DEMO_THAW_FILE: thaw0 });
+  await a0.line("database");
+  a0.freeze();
+  say(A, "freezes halfway through");
+  await start(B, ["release-b", "--without-alm"]).done;
+  writeFileSync(thaw0, "");
+  await a0.done;
+  out();
+  shows();
+  const mixed = new Set(Object.values(staging.components())).size > 1;
+  out();
+  check(mixed, "Staging is a mix of two releases that nobody deployed, and neither agent saw an error.");
+  await freshPage(true);
+
+  // Real agents, for the normal workflow
+  if (live && rl) {
+    await part("Two real agents, one staging environment");
+    printLiveSetup(settings);
+    const since = (await readLedger(operator)).at(-1)?.seq ?? 0;
+    await enter("when both agents have finished ");
+    const rows = (await readLedger(operator)).filter((e) => (e.seq ?? 0) > since);
+    const s = keyStats(rows, STAGING_KEY);
+    const pairs = COMPONENTS.map((n) => staging.components()[n]);
+    out(`\n  The ledger shows ${s.granted} deployments granted and ${s.refused} attempts refused. At most one agent held staging: ${s.overlaps === 0 ? "yes" : "NO"}.`);
+    if (s.granted > 0) check(s.overlaps === 0 && new Set(pairs).size === 1, "Staging holds one complete release.");
+  }
 
   out(`\n  ${paint("1", "An agent that has lost ownership must never be allowed to act as though it still owns the resource.")}`);
 
