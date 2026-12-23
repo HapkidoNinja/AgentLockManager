@@ -32,7 +32,7 @@ Run `npm ci` in the repository and in this folder first. Its two dependencies st
 
 Say these things if anyone asks:
 
-- **The freeze is staged.** The director suspends Agent A's deploy command, because it has to happen on cue. Agent A is not told. Everything after that is what really happens to a command that stops: no heartbeat, an expired lease, a new owner, a refused write.
+- **The freeze is staged.** The director suspends Agent A's deploy command, because it has to happen on cue: after it gets the lease, and before its first write. Agent A is not told. Everything after that is what really happens to a command that stops: no heartbeat, an expired lease, a new owner, a refused write.
 - **The agents are told which command to run**, and to run it once. How they report the result is up to them.
 - **#41 and #42 are real tokens.** ALM grants and releases 40 leases before the take, so the numbers do not start at 1.
 - **Agent B has no number while it waits.** ALM issues a token when it grants the lease.

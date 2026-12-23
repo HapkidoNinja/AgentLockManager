@@ -18,6 +18,8 @@ const TTL_MS = Number(process.env.STAGE_TTL_MS ?? 12_000);
 const STEP_MS = Number(process.env.STAGE_STEP_MS ?? 7_000);
 /** Longest freeze. After it the process ends, so an abandoned take leaves nothing behind. */
 const MAX_FREEZE_MS = 180_000;
+/** Writes that staging accepted from this process. */
+let written = 0;
 /** Synchronous, so a line is out before the process freezes. */
 const say = (text: string) => void writeSync(1, `${text}\n`);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -48,10 +50,12 @@ async function work(state: { frozen: boolean }, onThaw: () => void): Promise<voi
 }
 
 async function deploy(release: string, token: number): Promise<StagingEvent | undefined> {
+  written = 0;
   const state = { frozen: false };
   for (const [i, component] of COMPONENTS.entries()) {
     say(`${component}: deploying ${release} ...`);
-    if (i === 0) await sleep(1500);
+    // Agent A is frozen here, before its first write: it owns staging and has changed nothing yet.
+    if (i === 0 && !STAGE_FREEZE_FILE) await sleep(1500);
     else await work(state, () => say(`${component}: still deploying, token #${token} ...`));
     const res = await fetch(`${STAGING_URL}/apply`, {
       method: "POST",
@@ -60,6 +64,7 @@ async function deploy(release: string, token: number): Promise<StagingEvent | un
     });
     if (res.status === 409) return (await res.json()) as StagingEvent;
     if (!res.ok) throw new Error(`staging answered HTTP ${res.status}`);
+    written++;
     say(`${component}: ${release} is live`);
   }
   return undefined;
@@ -98,6 +103,7 @@ async function main([release, flag, seconds]: string[]): Promise<number> {
   if (refused) {
     say(`STAGING REFUSED THE WRITE (${refused.component})`);
     say(`token #${refused.token} is stale, staging has seen #${refused.newest}`);
+    say(`${release} wrote ${written} of ${COMPONENTS.length} components`);
     return 4;
   }
   say(`finished ${release}, released staging`);

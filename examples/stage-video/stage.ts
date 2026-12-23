@@ -298,7 +298,8 @@ async function perform(_: unknown, port: number, dir: string, cleanup: Cleanup):
 
   await sleep(1000);
   await give("A");
-  await until("Agent A owns staging and has deployed the first component", () => has("claim_granted", "A") && wrote("A", true));
+  await until("Agent A owns staging and starts deploying", () => has("claim_granted", "A"));
+  await sleep(1500);
   await give("B");
   await until("Agent B asked for staging and is waiting", () => has("claim_denied", "B"));
   await sleep(6000);
@@ -329,6 +330,7 @@ async function perform(_: unknown, port: number, dir: string, cleanup: Cleanup):
   check(seen.some((e) => e.event === "expire" && e.leaseId === grant("A")?.leaseId), "Agent A's lease expired by itself.");
   check((grant("B")?.token ?? 0) > (grant("A")?.token ?? Infinity), `Agent A's token was #${grant("A")?.token}, and Agent B's is #${grant("B")?.token}.`);
   check(late?.agent === NAME.A && late.token === grant("A")?.token, "Staging refused Agent A's late write, because of its old token.");
+  check(!wrote("A", true), "Agent A changed nothing: that was its first write, and the only one it tried.");
   check(receipt?.confidence === "verified", "ALM's records confirm that the token was no longer valid.");
   check(new Set(Object.values(staging.components())).size === 1 && staging.components().web === RELEASE.B, "Staging holds Agent B's complete release.");
 
