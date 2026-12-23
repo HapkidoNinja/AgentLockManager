@@ -140,16 +140,36 @@ export class Coordinator extends DurableObject<Env> {
    * A workspace from before docs/issues/129 gets its token history from its ledger, once, and its merge checks run again
    * with it. All or nothing, so an interrupted run starts from the beginning. After a fault the workspace works without
    * it: leases are not affected, and the merge check fails every change of a recognised agent. The alarm tries again
-   * every HISTORY_RETRY_MS until it succeeds, and so does the next open.
+   * every HISTORY_RETRY_MS until it succeeds, and so does the next open. The first failure in a row makes every merge
+   * check run again too, so that no pass posted before it stays up.
    */
   private buildTokenHistory(): void {
     this.historyRetryAt = Date.now() + HISTORY_RETRY_MS;
     try {
       this.ctx.storage.transactionSync(() => {
         if (replayLedger(this.store)) this.github.recheckAll();
+        if (this.store.getMeta(BUILD_FAILED)) this.store.putMeta(BUILD_FAILED, 0);
       });
     } catch (err) {
       console.error("lease history: building it from the ledger failed, will retry", errorFields(err));
+      this.recheckAfterFailedBuild();
+    }
+  }
+
+  /**
+   * Once for each run of failures. The marker is stored, because an idle object is reopened for every attempt, and in one
+   * transaction with the recheck, so one that fails is made up for at the next failed attempt. Never throws: the object
+   * must open, and the alarm must be armed.
+   */
+  private recheckAfterFailedBuild(): void {
+    try {
+      this.ctx.storage.transactionSync(() => {
+        if (this.store.getMeta(BUILD_FAILED)) return;
+        this.github.recheckAll();
+        this.store.putMeta(BUILD_FAILED, 1);
+      });
+    } catch (err) {
+      console.error("lease history: checking pull requests again after the failed build failed", errorFields(err));
     }
   }
 
@@ -739,6 +759,8 @@ const TENANT_KEY = "alm:tenant";
 
 /** How long after a failed build of the token history the alarm tries again (docs/issues/129). */
 const HISTORY_RETRY_MS = 5 * 60_000;
+/** Meta: 1 from the first failed build of the token history until one succeeds. */
+const BUILD_FAILED = "token_history_failed";
 
 function closeSuspended(ws: WebSocket): void {
   closeSocket(ws, "tenant suspended");
