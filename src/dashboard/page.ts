@@ -154,8 +154,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
     <h2>Ledger</h2>
     <p class="hint"><label><input type="checkbox" id="show-heartbeats"> show heartbeats</label> · newest first · times are the service clock, shown in your time zone</p>
     <div class="scroll"><table>
-      <thead><tr><th class="num">Seq</th><th>Time</th><th>Event</th><th>Agent</th><th>Acted by</th><th>Resource</th><th class="num">Fence</th><th>Detail</th></tr></thead>
-      <tbody id="ledger"><tr><td colspan="8" class="empty">No data yet.</td></tr></tbody>
+      <thead><tr><th class="num">Seq</th><th>Time</th><th>Event</th><th>Agent</th><th>Acted by</th><th>Resource</th><th>Mode</th><th class="num">Fence</th><th>Detail</th></tr></thead>
+      <tbody id="ledger"><tr><td colspan="9" class="empty">No data yet.</td></tr></tbody>
     </table></div>
   </section>
 </main>
@@ -538,10 +538,15 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (a.label) parts.push("label " + String(a.label));
     return parts.join(", ");
   }
+  // Rows about one lease carry its mode (docs/issues/128). One written before that has none: unknown, never guessed.
+  function modeText(e) {
+    if (e.mode) return String(e.mode);
+    return ["claim_granted", "claim_denied", "upgrade", "takeover", "release", "expire"].indexOf(e.event) < 0 ? "" : "unknown";
+  }
   function renderLedger() {
     var body = $("ledger"), showHb = $("show-heartbeats").checked;
     var rows = events.filter(function (e) { return showHb || e.event !== "heartbeat"; }).slice().reverse();
-    if (!rows.length) { var td = el("td", "empty", ["No events yet."]); td.colSpan = 8; replace(body, [el("tr", null, [td])]); return; }
+    if (!rows.length) { var td = el("td", "empty", ["No events yet."]); td.colSpan = 9; replace(body, [el("tr", null, [td])]); return; }
     replace(body, rows.map(function (e) {
       var violation = (e.event === "claim_denied" || e.event === "takeover_denied") && String(e.detail || "").indexOf("rank_violation") === 0;
       var tr = el("tr", "ev-" + String(e.event).replace(/[^a-z_]/g, "") + (violation ? " violation" : ""), [
@@ -551,6 +556,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
         el("td", "data", [agentLabel(e.agentId)], e.agentId || ""),
         el("td", "data mono", [actorText(e.actor)], actorTitle(e.actor)),
         el("td", "data mono", [e.key || ""]),
+        el("td", "", [modeText(e)]),
         el("td", "num", [e.fencingToken === undefined ? "" : String(e.fencingToken)]),
         el("td", "data", [e.detail || "", probeBadge(e.probe)]),
       ]);

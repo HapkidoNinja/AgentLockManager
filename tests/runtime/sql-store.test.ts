@@ -8,6 +8,7 @@ import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
 import { escalationSuite } from "../escalation.suite";
 import { fenceSuite } from "../fence.suite";
+import { ledgerModeSuite } from "../ledger-mode.suite";
 import { pathNormalizationSuite } from "../path-normalization.suite";
 import { probeSuite } from "../probe.suite";
 import { reachabilitySuite } from "../reachability.suite";
@@ -72,6 +73,12 @@ describe("escalation over SqlStore", () =>
 
 describe("reachability over SqlStore", () =>
   reachabilitySuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("lease mode in the ledger over SqlStore", () =>
+  ledgerModeSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));
