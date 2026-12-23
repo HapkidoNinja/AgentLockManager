@@ -36,21 +36,29 @@ html,body{height:100%;background:#000;overflow:hidden}
 .agent .term{transform-origin:0 0}
 #lease i{position:absolute;left:0;top:0;bottom:0;background:#0c0e11}
 #refused{position:absolute;left:0;right:0;bottom:0;background:var(--bad);color:#fff;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;transform-origin:50% 100%}
-#refused b{font:900 188px/1 var(--sans);letter-spacing:-.045em;white-space:nowrap}
-#refused span{font:800 84px/1 var(--sans);letter-spacing:-.025em;margin-top:14px;white-space:nowrap}
+#refused b{font:900 164px/1 var(--sans);letter-spacing:-.045em;white-space:nowrap}
+#refused span{font:800 76px/1 var(--sans);letter-spacing:-.025em;margin-top:10px;white-space:nowrap}
 #slabtag{left:36px}
 #evidence{left:32px;top:88px;width:1856px;border-radius:10px;overflow:hidden}
 #evidence iframe{border:0;position:absolute;left:0;top:0;transform-origin:0 0}
-#ring{position:absolute;border:6px solid var(--bad);border-radius:8px}
-#evtag,#evnote{left:36px;font:700 34px/1.2 var(--sans);color:var(--ink);white-space:nowrap}
-#evnote{font-weight:600;font-size:30px;color:var(--dim)}
+#above,#below{position:absolute;background:var(--bg)}
+#pill{position:absolute;border-radius:26px}
+#caption{left:0;right:0;bottom:34px;display:flex;justify-content:center;z-index:5}
+#caption span{background:#23282f;color:#fff;font:700 52px/1.2 var(--sans);letter-spacing:-.01em;padding:12px 28px 14px;border-radius:10px;white-space:nowrap}
+#evtag{left:36px;top:892px;font:700 32px/1.2 var(--sans);color:var(--ink);white-space:nowrap}
 #open canvas{position:absolute;left:0;top:0}
 #open,#close{left:0;top:0;width:1920px;height:1080px}
 .line{position:absolute;left:120px;right:120px;font:800 92px/1.06 var(--sans);letter-spacing:-.035em;text-wrap:balance}
-#close{display:flex;flex-direction:column;justify-content:center;padding:0 150px;background:var(--bg)}
-#close p{font:800 88px/1.1 var(--sans);letter-spacing:-.035em;text-wrap:balance}
-#close div{font:700 44px/1 var(--sans);margin-top:80px;color:var(--dim)}
-#close div b{color:var(--a);font-weight:800;margin-right:36px}
+#close{background:var(--bg)}
+#claim{position:absolute;left:120px;width:1680px;transform-origin:0 0}
+#claim p{font:800 92px/1.08 var(--sans);letter-spacing:-.035em;text-wrap:balance}
+#claim div{font:700 48px/1 var(--sans);margin-top:44px;color:var(--dim);white-space:nowrap}
+#claim b{color:var(--a);font-weight:800;margin-right:36px}
+#invite{position:absolute;left:120px;right:120px;top:420px}
+#invite h2{font:900 104px/1.04 var(--sans);letter-spacing:-.04em;color:var(--ink)}
+#invite h2 span{color:var(--b);white-space:nowrap}
+#invite p{font:600 50px/1.3 var(--sans);margin-top:34px;color:var(--ink);max-width:1560px;text-wrap:pretty}
+#invite div{display:inline-block;margin-top:46px;padding:24px 44px 26px;border-radius:12px;background:var(--a);color:#0c0e11;font:800 62px/1 var(--sans);letter-spacing:-.02em}
 #start{left:50%;bottom:36px;transform:translateX(-50%);font:800 34px/1 var(--sans);padding:24px 44px;border:0;border-radius:10px;background:var(--ink);color:#0c0e11;cursor:pointer}
 #start:disabled{opacity:.35;cursor:default}
 #start:focus-visible{outline:5px solid var(--b);outline-offset:4px}
@@ -66,10 +74,12 @@ html,body{height:100%;background:#000;overflow:hidden}
     <div id="lease"><i></i></div>
     <div id="refused"><b>WRITE REFUSED</b><span></span></div></section>
   <div id="slabtag" class="tag"></div>
-  <section id="evidence"><iframe title="ALM's dashboard" width="1160" height="2400"></iframe><div id="ring"></div></section>
-  <div id="evtag"></div><div id="evnote"></div>
-  <section id="open"><canvas width="1920" height="1080"></canvas><div class="line" id="l0"></div><div class="tag" id="opentag" style="position:absolute;left:36px;top:1032px">Illustration</div></section>
-  <section id="close"><p>A protected resource that checks the token can refuse an agent that has lost ownership.</p><div><b>Agent Lock Manager</b>Coordination. Fencing. Observability.</div></section>
+  <section id="evidence"><iframe title="ALM's dashboard" width="880" height="3000"></iframe><div id="above"></div><div id="below"></div><div id="pill"></div></section>
+  <div id="evtag"></div>
+  <section id="open"><canvas width="1920" height="1080"></canvas><div class="line" id="l0"></div><div class="tag" id="opentag" style="position:absolute;left:36px;top:32px">Illustration</div></section>
+  <section id="close"><div id="claim"><p>A protected resource that checks the token can refuse an agent that has lost ownership.</p><div><b>Agent Lock Manager</b>Coordination. Fencing. Observability.</div></div>
+    <div id="invite"><h2>Now Recruiting Design Partners <span>(3–5 Teams)</span></h2><p>Running parallel agents against shared repos, databases, or CI/CD? Test deterministic fencing in your stack.</p><div>Comment “PILOT” or DM to apply.</div></div></section>
+  <div id="caption" hidden><span></span></div>
   <div id="note" hidden></div><button id="start" hidden>Start the take</button>
 </div>
 <script src="/xterm.js"></script><script src="/stage.js"></script></body></html>

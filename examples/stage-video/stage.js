@@ -85,7 +85,8 @@ function score(lines) {
   T.refused = t + 0.5; say("11", 0.5 + SILENCE);
   T.evidence = t + 0.7; say("12", 1.2); say("13", 0.6);
   T.close = t + 0.6; say("14", 1.1);
-  T.end = t + 3;
+  T.invite = t + 0.5; // the invitation, once the voice has finished
+  T.end = T.invite + 8;
 }
 const SILENCE = 2.4; // nobody speaks over the refusal
 
@@ -110,11 +111,11 @@ function edit() {
 // ---- layout ----
 const S = 1856;
 const SCENES = {
-  // terminals: top, height; slab: top, height
+  // terminals: top, height; slab: top, height. From y = 950 down, the picture belongs to the captions.
   setup: { ty: 76, th: 880, sy: 1100, sh: 600 },
-  proof: { ty: 76, th: 700, sy: 796, sh: 220 },
-  staging: { ty: 76, th: 380, sy: 476, sh: 540 },
-  conflict: { ty: 76, th: 410, sy: 506, sh: 510 },
+  proof: { ty: 76, th: 606, sy: 698, sh: 196 },
+  staging: { ty: 76, th: 374, sy: 464, sh: 430 },
+  conflict: { ty: 76, th: 374, sy: 464, sh: 430 },
 };
 const box = (el, x, y, w, h) => {
   el.style.left = x + "px"; el.style.top = y + "px"; el.style.width = w + "px"; el.style.height = h + "px";
@@ -194,12 +195,12 @@ function drawSlab(L, v, r, f, wipe) {
   const q = (c) => el.querySelector(c).style;
   const pad = 44;
   const put = (c, x, y, size) => { q(c).left = x + "px"; q(c).top = y + "px"; q(c).fontSize = size + "px"; };
-  const big = clamp((H - 230) / 300);
-  put(".what", pad, lerp(24, 40, big), lerp(34, 54, big));
-  put(".own", pad - 4, lerp(H * 0.36, 112, big), lerp(H * 0.42, 188, big));
-  put(".say", pad, 330, 46); q(".say").opacity = big;
-  put(".parts", pad, 420, 32); q(".parts").opacity = big; q(".parts").gap = "44px";
-  const ts = lerp(H * 0.82, 400, big);
+  const big = clamp((H - 210) / 200), u = H / 540;
+  put(".what", pad, lerp(H * 0.13, 40 * u, big), lerp(H * 0.2, 54 * u, big));
+  put(".own", pad - 4, lerp(H * 0.41, 112 * u, big), lerp(H * 0.41, 188 * u, big));
+  put(".say", pad, 322 * u, 44); q(".say").opacity = big;
+  put(".parts", pad, 420 * u, 34); q(".parts").opacity = big; q(".parts").gap = "44px";
+  const ts = lerp(H * 0.82, 420 * u, big);
   el.querySelector(".tok").style.cssText += `;left:auto;right:${pad}px;top:${(H - ts) / 2 - lerp(8, 22, big)}px;font-size:${ts}px`;
   el.querySelector(".txt").style.color = owner ? "#0c0e11" : "#f3f1ec";
   el.querySelector(".own").textContent = owner ? `Agent ${owner}` : "No owner";
@@ -214,7 +215,7 @@ function drawSlab(L, v, r, f, wipe) {
     parts.replaceChildren(...text.map((t) => Object.assign(document.createElement("span"), { textContent: t })));
   }
   const bar = $("lease");
-  bar.style.height = lerp(12, 30, big) * (1 - L.band) + "px";
+  bar.style.height = lerp(12, 26, big) * (1 - L.band) + "px";
   bar.firstElementChild.style.width = owner ? clamp(left / take.ttlMs) * 100 + "%" : "0";
   // The band
   const band = $("refused");
@@ -224,12 +225,12 @@ function drawSlab(L, v, r, f, wipe) {
   if (f.bad) band.lastElementChild.textContent = `STALE TOKEN #${f.bad.token}`;
   const jolt = L.slam >= 1 ? 9 * Math.exp(-(v - L.hit) * 7) * Math.cos((v - L.hit) * 55) : 0;
   el.style.transform = `translateY(${jolt}px)`;
-  $("slabtag").style.top = L.sy + L.sh + 22 + "px";
+  $("slabtag").style.top = L.sy + L.sh + 16 + "px";
   $("slabtag").textContent = L.slam > 0 ? "Red band: the answer staging gave Agent A (HTTP 409).  Above it: visualization of ALM's lease records" : "Visualization, driven by ALM's lease records";
 }
 
 // ---- ALM's dashboard, as captured ----
-const DASH_W = 1160;
+const DASH_W = 880; // narrow enough that the whole row fits the picture, in large type
 let dash = null;
 function loadDashboard(d) {
   dash = { ready: false };
@@ -253,7 +254,12 @@ function loadDashboard(d) {
     const doc = frame.contentDocument;
     const row = doc.querySelector("#refusals tr");
     const rect = (e) => e.getBoundingClientRect();
-    dash = { ready: true, row: rect(row), head: rect(row.closest("table").tHead), cells: [...row.children].map(rect) };
+    const words = (cell) => {
+      const range = doc.createRange();
+      range.selectNodeContents(cell);
+      return rect(range);
+    };
+    dash = { ready: true, row: rect(row), head: rect(row.closest("table").tHead), cells: [...row.children].map(words) };
   });
 }
 /** Where the narration is, as columns of the dashboard's own row. */
@@ -270,37 +276,39 @@ function pointers() {
 function drawEvidence(v) {
   if (!dash || !dash.ready) return;
   const { row, head, cells } = dash;
-  const W = 1856, full = W / DASH_W;
-  const near = W / (cells[4].right - cells[1].left + 24); // who, what, why and what ALM found fill the width
-  const zoom = ease((v - T.evidence - 1.1) / 1.5);
-  const pan = ease((v - said("13") + 0.7) / 0.9);
-  const k = lerp(full, near, zoom);
-  const x = lerp(0, lerp(cells[1].left - 12, Math.min(DASH_W - W / near, cells[6].right + 40 - W / near), pan), zoom);
-  const y = lerp(0, head.top - 6, zoom);
-  const h = lerp(960, (row.bottom - head.top + 14) * near, zoom);
-  const top = lerp(88, 540 - h / 2, zoom);
-  box($("evidence"), 32, top, W, h);
-  const frame = $("evidence").querySelector("iframe").style;
+  const W = 1856, H = 800, far = 1.3, near = W / DASH_W;
+  // From the whole page straight into the row. The zoom keeps the row's line steady, so nothing slides sideways.
+  const zoom = ease((v - T.evidence - 1) / 1.8);
+  const k = far * Math.pow(near / far, zoom);
+  const x = (W - DASH_W * k) / 2;
+  const middle = (head.top + row.bottom) / 2;
+  const y = lerp(0, H / 2 - middle * k, zoom);
+  const el = $("evidence");
+  box(el, 32, 76, W, H);
+  const frame = el.querySelector("iframe").style;
   frame.transform = `scale(${k})`;
-  frame.left = -x * k + "px";
-  frame.top = -y * k + "px";
-  // The ring moves along the row with the voice.
+  frame.left = x + "px";
+  frame.top = y + "px";
+  // The spotlight: everything but the row and its headings goes dark.
+  const dark = ease((v - T.evidence - 1.8) / 1);
+  const top = head.top * k + y - 8, bottom = row.bottom * k + y + 8;
+  box($("above"), 0, 0, W, Math.max(0, top));
+  box($("below"), 0, bottom, W, Math.max(0, H - bottom));
+  $("above").style.opacity = $("below").style.opacity = 0.86 * dark;
+  // One pill follows the voice along the row: Agent A's color for what it tried, teal for who stopped it.
   const steps = pointers();
   let i = steps.length - 1;
   while (i > 0 && v < steps[i][0]) i--;
-  const m = ease((v - steps[i][0]) / 0.35);
+  const m = ease((v - steps[i][0] + 0.1) / 0.45);
   const to = cells[steps[i][1]], from = i ? cells[steps[i - 1][1]] : to;
-  const edge = (side) => lerp(from[side], to[side], m);
-  const pad = 2;
-  box($("ring"), (edge("left") - x + pad) * k, (row.top - y + pad) * k, (edge("right") - edge("left") - 2 * pad) * k, (row.height - 2 * pad) * k);
-  $("ring").style.opacity = out3((v - steps[0][0]) / 0.3);
-  const above = $("evtag"), below = $("evnote");
-  above.textContent = "ALM’s dashboard, with the data it streamed during this run";
-  above.style.top = top - 62 + "px";
-  above.style.opacity = clamp((v - T.evidence - 2.3) / 0.5);
-  below.style.opacity = clamp((v - said("13", "ALM")) / 0.4);
-  below.textContent = "“Verified” is about the token: ALM’s records confirm it was no longer valid. ALM did not see the write itself.";
-  below.style.top = top + h + 34 + "px";
+  const edge = (side) => lerp(from[side], to[side], m) * k;
+  const padX = 20, padY = 12;
+  const pill = $("pill");
+  box(pill, x + edge("left") - padX, y + edge("top") - padY, edge("right") - edge("left") + 2 * padX, edge("bottom") - edge("top") + 2 * padY);
+  pill.style.background = i >= 4 ? COLOR.B : COLOR.A;
+  pill.style.opacity = 0.3 * out3((v - steps[0][0] + 0.1) / 0.35);
+  const verified = v > said("13", "ALM");
+  $("evtag").textContent = verified ? "“Verified” is about the token: ALM’s records confirm it was no longer valid. ALM did not see the write itself." : "ALM’s own dashboard, with the data it streamed during this run";
 }
 
 // ---- the opening: an illustration ----
@@ -400,16 +408,30 @@ function draw(v, r, scene, since, prev, speed) {
   const from = SCENES[prev] ? prev : scene;
   $("open").hidden = scene !== "open";
   $("close").hidden = scene !== "close";
-  $("evidence").hidden = $("evtag").hidden = $("evnote").hidden = scene !== "evidence";
+  $("evidence").hidden = $("evtag").hidden = scene !== "evidence";
   for (const id of ["A", "B", "slab", "slabtag"]) $(id).hidden = !stage;
   $("bar").hidden = scene === "open" || scene === "close";
   $("clock").textContent = scene === "evidence" ? "" : `run ${(Math.max(0, r) / 1000).toFixed(1).padStart(4, "0")} s${speed && Math.abs(speed - 1) > 0.15 ? `  shown at ${speed.toFixed(1)}×` : ""}`;
   if (scene === "open") drawOpen(v);
   if (scene === "evidence") drawEvidence(v);
   if (scene === "close") {
-    $("close").firstElementChild.style.opacity = out3((v - since) / 0.7);
-    $("close").lastElementChild.style.opacity = out3((v - since - 1.4) / 0.7);
+    $("claim").querySelector("p").style.opacity = out3((v - since) / 0.7);
+    $("claim").querySelector("div").style.opacity = out3((v - since - 1.4) / 0.7);
+    // The line moves up and makes room for the invitation.
+    const up = ease((v - T.invite) / 0.9);
+    const line = $("claim").style;
+    line.top = lerp(330, 84, up) + "px";
+    line.transform = `scale(${lerp(1, 0.6, up)})`;
+    const parts = [...$("invite").children];
+    parts.forEach((p, i) => {
+      const k = out3((v - T.invite - 0.6 - i * 0.35) / 0.6);
+      p.style.opacity = k;
+      p.style.transform = `translateY(${(1 - k) * 24}px)`;
+    });
   }
+  const cue = window.film.captions?.find((c) => v >= c.from && v < c.to);
+  $("caption").hidden = !cue;
+  if (cue) $("caption").firstElementChild.textContent = cue.text;
   if (!stage) return;
   const k = ease((v - since) / 0.9);
   const L = {};

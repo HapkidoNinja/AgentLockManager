@@ -89,17 +89,39 @@ export function mix({ seconds, marks, lines }, recordings, out) {
   writeFileSync(out, pcm);
 }
 
-/** Captions for the narration, as an .srt file. Long lines are split at their sentences. */
+const CUE = 56; // characters: one line of large type
+/** Splits a sentence into lines of similar length, at punctuation if it can and never inside "token 41". */
+function lay(sentence) {
+  const words = sentence.match(/\S+\s*/g);
+  const aim = sentence.length / Math.ceil(sentence.length / CUE);
+  const best = [{ cost: 0, rows: [] }];
+  for (let end = 1; end <= words.length; end++) {
+    for (let from = end - 1; from >= 0; from--) {
+      const row = words.slice(from, end).join("");
+      if (row.trim().length > CUE) break;
+      if (!best[from]) continue;
+      let cost = best[from].cost + (row.length - aim) ** 2;
+      if (end < words.length) {
+        if (/[,:]\s*$/.test(row)) cost -= 250;
+        if (/\b(of|to|the|with|and|a|in|it|using|token|own|tries)\s*$/i.test(row) || /^\d/.test(words[end])) cost += 400;
+      }
+      if (!best[end] || cost < best[end].cost) best[end] = { cost, rows: [...best[from].rows, row] };
+    }
+  }
+  return best[words.length].rows;
+}
+/** The narration as captions, one line each. */
 export function captions(lines) {
-  const stamp = (t) => new Date(Math.round(t * 1000)).toISOString().slice(11, 23).replace(".", ",");
-  const cues = lines.flatMap((l) => {
-    const parts = l.text.match(/[^.,:]+[.,:]+\s*/g).reduce((a, p) => (a.length && (a.at(-1) + p).length <= 84 && !/\.\s*$/.test(a.at(-1)) ? [...a.slice(0, -1), a.at(-1) + p] : [...a, p]), []);
+  return lines.flatMap((l) => {
     let i = 0;
-    return parts.map((p) => {
+    return l.text.match(/[^.?!]+[.?!]+\s*/g).flatMap(lay).map((p) => {
       const from = l.at + (l.seconds * i) / l.text.length;
       i += p.length;
-      return [from, l.at + (l.seconds * i) / l.text.length, p.trim()];
+      return { from, to: l.at + (l.seconds * i) / l.text.length, text: p.trim() };
     });
   });
-  return cues.map(([a, b, text], i) => `${i + 1}\n${stamp(a)} --> ${stamp(b)}\n${text}\n`).join("\n");
+}
+export function srt(cues) {
+  const stamp = (t) => new Date(Math.round(t * 1000)).toISOString().slice(11, 23).replace(".", ",");
+  return cues.map((c, i) => `${i + 1}\n${stamp(c.from)} --> ${stamp(c.to)}\n${c.text}\n`).join("\n");
 }

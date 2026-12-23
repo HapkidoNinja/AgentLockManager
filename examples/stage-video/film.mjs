@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { captions, mix, readNarration } from "./sound.mjs";
+import { captions, mix, readNarration, srt } from "./sound.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const [input, ...rest] = process.argv.slice(2);
@@ -34,7 +34,10 @@ const open = async () => {
   const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, colorScheme: "dark" });
   page.on("pageerror", (e) => console.error("page:", e.message));
   await page.goto(url);
-  return { page, ...(await page.evaluate(([t, l]) => film.load(t, l), [take, script])) };
+  const timing = await page.evaluate(([t, l]) => film.load(t, l), [take, script]);
+  const cues = captions(timing.lines);
+  await page.evaluate((c) => (film.captions = c), cues);
+  return { page, cues, ...timing };
 };
 const shot = async (page, v) => {
   await page.evaluate((x) => film.frame(x), v);
@@ -76,7 +79,7 @@ try {
     const loudness = Number(measured.slice(measured.lastIndexOf("Integrated loudness")).match(/I:\s*(-?[\d.]+)/)?.[1]);
     const gain = Number.isFinite(loudness) ? -16 - loudness : 0;
     execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-i", join(dir, "picture.mp4"), "-i", sound, "-c:v", "copy", "-af", `volume=${gain}dB,alimiter=limit=0.84:level=false`, "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", output], { stdio: "inherit" });
-    writeFileSync(output.replace(/\.mp4$/, ".srt"), captions(film.lines));
+    writeFileSync(output.replace(/\.mp4$/, ".srt"), srt(film.cues));
     console.log(output);
   }
 } finally {

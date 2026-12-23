@@ -6,7 +6,7 @@ This folder records the [partner demo](../../docs/partner-demo.md)'s main scene 
 |---|---|
 | `npm run take` | Opens the stage in your browser and records one take with two Claude Code sessions, signed in as you |
 | `npm run rehearse` | The same with scripted stand-ins. Their panels say "Scripted stand-in" |
-| `npm run film -- take.json --voice folder` | Renders a take as a 1920×1080 video with sound, and an `.srt` file with captions. Needs ffmpeg and Playwright with Chromium |
+| `npm run film -- take.json --voice folder` | Renders a take as a 1920×1080 video with sound, captions in the picture, and the same captions as an `.srt` file. Needs ffmpeg and Playwright with Chromium |
 
 Run `npm ci` in the repository and in this folder first. Its two dependencies stay out of the product's own `package.json`.
 
@@ -55,8 +55,9 @@ The narration sets the pace: every scene starts and ends with its lines, so the 
 | 0:54 | Agent B's color sweeps across: #42. A soft sound | 09 |
 | 1:00 | Agent A wakes up, still with #41 | 10 |
 | 1:07 | **WRITE REFUSED, STALE TOKEN #41.** One impact, then more than two seconds of silence | 11 comes after it |
-| 1:13 | ALM's dashboard, then its refused-write row, column by column | 12, 13 |
+| 1:13 | ALM's dashboard. The picture zooms into its refused-write row, the rest goes dark, and a pill follows the voice | 12, 13 |
 | 1:28 | The closing line | 14 |
+| 1:34 | The invitation to design partners, for eight seconds (`#invite` in `stage.html`) | none |
 
 ## The voice and the sound
 
