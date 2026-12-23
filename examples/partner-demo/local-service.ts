@@ -6,6 +6,7 @@
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -14,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { meetsNodeRequirement } from "../demo/lib.ts";
 import { parseDemoArgs, type Check, type DemoArgs } from "./lib.ts";
 
-export const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+export const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const color = process.stdout.isTTY && !process.env.NO_COLOR;
 export const paint = (code: string, text: string) => (color ? `\x1b[${code}m${text}\x1b[0m` : text);
@@ -72,6 +73,23 @@ export class Service {
   }
 }
 
+/** Deletes a demo's folder. A folder that can't be deleted is reported, and does not change the demo's result. */
+export async function removeFolder(dir: string, remove: () => Promise<void> = () => rm(dir, { recursive: true, force: true }), waitMs = 10_000): Promise<void> {
+  const deadline = Date.now() + waitMs; // Windows can hold a stopped program's files for a while
+  for (;;) {
+    try {
+      return await remove();
+    } catch (e) {
+      if (Date.now() < deadline) {
+        await sleep(250);
+        continue;
+      }
+      console.error(`Could not delete the temporary folder (${(e as NodeJS.ErrnoException).code ?? String(e)}). You can delete it yourself: ${dir}`);
+      return;
+    }
+  }
+}
+
 export type Demo = (args: DemoArgs, port: number, dir: string, cleanup: Cleanup) => Promise<Check[]>;
 
 /** Runs a demo in a temporary folder and always cleans up. The exit code is 0 only if every check passed. */
@@ -102,7 +120,7 @@ async function run(demo: Demo): Promise<number> {
   const clean = () =>
     (cleaned ??= (async () => {
       for (const step of cleanup.reverse()) await step();
-      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); // Windows frees files late
+      await removeFolder(dir);
     })());
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => void clean().finally(() => process.exit(130)));
   try {

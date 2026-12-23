@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { auditRows, formatUsage, keyStats, parseDemoArgs, recovery, refusalCounts, resourceKey, STAGING_KEY, usage } from "../examples/partner-demo/lib";
+import { removeFolder } from "../examples/partner-demo/local-service";
 import { parseWrite, Staging } from "../examples/partner-demo/staging";
 import type { LedgerEvent } from "../src/core/types";
 
@@ -92,5 +93,24 @@ describe("the demo's staging environment", () => {
     const ok = { agent: "x", release: "r", component: "api", token: 3 };
     expect(parseWrite(ok)).toEqual(ok);
     for (const bad of [null, "x", { ...ok, component: "prod" }, { ...ok, token: "3" }, { ...ok, token: 0 }, { ...ok, agent: "" }]) expect(parseWrite(bad)).toBeUndefined();
+  });
+});
+
+describe("the demo's cleanup", () => {
+  const locked = () => Promise.reject(Object.assign(new Error("Permission denied"), { code: "EPERM" }));
+  afterEach(() => vi.restoreAllMocks());
+
+  it("tries again while Windows still holds the files", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const remove = vi.fn(() => Promise.resolve()).mockImplementationOnce(locked);
+    await removeFolder("folder", remove);
+    expect(remove).toHaveBeenCalledTimes(2);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("names a folder it can't delete, and does not fail the run", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await removeFolder("C:\\Temp\\demo", locked, 0);
+    expect(error).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("(EPERM). You can delete it yourself: C:\\Temp\\demo"));
   });
 });
