@@ -50,11 +50,35 @@ GitHub webhook ──────▶ Worker (signature check) ─RPC─▶ │
                                                    └─ merge check ──▶ GitHub REST API
 ```
 
-## Demo
+## See it in action
 
-`npm ci`, then `npm run demo:partner`: an agent freezes halfway through a deployment, loses ownership of staging, and is refused when it wakes up after another agent has taken over. It runs on your machine, with no account or deployment ([script](docs/partner-demo.md)).
+**What happens when an agent loses ownership of a shared resource, another agent takes over, and the original agent wakes up and tries to continue?**
 
-For three agents on two machines, with takeover and the GitHub merge check, see [docs/demo.md](docs/demo.md).
+ALM ensures that a protected resource can reject operations carrying superseded fencing tokens.
+
+![Terminal recording of npm run demo:partner. Agent A owns staging with token 1, and Agent B is refused. Agent A freezes and its lease expires. Agent B takes over with token 2. Agent A wakes up, and staging refuses its write: token 1 is older than 2. The record then lists each step.](docs/images/partner-demo.gif)
+
+_A real run, showing the first four of its five parts. Nothing is sped up; pauses are added so you can read it._
+
+**What you're seeing:**
+
+1. Agent A acquires ownership of a shared staging environment.
+2. Agent B attempts to acquire the same resource and is refused.
+3. Agent A stops responding. Its lease expires.
+4. Agent B takes over with a higher fencing token.
+5. Agent A wakes up and attempts to write using its old token.
+6. The staging resource rejects the stale operation, and the refusal is recorded by ALM.
+
+**Try it yourself**, from a clone, with Node 22.18 or newer:
+
+```bash
+npm ci
+npm run demo:partner
+```
+
+No account, deployment, or customer data required.
+
+For the full demonstration, including the live dashboard, event timeline, and multi-agent scenario, see the [Partner Demo Guide](docs/partner-demo.md). For three agents on two machines, with takeover and the GitHub merge check, see [docs/demo.md](docs/demo.md).
 
 ## Quick start
 
