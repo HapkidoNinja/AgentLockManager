@@ -60,11 +60,10 @@ import {
 import {
   filesByPrefix,
   historyFloor,
-  historyReady,
   nextHistoryPrune,
   noteRestored,
   pruneHistory,
-  recordHistory,
+  recordRow,
   resetHistoryPause,
   spanPrefix,
   type GrantSpan,
@@ -577,7 +576,7 @@ export class CoordinationEngine {
     if (row.actor === undefined) delete row.actor;
     const seq = this.store.appendLedger(row);
     // Every grant and end is a row, so the token history follows from the rows, in their transaction (docs/issues/129).
-    if (historyReady(this.store)) recordHistory(this.store, { ...row, seq });
+    recordRow(this.store, { ...row, seq });
   }
 
   /**

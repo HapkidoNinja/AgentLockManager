@@ -2,7 +2,7 @@ import { describe, expect, it as vitestIt } from "vitest";
 import { CoordinationEngine } from "../src/core/engine";
 import type { RestoreCarry } from "../src/core/restore";
 import type { Store } from "../src/core/store";
-import { HISTORY_FLOOR, MAX_WATCHED_HISTORY, replayLedger, type WatchedChanges } from "../src/core/token-history";
+import { HISTORY_FLOOR, HISTORY_TOKEN, MAX_WATCHED_HISTORY, replayLedger, type WatchedChanges } from "../src/core/token-history";
 import { ESCALATION_KEY, type Lease, type LeaseMode, type LedgerEvent } from "../src/core/types";
 
 /**
@@ -483,6 +483,72 @@ export function tokenHistorySuite(
       expect(check(a, ["lib/x.ts"], live).ok).toBe(true); // issued after everything that is missing
     });
 
+    describe("rolled back to a version without a history, then deployed again", () => {
+      /** Runs `fn` as that version would: it writes ledger rows and no history. */
+      const rolledBack = (fn: () => void) => {
+        const current = engine;
+        const unread = new Set<PropertyKey>(["putFenceRecord", "putGrantSpan", "deleteFenceRecords", "deleteGrantSpans"]);
+        const old = new Proxy(store, {
+          get(target, name) {
+            if (unread.has(name)) return () => {};
+            if (name === "putMeta") return (m: string, v: number) => { if (!m.startsWith("history_")) target.putMeta(m, v); };
+            const v = Reflect.get(target, name) as unknown;
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        });
+        engine = new CoordinationEngine(old, () => clock, () => `id${++ids}`, { heartbeatIntervalMs: MIN, staleFactor: 3, defaultTtlMs: 15 * MIN });
+        fn();
+        engine = current;
+      };
+
+      it("learns what happened meanwhile from the ledger, once", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        const mine = claim(a, "path:src/a.ts");
+        release(mine);
+        const kept = claim(a, "path:lib/");
+        let later!: Lease;
+        rolledBack(() => {
+          release(later = claim(b, "path:src/"));
+          release(claim(a, "path:zed/z.ts"));
+          release(kept);
+        });
+        expect(store.transaction(() => replayLedger(store))).toBe(true);
+        expect(check(a, ["src/a.ts"], mine)).toMatchObject({ ok: false, fences: [{ problem: "needs_revalidation", later: [{ fencingToken: later.fencingToken }] }] });
+        expect(check(a, ["zed/z.ts"])).toMatchObject({ ok: false, needsToken: [{ path: "zed/z.ts" }] });
+        expect(check(a, ["lib/x.ts"], kept).ok).toBe(true);
+        expect(store.getMeta(HISTORY_FLOOR)).toBe(0);
+        const before = historyOf();
+        expect(replayLedger(store)).toBe(false);
+        expect(historyOf()).toEqual(before);
+      });
+
+      it("where the ledger lost those rows too, a released token from before fails", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        const mine = claim(a, "path:src/a.ts");
+        release(mine);
+        let later!: Lease;
+        rolledBack(() => release(later = claim(b, "path:src/")));
+        store.deleteLedgerRows(store.readLedger(0, 1000).filter((e) => e.leaseId === later.id).map((e) => e.seq!));
+        expect(store.transaction(() => replayLedger(store))).toBe(true);
+        expect(check(a, ["src/a.ts"], mine)).toMatchObject({ ok: false, fences: [{ problem: "history_incomplete" }] });
+      });
+
+      it("until it has caught up, released tokens fail, also those granted since, and nothing is recorded past the gap", () => {
+        const [a, b] = [agent("a"), agent("b")];
+        const mine = claim(a, "path:src/a.ts");
+        release(mine);
+        rolledBack(() => release(claim(b, "path:src/")));
+        const held = claim(a, "path:lib/");
+        const done = claim(a, "path:zed/");
+        release(done);
+        for (const [path, lease] of [["src/a.ts", mine], ["zed/z.ts", done], ["lib/x.ts", held]] as const) expect(check(a, [path], lease).ok).toBe(false);
+        expect(store.transaction(() => replayLedger(store))).toBe(true);
+        expect(check(a, ["src/a.ts"], mine).fences[0].problem).toBe("needs_revalidation");
+        expect(check(a, ["zed/z.ts"], done).ok).toBe(true);
+        expect(check(a, ["lib/x.ts"], held).ok).toBe(true);
+      });
+    });
+
     vitestIt("stores nothing in an empty workspace, and records from the first token in one without any", () => run(async () => {
       const fresh = await makeStore();
       expect(replayLedger(fresh)).toBe(false);
@@ -594,6 +660,7 @@ export function tokenHistorySuite(
           store.putGrantSpan({ prefix: `gen/${i}`, key: `path:gen/${i}`, agentId: b, lastToken: base + i, lastExclusive: base + i, seq, at: clock });
         }
         store.raiseFencingFloor(base + MAX_WATCHED_HISTORY + 10);
+        store.putMeta(HISTORY_TOKEN, base + MAX_WATCHED_HISTORY + 10);
       });
       const files = ["src/a.ts", "src/b.ts"];
       expect(check(a, files, mine, newer).ok).toBe(true);
@@ -616,6 +683,7 @@ export function tokenHistorySuite(
           store.putGrantSpan({ prefix: `src/${i}`, key: `path:src/${i}`, agentId: a, lastToken: i, lastExclusive: i, seq, at: clock });
         }
         store.raiseFencingFloor(MAX_WATCHED_HISTORY + 10);
+        store.putMeta(HISTORY_TOKEN, MAX_WATCHED_HISTORY + 10);
       });
       const watched: WatchedChanges = { fences: [], covers: (who) => who === a };
       clock += 40 * DAY;

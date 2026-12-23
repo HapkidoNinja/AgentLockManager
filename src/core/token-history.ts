@@ -11,8 +11,8 @@ import { ESCALATION_KEY, type Lease, type LeaseMode, type LedgerEvent } from "./
 //  - FenceRecord, one per token: the key, agent and lease it was issued for, and how it ended.
 //  - GrantSpan, one per path key and agent: the newest grant, and the newest one that could write.
 //
-// recordHistory is the one reading of a ledger row. The engine calls it for each row it writes, and replayLedger
-// for the rows an existing workspace already has. The merge check's rules are in the engine, not here.
+// recordHistory is the one reading of a ledger row. It is called for each row the engine writes (recordRow), and for
+// the rows an existing workspace already has (replayLedger). The merge check's rules are in the engine, not here.
 
 /** How a token ended. `unrecorded`: it is over, and no row says how (a takeover written before issue 128). */
 export type TokenEnd = "released" | "expired" | "revoked" | "restored" | "superseded" | "unrecorded";
@@ -121,6 +121,23 @@ export class MemoryHistory implements HistoryStore {
   }
 }
 
+/** A working copy over `base`: single reads fall through to it, and only what was written here is listed. */
+class HistoryChanges extends MemoryHistory {
+  constructor(private base: HistoryStore) { super(); }
+  override getFenceRecord(token: number) { return super.getFenceRecord(token) ?? this.base.getFenceRecord(token); }
+  override openFenceRecord(leaseId: string) {
+    const here = super.openFenceRecord(leaseId);
+    if (here) return here;
+    const was = this.base.openFenceRecord(leaseId);
+    return was && super.getFenceRecord(was.token) ? undefined : was; // ended here since
+  }
+  override getGrantSpan(key: string, agentId: string) { return super.getGrantSpan(key, agentId) ?? this.base.getGrantSpan(key, agentId); }
+  save(): void {
+    for (const r of this.listFenceRecords(undefined, Infinity)) this.base.putFenceRecord(r);
+    for (const s of this.listGrantSpans(undefined, Infinity)) this.base.putGrantSpan(s);
+  }
+}
+
 /** Case is always folded, so one index serves a workspace whatever its `pathCase` is, or becomes. It only narrows: coversPath decides. */
 const FOLDED: PathOptions = { case: "insensitive" };
 
@@ -159,7 +176,8 @@ export function filesByPrefix(paths: string[]): Map<string, number[]> | undefine
   return out;
 }
 
-const HISTORY_EVENTS: ReadonlySet<string> = new Set(["claim_granted", "escalation_granted", "takeover", "release", "expire"]);
+const GRANT_EVENTS: ReadonlySet<string> = new Set(["claim_granted", "escalation_granted", "takeover"]);
+const HISTORY_EVENTS: ReadonlySet<string> = new Set([...GRANT_EVENTS, "release", "expire"]);
 
 /** `release` rows say why in their detail (docs/issues/128): none when the agent did it itself. */
 function releaseEnd(detail: string | undefined): TokenEnd {
@@ -227,6 +245,12 @@ export function recordHistory(store: HistoryStore, e: LedgerEvent): void {
  * granted its files since. Present once the workspace has a history.
  */
 export const HISTORY_FLOOR = "history_floor";
+/**
+ * Meta: the newest token whose grant is recorded, and its ledger row. A version without a history, after a rollback,
+ * issues tokens and leaves these behind: until replayLedger has caught up, the history cannot show what happened since.
+ */
+export const HISTORY_TOKEN = "history_token";
+export const HISTORY_SEQ = "history_seq";
 /** Meta: when ended rows that an open pull request or a live lease keeps past the limits are looked at again. */
 const HISTORY_NOT_BEFORE = "history_not_before";
 const KEPT_RECHECK_MS = 24 * 60 * 60_000;
@@ -235,41 +259,89 @@ const KEPT_RECHECK_MS = 24 * 60 * 60_000;
 export const REPLAY_ROWS = 100_000;
 const REPLAY_PAGE = 1_000;
 
+/** The floor that the merge check uses. */
 export function historyFloor(store: Store): number {
+  const last = store.lastFencingToken();
+  return last > knownToken(store) ? last + 1 : recordedFloor(store);
+}
+
+function recordedFloor(store: Store): number {
   return store.getMeta(HISTORY_FLOOR) ?? 0;
 }
 
-function raiseFloor(store: Store, token: number): void {
-  if (token > historyFloor(store)) store.putMeta(HISTORY_FLOOR, token);
+function knownToken(store: Store): number {
+  return store.getMeta(HISTORY_TOKEN) ?? 0;
 }
 
-/** Whether rows can be recorded as they are written. Before the first token there is no history to miss. */
-export function historyReady(store: Store): boolean {
-  if (store.getMeta(HISTORY_FLOOR) !== undefined) return true;
-  if (store.lastFencingToken() > 0) return false;
-  store.putMeta(HISTORY_FLOOR, 0);
-  return true;
+function knownUpTo(store: Store, token: number, seq: number): void {
+  store.putMeta(HISTORY_TOKEN, token);
+  store.putMeta(HISTORY_SEQ, seq);
+}
+
+function raiseFloor(store: Store, token: number): void {
+  if (token > recordedFloor(store)) store.putMeta(HISTORY_FLOOR, token);
+}
+
+/** Records a row as it is written, unless earlier rows are still missing: replayLedger then reads this one with them. */
+export function recordRow(store: Store, e: LedgerEvent & { seq: number }): void {
+  if (store.getMeta(HISTORY_FLOOR) === undefined) {
+    if (store.lastFencingToken() > 0) return;
+    store.putMeta(HISTORY_FLOOR, 0); // before the first token there is no history to miss
+  }
+  if (!HISTORY_EVENTS.has(e.event)) return;
+  const known = knownToken(store);
+  const issued = GRANT_EVENTS.has(e.event) && e.fencingToken !== undefined && e.fencingToken > known;
+  if (store.lastFencingToken() > (issued ? known + 1 : known)) return;
+  recordHistory(store, e);
+  if (issued) knownUpTo(store, e.fencingToken!, e.seq);
 }
 
 /**
  * Gives a workspace from before issue 129 its history, from the ledger rows it still has and its live leases. True if
- * it did. Call it when a workspace opens, inside a transaction: it happens whole or not at all, so one that is
- * interrupted simply runs again. An empty workspace stays empty (docs/issues/071).
+ * it did. After a rollback to a version without one, it adds what that version left out. Call it when a workspace
+ * opens, inside a transaction: it happens whole or not at all, so one that is interrupted simply runs again. An empty
+ * workspace stays empty (docs/issues/071).
  */
 export function replayLedger(store: Store): boolean {
-  if (store.getMeta(HISTORY_FLOOR) !== undefined) return false;
   const last = store.lastFencingToken();
+  if (store.getMeta(HISTORY_FLOOR) !== undefined) {
+    const known = knownToken(store);
+    if (last <= known) return false;
+    const changes = new HistoryChanges(store);
+    readRows(store, changes, store.getMeta(HISTORY_SEQ) ?? 0, known);
+    changes.save();
+    const gap = gapAbove(store, known, last);
+    if (gap > known) raiseFloor(store, gap);
+    return true;
+  }
   if (last === 0) {
     // No token yet: recording starts with the first one.
     if (store.ledgerBounds() || store.listAgents().length > 0) store.putMeta(HISTORY_FLOOR, 0);
     return false;
   }
-  const history = new MemoryHistory();
+  const history = new HistoryChanges(store);
+  readRows(store, history, 0, 0);
+  const held = new Set(store.allLeases().map((l) => l.id));
+  for (const r of history.openFenceRecords()) if (!held.has(r.leaseId)) history.putFenceRecord({ ...r, ended: "unrecorded" });
+  history.save();
+  store.putMeta(HISTORY_FLOOR, gapAbove(history, 0, last));
+  return true;
+}
+
+/** The highest token above `known` that has no record, or `known` if they all have one. */
+function gapAbove(history: HistoryStore, known: number, last: number): number {
+  let token = last;
+  while (token > known && history.getFenceRecord(token)) token--;
+  return token;
+}
+
+/** Reads the ledger from after `since`, and the live leases whose tokens are above `known`, into `history`. */
+function readRows(store: Store, history: HistoryStore, since: number, known: number): void {
   const leases = store.allLeases();
   // The lease itself says its mode, also where its grant row is from before issue 128.
   const modes = new Map(leases.map((l) => [l.fencingToken, l.mode]));
   const bounds = store.ledgerBounds();
-  let cursor = bounds ? Math.max(0, bounds.maxSeq - REPLAY_ROWS) : 0;
+  let cursor = Math.max(since, (bounds?.maxSeq ?? 0) - REPLAY_ROWS);
   for (;;) {
     const page = store.readLedger(cursor, REPLAY_PAGE);
     for (const e of page) recordHistory(history, e.mode === undefined && e.fencingToken !== undefined && modes.has(e.fencingToken) ? { ...e, mode: modes.get(e.fencingToken) } : e);
@@ -277,26 +349,21 @@ export function replayLedger(store: Store): boolean {
     cursor = page[page.length - 1].seq!;
   }
   for (const l of leases) {
-    if (!l.fencingToken || history.getFenceRecord(l.fencingToken)) continue;
+    if (l.fencingToken <= known || history.getFenceRecord(l.fencingToken)) continue;
     const row = { key: l.key, agentId: l.agentId, seq: bounds?.minSeq ?? 0, at: l.grantedAt };
     history.putFenceRecord({ token: l.fencingToken, leaseId: l.id, mode: l.mode, grantedAt: l.grantedAt, ...row });
     touchSpan(history, row, { token: l.fencingToken, mode: l.mode });
   }
-  const held = new Set(leases.map((l) => l.id));
-  for (const r of history.openFenceRecords()) if (!held.has(r.leaseId)) history.putFenceRecord({ ...r, ended: "unrecorded" });
-
-  let floor = last;
-  while (floor > 0 && history.getFenceRecord(floor)) floor--;
-  for (const r of history.listFenceRecords(undefined, Infinity)) store.putFenceRecord(r);
-  for (const s of history.listGrantSpans(undefined, Infinity)) store.putGrantSpan(s);
-  store.putMeta(HISTORY_FLOOR, floor);
-  return true;
+  knownUpTo(store, store.lastFencingToken(), bounds?.maxSeq ?? 0);
 }
 
 /** After a restore (docs/issues/078): tokens up to `carried` were issued, and their rows are gone with the state that was replaced. */
 export function noteRestored(store: Store, carried: number): void {
-  // Without a history yet, the replay finds the same gap in the token numbers.
-  if (store.getMeta(HISTORY_FLOOR) !== undefined && carried > store.lastFencingToken()) raiseFloor(store, carried);
+  const last = store.lastFencingToken();
+  // Without a complete history yet, the replay finds the same gap in the token numbers.
+  if (store.getMeta(HISTORY_FLOOR) === undefined || last > knownToken(store) || carried <= last) return;
+  raiseFloor(store, carried);
+  store.putMeta(HISTORY_TOKEN, carried);
 }
 
 // ----- Retention -----
@@ -347,7 +414,7 @@ export function pruneHistory(store: Store, now: number, limits: HistoryLimits, w
     if (known === undefined) asked.set(id, (known = watched.covers(agentId, key)));
     return known;
   };
-  const floor = historyFloor(store);
+  const floor = recordedFloor(store);
   let more = false;
   let deleted = 0;
   let waiting = 0;

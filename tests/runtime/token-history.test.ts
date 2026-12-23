@@ -10,8 +10,11 @@ import { SqlStore } from "../../src/do/sql-store";
 const HOUR = 3_600_000;
 let counter = 0;
 
-/** An object with `pairs` leases granted and released in its ledger, one lease held, and no history, as an older version leaves it. */
-async function oldWorkspace(pairs: number) {
+/**
+ * An object with `pairs` leases granted and released in its ledger, one lease held, and no history, as an older version
+ * leaves it. `rolledBack`: the held lease is in its history, and the older version came after.
+ */
+async function oldWorkspace(pairs: number, rolledBack = false) {
   const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(`history-${++counter}`));
   const inObject = <R>(fn: (instance: any, state: DurableObjectState) => R | Promise<R>) => runInDurableObject(stub, fn);
   const agents = await inObject((instance) => ["a", "b"].map((name) => instance.engine.registerAgent(name).id as string));
@@ -32,7 +35,7 @@ async function oldWorkspace(pairs: number) {
         for (const event of ["claim_granted", "release"]) sql.exec("INSERT INTO ledger (ts, event, body) VALUES (?, ?, ?)", at, event, JSON.stringify(row));
       }
       sql.exec("UPDATE counters SET value = ? WHERE name = 'fence'", held.fencingToken + pairs);
-      forget(sql);
+      if (!rolledBack) forget(sql);
     });
   });
   return { stub, inObject, agents, held };
@@ -72,6 +75,24 @@ describe("token history of an existing workspace (docs/issues/129)", () => {
     // The held lease's grant is older than the rows it reads, so its record comes from the lease itself.
     expect(built).toMatchObject({ records: pairs + 1, last: "released", held: { status: "live", key: "path:held/", leaseId: held.id } });
     expect(built.spans).toBe(5_001);
+  }, 120_000);
+
+  it("catches up when it opens after a rollback, from as many rows", async () => {
+    const pairs = REPLAY_ROWS / 2;
+    const { stub, inObject, held } = await oldWorkspace(pairs, true);
+    await evictDurableObject(stub);
+    const started = performance.now();
+    await inObject(() => undefined);
+    const took = performance.now() - started;
+    console.info(`history after a rollback, ${REPLAY_ROWS} ledger rows: opened in ${Math.round(took)} ms`);
+    expect(took).toBeLessThan(20_000);
+    const seen = await inObject((instance, state) => ({
+      records: count(state, "token_history"),
+      floor: new SqlStore(state.storage).getMeta(HISTORY_FLOOR),
+      last: instance.engine.tokenHistory(held.fencingToken + pairs).status,
+      held: instance.engine.tokenHistory(held.fencingToken).status,
+    }));
+    expect(seen).toEqual({ records: pairs + 1, floor: 0, last: "released", held: "live" });
   }, 120_000);
 
   it("runs again after an interruption, which leaves nothing behind", async () => {
