@@ -198,8 +198,10 @@ function drawSlab(L, v, r, f, wipe) {
   const big = clamp((H - 210) / 200), u = H / 540;
   put(".what", pad, lerp(H * 0.13, 40 * u, big), lerp(H * 0.2, 54 * u, big));
   put(".own", pad - 4, lerp(H * 0.41, 112 * u, big), lerp(H * 0.41, 188 * u, big));
-  put(".say", pad, 322 * u, 44); q(".say").opacity = big;
-  put(".parts", pad, 420 * u, 34); q(".parts").opacity = big; q(".parts").gap = "44px";
+  // The small lines are gone before the shrinking name reaches them.
+  const clear = Math.max(0, 1 - L.band * 8);
+  put(".say", pad, 322 * u, 44); q(".say").opacity = big * clear;
+  put(".parts", pad, 420 * u, 34); q(".parts").opacity = big * clear; q(".parts").gap = "44px";
   const ts = lerp(H * 0.82, 420 * u, big);
   el.querySelector(".tok").style.cssText += `;left:auto;right:${pad}px;top:${(H - ts) / 2 - lerp(8, 22, big)}px;font-size:${ts}px`;
   el.querySelector(".txt").style.color = owner ? "#0c0e11" : "#f3f1ec";
