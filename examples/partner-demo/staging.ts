@@ -1,6 +1,6 @@
 /// <reference types="node" />
 // The demo's shared resource: a small "staging environment" that enforces fencing tokens itself
-// (docs/partner-demo.md). It never asks the lock service anything. It remembers the newest token
+// (docs/partner-demo.md). It never asks the lock service whether a write may go ahead. It remembers the newest token
 // that has written, and compares each write's token in the same transaction as the write.
 //
 // Unlike examples/fenced-migration, a deployment is several writes, so the current holder may use
@@ -93,8 +93,11 @@ export function parseWrite(body: unknown): StagingWrite | undefined {
   return { agent, release, component: component as Component, ...(token === undefined ? {} : { token: token as number }) };
 }
 
-/** Serves staging on 127.0.0.1: POST /apply, GET / (the audit page) and GET /audit (its data). */
-export async function serveStaging(staging: Staging, port: number, audit: () => Promise<unknown>): Promise<Server> {
+/**
+ * Serves staging on 127.0.0.1: POST /apply, GET / (the audit page) and GET /audit (its data).
+ * `onRefused` hears of each refused write after the refusal is final, so it cannot change the answer.
+ */
+export async function serveStaging(staging: Staging, port: number, audit: () => Promise<unknown>, onRefused: (event: StagingEvent) => void): Promise<Server> {
   const read = async (req: IncomingMessage) => {
     let body = "";
     for await (const chunk of req) if ((body += chunk).length > 10_000) return undefined;
@@ -112,7 +115,9 @@ export async function serveStaging(staging: Staging, port: number, audit: () => 
         if (!write) return json(400, { error: "invalid_write" });
         const event = staging.apply(write);
         res.setHeader("connection", "close"); // an agent that freezes must not wake up to a dead pooled connection
-        return json(event.accepted ? 200 : 409, event);
+        json(event.accepted ? 200 : 409, event);
+        if (!event.accepted) onRefused(event);
+        return;
       }
       if (req.method === "GET" && req.url === "/audit") return json(200, await audit());
       if (req.method === "GET" && req.url === "/") return void res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" }).end(stagingPage());

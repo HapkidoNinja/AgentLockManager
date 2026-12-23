@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { auditRows, formatUsage, keyStats, parseDemoArgs, recovery, resourceKey, STAGING_KEY, usage } from "../examples/partner-demo/lib";
+import { auditRows, formatUsage, keyStats, parseDemoArgs, recovery, refusalCounts, resourceKey, STAGING_KEY, usage } from "../examples/partner-demo/lib";
 import { parseWrite, Staging } from "../examples/partner-demo/staging";
 import type { LedgerEvent } from "../src/core/types";
 
@@ -61,6 +61,8 @@ describe("partner demo checks", () => {
     const u = usage(events);
     expect(u).toMatchObject({ agents: 2, paths: 1, named: { deploy: 1 }, counts: { claim_granted: 2, claim_denied: 1 }, pruned: false });
     expect(formatUsage(u).join("\n")).not.toContain("secret.ts");
+    expect(refusalCounts([{ confidence: "verified" }, { confidence: "unverified" }])).toBe("2 (1 verified by ALM)");
+    expect(refusalCounts([])).toBe("0");
     expect(formatUsage(usage([]))).toEqual(["The ledger is empty."]);
   });
 });

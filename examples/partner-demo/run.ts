@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { AlmClient } from "../../src/client/client.ts";
+import { AlmClient, type RefusedWriteReceipt } from "../../src/client/client.ts";
 import { readLedger } from "../demo/lib.ts";
 import { auditRows, keyStats, recovery, resourceKey, STAGING_KEY, type AuditRow, type Check, type DemoArgs } from "./lib.ts";
 import { freePort, out, paint, ROOT, runDemo, Service, type Cleanup } from "./local-service.ts";
@@ -120,7 +120,14 @@ async function demo({ present, live }: DemoArgs, port: number, dir: string, clea
   };
   const stagingPort = await freePort();
   const stagingUrl = `http://127.0.0.1:${stagingPort}`;
-  const server = await serveStaging(staging, stagingPort, audit);
+  // Staging is an agent too: a trusted resource, which may only tell ALM about writes it refused.
+  // The report is evidence for people. Staging has already refused the write, whatever ALM answers.
+  const resource = await operator.registerAgent({ name: "Staging", meta: { resource: "trusted" } });
+  const stagingClient = new AlmClient({ baseUrl: service.url, workspace: WORKSPACE, token: resource.token });
+  let report: Promise<RefusedWriteReceipt | undefined> = Promise.resolve(undefined);
+  const server = await serveStaging(staging, stagingPort, audit, (e) => {
+    report = stagingClient.reportRefusedWrite({ key: STAGING_KEY, fencingToken: e.token ?? null, reason: e.token === undefined ? "missing_token" : "stale_token" }).catch(() => undefined);
+  });
   cleanup.push(() => {
     server.closeAllConnections();
     server.close();
@@ -136,7 +143,13 @@ async function demo({ present, live }: DemoArgs, port: number, dir: string, clea
     const c = staging.components();
     out(`  Staging now:  ${COMPONENTS.map((n) => `${n} ${c[n]}`).join("   ")}`);
   };
-  if (rl) out(`\nOpen this page beside the terminal: ${stagingUrl}/`);
+  if (rl) {
+    const viewer = await operator.registerAgent({ name: "Presenter" });
+    out(`\nOpen these beside the terminal:`);
+    out(`  Staging, as one timeline:  ${stagingUrl}/`);
+    out(`  ALM's dashboard:           ${service.url}/dashboard/${WORKSPACE}`);
+    out(`  The dashboard's token:     ${viewer.token}   (this run only, this machine only)`);
+  }
 
   out(`\n${paint("1", "What happens when an AI agent freezes halfway through a deployment, loses its lock,\nand wakes up after another agent has taken control?")}`);
 
@@ -210,11 +223,18 @@ async function demo({ present, live }: DemoArgs, port: number, dir: string, clea
   out();
   check(doneA === 4 && late?.accepted === false && late.token === grantA?.fencingToken, "Staging itself refused the old token, inside the same transaction as the write.");
   check(JSON.stringify(staging.components()) === good, "Agent B's release is untouched.");
+  const receipt = await report;
+  const shown = (await operator.refusedWrites()).reports.find((r) => r.id === receipt?.id);
+  check(
+    receipt?.confidence === "verified" && shown?.fencingToken === grantA?.fencingToken && names[shown?.attemptedBy?.agentId ?? ""] === A,
+    "Staging reported the refusal. ALM's dashboard names Agent A, and its records confirm the token was no longer valid.",
+  );
 
   // 4. The record
   await part("4. The record: who owned staging, and what it accepted");
   const ledger = await mine();
   for (const r of auditRows(ledger, staging.log(), names)) out(`  ${formatRow(r)}`);
+  if (rl) out(`\n  ALM's dashboard shows the same refusal under "Refused writes".`);
   out();
   const response = await fetch(`${service.url}/v1/workspaces/${WORKSPACE}/verify`, { headers: { authorization: `Bearer ${secret}` } });
   const s = keyStats(ledger, STAGING_KEY);

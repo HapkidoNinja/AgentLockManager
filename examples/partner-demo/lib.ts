@@ -139,7 +139,14 @@ export function usage(events: LedgerEvent[]): Usage {
   return { from: events[0]?.ts, to: events.at(-1)?.ts, agents: agents.size, paths, named, counts, pruned: (counts.ledger_pruned ?? 0) > 0 };
 }
 
-export function formatUsage(u: Usage): string[] {
+/** How sure ALM is of each report of a refused write (docs/design.md, "Refused writes"). */
+export function refusalCounts(reports: { confidence: string }[]): string {
+  if (reports.length === 0) return "0";
+  const verified = reports.filter((r) => r.confidence === "verified").length;
+  return `${reports.length} (${verified} verified by ALM)`;
+}
+
+export function formatUsage(u: Usage, refusals = "unknown"): string[] {
   if (u.from === undefined || u.to === undefined) return ["The ledger is empty."];
   const day = (ts: number) => new Date(ts).toISOString().slice(0, 16).replace("T", " ");
   const n = (event: string) => u.counts[event] ?? 0;
@@ -155,9 +162,10 @@ export function formatUsage(u: Usage): string[] {
     line("Leases expired", n("expire")),
     line("Takeovers of a stale lease", n("takeover")),
     line("Takeovers refused", n("takeover_denied")),
+    line("Refused writes reported", refusals),
     "",
     "A refused claim is evidence of contention, not of a prevented incident.",
-    "Late writes refused by a resource are not in this ledger: the resource refuses them, not the service.",
+    "Refused writes are counted only for resources that report them, and kept for 30 days.",
   ];
 }
 

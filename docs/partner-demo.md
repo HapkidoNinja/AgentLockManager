@@ -21,7 +21,7 @@ You need a clone, Node 22.18 or newer, and `npm ci` done.
 1. Rehearse: `npm run demo:partner`. If any check says `FAIL`, do not present.
 2. Record one good run of the presenter mode, as a backup.
 3. Run `npm run demo:history` against ALM's own workspace and note the numbers ([below](#our-own-history)).
-4. Start `npm run demo:partner -- --present`. Open the address it prints beside the terminal. This is the audit page. Each Enter starts the next part.
+4. Start `npm run demo:partner -- --present`. It prints two addresses to open beside the terminal: staging's own timeline, and ALM's dashboard with a token to paste. Scroll the dashboard to **Refused writes**. Each Enter starts the next part.
 
 ## The five minutes
 
@@ -31,7 +31,7 @@ You need a clone, Node 22.18 or newer, and `npm ci` done.
 | 0:45 | 1. Agent A takes ownership and starts deploying | Agent B is refused, and told who owns staging |
 | 1:30 | 2. Agent A freezes, Agent B takes over | The lease expires, and a new owner has a higher token |
 | 2:15 | 3. Agent A wakes up | **Staging refuses the old token** |
-| 3:15 | 4. The record | Owner, expiry, new owner and refusal on one page |
+| 3:15 | 4. The record | Owner, expiry, new owner and refusal on one page, then the refusal on ALM's dashboard |
 | 4:15 | Our own history, and their resource | Real counts, then a lock on what they name |
 
 The times are a plan. Nobody has timed it with a presenter yet.
@@ -52,7 +52,9 @@ Press Enter for the failure, and keep it short. "Agent A froze, Agent B deployed
 
 Then say who refused: "That was staging, not our service. It compared the two tokens inside the same transaction as the write. Checking the lock first and writing afterwards leaves a gap, and an agent can freeze in that gap."
 
-**3:15 The record.** Point at the page, top to bottom: owner, expiry, new owner, refusal. "This is the answer to who changed staging, and why the other one could not."
+**3:15 The record.** Point at the timeline, top to bottom: owner, expiry, new owner, refusal. "This is the answer to who changed staging, and why the other one could not."
+
+Then switch to ALM's dashboard, **Refused writes**. Staging reported the refusal, and ALM adds what its own records say: the token was Agent A's, its lease had expired, and so the report is **Verified by ALM**. "One place to see every refused write, from every resource that reports them."
 
 **4:15 Ours and theirs.** Give the numbers from our own history. Then ask **"What do your agents fight over?"**, type the answer, and it becomes a lock both agents ask for. Close with the sentence at the top of this page, and offer a pilot around that one resource.
 
@@ -68,7 +70,7 @@ ALM's own agents coordinate through ALM. To count what the ledger shows, set `AL
 
 - **Say** how many agents, how many resources of which kind, and how many leases were granted, refused and expired.
 - **Do not say** that ALM prevented incidents. A refused claim shows contention. Nobody has reviewed which ones would have collided.
-- **Do not claim** a number of late writes refused. The ledger does not record them.
+- **Refused writes** count only resources that report them. If the number is 0, say that nothing of ours reports yet, not that nothing was refused.
 
 ## How to position it
 
@@ -83,7 +85,8 @@ If they ask where it goes: "air traffic control for agent fleets", meaning any e
 - **Fencing needs the resource's help.** ALM issues the tokens. A late write is refused only where the database, deploy script or other system checks them. Adding that check to one resource is a good pilot.
 - **A resource refuses an old token once it has seen a newer one.** If the lease expired but nobody has written since, the old holder's write still goes through.
 - **It is cooperative.** An agent with its own credentials to staging can go around it, and one that invents a token is not caught. See [what enforces what](pilot/scope-and-limits.md#what-enforces-and-what-only-advises).
-- **The audit page belongs to the demo.** It joins ALM's ledger with staging's own log. ALM's dashboard shows ownership and expiry, but not writes that a resource refused.
+- **"Verified by ALM" is about the token.** ALM did not see the write. Staging is registered as a trusted resource, and ALM's records confirm that the token was no longer valid. A report changes no lease ([design](design.md#refused-writes)).
+- **The timeline page belongs to the demo.** It joins ALM's ledger with staging's own log. The dashboard is the product.
 - **The agents are scripts**, unless you use `--live`, and this run is on one machine. The hosted service does the same across machines.
 - **It is an early prototype.** There are no customers and no uptime promise.
 
