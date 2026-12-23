@@ -206,6 +206,36 @@ describe("other commands", () => {
   });
 });
 
+describe("alm report-refused and refused-writes (docs/issues/130)", () => {
+  const receipt = { id: "r1", reportedAt: 5, finding: "superseded", confidence: "verified" };
+
+  it("reports the token the writer presented, or that there was none, and never its own", async () => {
+    const h = harness(() => reply(receipt));
+    h.io.env = { ...h.io.env, ALM_RESOURCE_KEY: "mine", ALM_FENCING_TOKEN: "7" };
+    expect(await runCli(["report-refused", "migrations", "--reason", "stale_token", "--fencing-token", "41", "--nonce", "n1"], h.io)).toBe(0);
+    expect(h.requests[0]).toMatchObject({ path: "write-refused", body: { key: "migrations", fencingToken: 41, reason: "stale_token", nonce: "n1" } });
+    expect(JSON.parse(h.out.join(""))).toEqual(receipt);
+    expect(await runCli(["report-refused", "migrations", "--reason", "missing_token", "--no-token", "--attempted-by", "a1"], h.io)).toBe(0);
+    expect(h.requests[1].body).toEqual({ key: "migrations", fencingToken: null, reason: "missing_token", attemptedBy: "a1", nonce: expect.any(String) });
+  });
+
+  it("lists the reports", async () => {
+    const h = harness(() => reply({ reports: [] }));
+    expect(await runCli(["refused-writes", "--limit", "10", "--before", "7"], h.io)).toBe(0);
+    expect(h.requests[0].path).toBe("write-refused?limit=10&before=7");
+  });
+
+  it("exits 2 without sending anything when an argument is missing, doubled or not a number", async () => {
+    const token = ["--fencing-token", "1"];
+    for (const argv of [["report-refused"], ["report-refused", "k", ...token], ["report-refused", "k", "--reason", "other"], ["report-refused", "k", "--reason", "other", "--no-token", ...token],
+      ["report-refused", "k", "--reason", "other", "--fencing-token", "x"], ["report-refused", "k", "l", "--reason", "other", ...token], ["refused-writes", "x"], ["refused-writes", "--limit", "x"]]) {
+      const h = harness(() => reply(receipt));
+      expect(await runCli(argv, h.io), argv.join(" ")).toBe(2);
+      expect(h.requests).toHaveLength(0);
+    }
+  });
+});
+
 describe("alm fence", () => {
   const valid = { key: "migrations", fencingToken: 42, valid: true, lease: { id: "L1", key: "migrations", agentId: "a1", mode: "exclusive", fencingToken: 42 } };
 

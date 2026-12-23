@@ -62,6 +62,8 @@ export const WORKSPACE_ROUTES: Record<string, WorkspaceRoute> = {
   "POST probes/remove": { who: "admin", body: () => ({ prefix: "vault:" }) },
   "POST probes/secret": { who: "admin", body: () => ({}) },
   "POST gates": { who: "agent", body: () => ({ sha: "a".repeat(40), status: "passed" }) },
+  "POST write-refused": { who: "agent", body: (t) => ({ key: t.key, fencingToken: t.fencingToken, reason: "stale_token", nonce: crypto.randomUUID() }) },
+  "GET write-refused": { who: "any", query: "limit=10" },
 };
 
 /**
@@ -128,6 +130,7 @@ export const MCP_TOOLS: Record<string, { who: WorkspaceAccess; args: (t: Target)
   reachability: { who: "any", args: () => ({}) },
   validate_fence: { who: "any", args: (t) => ({ key: t.key, fencingToken: t.fencingToken }) },
   record_gate: { who: "agent", args: () => ({ sha: "a".repeat(40), status: "passed" }) },
+  report_refused_write: { who: "agent", args: (t) => ({ key: t.key, fencingToken: t.fencingToken, reason: "stale_token" }) },
   ledger: { who: "any", args: () => ({}) },
 };
 

@@ -1,5 +1,5 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
 import { HISTORY_FLOOR, REPLAY_ROWS } from "../../src/core/token-history";
 import type { LedgerEvent } from "../../src/core/types";
@@ -159,15 +159,16 @@ describe("token history of an existing workspace (docs/issues/129)", () => {
       const build = instance.buildTokenHistory.bind(instance);
       instance.buildTokenHistory = () => { instance.attempts++; build(); };
     });
+    // It is due at once, for the pull request that the failure made due (mark 2).
     const opened = await look();
-    expect(opened).toMatchObject({ attempts: 0, building: true, records: 0, leases: 1, mark: 1 });
-    expect(opened.alarmIn).toBeGreaterThan(RETRY - 60_000);
+    expect(opened).toMatchObject({ attempts: 0, building: true, records: 0, leases: 1, mark: 2 });
     expect(opened.alarmIn).toBeLessThanOrEqual(RETRY);
 
-    // An alarm for something else does not bring it forward.
+    // An alarm for something else does not bring the next attempt forward.
     await runDurableObjectAlarm(stub);
     const early = await look();
     expect(early).toMatchObject({ attempts: 0, building: true });
+    expect(early.alarmIn).toBeGreaterThan(RETRY - 60_000);
     expect(early.alarmIn).toBeLessThanOrEqual(RETRY);
 
     // A retry that fails stops neither the expiry sweep nor the re-arm, and the next one waits as long again.
@@ -177,7 +178,7 @@ describe("token history of an existing workspace (docs/issues/129)", () => {
     });
     await runDurableObjectAlarm(stub);
     const failed = await look();
-    expect(failed).toMatchObject({ attempts: 1, building: true, records: 0, leases: 0, mark: 1 });
+    expect(failed).toMatchObject({ attempts: 1, building: true, records: 0, leases: 0, mark: 2 });
     expect(failed.alarmIn).toBeGreaterThan(RETRY - 60_000);
     expect(failed.alarmIn).toBeLessThanOrEqual(RETRY);
 
@@ -187,15 +188,90 @@ describe("token history of an existing workspace (docs/issues/129)", () => {
     });
     await runDurableObjectAlarm(stub);
     const built = await look();
-    expect(built).toMatchObject({ attempts: 2, records: 21, mark: 2 });
+    expect(built).toMatchObject({ attempts: 2, records: 21, mark: 3 });
     expect(built.building).toBeUndefined();
 
     // Then the workspace settles: no more attempts, and no wake-up for them.
     await inObject((instance) => void (instance.historyRetryAt = Date.now()));
     await runDurableObjectAlarm(stub);
     const settled = await look();
-    expect(settled).toMatchObject({ attempts: 2, mark: 2 });
+    expect(settled).toMatchObject({ attempts: 2, mark: 3 });
     expect(settled.alarmIn).toBeGreaterThan(HOUR);
+  });
+
+  describe("a pull request with a pass already posted", () => {
+    const RETRY = 5 * 60_000;
+    /** An object whose build fails from its next open on, with one watched pull request that has its pass and nothing due. */
+    async function passedThenFailing() {
+      const w = await oldWorkspace(20);
+      const pull = () =>
+        w.inObject((_i, state) => {
+          const r = state.storage.sql.exec("SELECT watch, mark FROM github_pulls").one() as { watch: string; mark: number };
+          return { mark: r.mark, madeDue: count(state, "made_due"), posted: JSON.parse(r.watch).posted.conclusion };
+        });
+      const isDue = () => w.inObject((_i, state) => state.storage.sql.exec("SELECT due_at FROM github_pulls").one().due_at !== null);
+      const settle = () => w.inObject((_i, state) => void state.storage.sql.exec("UPDATE github_pulls SET due_at = NULL"));
+      const alarmIn = () => w.inObject(async (_i, state) => ((await state.storage.getAlarm()) ?? Infinity) - Date.now());
+      const retry = async () => {
+        await w.inObject((instance) => void (instance.historyRetryAt = Date.now()));
+        await runDurableObjectAlarm(w.stub);
+      };
+      await w.inObject((instance, state) => {
+        instance.github.track({ ref: { workspace: "w", repoId: 1, repo: "o/r", installationId: 2, number: 3 } });
+        const posted = JSON.stringify({ sha: "a".repeat(40), digest: "d", checkRunId: 9, conclusion: "success" });
+        state.storage.sql.exec("UPDATE github_pulls SET due_at = NULL, mark = 1, watch = json_set(watch, '$.posted', json(?))", posted);
+        // A due check has the alarm fire at once, and that clears due_at (no GitHub App here). So each time it becomes due is counted.
+        state.storage.sql.exec("CREATE TABLE made_due (mark INTEGER)");
+        state.storage.sql.exec("CREATE TRIGGER count_due AFTER UPDATE ON github_pulls WHEN OLD.due_at IS NULL AND NEW.due_at IS NOT NULL BEGIN INSERT INTO made_due VALUES (NEW.mark); END");
+        failBuilds(state, w.held.fencingToken + 10);
+        return state.storage.deleteAlarm();
+      });
+      return { ...w, pull, isDue, settle, alarmIn, retry };
+    }
+
+    it("is checked again when the build fails, once for each run of failures", async () => {
+      const { stub, inObject, held, pull, isDue, settle, retry } = await passedThenFailing();
+      expect(await pull()).toEqual({ mark: 1, madeDue: 0, posted: "success" });
+      await evictDurableObject(stub);
+      expect(await pull()).toEqual({ mark: 2, madeDue: 1, posted: "success" });
+      await vi.waitFor(async () => expect(await isDue()).toBe(false), 5_000); // the alarm took it now, not with the next attempt
+
+      // Neither the alarm's retries nor a reopen in the same run of failures makes it due once more.
+      await settle();
+      await retry();
+      expect(await pull()).toMatchObject({ mark: 2, madeDue: 1 });
+      await evictDurableObject(stub);
+      expect(await pull()).toMatchObject({ mark: 2, madeDue: 1 });
+
+      // The build that succeeds ends the run of failures, so a later one counts again.
+      await inObject((_i, state) => void state.storage.sql.exec("DROP TRIGGER stop"));
+      await retry();
+      expect(await pull()).toMatchObject({ mark: 3, madeDue: 2 });
+      await settle();
+      await inObject((_i, state) => {
+        forget(state.storage.sql);
+        failBuilds(state, held.fencingToken + 10);
+      });
+      await evictDurableObject(stub);
+      expect(await pull()).toMatchObject({ mark: 4, madeDue: 3 });
+    });
+
+    it("a fault in making it due stops neither the open nor the alarm, and the next failed attempt makes up for it", async () => {
+      const { stub, inObject, held, pull, alarmIn, retry } = await passedThenFailing();
+      await inObject((_i, state) => void state.storage.sql.exec("CREATE TRIGGER no_recheck BEFORE UPDATE ON github_pulls BEGIN SELECT RAISE(ABORT, 'no recheck'); END"));
+      await evictDurableObject(stub);
+      expect(await pull()).toMatchObject({ mark: 1, madeDue: 0 }); // it opened
+      expect(await alarmIn()).toBeLessThanOrEqual(RETRY);
+      expect(await inObject((instance) => instance.engine.release(held.agentId, held.id))).toBe(true);
+      await retry();
+      expect(await pull()).toMatchObject({ mark: 1, madeDue: 0 });
+      expect(await alarmIn()).toBeLessThanOrEqual(RETRY);
+      expect(await alarmIn()).toBeGreaterThan(RETRY - 60_000);
+
+      await inObject((_i, state) => void state.storage.sql.exec("DROP TRIGGER no_recheck"));
+      await retry();
+      expect(await pull()).toMatchObject({ mark: 2, madeDue: 1 });
+    });
   });
 
   it("answers a check without scanning the ledger or the history", async () => {

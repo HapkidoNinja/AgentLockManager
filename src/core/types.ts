@@ -474,6 +474,89 @@ export interface GateRecord {
   detail?: string;
 }
 
+/** Why a resource says it refused a write (docs/issues/130). A closed list: a report has no free text. */
+export const REFUSAL_REASONS = ["missing_token", "expired_lease", "stale_token", "conflicting_exclusive_lease", "other"] as const;
+export type RefusalReason = (typeof REFUSAL_REASONS)[number];
+
+/**
+ * What ALM's records say about the token of a refused write, for that key, when the report arrived. The words are
+ * TokenHistory's, except:
+ *  - `valid`: a live lease with it covers the key, so ALM's records contradict a refusal for a bad token.
+ *  - `not_covering`: live, but its lease covers only part of the key. `other_key`: issued for something else.
+ *  - `history_incomplete`: the token history is not complete, so ALM cannot say anything about the token yet.
+ *  - `none_presented`: there was no token.
+ * `unrecorded`: its lease is over, and ALM does not know how it ended.
+ */
+export type TokenFinding =
+  | "valid"
+  | "superseded"
+  | "expired"
+  | "released"
+  | "revoked"
+  | "restored"
+  | "unrecorded"
+  | "not_covering"
+  | "other_key"
+  | "no_record"
+  | "history_incomplete"
+  | "none_presented";
+
+/**
+ * How much a report of a refused write is worth. ALM decides it, never the reporter.
+ *  - `verified`: a trusted resource sent it, and ALM's records confirm that the token was not valid for the key when it
+ *    arrived. That is about the token. ALM did not see the write.
+ *  - `trusted_unconfirmed`: a trusted resource sent it, and ALM's records do not confirm it.
+ *  - `unverified`: any other agent sent it, whatever the finding, because anyone can name an old token.
+ */
+export type RefusalConfidence = "verified" | "trusted_unconfirmed" | "unverified";
+
+/** What a resource sends when it refused a write (`POST write-refused`). There is nothing else to send, and no time. */
+export interface RefusedWriteInput {
+  /** What was being written: a path key or a defined resource. Never content. */
+  key: string;
+  /** The token the writer presented. Null: it presented none. */
+  fencingToken: number | null;
+  reason: RefusalReason;
+  /** The id of the agent that tried, if the resource knows. Used only when ALM cannot tell from the token. */
+  attemptedBy?: string;
+}
+
+/** The answer to a report. It never says which lease is current. */
+export interface RefusedWriteReceipt {
+  /** The event's id, from ALM. */
+  id: string;
+  /** Service time, when the report arrived. */
+  reportedAt: number;
+  finding: TokenFinding;
+  confidence: RefusalConfidence;
+  /** ALM's records say the token was valid for the key, though the resource refused it. */
+  contradicted?: true;
+}
+
+/** A report as kept, and as shown to who may read the workspace's leases (`GET write-refused`, the dashboard). */
+export interface RefusedWrite extends RefusedWriteReceipt {
+  /** Its place in the list, for paging. Not a ledger sequence number. */
+  seq: number;
+  key: string;
+  /** The agent that refused the write and reported it, from its token. */
+  enforcementPoint: string;
+  /** The token that was presented, or null. */
+  fencingToken: number | null;
+  reason: RefusalReason;
+  /** The lease the token was issued for, where ALM knows it. */
+  leaseId?: string;
+  /** Who tried to write. `alm`: the agent the token was issued to. `reporter`: only the reporter says so. */
+  attemptedBy?: { agentId: string; source: "alm" | "reporter" };
+  /** The live lease with the newest token on the key when the report arrived, if there was one. */
+  currentLeaseId?: string;
+}
+
+/** One page of reports, newest first. `nextBefore`: ask again with it as `before` for older ones. */
+export interface RefusedWritePage {
+  reports: RefusedWrite[];
+  nextBefore?: number;
+}
+
 /** Whether the merge check requires a passed gate for the exact head SHA. */
 export const MERGE_GATE_MODES = ["off", "required"] as const;
 export type MergeGateMode = (typeof MERGE_GATE_MODES)[number];

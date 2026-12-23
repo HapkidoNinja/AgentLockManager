@@ -58,6 +58,15 @@ import {
   type ReachabilityPolicy,
 } from "./reachability";
 import {
+  checkPageNumber,
+  checkRefusal,
+  NOT_VALID,
+  REFUSAL_LIMITS,
+  refusalAgeLine,
+  refusalPruneAt,
+  TRUSTED_RESOURCE_META,
+} from "./refusals";
+import {
   filesByPrefix,
   historyComplete,
   historyFloor,
@@ -122,9 +131,14 @@ import {
   type NeedsToken,
   type ReachabilityState,
   type ReachabilityView,
+  type RefusalConfidence,
+  type RefusedWrite,
+  type RefusedWritePage,
+  type RefusedWriteReceipt,
   type ResourceSpec,
   type SettingsResult,
   type TakeoverResult,
+  type TokenFinding,
   type TokenHistory,
   type TokenInfo,
   type TokenRecord,
@@ -257,10 +271,12 @@ export type Operation =
   | "manage_probes"
   | "record_gate"
   | "escalate"
+  /** Report a write that a resource refused (docs/issues/130). */
+  | "report_refusal"
   /** The pilot metrics (docs/issues/087): admins only, not agents. */
   | "read_metrics";
 
-const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate", "escalate"]);
+const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate", "escalate", "report_refusal"]);
 
 /** A bearer credential, reduced to what can be checked synchronously inside a transaction. */
 export type Credential =
@@ -510,6 +526,11 @@ function validateFences(fences: unknown): { key: string; fencingToken: number }[
     if (!Number.isSafeInteger(fencingToken)) throw new InputError("fencingToken", "Each fence needs an integer fencingToken.");
     return { key: checkKey(key), fencingToken: fencingToken as number };
   });
+}
+
+/** The reporter's answer: never which lease is current, nor whose the token was. */
+function receiptOf({ id, reportedAt, finding, confidence, contradicted }: RefusedWrite): RefusedWriteReceipt {
+  return { id, reportedAt, finding, confidence, ...(contradicted ? { contradicted } : {}) };
 }
 
 /** One change, as the fence rules need it: its files, and every agent's leases that may have covered them. */
@@ -1624,10 +1645,7 @@ export class CoordinationEngine {
       if (!parsed.ok) throw new InputError("key", `Invalid path key: ${parsed.reason}.`);
       path = parsed.pattern;
     }
-    // An active escalation (issue 017) covers every key. A pending one has no token and covers nothing.
-    const live = this.liveLeases(this.overlappingLeases(key, path)).filter((l) => !isEscalation(l));
-    const escalation = this.liveEscalation();
-    if (escalation?.escalation?.state === "active") live.push(escalation);
+    const live = this.liveOver(key, path);
     const match = live.find((l) => l.fencingToken === fencingToken);
     const newest = live.reduce<number | undefined>((max, l) => (max === undefined || l.fencingToken > max ? l.fencingToken : max), undefined);
     const base = { key, fencingToken };
@@ -1639,6 +1657,15 @@ export class CoordinationEngine {
     }
     if (newest !== undefined && newest > fencingToken) return { ...base, valid: false, problem: "superseded", ...current };
     return { ...base, valid: false, problem: "not_held", ...current };
+  }
+
+  /** Every live lease that can say something about a write to `key`. */
+  private liveOver(key: string, path: PathPattern | undefined): Lease[] {
+    // An active escalation (issue 017) covers every key. A pending one has no token and covers nothing.
+    const live = this.liveLeases(this.overlappingLeases(key, path)).filter((l) => !isEscalation(l));
+    const escalation = this.liveEscalation();
+    if (escalation?.escalation?.state === "active") live.push(escalation);
+    return live;
   }
 
   /**
@@ -1788,6 +1815,88 @@ export class CoordinationEngine {
       this.log({ event: "gate_result", agentId, detail: `${sha} ${status}${detail !== undefined ? ` ${detail}` : ""}`, actor: this.actorFor(by) });
       return gate;
     });
+  }
+
+  // ----- Refused writes (docs/issues/130) -----
+  //
+  // What a resource reports when it refuses a write. A report is evidence for people: it writes no ledger row and no
+  // state, and nothing here is read by a claim, a fence, a merge check or a metric.
+
+  /**
+   * Records a report from `agentId`, the resource its token belongs to. ALM sets the time, the event id, the finding and
+   * the confidence. A repeated nonce gets the first answer for as long as that report is kept, and records nothing.
+   * `report` is what readers of the workspace see, when it is new: it names the current lease, which the reporter's
+   * answer (`receipt`) never does. Leases are not swept: one past its TTL reads as expired all the same (invariant 3).
+   */
+  reportRefusedWrite(agentId: string, input: Record<string, unknown>): { receipt: RefusedWriteReceipt; report?: RefusedWrite } {
+    agentId = checkId("agentId", agentId);
+    const { key, fencingToken, reason, attemptedBy: named, nonce } = checkRefusal(input);
+    return this.store.transaction(() => {
+      const reporter = this.store.getAgent(agentId);
+      if (!reporter || reporter.revokedAt !== undefined) throw new Error(`Unknown or revoked agent '${agentId}'.`);
+      const t = this.now();
+      this.store.deleteRefusalsUpTo(refusalAgeLine(t));
+      const prior = this.store.refusalByNonce(agentId, nonce);
+      if (prior) return { receipt: receiptOf(prior) };
+
+      // Only names this workspace knows are stored, so neither field can carry text of the reporter's own, except in a path.
+      const target = this.resolveClaimKey(key);
+      if (!target.ok) throw new InputError("key", target.result.status === "invalid_key" ? `Invalid key: ${target.result.reason}.` : "key must be a path key or a defined resource.");
+      if (named !== undefined && !this.store.getAgent(named)) throw new InputError("attemptedBy", "attemptedBy must be the id of an agent registered in this workspace.");
+
+      const { finding, issued } = this.findToken(key, target.path, fencingToken);
+      const trusted = reporter.meta?.resource === TRUSTED_RESOURCE_META;
+      const confidence: RefusalConfidence = !trusted ? "unverified" : NOT_VALID.has(finding) ? "verified" : "trusted_unconfirmed";
+      // `other` may be about anything, such as a lease that is only shared, so a valid token does not contradict it.
+      const contradicted = trusted && finding === "valid" && reason !== "other";
+      const attemptedBy = issued ? { agentId: issued.agentId, source: "alm" as const } : named !== undefined ? { agentId: named, source: "reporter" as const } : undefined;
+      const current = this.liveOver(key, target.path).reduce<Lease | undefined>((max, l) => (!max || l.fencingToken > max.fencingToken ? l : max), undefined);
+      const report = this.store.addRefusal(
+        {
+          id: this.newId(), reportedAt: t, key, enforcementPoint: agentId, fencingToken, reason, finding, confidence,
+          ...(contradicted ? { contradicted } : {}),
+          ...(issued ? { leaseId: issued.leaseId } : {}),
+          ...(attemptedBy ? { attemptedBy } : {}),
+          ...(current ? { currentLeaseId: current.id } : {}),
+        },
+        nonce,
+      );
+      this.store.capRefusals(trusted, trusted ? REFUSAL_LIMITS.keepTrusted : REFUSAL_LIMITS.keepOthers);
+      return { receipt: receiptOf(report), report };
+    });
+  }
+
+  /** What the token history (docs/issues/129) and the live leases say about a presented token, for `key`, now. */
+  private findToken(key: string, path: PathPattern | undefined, fencingToken: number | null): { finding: TokenFinding; issued?: { agentId: string; leaseId: string } } {
+    if (fencingToken === null) return { finding: "none_presented" };
+    if (!historyComplete(this.store)) return { finding: "history_incomplete" }; // a real token can have no record then
+    const t = this.tokenHistory(fencingToken);
+    if (t.status === "no_record") return { finding: "no_record" };
+    const issued = { agentId: t.agentId, leaseId: t.leaseId };
+    const related = t.key === ESCALATION_KEY || (path ? isPathKey(t.key) && pathsOverlap(this.pathPattern(t.key), path) : t.key === key);
+    if (!related) return { finding: "other_key", issued };
+    if (t.status !== "live") return { finding: t.status, issued };
+    return { finding: this.validateFence(key, fencingToken) ? "valid" : "not_covering", issued };
+  }
+
+  /** The reports, newest first. They name the current lease, so only who may read the live leases may read them. */
+  refusedWrites(opts: { before?: unknown; limit?: unknown } = {}): RefusedWritePage {
+    const before = checkPageNumber("before", opts.before, Number.MAX_SAFE_INTEGER);
+    const limit = checkPageNumber("limit", opts.limit, REFUSAL_LIMITS.maxPage) ?? REFUSAL_LIMITS.page;
+    const reports = this.store.listRefusals(refusalAgeLine(this.now()), limit, before);
+    return { reports, ...(reports.length === limit ? { nextBefore: reports[reports.length - 1].seq } : {}) };
+  }
+
+  /** Deletes reports past their age limit. Call it from the alarm. Returns how many. */
+  pruneRefusedWrites(): number {
+    const due = this.nextRefusalPruneAt();
+    if (due === undefined || due > this.now()) return 0;
+    return this.store.transaction(() => this.store.deleteRefusalsUpTo(refusalAgeLine(this.now())));
+  }
+
+  /** When pruneRefusedWrites next has something to do, or undefined. One indexed read. */
+  nextRefusalPruneAt(): number | undefined {
+    return refusalPruneAt(this.store.oldestRefusalAt());
   }
 
   private resolveActor(agentId: string | undefined, identity: ChangeCheckRequest["identity"]): ChangeCheckResult["actor"] {
@@ -2267,6 +2376,8 @@ export class CoordinationEngine {
    */
   recordContact(agentId: unknown, via: Operation): { recorded: boolean; reachable: boolean; back: boolean } {
     const none = { recorded: false, reachable: false, back: false };
+    // A report of a refused write is not contact (docs/issues/130): it must leave the ledger and the metrics as they were.
+    if (via === "report_refusal") return none;
     if (typeof agentId !== "string" || agentId === "") return none;
     const t = this.now();
     const seen = this.store.getContact(agentId);

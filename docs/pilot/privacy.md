@@ -40,6 +40,7 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | W17 | The next wake-up time; for each open dashboard, its position and a hash of its credential (or your tenant id, for a tenant administrator) | To expire leases and old data, and update dashboards | Until it fires, or the dashboard closes |
 | W18 | The last restore of the workspace: an id, whether it took effect, two counts | To finish a restore safely | Until the next restore |
 | W19 | Open pull requests we could not check because the workspace is at its limit: **repository name**, number, commit, a link to your dashboard, retry state | To put a failing check on them, and check them once there is room | While the pull request is open and left out, at most 2,000 |
+| W20 | Reports of writes that your resources refused: time, key (can be a **file path**), the token presented, the agents and leases concerned, why, and what we found. Never what was being written | To show you attempts to write without a valid lease | 30 days, and at most the newest 1,000 from trusted resources and 1,000 from other agents |
 
 ## What we store about your organization's account
 

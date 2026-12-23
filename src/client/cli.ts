@@ -10,6 +10,8 @@
 //   alm agents [<agentId>]                                who is active, quiet, dark or unseen
 //   alm metrics [--days N]                                pilot metrics per week (admin token)
 //   alm fence [<key> [<token>]]                           may a write go ahead under this token?
+//   alm report-refused <key> --reason stale_token --fencing-token 41   a resource reports a write it refused
+//   alm refused-writes [--limit N] [--before SEQ]         those reports, newest first
 //   alm escalate --reason "drop legacy tables" --wait 5m -- npm run migrate:destructive
 //   alm doctor [--json]                                   check settings, service, token, MCP, GitHub; claim a canary
 //   alm hook pretooluse                                   Claude Code PreToolUse hook: blocks edits outside a lease
@@ -23,7 +25,7 @@
 
 import { DOCTOR_CHECKS, formatDoctor, runDoctor } from "./doctor.ts";
 import { runPreToolUseHook } from "./hook.ts";
-import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseMode, type TakeoverResult } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseMode, type RefusalReason, type TakeoverResult } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -56,6 +58,8 @@ Usage:
   alm agents [<agentId>]
   alm metrics [--days N]
   alm fence [<key> [<token>]]
+  alm report-refused <key> --reason code (--fencing-token N | --no-token) [--attempted-by agentId] [--nonce id]
+  alm refused-writes [--limit N] [--before SEQ]
   alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] [-- command args...]
   alm doctor [--json]
   alm hook pretooluse
@@ -66,6 +70,9 @@ claim with several keys (and no command) is one batch claim: the service sorts t
 acquisition order and grants all or none. sort prints keys in that order, one per line.
 fence asks the service whether a write to <key> may go ahead under <token>. Inside such a
 command, the key defaults to ALM_RESOURCE_KEY and the token to ALM_FENCING_TOKEN.
+report-refused is for a resource that refused a write: it reports the token the writer presented, for
+people to see. It changes no lease. The code is missing_token, expired_lease, stale_token,
+conflicting_exclusive_lease or other. refused-writes lists the reports.
 takeover needs the holder's heartbeat to be stale and the resource confirmed free. Where the
 workspace has a probe for the resource, the service asks it and ignores --probe-confirmed-free.
 Elsewhere, pass --probe-confirmed-free only after checking yourself (it is recorded as client-asserted).
@@ -111,8 +118,8 @@ interface Parsed {
   rest: string[] | undefined;
 }
 
-const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason", "days"]);
-const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "help", "version", "json"]);
+const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason", "days", "fencing-token", "attempted-by", "nonce", "limit", "before"]);
+const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "no-token", "help", "version", "json"]);
 
 function parseArgs(argv: string[]): Parsed {
   const flags = new Map<string, string | true>();
@@ -269,6 +276,25 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         io.stderr(`alm: fence refused: ${describeFence(result)}\n`);
         return 6;
       }
+      case "report-refused": {
+        if (p.positional.length > 1) throw new UsageError("report-refused takes one resource key.");
+        const key = need(p.positional[0], "the resource key that was being written");
+        const reason = need(str(p.flags.get("reason")), "--reason: missing_token, expired_lease, stale_token, conflicting_exclusive_lease or other");
+        const token = str(p.flags.get("fencing-token"));
+        // Never taken from ALM_FENCING_TOKEN: that is this process's own token, not the writer's.
+        if ((token === undefined) === !p.flags.has("no-token")) throw new UsageError("Give --fencing-token with the token the writer presented, or --no-token if it presented none.");
+        out(
+          await client.reportRefusedWrite(
+            { key, fencingToken: token === undefined ? null : parseToken(token), reason: reason as RefusalReason, attemptedBy: str(p.flags.get("attempted-by")), nonce: str(p.flags.get("nonce")) },
+            io.signal,
+          ),
+        );
+        return 0;
+      }
+      case "refused-writes":
+        if (p.positional.length > 0) throw new UsageError("refused-writes takes no positional arguments.");
+        out(await client.refusedWrites({ limit: wholeNumber(p.flags, "limit"), before: wholeNumber(p.flags, "before") }, io.signal));
+        return 0;
       case "escalate": {
         if (p.positional.length > 0) throw new UsageError("escalate takes no positional arguments. Give --reason.");
         const reason = need(str(p.flags.get("reason")), "--reason: what destructive operation needs the whole workspace");
@@ -346,6 +372,12 @@ function claimOptions(flags: Map<string, string | true>): ClaimOptions {
 function parseToken(text: string): number {
   if (!/^\d+$/.test(text.trim())) throw new UsageError(`Not a fencing token: ${text}. Give a whole number.`);
   return Number(text.trim());
+}
+
+function wholeNumber(flags: Map<string, string | true>, name: string): number | undefined {
+  const text = str(flags.get(name));
+  if (text !== undefined && !/^\d+$/.test(text)) throw new UsageError(`--${name} must be a whole number.`);
+  return text === undefined ? undefined : Number(text);
 }
 
 function describeFence(r: FenceValidation): string {

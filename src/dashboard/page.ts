@@ -100,6 +100,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .reach.unseen { color: var(--muted); }
   tr.ev-agent_dark td.ev { color: var(--bad); }
   tr.ev-agent_back td.ev { color: var(--ok); }
+  .conf { display: inline-block; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line); font-size: 11px; }
+  .conf.verified { color: var(--ok); border-color: var(--ok); }
+  .conf.contradicted { color: var(--bad); border-color: var(--bad); font-weight: 600; }
+  .conf.unverified { color: var(--warn); border-color: var(--warn); }
 </style>
 </head>
 <body>
@@ -142,6 +146,14 @@ const PAGE = /* html */ `<!DOCTYPE html>
     </table></div>
   </section>
   <section>
+    <h2>Refused writes</h2>
+    <p class="hint">Writes that a protected resource says it refused, newest first. ALM sets the confidence. "Verified by ALM" means that a trusted resource sent the report and that ALM's records show the token was not valid for the resource when it arrived: ALM did not see the write itself. A report changes no lease.</p>
+    <div class="scroll"><table>
+      <thead><tr><th>Reported</th><th>Attempted by</th><th>Protected resource</th><th>Why it was refused</th><th>What ALM found</th><th>Refused by</th><th>Confidence</th><th>Current lease then</th></tr></thead>
+      <tbody id="refusals"><tr><td colspan="8" class="empty">No data yet.</td></tr></tbody>
+    </table></div>
+  </section>
+  <section>
     <h2>Pilot metrics</h2>
     <p class="hint">Last <select id="metrics-days" aria-label="Days of metrics"><option value="7">7</option><option value="30">30</option><option value="90">90</option></select> UTC days, by week from Monday. Needs an admin token. A refused claim or blocked merge is evidence of contention, not a confirmed prevented conflict.</p>
     <p class="hint" id="metrics-note">Not loaded.</p>
@@ -163,6 +175,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
 "use strict";
 (function () {
   var MAX_EVENTS = 500;
+  var MAX_REFUSALS = 50;
   var CONTENDER_WINDOW_MS = 10 * 60 * 1000;
   // "workspace" (the default tenant) or "tenant/workspace" (docs/issues/049).
   var WORKSPACE_RE = /^(?:[a-z0-9-]{1,40}\\/)?(?!\\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
@@ -170,7 +183,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
 
   var socket = null, retryTimer = null, retries = 0, everOpened = false;
   var target = null, metricsAsked = 0;
-  var view = null, events = [], names = new Map(), skew = 0;
+  var view = null, events = [], refusals = [], names = new Map(), skew = 0;
 
   function $(id) { return document.getElementById(id); }
 
@@ -324,9 +337,14 @@ const PAGE = /* html */ `<!DOCTYPE html>
     ws.onmessage = function (msg) {
       var frame;
       try { frame = JSON.parse(msg.data); } catch (e) { return; }
-      if (!frame || (frame.type !== "snapshot" && frame.type !== "events")) return;
+      if (!frame || (frame.type !== "snapshot" && frame.type !== "events" && frame.type !== "refusal")) return;
       frame = unwrap(frame);
-      if (frame.type === "snapshot") { events = []; }
+      if (frame.type === "refusal") {
+        if (frame.refusal && typeof frame.refusal === "object") refusals = [frame.refusal].concat(refusals).slice(0, MAX_REFUSALS);
+        renderRefusals();
+        return;
+      }
+      if (frame.type === "snapshot") { events = []; refusals = Array.isArray(frame.refusals) ? frame.refusals : []; }
       events = events.concat(Array.isArray(frame.events) ? frame.events : []).slice(-MAX_EVENTS);
       events.forEach(function (e) { if (e.event === "agent_registered" && e.agentId) names.set(e.agentId, String(e.detail || "")); });
       var reach = frame.reachability && typeof frame.reachability === "object" ? frame.reachability : null;
@@ -348,6 +366,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     renderResources();
     renderAgents();
     renderGrid();
+    renderRefusals();
     renderLedger();
   }
 
@@ -410,6 +429,42 @@ const PAGE = /* html */ `<!DOCTYPE html>
         el("td", null, [el("span", "reach " + state, [state], title)]),
         el("td", null, [contact]),
         el("td", "data mono", [held.length ? held.map(function (l) { return String(l.key); }).join(", ") : ""]),
+      ]);
+    }));
+  }
+
+  // Refused writes (docs/issues/130). Every word comes from these lists; a value not in them is shown as it is, as text.
+  function reasonText(r) {
+    return { missing_token: "no token", expired_lease: "expired lease", stale_token: "stale token",
+      conflicting_exclusive_lease: "conflicting exclusive lease", other: "other" }[r.reason] || String(r.reason);
+  }
+  function findingText(r) {
+    return { valid: "the token was valid for this resource", superseded: "a newer token had replaced it", expired: "its lease had expired",
+      released: "its lease had been released", revoked: "its agent had been revoked", restored: "its lease was ended by a restore",
+      unrecorded: "its lease is over, and ALM does not know how it ended", not_covering: "its lease covers only part of this resource",
+      other_key: "it was issued for another resource", no_record: "ALM has no record of this token",
+      history_incomplete: "ALM's token history is not complete, so it cannot tell", none_presented: "no token was presented" }[r.finding] || String(r.finding);
+  }
+  function confidenceText(r) {
+    if (r.confidence === "verified") return "Verified by ALM";
+    if (r.confidence === "trusted_unconfirmed") return "Reported by a trusted resource, " + (r.contradicted ? "contradicted by ALM's records" : "not confirmed by ALM");
+    return "Reported by an agent, unverified";
+  }
+  function renderRefusals() {
+    var body = $("refusals");
+    if (!refusals.length) { var td = el("td", "empty", ["No refused writes reported."]); td.colSpan = 8; replace(body, [el("tr", null, [td])]); return; }
+    replace(body, refusals.map(function (r) {
+      var who = r.attemptedBy && typeof r.attemptedBy === "object" ? r.attemptedBy : null;
+      var token = typeof r.fencingToken === "number" ? "fence #" + r.fencingToken + ": " : "";
+      return el("tr", null, [
+        el("td", null, [typeof r.reportedAt === "number" ? new Date(r.reportedAt).toLocaleString() : ""], r.id || ""),
+        el("td", "data", who ? [agentLabel(who.agentId), who.source === "alm" ? null : el("span", "muted", [" (named by the reporter)"])] : [el("span", "muted", ["unknown"])], who ? who.agentId : ""),
+        el("td", "data mono", [r.key || ""]),
+        el("td", "data", [reasonText(r)]),
+        el("td", "data", [token + findingText(r)], r.leaseId ? "lease " + r.leaseId : ""),
+        el("td", "data", [agentLabel(r.enforcementPoint)], r.enforcementPoint || ""),
+        el("td", null, [el("span", "conf " + (r.contradicted ? "contradicted" : r.confidence === "verified" ? "verified" : r.confidence === "trusted_unconfirmed" ? "trusted" : "unverified"), [confidenceText(r)])]),
+        el("td", "mono", [r.currentLeaseId ? short(r.currentLeaseId) : "none"], r.currentLeaseId || ""),
       ]);
     }));
   }
@@ -571,7 +626,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (!WORKSPACE_RE.test(workspace)) { setStatus("invalid workspace name", "down"); return; }
     try { sessionStorage.setItem("alm.token." + workspace, token); } catch (e) {}
     if (workspaceFromPath() !== workspace) history.replaceState(null, "", "/dashboard/" + pathOf(workspace));
-    retries = 0; everOpened = false; view = null; events = []; names = new Map();
+    retries = 0; everOpened = false; view = null; events = []; refusals = []; names = new Map();
     clearMetrics("Loading.");
     connect(workspace, token);
   });
