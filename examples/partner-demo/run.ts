@@ -240,7 +240,7 @@ async function demo({ present, live }: DemoArgs, port: number, dir: string, clea
     if (s.granted > 0) check(s.overlaps === 0 && new Set(pairs).size === 1, "Staging holds one complete release.");
   }
 
-  out(`\n  ${paint("1", "An agent that has lost ownership must never be allowed to act as though it still owns the resource.")}`);
+  out(`\n  ${paint("1", "A protected resource that checks the token can refuse an agent that has lost ownership.")}`);
 
   // Theirs
   if (rl) {

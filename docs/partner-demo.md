@@ -1,6 +1,6 @@
 # Partner demo: an agent that lost ownership wakes up
 
-> **An agent that has lost ownership must never be allowed to act as though it still owns the resource.**
+> **A protected resource that checks the token can refuse an agent that has lost ownership.**
 
 Agent A freezes halfway through a deployment to a shared staging environment. Its ownership runs out and Agent B takes over. Then Agent A wakes up and tries to finish. The demo shows staging refusing it, and the record that explains why.
 
@@ -66,6 +66,8 @@ Press Enter on "Watch what happens."
 > "Lease expiration transfers ownership. Fencing prevents former owners from acting on it."
 
 Then say who refused: "That was staging, not our service. It compared the two tokens inside the same transaction as the write. Checking the lock first and writing afterwards leaves a gap, and an agent can freeze in that gap."
+
+If they ask how Agent A could change the database before it was refused: "That write came first, while Agent A still owned staging and its token was valid. Then it froze, its lease expired, and Agent B deployed all three parts. The first write Agent A tried after that was refused, and nothing of it reached staging."
 
 **2:50 The record.** Point at the timeline, top to bottom: owner, expiry, new owner, refusal. "This is the answer to who changed staging, and why the other one could not."
 
