@@ -103,7 +103,7 @@ export function tokenHistorySuite(
   // How a lease of `a` on src/a.ts can end, and what a declared token then says.
   const restoreWorkspace = (carry: Partial<RestoreCarry> = {}) =>
     engine.applyRestore(
-      { fence: store.lastFencingToken(), ledgerSeq: store.ledgerBounds()!.maxSeq, revokedTokens: [], revokedAgents: [], unreadable: 0, ...carry },
+      { fence: store.lastFencingToken(), ledgerSeq: store.ledgerBounds()?.maxSeq ?? 0, revokedTokens: [], revokedAgents: [], unreadable: 0, ...carry },
       { id: "r1", target: { at: clock }, reason: "test" },
       { role: "operator" },
     );
@@ -413,6 +413,23 @@ export function tokenHistorySuite(
   });
 
   describe("an existing workspace", () => {
+    /** Runs `fn` as a version without a history would: it writes ledger rows and no history. */
+    const rolledBack = (fn: () => void) => {
+      const current = engine;
+      const unread = new Set<PropertyKey>(["putFenceRecord", "putGrantSpan", "deleteFenceRecords", "deleteGrantSpans"]);
+      const old = new Proxy(store, {
+        get(target, name) {
+          if (unread.has(name)) return () => {};
+          if (name === "putMeta") return (m: string, v: number) => { if (!m.startsWith("history_")) target.putMeta(m, v); };
+          const v = Reflect.get(target, name) as unknown;
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      engine = new CoordinationEngine(old, () => clock, () => `id${++ids}`, { heartbeatIntervalMs: MIN, staleFactor: 3, defaultTtlMs: 15 * MIN });
+      fn();
+      engine = current;
+    };
+
     it("gets the same history from its ledger as one that recorded it all along", () => {
       const [a, b] = [agent("a"), agent("b")];
       release(claim(a, "path:src/"));
@@ -484,23 +501,6 @@ export function tokenHistorySuite(
     });
 
     describe("rolled back to a version without a history, then deployed again", () => {
-      /** Runs `fn` as that version would: it writes ledger rows and no history. */
-      const rolledBack = (fn: () => void) => {
-        const current = engine;
-        const unread = new Set<PropertyKey>(["putFenceRecord", "putGrantSpan", "deleteFenceRecords", "deleteGrantSpans"]);
-        const old = new Proxy(store, {
-          get(target, name) {
-            if (unread.has(name)) return () => {};
-            if (name === "putMeta") return (m: string, v: number) => { if (!m.startsWith("history_")) target.putMeta(m, v); };
-            const v = Reflect.get(target, name) as unknown;
-            return typeof v === "function" ? v.bind(target) : v;
-          },
-        });
-        engine = new CoordinationEngine(old, () => clock, () => `id${++ids}`, { heartbeatIntervalMs: MIN, staleFactor: 3, defaultTtlMs: 15 * MIN });
-        fn();
-        engine = current;
-      };
-
       it("learns what happened meanwhile from the ledger, once", () => {
         const [a, b] = [agent("a"), agent("b")];
         const mine = claim(a, "path:src/a.ts");
@@ -546,6 +546,85 @@ export function tokenHistorySuite(
         expect(check(a, ["src/a.ts"], mine).fences[0].problem).toBe("needs_revalidation");
         expect(check(a, ["zed/z.ts"], done).ok).toBe(true);
         expect(check(a, ["lib/x.ts"], held).ok).toBe(true);
+      });
+    });
+
+    describe("while the history is not complete", () => {
+      /** The two ways to get there. Each leaves a workspace where `a` leased src/a.ts and released it, and no build has succeeded since. */
+      const states: Record<string, () => Promise<{ a: string; b: string; mine: Lease }>> = {
+        "a failed first build": async () => {
+          store = await makeStore();
+          engine = open();
+          let made!: { a: string; b: string; mine: Lease };
+          rolledBack(() => {
+            const [a, b] = [agent("a"), agent("b")];
+            release(claim(a, "path:src/a.ts"));
+            made = { a, b, mine: claim(a, "path:lib/") };
+          });
+          return made;
+        },
+        "a rollback that has not caught up": async () => {
+          const [a, b] = [agent("a"), agent("b")];
+          release(claim(a, "path:src/a.ts"));
+          const mine = claim(a, "path:lib/");
+          rolledBack(() => release(claim(b, "path:other/")));
+          return { a, b, mine };
+        },
+      };
+      for (const [name, state] of Object.entries(states)) {
+        it(`after ${name}, a change by a recognised agent fails, whatever it declares`, async () => {
+          const { a, mine } = await state();
+          const building = { ok: false, buildingHistory: true, actor: { status: "recognised" }, blocking: [], fences: [] };
+          const none = check(a, ["src/a.ts"]);
+          expect(none).toMatchObject(building);
+          expect(none).not.toHaveProperty("needsToken"); // which files need one is not known, so none is named
+          expect(check(a, ["never/leased.ts"])).toMatchObject(building);
+          expect(check(a, ["lib/x.ts"], mine)).toMatchObject(building); // nor is a declared token judged
+          // Once it is built, the check is judged as usual.
+          expect(store.transaction(() => replayLedger(store))).toBe(true);
+          const after = check(a, ["src/a.ts"]);
+          expect(after).toMatchObject({ ok: false, needsToken: [{ path: "src/a.ts", reason: "missing" }] });
+          expect(after).not.toHaveProperty("buildingHistory");
+          expect(check(a, ["never/leased.ts"]).ok).toBe(true);
+          expect(check(a, ["lib/x.ts"], mine).ok).toBe(true);
+        });
+
+        it(`after ${name}, a change with no recognised agent is judged by the live leases alone`, async () => {
+          const { mine } = await state();
+          for (const who of [undefined, "ghost"]) {
+            const free = check(who, ["src/a.ts"]);
+            expect(free).toMatchObject({ ok: true, blocking: [] });
+            expect(free).not.toHaveProperty("buildingHistory");
+            expect(check(who, ["lib/x.ts"])).toMatchObject({ ok: false, blocking: [{ lease: { id: mine.id } }] });
+          }
+        });
+
+        it(`after ${name}, another agent's live lease still blocks and is named`, async () => {
+          const { b, mine } = await state();
+          expect(check(b, ["lib/x.ts"])).toMatchObject({ ok: false, buildingHistory: true, blocking: [{ lease: { id: mine.id } }] });
+        });
+      }
+
+      it("a new workspace that never issued a token is complete", async () => {
+        store = await makeStore();
+        engine = open();
+        let a!: string;
+        rolledBack(() => void (a = agent("a"))); // its rows carry no history, and none is missing
+        const r = check(a, ["src/a.ts"]);
+        expect(r.ok).toBe(true);
+        expect(r).not.toHaveProperty("buildingHistory");
+      });
+
+      it("a restore into a workspace that never issued a token leaves it complete", async () => {
+        store = await makeStore();
+        engine = open();
+        restoreWorkspace({ fence: 7, ledgerSeq: 20 });
+        const a = agent("a");
+        expect(check(a, ["src/a.ts"]).ok).toBe(true);
+        const mine = claim(a, "path:src/a.ts");
+        expect(mine.fencingToken).toBe(8);
+        release(mine);
+        expect(check(a, ["src/a.ts"], mine).ok).toBe(true);
       });
     });
 

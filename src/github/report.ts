@@ -292,6 +292,12 @@ export function renderRefused(workspace: string, most: number, limit?: number): 
   };
 }
 
+/** Nobody can mend this but the service, so it asks the author for nothing (docs/issues/129). */
+const BUILDING_HISTORY = {
+  title: "Lease history is still being built",
+  text: "ALM is still building its lease history: this check fails for now, will run again by itself, and the author has nothing to fix for this.",
+};
+
 export function renderCheck(input: CheckInput): RenderedCheck {
   const { facts, files, workspace } = input;
   const lines: string[] = [];
@@ -318,8 +324,11 @@ export function renderCheck(input: CheckInput): RenderedCheck {
   const escalation = result.escalation;
   const escalated = escalation?.blocks === true;
 
+  const building = result.buildingHistory === true;
+
   let title: string;
-  if (escalated) title = "Blocked: workspace escalated by another agent";
+  if (building) title = BUILDING_HISTORY.title;
+  else if (escalated) title = "Blocked: workspace escalated by another agent";
   else if (blocked) title = `Blocked: ${plural(result.blocking.length, "lease")} held by other agents`;
   else if (staleFences.length) title = `Stale fencing ${staleFences.length === 1 ? "token" : "tokens"}`;
   else if (needs.length) title = `Fencing token needed for ${plural(needs.length, "changed file")}`;
@@ -327,11 +336,14 @@ export function renderCheck(input: CheckInput): RenderedCheck {
   else if (gateBlocks) title = GATE_TITLES[gate.status];
   else if (gate?.required) title = "No conflicting leases, gate passed";
   else title = "No conflicting leases";
-  if (escalated && blocked) title += `; ${plural(result.blocking.length, "lease")} held by other agents`;
+  if (building && escalated) title += "; workspace escalated by another agent";
+  if ((building || escalated) && blocked) title += `; ${plural(result.blocking.length, "lease")} held by other agents`;
   if (blocked && staleFences.length) title += ", stale fencing token";
   else if (blocked && needs.length) title += ", fencing token needed";
-  if ((escalated || blocked || staleFences.length || needs.length || !complete) && gateBlocks) title += `; ${GATE_TITLES[gate.status].toLowerCase()}`;
+  if (building && !complete) title += "; too many files to check";
+  if ((building || escalated || blocked || staleFences.length || needs.length || !complete) && gateBlocks) title += `; ${GATE_TITLES[gate.status].toLowerCase()}`;
 
+  if (building) lines.push(BUILDING_HISTORY.text, "");
   lines.push(`Checked ${plural(files.count, "changed file")} against the live leases of workspace ${code(workspace)}.`, "");
   if (input.liveLeases === 0) {
     lines.push(
@@ -399,6 +411,7 @@ export function renderCheck(input: CheckInput): RenderedCheck {
       fences: result.fences.map((f) => [f.key, f.fencingToken, f.valid, f.problem ?? null, f.currentToken ?? null, ...(f.later ?? []).map((l) => l.fencingToken), ...(f.readOnly ? [f.readOnly.mode] : [])]),
       // Only when there are any, so a decision from before docs/issues/129 that still stands is not posted again.
       ...(needs.length ? { needsToken: needs.map((n) => [n.path, n.reason, n.use?.fencingToken ?? null]) } : {}),
+      ...(building ? { buildingHistory: true } : {}),
       ownPaths: result.ownPaths,
       unleasedPaths: result.unleasedPaths,
       // Who reported what, not when: a repeated result posts nothing new.

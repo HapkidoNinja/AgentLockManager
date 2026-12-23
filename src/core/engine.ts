@@ -59,6 +59,7 @@ import {
 } from "./reachability";
 import {
   filesByPrefix,
+  historyComplete,
   historyFloor,
   nextHistoryPrune,
   noteRestored,
@@ -1660,7 +1661,8 @@ export class CoordinationEngine {
    * Checks a change to files (a pull request) against live path leases. Applying a change is
    * a write, so it conflicts with another agent's lease in either mode on any path it touches.
    * The change's own agent, when recognised, is never blocked by its own leases, but every changed
-   * file it has leased needs a declared fence that passes (docs/issues/129, checkFence). Read-only.
+   * file it has leased needs a declared fence that passes (docs/issues/129, checkFence). While the token history that
+   * shows this is not complete, no change of a recognised agent passes. Read-only.
    */
   checkChange(req: ChangeCheckRequest): ChangeCheckResult {
     const paths = validateChangePaths(req.paths);
@@ -1697,16 +1699,18 @@ export class CoordinationEngine {
       });
     }
 
-    const byPrefix = own === undefined ? new Map<string, number[]>() : filesByPrefix(paths);
+    // Then neither its fences nor the files it has leased can be judged, so nothing is said about them.
+    const buildingHistory = own !== undefined && !historyComplete(this.store);
+    const byPrefix = own === undefined || buildingHistory ? new Map<string, number[]>() : filesByPrefix(paths);
     if (!byPrefix) throw new InputError("paths", "The changed paths are too deep to check.");
     const change: ChangeFiles = { paths, segments, byPrefix, spans: this.store.grantSpansAt([...byPrefix.keys()]) };
-    const fenceChecks = fences.map((f) => this.checkFence(f, own, change));
-    const needsToken = own === undefined ? [] : this.unprovenFiles(own, change, coveredByOwn, fenceChecks);
+    const fenceChecks = buildingHistory ? [] : fences.map((f) => this.checkFence(f, own, change));
+    const needsToken = own === undefined || buildingHistory ? [] : this.unprovenFiles(own, change, coveredByOwn, fenceChecks);
     const gate = headSha === undefined ? undefined : this.checkGate(headSha, own);
     const gateOk = this.mergeGate !== "required" || gate?.status === "passed";
     const escalation = this.changeEscalation(own);
     return {
-      ok: blocking.length === 0 && fenceChecks.every((f) => f.valid) && needsToken.length === 0 && gateOk && !escalation?.blocks,
+      ok: !buildingHistory && blocking.length === 0 && fenceChecks.every((f) => f.valid) && needsToken.length === 0 && gateOk && !escalation?.blocks,
       checkedAt: this.now(),
       actor,
       blocking,
@@ -1714,6 +1718,7 @@ export class CoordinationEngine {
       unleasedPaths: paths.length - coveredByAny.size,
       fences: fenceChecks,
       ...(needsToken.length > 0 ? { needsToken } : {}),
+      ...(buildingHistory ? { buildingHistory } : {}),
       ...(gate ? { gate } : {}),
       ...(escalation ? { escalation } : {}),
     };

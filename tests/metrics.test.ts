@@ -22,6 +22,9 @@ describe("what a merge check verdict counts as", () => {
     // A pending escalation blocks nothing, and a gate is not a lease.
     expect(mergeVerdict(result({ escalation: { blocks: false } as ChangeCheckResult["escalation"] }))).toBe("failed");
     expect(mergeVerdict(result({ gate: { sha: "a", required: true, status: "failed", results: [] } }))).toBe("failed");
+    // Nor is a lease history that is still being built, unless a lease blocks as well.
+    expect(mergeVerdict(result({ buildingHistory: true }))).toBe("failed");
+    expect(mergeVerdict(result({ buildingHistory: true, blocking: [holder] }))).toBe("blocked");
     expect(mergeVerdict(undefined)).toBe("failed");
   });
 });

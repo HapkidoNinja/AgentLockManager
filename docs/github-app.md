@@ -10,6 +10,7 @@ This page is the hand-off for creating and installing the App. The code is in `s
 - **It fails** when:
   - another agent's live lease covers a changed file, in either mode (merging is a write, so a shared lease blocks it too);
   - a fencing token the pull request declares does not pass, or a changed file that its agent has leased has no passing token (see **Fencing** below);
+  - the pull request names a recognised agent while the workspace's lease history is still being built ("Lease history is still being built"). ALM cannot yet tell which files that agent has leased, so it does not guess. The check runs again by itself, and there is nothing to fix;
   - GitHub cannot list every changed file (it lists at most 3,000);
   - the workspace requires a green gate and there is no passed gate result for the pull request's exact head commit (see **Green gate** below);
   - another agent's workspace escalation is active (issue 017), whatever files the pull request changes. A pending escalation is shown but does not fail it, because holders may need to merge to finish. The escalating agent's own pull requests are not blocked;
@@ -136,6 +137,7 @@ Troubleshooting:
 | Deliveries get 202, but no check appears | `npx wrangler tail` shows `github:` lines. Usually a wrong App ID or key (the token exchange fails with 401), the App not installed on the repository, or a missing permission. |
 | Check says "No gate result for this commit" or "Gate result is for another commit" | The workspace's `mergeGate` is `required`, and nobody counted recorded a gate for the head SHA. Record one with the pull request agent's token or a CI agent's (`meta.gate` `ci`), using the full 40-character SHA of the head commit. |
 | Check says "Fencing token needed for N changed files" | The pull request's agent has leased those files, and no declared token covers them. Add the `ALM-Fence:` lines the check lists to the description. If it lists none for a file, claim the file again with an exclusive lease, review it, and declare the new token. |
+| Check says "Lease history is still being built" | Reading the workspace's ledger into its lease history failed, after an upgrade or a rollback. Authors have nothing to do: ALM tries again every 5 minutes, and then checks every watched pull request again. If it stays, `npx wrangler tail` shows why on the lines that start with `lease history:`. |
 | Check says "Stale fencing token" | A declared token does not pass. The line under "Fencing tokens" says why, and what to do. After an expiry or another agent's lease, claim again, review and declare the new token. |
 | Alert: "deliveries failed signature verification" | More than 10 in an hour. Usually the webhook secret was changed on one side only. Fix it, then resync to recover the events that were refused. |
 | Alert: "the merge check failed to update 8 times in a row" | The same cause as the next line. One alert per run of failures. |

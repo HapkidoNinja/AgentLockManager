@@ -514,6 +514,28 @@ describe("GitHub merge check, end to end", () => {
     await settle(stub); // nothing left due for the next test
   });
 
+  it("fails while the lease history is being built, and is posted again by itself once it is there (docs/issues/129)", async () => {
+    const { a, stub } = await setup();
+    const own = (await rest("claim", a.token, { key: "path:src/", nonce: "a-1" })).lease;
+    await rest("release", a.token, { leaseId: own.id });
+    // As a failed build leaves it, with the next retry minutes away.
+    await runInDurableObject(stub, (instance, state) => {
+      for (const table of ["token_history", "lease_spans"]) state.storage.sql.exec(`DELETE FROM ${table}`);
+      state.storage.sql.exec("DELETE FROM counters WHERE name LIKE 'history%'");
+      (instance as any).historyRetryAt = Date.now() + 300_000;
+    });
+    await send("pull_request.opened", a.id);
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(1);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "Lease history is still being built" } });
+
+    await runInDurableObject(stub, (instance) => void ((instance as any).historyRetryAt = Date.now()));
+    await settle(stub);
+    expect(fake.checkRuns).toHaveLength(2);
+    expect(fake.latest()!.body).toMatchObject({ conclusion: "failure", output: { title: "Fencing token needed for 2 changed files" } });
+    expect(fake.latest()!.body.output.summary).toContain(`Add: \`ALM-Fence: path:src/ ${own.fencingToken}\``);
+  });
+
   it("re-runs on request, fetching the pull request from the API", async () => {
     const { a, b, stub } = await setup();
     await rest("claim", b.token, { key: "path:src/api/client.ts", nonce: "b-1" });

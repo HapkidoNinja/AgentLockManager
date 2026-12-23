@@ -1,4 +1,4 @@
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { CoordinationEngine } from "../../src/core/engine";
 import { HISTORY_FLOOR, REPLAY_ROWS } from "../../src/core/token-history";
@@ -44,8 +44,12 @@ async function oldWorkspace(pairs: number, rolledBack = false) {
 function forget(sql: SqlStorage): void {
   sql.exec("DELETE FROM token_history");
   sql.exec("DELETE FROM lease_spans");
-  sql.exec("DELETE FROM counters WHERE name = ?", HISTORY_FLOOR);
+  sql.exec("DELETE FROM counters WHERE name LIKE 'history%'");
 }
+
+/** From here on every build fails part of the way, until the trigger is dropped. */
+const failBuilds = (state: DurableObjectState, token: number) =>
+  void state.storage.sql.exec(`CREATE TRIGGER stop BEFORE INSERT ON token_history WHEN NEW.token = ${token} BEGIN SELECT RAISE(ABORT, 'stopped'); END`);
 
 const count = (state: DurableObjectState, table: string) => Number(state.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).one().n);
 
@@ -98,14 +102,14 @@ describe("token history of an existing workspace (docs/issues/129)", () => {
   it("runs again after an interruption, which leaves nothing behind", async () => {
     const { stub, inObject, held } = await oldWorkspace(500);
     // The build fails part of the way, as if the object had been stopped in it.
-    await inObject((_i, state) => void state.storage.sql.exec(`CREATE TRIGGER stop BEFORE INSERT ON token_history WHEN NEW.token = ${held.fencingToken + 300} BEGIN SELECT RAISE(ABORT, 'stopped'); END`));
+    await inObject((_i, state) => failBuilds(state, held.fencingToken + 300));
     await evictDurableObject(stub);
     const half = await inObject((instance, state) => {
       const engine = instance.engine as CoordinationEngine;
       const seen = { records: count(state, "token_history"), spans: count(state, "lease_spans"), floor: new SqlStore(state.storage).getMeta(HISTORY_FLOOR), token: engine.tokenHistory(held.fencingToken).status };
-      // Leases work meanwhile, and a declared token is refused.
+      // Leases work meanwhile, and a change by a recognised agent fails.
       expect(engine.release(held.agentId, held.id)).toBe(true);
-      expect(engine.checkChange({ agentId: held.agentId, paths: ["held/x"], fences: [{ key: held.key, fencingToken: held.fencingToken }] })).toMatchObject({ ok: false, fences: [{ problem: "no_record" }] });
+      expect(engine.checkChange({ agentId: held.agentId, paths: ["held/x"], fences: [{ key: held.key, fencingToken: held.fencingToken }] })).toMatchObject({ ok: false, buildingHistory: true });
       state.storage.sql.exec("DROP TRIGGER stop");
       return seen;
     });
@@ -128,6 +132,70 @@ describe("token history of an existing workspace (docs/issues/129)", () => {
     await inObject((_i, state) => void state.storage.sql.exec("UPDATE github_pulls SET due_at = NULL"));
     await evictDurableObject(stub);
     expect(await mark()).toEqual([{ mark: 2, due_at: null }]);
+  });
+
+  it("is built by the alarm's retry after a failure, without a reopen, and every watched pull request is then checked again", async () => {
+    const { stub, inObject, agents, held } = await oldWorkspace(20);
+    const RETRY = 5 * 60_000;
+    await inObject((instance, state) => {
+      instance.github.track({ ref: { workspace: "w", repoId: 1, repo: "o/r", installationId: 2, number: 3 } });
+      state.storage.sql.exec("UPDATE github_pulls SET due_at = NULL, mark = 1");
+      failBuilds(state, held.fencingToken + 10);
+      return state.storage.deleteAlarm();
+    });
+    await evictDurableObject(stub);
+    const look = () =>
+      inObject(async (instance, state) => ({
+        attempts: instance.attempts as number | undefined, // set below on this instance only, so a reopen would lose it
+        alarmIn: ((await state.storage.getAlarm()) ?? Infinity) - Date.now(),
+        building: instance.engine.checkChange({ agentId: agents[0], paths: ["src/dir1/file1.ts"] }).buildingHistory as true | undefined,
+        records: count(state, "token_history"),
+        leases: count(state, "leases"),
+        mark: Number(state.storage.sql.exec("SELECT mark FROM github_pulls").one().mark),
+      }));
+    // The failed build at the open arms the alarm itself: nothing else happens in this workspace.
+    await inObject((instance) => {
+      instance.attempts = 0;
+      const build = instance.buildTokenHistory.bind(instance);
+      instance.buildTokenHistory = () => { instance.attempts++; build(); };
+    });
+    const opened = await look();
+    expect(opened).toMatchObject({ attempts: 0, building: true, records: 0, leases: 1, mark: 1 });
+    expect(opened.alarmIn).toBeGreaterThan(RETRY - 60_000);
+    expect(opened.alarmIn).toBeLessThanOrEqual(RETRY);
+
+    // An alarm for something else does not bring it forward.
+    await runDurableObjectAlarm(stub);
+    const early = await look();
+    expect(early).toMatchObject({ attempts: 0, building: true });
+    expect(early.alarmIn).toBeLessThanOrEqual(RETRY);
+
+    // A retry that fails stops neither the expiry sweep nor the re-arm, and the next one waits as long again.
+    await inObject((instance) => {
+      instance.engine.now = () => Date.now() + 2 * HOUR; // the held lease has lapsed
+      instance.historyRetryAt = Date.now();
+    });
+    await runDurableObjectAlarm(stub);
+    const failed = await look();
+    expect(failed).toMatchObject({ attempts: 1, building: true, records: 0, leases: 0, mark: 1 });
+    expect(failed.alarmIn).toBeGreaterThan(RETRY - 60_000);
+    expect(failed.alarmIn).toBeLessThanOrEqual(RETRY);
+
+    await inObject((instance, state) => {
+      state.storage.sql.exec("DROP TRIGGER stop");
+      instance.historyRetryAt = Date.now();
+    });
+    await runDurableObjectAlarm(stub);
+    const built = await look();
+    expect(built).toMatchObject({ attempts: 2, records: 21, mark: 2 });
+    expect(built.building).toBeUndefined();
+
+    // Then the workspace settles: no more attempts, and no wake-up for them.
+    await inObject((instance) => void (instance.historyRetryAt = Date.now()));
+    await runDurableObjectAlarm(stub);
+    const settled = await look();
+    expect(settled).toMatchObject({ attempts: 2, mark: 2 });
+    expect(settled.alarmIn).toBeGreaterThan(HOUR);
   });
 
   it("answers a check without scanning the ledger or the history", async () => {

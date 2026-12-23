@@ -247,7 +247,7 @@ export function recordHistory(store: HistoryStore, e: LedgerEvent): void {
 export const HISTORY_FLOOR = "history_floor";
 /**
  * Meta: the newest token whose grant is recorded, and its ledger row. A version without a history, after a rollback,
- * issues tokens and leaves these behind: until replayLedger has caught up, the history cannot show what happened since.
+ * issues tokens and leaves these behind, until replayLedger has caught up.
  */
 export const HISTORY_TOKEN = "history_token";
 export const HISTORY_SEQ = "history_seq";
@@ -259,13 +259,17 @@ const KEPT_RECHECK_MS = 24 * 60 * 60_000;
 export const REPLAY_ROWS = 100_000;
 const REPLAY_PAGE = 1_000;
 
-/** The floor that the merge check uses. */
-export function historyFloor(store: Store): number {
+/**
+ * Whether the history says all it can. It does not from the first token on until it has been built (a workspace from
+ * before issue 129), nor after a rollback until it has caught up. The merge check cannot use it then: an agent's own
+ * leases may be missing from it as well as the later grants. A workspace that never issued a token is complete.
+ */
+export function historyComplete(store: Store): boolean {
   const last = store.lastFencingToken();
-  return last > knownToken(store) ? last + 1 : recordedFloor(store);
+  return last === 0 || (store.getMeta(HISTORY_FLOOR) !== undefined && last <= knownToken(store));
 }
 
-function recordedFloor(store: Store): number {
+export function historyFloor(store: Store): number {
   return store.getMeta(HISTORY_FLOOR) ?? 0;
 }
 
@@ -279,7 +283,7 @@ function knownUpTo(store: Store, token: number, seq: number): void {
 }
 
 function raiseFloor(store: Store, token: number): void {
-  if (token > recordedFloor(store)) store.putMeta(HISTORY_FLOOR, token);
+  if (token > historyFloor(store)) store.putMeta(HISTORY_FLOOR, token);
 }
 
 /** Records a row as it is written, unless earlier rows are still missing: replayLedger then reads this one with them. */
@@ -359,9 +363,8 @@ function readRows(store: Store, history: HistoryStore, since: number, known: num
 
 /** After a restore (docs/issues/078): tokens up to `carried` were issued, and their rows are gone with the state that was replaced. */
 export function noteRestored(store: Store, carried: number): void {
-  const last = store.lastFencingToken();
   // Without a complete history yet, the replay finds the same gap in the token numbers.
-  if (store.getMeta(HISTORY_FLOOR) === undefined || last > knownToken(store) || carried <= last) return;
+  if (!historyComplete(store) || carried <= store.lastFencingToken()) return;
   raiseFloor(store, carried);
   store.putMeta(HISTORY_TOKEN, carried);
 }
@@ -414,7 +417,7 @@ export function pruneHistory(store: Store, now: number, limits: HistoryLimits, w
     if (known === undefined) asked.set(id, (known = watched.covers(agentId, key)));
     return known;
   };
-  const floor = recordedFloor(store);
+  const floor = historyFloor(store);
   let more = false;
   let deleted = 0;
   let waiting = 0;

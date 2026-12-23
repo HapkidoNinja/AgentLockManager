@@ -120,6 +120,32 @@ describe("renderCheck", () => {
     expect(noAuthor.summary).toContain("its author is not known");
   });
 
+  describe("while the lease history is being built (docs/issues/129)", () => {
+    const TITLE = "Lease history is still being built";
+    const SENTENCE = "ALM is still building its lease history: this check fails for now, will run again by itself, and the author has nothing to fix for this.";
+
+    it("has its own title, says it runs again by itself, and asks the author for nothing", () => {
+      const r = render(result({ ok: false, buildingHistory: true }));
+      expect([r.conclusion, r.title]).toEqual(["failure", TITLE]);
+      expect(r.summary.split("\n")).toContain(SENTENCE);
+      expect(r.summary).not.toMatch(/claim|declare|new token|ALM-Fence|Fencing tokens|need a token/i);
+    });
+
+    it("still names the leases that block, and a failed gate", () => {
+      const gate = { required: true, status: "failed" as const, sha: "1".repeat(40), results: [] };
+      const r = render(result({ ok: false, buildingHistory: true, blocking: [holder("p")], gate }));
+      expect(r.title).toBe(`${TITLE}; 1 lease held by other agents; gate failed`);
+      expect(r.summary).toContain("### Held by other agents");
+      expect(r.summary.split("\n")).toContain(SENTENCE);
+    });
+
+    it("is a decision of its own, so the check is posted again once the history is there", () => {
+      const building = render(result({ ok: false, buildingHistory: true })).decision;
+      expect(building).not.toEqual(render(result({ ok: false })).decision);
+      expect(render(result()).decision).not.toHaveProperty("buildingHistory"); // decisions already posted stay the same
+    });
+  });
+
   it("fails on a stale fence and says why", () => {
     const r = render(result({ ok: false, fences: [{ key: "path:src/", fencingToken: 4, valid: false, problem: "superseded", currentToken: 8 }, { key: "migrations", fencingToken: 2, valid: true }] }));
     expect(r.conclusion).toBe("failure");

@@ -417,6 +417,7 @@ export interface ChangeCheckResult {
   /**
    * True when no other agent's live lease covers a changed path, every declared fence is valid, every
    * changed path the change's own agent leased has a passing fence, and, if the workspace's `mergeGate` is `required`, the gate for `headSha` passed.
+   * Never true with `buildingHistory`.
    */
   ok: boolean;
   /** Service time of the check. */
@@ -431,6 +432,11 @@ export interface ChangeCheckResult {
   fences: FenceCheck[];
   /** Changed paths that need a passing token, in input order. Absent when none does. */
   needsToken?: NeedsToken[];
+  /**
+   * The change names a recognised agent, and the token history that says what it leased is not complete yet
+   * (docs/issues/129). The change fails until it is. `fences` is then empty and `needsToken` absent: neither can be judged.
+   */
+  buildingHistory?: true;
   /** The green gate for `headSha` (issue 018). Absent when the request gave no `headSha`. */
   gate?: GateCheck;
   /** The live workspace escalation (issue 017), if any. Absent when there is none. */
