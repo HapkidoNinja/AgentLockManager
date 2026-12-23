@@ -1,0 +1,15 @@
+{
+  "name": "alm-stage-video",
+  "private": true,
+  "type": "module",
+  "description": "Records the partner demo with two real coding agents, for the video (README.md). Its dependencies stay out of the product.",
+  "scripts": {
+    "take": "node --disable-warning=ExperimentalWarning stage.ts",
+    "rehearse": "node --disable-warning=ExperimentalWarning stage.ts --stand-ins",
+    "film": "node film.mjs"
+  },
+  "dependencies": {
+    "@xterm/xterm": "6.0.0",
+    "node-pty": "1.1.0"
+  }
+}

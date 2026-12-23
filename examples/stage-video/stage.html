@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>ALM stage</title>
+<link rel="stylesheet" href="/xterm.css">
+<style>
+:root{--bg:#0c0e11;--panel:#14171c;--line:#2a2f37;--ink:#f3f1ec;--dim:#8d949e;--a:#f0b23e;--b:#58c4d4;--bad:#e8392c;--idle:#2a2f37;
+ --sans:Inter,"Segoe UI",system-ui,sans-serif;--mono:"JetBrains Mono","Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:#000;overflow:hidden}
+#film{position:absolute;left:0;top:0;width:1920px;height:1080px;transform-origin:0 0;background:var(--bg);color:var(--ink);font-family:var(--sans);overflow:hidden}
+#film>*{position:absolute}
+.tag{font:600 19px/1 var(--sans);color:var(--dim);white-space:nowrap}
+#bar{left:32px;right:32px;top:24px;height:32px;display:flex;justify-content:space-between;align-items:center}
+#bar b{font:800 23px/1 var(--sans)}
+#clock{font:500 21px/1 var(--mono);color:var(--dim)}
+.agent{background:var(--panel);border-radius:10px;overflow:hidden;border-top:6px solid var(--c)}
+.agent header{position:absolute;left:24px;right:24px;top:0;height:62px;display:flex;align-items:center;gap:18px}
+.agent h2{font:800 32px/1 var(--sans);color:var(--c)}
+.agent .src{margin-left:auto;display:flex;align-items:center;gap:10px;font:700 19px/1 var(--sans);color:var(--dim)}
+.agent .src.live{color:var(--ink)}
+.agent .src.live i{width:13px;height:13px;border-radius:50%;background:var(--bad)}
+.agent .view{position:absolute;left:24px;right:0;top:66px;bottom:74px;overflow:hidden}
+.agent .term{position:absolute;left:0;top:0}
+.agent footer{position:absolute;left:0;right:0;bottom:0;height:66px;padding:0 24px;display:flex;align-items:center;font:700 31px/1 var(--sans);border-top:1px solid var(--line);white-space:nowrap}
+.xterm .xterm-viewport{overflow:hidden!important;background:transparent!important}
+.xterm-scrollable-element>.scrollbar{display:none!important}
+#slab{border-radius:10px;overflow:hidden;background:var(--idle)}
+#slab .fill{position:absolute;inset:0}
+#slab .txt{position:absolute;inset:0;color:#0c0e11}
+#slab .txt>*{position:absolute;white-space:nowrap;line-height:1}
+#slab .what{font-weight:800}
+#slab .own{font-weight:900;letter-spacing:-.03em}
+#slab .tok{font-weight:900;letter-spacing:-.05em;font-variant-numeric:tabular-nums}
+#slab .say{font-weight:700}
+#slab .parts{display:flex;font-weight:700}
+#lease{position:absolute;left:0;right:0;bottom:0;background:rgba(12,14,17,.28)}
+#lease i{position:absolute;left:0;top:0;bottom:0;background:#0c0e11}
+#refused{position:absolute;left:0;right:0;bottom:0;background:var(--bad);color:#fff;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;transform-origin:50% 100%}
+#refused b{font:900 188px/1 var(--sans);letter-spacing:-.045em;white-space:nowrap}
+#refused span{font:800 84px/1 var(--sans);letter-spacing:-.025em;margin-top:14px;white-space:nowrap}
+#slabtag{left:36px}
+#evidence{left:32px;top:88px;width:1856px;border-radius:10px;overflow:hidden}
+#evidence iframe{border:0;position:absolute;left:0;top:0;transform-origin:0 0}
+#ring{position:absolute;border:6px solid var(--bad);border-radius:8px}
+#evtag{left:36px;font:800 84px/1.12 var(--sans);letter-spacing:-.035em;color:var(--ink)}
+#evtag small{display:block;font:600 21px/1 var(--sans);letter-spacing:0;color:var(--dim);margin-top:34px}
+#open canvas{position:absolute;left:0;top:0}
+#open,#close{left:0;top:0;width:1920px;height:1080px}
+.line{position:absolute;left:120px;right:120px;font:800 92px/1.06 var(--sans);letter-spacing:-.035em;text-wrap:balance}
+#close{display:flex;flex-direction:column;justify-content:center;padding:0 150px;background:var(--bg)}
+#close p{font:800 88px/1.1 var(--sans);letter-spacing:-.035em;text-wrap:balance}
+#close div{font:800 40px/1 var(--sans);margin-top:70px;color:var(--a)}
+#start{left:50%;bottom:36px;transform:translateX(-50%);font:800 34px/1 var(--sans);padding:24px 44px;border:0;border-radius:10px;background:var(--ink);color:#0c0e11;cursor:pointer}
+#start:disabled{opacity:.35;cursor:default}
+#start:focus-visible{outline:5px solid var(--b);outline-offset:4px}
+#note{left:32px;bottom:20px;padding:8px 0;background:var(--bg);font:600 24px/1.3 var(--sans);color:var(--dim);max-width:640px}
+[hidden]{display:none!important}
+</style></head><body>
+<div id="film">
+  <div id="bar"><b>Agent Lock Manager</b><span id="clock"></span></div>
+  <section class="agent" id="A" style="--c:var(--a)"><header><h2>Agent A</h2><span class="src"><i></i><span></span></span></header><div class="view"><div class="term"></div></div><footer></footer></section>
+  <section class="agent" id="B" style="--c:var(--b)"><header><h2>Agent B</h2><span class="src"><i></i><span></span></span></header><div class="view"><div class="term"></div></div><footer></footer></section>
+  <section id="slab"><div class="fill" id="f0"></div><div class="fill" id="f1"></div>
+    <div class="txt"><div class="what">Staging</div><div class="own"></div><div class="tok"></div><div class="say"></div><div class="parts"></div></div>
+    <div id="lease"><i></i></div>
+    <div id="refused"><b>WRITE REFUSED</b><span></span></div></section>
+  <div id="slabtag" class="tag"></div>
+  <section id="evidence"><iframe title="ALM's dashboard" width="1000" height="2400" style="transform:scale(1.856)"></iframe><div id="ring"></div></section>
+  <div id="evtag"></div>
+  <section id="open"><canvas width="1920" height="1080"></canvas><div class="line" id="l0"></div><div class="tag" id="opentag" style="position:absolute;left:36px;top:1032px">Illustration</div></section>
+  <section id="close"><p>An agent that has lost ownership must never be allowed to act as though it still owns the resource.</p><div>Agent Lock Manager</div></section>
+  <div id="note" hidden></div><button id="start" hidden>Start the take</button>
+</div>
+<script src="/xterm.js"></script><script src="/stage.js"></script></body></html>
