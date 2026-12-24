@@ -23,13 +23,16 @@
     "demo:deploy": "node --disable-warning=ExperimentalWarning examples/partner-demo/deploy.ts",
     "demo:contention": "node --disable-warning=ExperimentalWarning examples/partner-demo/contention.ts",
     "demo:history": "node --disable-warning=ExperimentalWarning examples/partner-demo/history.ts",
-    "build:cli": "node scripts/pack-cli.mjs"
+    "build:cli": "node scripts/pack-cli.mjs",
+    "test:postgres": "vitest run --config vitest.postgres.config.ts"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.0",
     "@cloudflare/workers-types": "^5.20261217.1",
     "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2",
     "wrangler": "^4.176.0"
