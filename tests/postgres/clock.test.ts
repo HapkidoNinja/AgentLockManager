@@ -1,6 +1,6 @@
 import type pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { check, enter, grant, LIFE, M, MARGIN, S, T0, World, write } from "./harness";
+import { check, enter, grant, LIFE, M, MARGIN, outcome, S, T0, World, write } from "./harness";
 import { random } from "./random";
 
 // G2d, G2i, G2j: the resource's clock steps, jumps and drifts. `t` is the real time, which is ALM's clock here.
@@ -12,7 +12,10 @@ beforeAll(async () => {
   a = await w.server.connect("agent_a");
 });
 afterAll(() => w?.destroy());
-beforeEach(() => w.reset());
+beforeEach(async () => {
+  await w.reset();
+  await w.tick(0);
+});
 
 /** What a check without the margin would say: the later of the clock and the time mark, against the grant's expiry. */
 const withoutMargin = async (expires: number) => (await w.admin.query("SELECT greatest(alm.clock(), time_mark) < to_timestamp($1::float8 / 1000) AS accepted FROM alm.state", [expires])).rows[0].accepted as boolean;
@@ -52,11 +55,46 @@ describe("G2i the clock steps back after expiry", () => {
     check("G2i", "Clock 4 s behind from then on: last accepted before expiry", { accepted: accepted > 0, last: last - T0 }, { accepted: true, last: life - MARGIN - 1_000 });
   });
 
-  it("KNOWN LIMIT: two failures at once, a clock that steps back while the operator process is stalled", async () => {
-    const g = grant("a", 1, { life: 60_000 });
-    await w.pass(T0 + 50_000, T0); // the last tick
-    await w.setClock(T0 + 50_500); // real time: T0 + 61 s, 11 s without a tick, and the clock has stepped back over them
-    check("G2i", "KNOWN LIMIT: clock steps back AND no tick for longer than M. The expired grant is accepted", await enter(a, g), "entered 1");
+  describe("G2o the clock steps back while the operator process is silent", () => {
+    // The worst case that is allowed for: the resource's clock is already S behind ALM's. `silent` is the real time since the
+    // last tick. The grant is the first one that the margin still lets through at that tick, so it expires M + 1 ms later.
+    // The clock goes back to where it was at the tick, so the silence cannot be seen on it.
+    const silence = async (silent: number, steppedBack: boolean, dead = false) => {
+      const tickAt = T0 + 100_000;
+      const expires = tickAt + M + 1;
+      await w.setClock(tickAt - S);
+      await w.admin.query("UPDATE alm.state SET time_mark = alm.clock(); UPDATE alm.operators SET time_mark = alm.clock()");
+      await w.tick(0);
+      if (dead) await w.killOperator();
+      await w.setClock(tickAt - S + (steppedBack ? 0 : silent));
+      const result = await enter(a, grant("a", 1, { issued: tickAt - 60_000, expires }));
+      if (dead) w.op = await w.server.connect("op");
+      return { result, expired: tickAt + silent >= expires };
+    };
+
+    it("is safe up to M of silence, to the millisecond", async () => {
+      for (const silent of [0, 1, M - 1, M]) check("G2o", `Silent for ${silent} ms, clock stepped back over it`, await silence(silent, true), { result: "entered 1", expired: false });
+    });
+
+    it("KNOWN LIMIT: beyond M, a process that hangs is not noticed, and an expired grant is accepted", async () => {
+      for (const silent of [M + 1, M + 1_000, 60_000]) check("G2o", `KNOWN LIMIT: hung for ${silent} ms, clock stepped back over it`, await silence(silent, true), { result: "entered 1", expired: true });
+    });
+
+    it("refuses when either failure comes alone, and when the process is dead", async () => {
+      check("G2o", `Hung for ${M + 1} ms, clock right`, await silence(M + 1, false), { result: "time_mark_stale", expired: true });
+      for (const silent of [1, M + 1, 60_000]) check("G2o", `Dead for ${silent} ms, clock stepped back over it`, await silence(silent, true, true), { result: "operator_absent", expired: silent > M });
+    });
+
+    it("notices a death inside an open transaction", async () => {
+      await a.query("BEGIN");
+      await a.query("SELECT alm.enter($1)", [grant("a", 1)]);
+      await a.query("UPDATE accounts SET v = 'x' WHERE id = 1");
+      await w.killOperator();
+      const next = await outcome(async () => (await a.query("UPDATE accounts SET v = 'y' WHERE id = 1")).command);
+      await a.query("ROLLBACK");
+      w.op = await w.server.connect("op");
+      check("G2o", "The operator process dies between two writes of one transaction", next, "operator_absent");
+    });
   });
 });
 
@@ -73,7 +111,7 @@ describe("G2j a clock that cannot be trusted", () => {
 
     const now = T0 + 21_000;
     await w.setClock(now); // the clock is mended
-    await w.admin.query("SELECT alm.reopen('op1')");
+    await w.reopen();
     check("G2j", "Reopened: a grant from before", await write(a, old, "x"), "issued_before_recovery");
     await w.pass(now + S + 1, now);
     check("G2j", "Reopened: a grant issued since", await write(a, grant("a", 1, { issued: now + S + 1 }), "new"), "committed");
@@ -127,7 +165,7 @@ describe("G2d any mix of steps", () => {
         if (step % 40 === 39) {
           offset = int(-S, S);
           await w.setClock(t + offset);
-          await w.admin.query("SELECT alm.reopen('op1')");
+          await w.reopen();
           ticked = t;
           seen.reopened++;
         }

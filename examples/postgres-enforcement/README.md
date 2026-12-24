@@ -39,15 +39,19 @@ COMMIT;
 - **Commit in batches.** One grant generation covers any number of transactions, each shorter than the limit.
 - **Wait in short attempts.** Set a `lock_timeout` and retry. Time spent waiting for the key counts towards your own transaction limit.
 - **If the key stays blocked,** call `alm.evict('<grant>')`. It ends the holder's session if that is over the limit, and does not need the operator process.
-- **Renew early.** A grant is refused 7 seconds before it expires.
+- **Renew early.** A grant is refused 7 seconds before it expires. That margin is a provisional bound, not proof that an expired grant can never work: see open issue 1 in the guarantees.
 
 ## What the operator does
 
 | Event | What happens | What a person does |
 |---|---|---|
-| The operator process stops | New protected writes are refused within 2 seconds | Start it again |
+| The operator process stops | New protected writes are refused: at once if it died, within 2 seconds if it hangs | Start it again |
 | It starts, or PostgreSQL restarts | Every earlier grant is refused. Agents go on once ALM has renewed theirs, after about 5 seconds | Nothing |
 | Promotion, or a restored backup or snapshot | Everything is refused, and the process exits and says so | Check that it is the right database, then `SELECT alm.reopen('<operator id>')` |
 | The clock is wrong by more than 5 seconds | Everything is refused | Mend the clock, then `alm.reopen` |
+
+The limits are in `alm.config`. Making one weaker than tested needs a reason in `weaker_because`, and `alm.check_setup()` then reports it.
+
+**After a failover, shut the old primary off.** Nothing here stops it from accepting writes.
 
 Keep the operator process's `--state` file off the database's disk, so that one snapshot does not take both back.

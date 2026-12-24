@@ -53,6 +53,8 @@ export async function runOperator(o: OperatorOptions, signal: AbortSignal): Prom
       if (performance.now() - last > TICK_LIMIT_MS) throw new Error("suspended while starting"); // as for a tick, below
       writeSeq(o.stateFile, Number(start.rows[0].seq));
       log("started");
+      const { rows: limits } = await client.query("SELECT alm.weakened() AS w");
+      if (limits[0].w) log(`WARNING: ${limits[0].w}`);
       while (!signal.aborted) {
         // From the start of one tick to the start of the next, on the monotonic clock: a slow tick is counted, never lost.
         const now = performance.now();

@@ -246,6 +246,18 @@ describe("G5 no bypass", () => {
     await a.query("RESET search_path; DISCARD TEMP");
   });
 
+  it("does not let a limit be weakened without a reason on record", async () => {
+    const set = (sql: string) => outcome(async () => (await w.admin.query(`UPDATE alm.config SET ${sql}`)).command);
+    const refused = 'new row for relation "config" violates check constraint "weaker_needs_a_reason"';
+    for (const weaker of ["skew = '4.999 seconds'", "max_mark_age = '2.001 seconds'", "max_grant_life = '301 seconds'", "max_transaction = '61 seconds'"]) check("G5d", `Weaker, without a reason: ${weaker}`, await set(weaker), refused);
+    check("G5d", "An empty reason", await set("skew = '1 second', weaker_because = ' '"), 'new row for relation "config" violates check constraint "config_weaker_because_check"');
+    check("G5d", "A margin longer than the grants", await set("max_grant_life = '7 seconds'"), 'new row for relation "config" violates check constraint "limits_make_sense"');
+    check("G5d", "Stricter, without a reason", await set("skew = '6 seconds', max_mark_age = '1 second', max_grant_life = '1 minute', max_transaction = '30 seconds'"), "UPDATE");
+    await set("skew = DEFAULT, max_mark_age = DEFAULT, max_grant_life = DEFAULT, max_transaction = '61 seconds', weaker_because = 'nightly job'");
+    check("G5d", "Weaker, with a reason: the setup check reports it for as long as it stands", (await w.admin.query("SELECT problem FROM alm.check_setup()")).rows, [{ problem: "limits are weaker than tested: grant life 00:05:00, skew 00:00:05, mark age 00:00:02, transaction 00:01:01. Reason given: nightly job" }]);
+    await set("max_transaction = DEFAULT, weaker_because = NULL");
+  });
+
   it("finds a setup that would let an agent around it", async () => {
     const problems = async () => (await w.admin.query("SELECT problem FROM alm.check_setup() ORDER BY 1")).rows.map((r) => r.problem);
     check("G5c", "This setup", await problems(), []);

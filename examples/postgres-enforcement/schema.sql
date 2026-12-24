@@ -25,7 +25,13 @@ CREATE TABLE alm.config (
   -- M: the longest the operator process may leave the time mark without advancing it.
   max_mark_age    interval NOT NULL DEFAULT '2 seconds',
   -- L: the longest a protected transaction may stay open.
-  max_transaction interval NOT NULL DEFAULT '60 seconds'
+  max_transaction interval NOT NULL DEFAULT '60 seconds',
+  -- The defaults are what was tested. A limit on the weaker side of one needs a reason here, which check_setup() and the
+  -- operator process then report for as long as it stands. The stricter side needs none.
+  weaker_because  text CHECK (weaker_because ~ '\S'),
+  CONSTRAINT limits_make_sense CHECK (skew >= '0' AND max_mark_age > '0' AND max_transaction >= '0' AND max_grant_life > skew + max_mark_age),
+  CONSTRAINT weaker_needs_a_reason CHECK (weaker_because IS NOT NULL
+    OR (max_grant_life <= '5 minutes' AND skew >= '5 seconds' AND max_mark_age <= '2 seconds' AND max_transaction <= '60 seconds'))
 );
 
 -- One row: what the resource knows about time, and about which database it is.
@@ -40,7 +46,8 @@ CREATE TABLE alm.state (
   started   timestamptz NOT NULL
 );
 
-CREATE TABLE alm.operators (id text PRIMARY KEY, time_mark timestamptz NOT NULL, seq bigint NOT NULL);
+-- `session` and `session_start` are the database session that ticked last.
+CREATE TABLE alm.operators (id text PRIMARY KEY, time_mark timestamptz NOT NULL, seq bigint NOT NULL, session int, session_start timestamptz);
 CREATE TABLE alm.signing_keys (kid text PRIMARY KEY, secret bytea NOT NULL CHECK (octet_length(secret) >= 32));
 CREATE TABLE alm.agents (role_name name PRIMARY KEY, agent_id text NOT NULL);
 -- The mark of each key, the newest time of issue seen for it, and the transaction that entered last, with its grant's expiry.
@@ -61,6 +68,14 @@ CREATE FUNCTION alm.clock() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$ SELE
 CREATE FUNCTION alm.lineage() RETURNS text LANGUAGE sql VOLATILE AS $$
   SELECT (SELECT system_identifier FROM pg_control_system()) || '/' || left(pg_walfile_name(pg_current_wal_lsn()), 8) $$;
 
+CREATE FUNCTION alm.session_start() RETURNS timestamptz LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid() $$;
+
+-- Why the limits are weaker than what was tested, or null when they are not.
+CREATE FUNCTION alm.weakened() RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT format('limits are weaker than tested: grant life %s, skew %s, mark age %s, transaction %s. Reason given: %s', max_grant_life, skew, max_mark_age, max_transaction, weaker_because)
+  FROM alm.config WHERE max_grant_life > '5 minutes' OR skew < '5 seconds' OR max_mark_age > '2 seconds' OR max_transaction > '60 seconds' $$;
+
 -- The resource's idea of now, or a refusal when it has none it can trust.
 CREATE FUNCTION alm.trusted_now() RETURNS timestamptz LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE s alm.state; c alm.config; t timestamptz;
@@ -71,6 +86,9 @@ BEGIN
   SELECT * INTO c FROM alm.config;
   t := alm.clock();
   IF s.lineage <> alm.lineage() OR s.started <> pg_postmaster_start_time() THEN PERFORM alm.refuse('instance_changed'); END IF;
+  -- An operator process that died has no session, whatever the clock says. One that hangs still has, and only the clock shows it.
+  PERFORM pg_stat_clear_snapshot(); -- or a transaction would go on seeing the sessions it saw first
+  IF NOT EXISTS (SELECT FROM alm.operators o JOIN pg_stat_activity a ON a.pid = o.session AND a.backend_start = o.session_start) THEN PERFORM alm.refuse('operator_absent'); END IF;
   IF t < s.time_mark - c.skew THEN PERFORM alm.refuse('clock_untrusted'); END IF;
   IF t > s.time_mark + c.max_mark_age THEN PERFORM alm.refuse('time_mark_stale'); END IF;
   RETURN greatest(t, s.time_mark);
@@ -166,6 +184,7 @@ CREATE FUNCTION alm.check_setup() RETURNS TABLE (problem text) LANGUAGE sql STAB
     WHERE NOT r.rolsuper AND pg_has_role(r.oid, c.relowner, 'MEMBER')
   UNION ALL SELECT format('role %s is a member of %s', role_name, p) FROM alm.agents JOIN pg_roles r ON r.rolname = role_name
     CROSS JOIN unnest(ARRAY['alm_owner', 'alm_operator', 'pg_signal_backend', 'pg_write_server_files', 'pg_execute_server_program']) p WHERE NOT r.rolsuper AND pg_has_role(r.oid, p, 'MEMBER')
+  UNION ALL SELECT w FROM alm.weakened() w WHERE w IS NOT NULL
   UNION ALL SELECT 'prepared transactions are switched on' WHERE current_setting('max_prepared_transactions')::int > 0
   UNION ALL SELECT format('table %s is not guarded', relid::regclass) FROM alm.protected
     WHERE (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid = relid AND t.tgfoid = 'alm.guard()'::regprocedure AND t.tgenabled = 'A') <> 1
@@ -188,7 +207,7 @@ BEGIN
   IF n IS NULL OR n < last_seq OR (SELECT lineage FROM alm.state) <> alm.lineage() THEN PERFORM alm.refuse('recovery_required'); END IF;
   UPDATE alm.state SET time_mark = greatest(time_mark, alm.clock()), started = pg_postmaster_start_time() RETURNING time_mark INTO m;
   UPDATE alm.state SET floor = greatest(floor, m + (SELECT skew FROM alm.config));
-  UPDATE alm.operators SET time_mark = m, seq = seq + 1 WHERE id = op RETURNING seq INTO n;
+  UPDATE alm.operators SET time_mark = m, seq = seq + 1, session = pg_backend_pid(), session_start = alm.session_start() WHERE id = op RETURNING seq INTO n;
   RETURN n;
 END $$;
 
@@ -200,7 +219,8 @@ DECLARE n bigint; m timestamptz;
 BEGIN
   IF elapsed_ms IS NULL OR elapsed_ms < 0 THEN RAISE EXCEPTION 'elapsed_ms must not be negative'; END IF;
   IF (SELECT lineage <> alm.lineage() OR started <> pg_postmaster_start_time() FROM alm.state) THEN PERFORM alm.refuse('instance_changed'); END IF;
-  UPDATE alm.operators SET time_mark = greatest(time_mark + elapsed_ms * interval '1 millisecond', alm.clock()), seq = seq + 1 WHERE id = op RETURNING seq, time_mark INTO n, m;
+  UPDATE alm.operators SET time_mark = greatest(time_mark + elapsed_ms * interval '1 millisecond', alm.clock()), seq = seq + 1,
+      session = pg_backend_pid(), session_start = alm.session_start() WHERE id = op RETURNING seq, time_mark INTO n, m;
   IF n IS NULL THEN PERFORM alm.refuse('recovery_required'); END IF;
   UPDATE alm.state SET time_mark = greatest(time_mark, m);
   RETURN n;
@@ -236,6 +256,7 @@ BEGIN
   SELECT * INTO m FROM alm.marks WHERE key = g->>'key';
   IF (g->>'generation')::bigint < m.generation THEN PERFORM alm.refuse('superseded'); END IF;
   IF (SELECT alm.may_have_expired(greatest(alm.clock(), time_mark), m.issued, (g->>'expires')::timestamptz) FROM alm.state) THEN PERFORM alm.refuse('expired'); END IF;
+  PERFORM pg_stat_clear_snapshot();
   -- An open transaction that raised the mark has put its id in the xmax of the row version everyone else sees.
   SELECT xmax INTO holder FROM alm.marks WHERE key = g->>'key';
   SELECT l.pid, a.xact_start INTO victim, since FROM pg_locks l JOIN pg_stat_activity a USING (pid)
@@ -258,11 +279,11 @@ BEGIN
 END $$;
 
 -- Opens the resource for an operator process that is new, or after a recovery or an untrusted clock. Whoever calls it says
--- that this is the right database and that its clock is right. The floor makes every earlier grant useless.
+-- that this is the right database and that its clock is right. Writes start once the operator process ticks. The floor makes every earlier grant useless.
 CREATE FUNCTION alm.reopen(op text) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE t timestamptz := alm.clock();
 BEGIN
-  INSERT INTO alm.operators VALUES (op, t, 0) ON CONFLICT (id) DO UPDATE SET time_mark = t, seq = 0;
+  INSERT INTO alm.operators VALUES (op, t, 0) ON CONFLICT (id) DO UPDATE SET time_mark = t, seq = 0, session = NULL, session_start = NULL;
   DELETE FROM alm.operators WHERE id <> op;
   UPDATE alm.state SET time_mark = t, floor = t + (SELECT skew FROM alm.config), lineage = alm.lineage(), started = pg_postmaster_start_time();
 END $$;
@@ -280,7 +301,7 @@ DO $$ DECLARE x regclass; f regprocedure; BEGIN
 END $$;
 GRANT USAGE ON SCHEMA alm TO alm_owner, alm_operator;
 GRANT EXECUTE ON FUNCTION alm.refuse(text), alm.clock(), alm.lineage() TO alm_owner;
-GRANT EXECUTE ON FUNCTION alm.operator_start(text, bigint), alm.tick(text, double precision), alm.enforce_limit() TO alm_operator;
+GRANT EXECUTE ON FUNCTION alm.operator_start(text, bigint), alm.tick(text, double precision), alm.enforce_limit(), alm.weakened() TO alm_operator;
 
 -- Makes a login role an agent. The table privileges it needs are granted separately.
 CREATE FUNCTION alm.add_agent(r name, id text) RETURNS void LANGUAGE plpgsql AS $$

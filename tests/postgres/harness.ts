@@ -115,6 +115,7 @@ export class World {
     // The floor shuts out grants issued up to S after opening. Tests start with it out of the way, but in the past.
     await w.admin.query("UPDATE alm.state SET floor = time_mark - interval '1 hour'");
     w.op = await w.server.connect("op");
+    if (options.simulated !== false) await w.tick(0);
     return w;
   }
 
@@ -159,6 +160,17 @@ export class World {
   async pass(to: number, from: number): Promise<void> {
     await this.setClock(to);
     await this.tick(to - from);
+  }
+  /** What a person does after a recovery or a wrong clock. The operator process then ticks again. */
+  async reopen(): Promise<void> {
+    await this.admin.query("SELECT alm.reopen('op1')");
+    await this.tick(0);
+  }
+  /** The operator process dies: its session goes with it. */
+  async killOperator(): Promise<void> {
+    const pid = await pidOf(this.op);
+    await this.op.end();
+    await sessionGone(this, pid);
   }
   /** Back to the start: the clock, the marks and the table. */
   async reset(): Promise<void> {

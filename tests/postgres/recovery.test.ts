@@ -37,14 +37,14 @@ async function afterwards(id: string, expected: { lineageChanged: boolean }): Pr
   check(id, "The old owner's unexpired grant, and the new owner's", [await write(a, old, "x"), await write(b, newer, "x")], ["instance_changed", "instance_changed"]);
   check(id, "The operator process cannot open it by itself", [await w.tick(4_000), await w.operatorStart(), await write(a, old, "x")], ["instance_changed", "recovery_required", "instance_changed"]);
 
-  await w.admin.query("SELECT alm.reopen('op1')");
+  await w.reopen();
   check(id, "A person reopens it, without raising a mark: the old owner is still refused", [await w.mark(), await write(a, old, "x"), await w.value()], [1, "issued_before_recovery", "a"]);
 
   // What would have happened without any of this.
   await w.admin.query("UPDATE alm.state SET floor = '-infinity'");
   check(id, "CONTROL: without the protection, the old owner writes over the lost state", [await write(a, old, "STALE"), await w.value()], ["committed", "STALE"]);
 
-  await w.admin.query("SELECT alm.reopen('op1')");
+  await w.reopen();
   await w.pass(now + S + 1, now);
   const renewed = grant("b", 2, { issued: now + S + 1 });
   check(id, "ALM renews for the current owner only: it goes on, and the old one stays out", [await write(b, renewed, "b again"), await write(a, old, "x"), await w.value()], ["committed", "superseded", "b again"]);

@@ -38,7 +38,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | # | Guarantee | Mechanism | Status today |
 |---|---|---|---|
 | **G1 Authenticity** | A write is refused unless ALM issued its grant, unaltered, for this resource and key | Signature checked inside the database | **Prototype in CI.** Today's tokens are plain integers, and the examples accept an invented one |
-| **G2 Expiry** | No protected write statement starts once its grant has expired **by ALM's clock**, as long as the resource's clock was within S of it when the resource was opened, and the operator process has not stalled while that clock steps back. A write made *before* expiry can still commit after it, within L and only while no newer generation has entered | Expiry in the grant, checked at enter and at each write against the later of the clock and the time mark, plus a margin of M + S. The operator ends transactions older than L | ALM's own leases: **Holds**. At the resource: **Prototype in CI** |
+| **G2 Expiry** | No protected write statement starts once its grant has expired by ALM's clock, **under the clock and operator conditions in open issue 1**. This is a bound under tested assumptions, not an absolute guarantee. A write made *before* expiry can still commit after it, within L and only while no newer generation has entered | Expiry in the grant, checked at enter and at each write against the later of the clock and the time mark, plus a margin of M + S. The operator ends transactions older than L | ALM's own leases: **Holds**. At the resource: **Prototype in CI** |
 | **G3 Supersession** | Once the resource has accepted generation N for a key, no lower generation can commit a write under that key. After a restore or failover, no grant from before it is accepted | The mark is raised in the same transaction as the write, and its row lock is held until commit. The resource stores which database instance it belongs to, and raises the floor when that changes | **Example only** on SQLite, **Prototype in CI** on PostgreSQL |
 | **G4 Identity** | A grant works only for the agent it names | One database role per agent, compared with the grant | ALM's API: **Holds**. At the resource: **Prototype in CI** |
 | **G5 No bypass** | An agent's own database role cannot write to a protected table without a grant, or change what enforces this | Guard trigger; the agent's role owns nothing and cannot read the signing secret | **Prototype in CI** |
@@ -47,8 +47,12 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 
 ## Open issues
 
-1. **The clock gap is closed for one failure, not for two at once.** A grant is now refused M + S (7 seconds) before it expires, which covers the time in which nobody would notice a backward step. In CI, 2,000 random steps of the clock and the operator process do not revive an expired grant, and a check without the margin would have revived some in every run. It still happens if the clock steps back **and** the operator process has been stalled for longer than M over the same moment. A test shows that. Two operator processes make it less likely.
-2. **An open transaction no longer depends on the operator process.** A waiting owner can end the session that blocks it, once that is over L (`alm.evict`). Writing still needs an operator process: without one, new protected writes are refused within M. So a dead operator process blocks work, but no longer without a remedy for the open transaction.
+1. **Unresolved: the clock steps back while the operator process hangs.** If both happen over the same moment, and the process hangs for longer than M, **an expired grant is accepted**. A test in CI shows it, one millisecond past M. The 7-second margin (M + S) limits this risk. It does not prove that an expired grant can never be revived.
+   - **It holds if** the resource's clock is within S of ALM's when the resource is opened, and the operator process is never silent for longer than M while that clock steps back. Under those conditions the tests find no revived grant: at every boundary up to M, and in 2,000 random steps of the clock and the process.
+   - **It does not hold** under arbitrary clock behaviour, and nothing may describe it as unconditional.
+   - **A process that has died is noticed** by its missing database session, whatever the clock says. One that hangs, is suspended, or sits on a host that vanished without closing the connection still looks present.
+   - Two operator processes on separate hosts make the combination less likely, not impossible.
+2. **An open transaction no longer depends on the operator process.** A waiting owner can end the session that blocks it, once that is over L (`alm.evict`). Writing still needs an operator process: without one, new protected writes are refused. So a dead operator process blocks work, but no longer without a remedy for the open transaction.
 3. **Recovery** has three separate cases, each tested in CI with a control that shows the old owner writing when the protection is off:
 
 | Case | What PostgreSQL shows | What keeps the old owner out |
@@ -57,7 +61,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | A base backup is started | **Nothing**, unless it goes through archive recovery | The server's start time, the operator process's memory, then the floor |
 | A snapshot is put back in place | **Nothing** | The same. If the operator process lost its memory too, the floor alone |
 
-Still open: a virtual machine snapshot that includes memory, where PostgreSQL never restarts; and a failover where the old primary goes on accepting writes. Neither is tested, and neither is claimed. The tests run on one machine, with a data directory copied after a crash in place of a real disk snapshot.
+Still open: a virtual machine snapshot that includes memory, where PostgreSQL never restarts; and a failover where the old primary goes on accepting writes. Neither is tested, and neither is claimed. What the tests establish is that the *recovered* database refuses old grants. They say nothing about an old primary that is still running: it has its own marks and its own operator process, so it would go on accepting its owner's grants. The failover procedure must shut it off. The tests run on one machine, with a data directory copied after a crash in place of a real disk snapshot.
 
 ## What each one does not cover
 
@@ -82,6 +86,8 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
 | Moves backward by up to S | The time mark goes on, counted by the operator process, and is used instead |
 | More than S behind the time mark | Every protected write is refused until a person mends the clock and reopens the resource. A clock that jumps far ahead and returns ends here too |
 | More than M ahead of the time mark | Refused: either the clock jumped or the operator process has stopped |
+| Any, and no operator process has a session | Refused |
+| Steps back while the operator process hangs for longer than M | **Not noticed.** Open issue 1 |
 
 - **Why the operator process keeps the time mark.** A refused request rolls back, so it cannot record the time at which it was refused. The process counts on whether or not anyone is writing.
 - **Starting it raises the floor.** Nobody counted while it was away, so every grant issued before is refused, and agents go on once ALM has renewed theirs, after about S.
@@ -121,7 +127,7 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
 
 **Waiting counts.** An owner that waits for the key in one long attempt uses up its own L, and can be ended with the holder. It should wait in short attempts.
 
-**If the operator process stops,** new protected writes are refused within M. If it is suspended and resumes, it goes on by itself.
+**If the resource cannot tell that an operator process is current, it refuses.** One that died is noticed at the next write, because its session is gone. One that hangs is noticed within M, unless the clock steps back (open issue 1). If it is suspended and resumes, it goes on by itself.
 
 **Prepared transactions must be off** (`max_prepared_transactions = 0`, PostgreSQL's default). One would keep the lock after its session was ended. The setup check verifies this.
 
@@ -150,7 +156,8 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 | **G2k** Grant expires between two transactions | The next transaction is refused | CI |
 | **G2l** Enter under `REPEATABLE READ` | Refused | CI |
 | **G2m** Agent tries to change the time mark, the limit, the record, or end the operator process's session | All refused | CI |
-| **G2n** Stop the operator process | New protected writes are refused within M | CI |
+| **G2n** Stop the operator process | New protected writes are refused, at once if it died and within M if it hangs | CI |
+| **G2o** The clock steps back over a silence of the operator process, at 0, 1, M - 1, M, M + 1 ms and beyond, with the resource's clock already S behind | Up to M: nothing expired is accepted. Beyond M: refused if the process died. **If it hangs, an expired grant is accepted** | CI, with a simulated clock. Known limit |
 | **G3a** Owner stalls, a newer owner writes, the old one resumes with an *unexpired* grant | Refused, nothing is kept | CI; also `tests/fenced-migration.test.ts` (SQLite, no expiry) |
 | **G3b** New owner enters without writing, then the old one tries | Refused | CI |
 | **G3c** Both enter at the same moment, many times over | Commits are never out of generation order | CI: 5 seeds of 200 generations over 8 connections, all 8 waiting at once in every round |
@@ -163,6 +170,7 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 | **G5a** Write with no grant | Refused | CI |
 | **G5b** As the agent: drop or disable the trigger, replace the guard, edit the mark, read the secret, issue a grant, truncate, switch role | All refused | CI |
 | **G5c** Setup check finds an agent role that owns a protected table or is a superuser, or prepared transactions switched on | Setup fails | CI |
+| **G5d** Weaken a limit without a reason, with one, and set a margin longer than a grant | Refused; accepted, and reported by the setup check and the operator process; refused | CI |
 | **G6a** Stop ALM during protected work | No write starts after one grant lifetime, none commits more than L later, and no second owner appears | CI, with ALM's engine for the leases |
 | **G6b** Owner freezes in an open transaction | New owner gets in within the stated limit, and the frozen write is not kept | CI |
 | **G6c** The operator process is dead and an open transaction blocks the new owner | The session is ended without that process | CI |
@@ -182,9 +190,7 @@ Accepted by the owner, December 2026:
 3. **Signature:** HMAC, one secret per resource, with a key id. ALM stores the secret, as it already does for probes.
 4. **S = 5 seconds**, as the largest permitted difference between ALM's clock and the resource's.
 5. **L = 60 seconds**, as an operational default only. A long job commits in batches shorter than L, all under one generation (G3d). A grant's life and a transaction's life are separate limits.
+6. **M = 2 seconds**, and a margin of M + S = 7 seconds before expiry. Accepted as a provisional engineering limit: it bounds a risk and proves nothing about arbitrary clock behaviour.
+7. **Limits can be changed, but not weakened silently.** A larger M, L or grant life, or a smaller S, than the values here is refused unless a reason is recorded with it. The setup check then fails and the operator process warns at each start, for as long as it stands. The tests vouch only for the values here.
 
-Proposed with the prototype, for review:
-
-6. **M = 2 seconds**, and the margin of M + S before expiry.
-
-**The numbers are provisional.** None is a design invariant, all are configurable by the operator, and no customer workload supports them yet. What is fixed is that enforcement does not depend on the agent's cooperation, and that every failure above is tested.
+**The numbers are provisional.** None is a design invariant, all are configurable by the operator, and no customer workload supports them yet. What is fixed is that enforcement does not depend on the agent's cooperation, and that a failure which is not tested is named as such.

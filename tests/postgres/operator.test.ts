@@ -99,6 +99,20 @@ describe("the transaction limit, with the limit moved instead of waiting for it"
       check("G6c", "The operator process is back: the new owner enters at once", await enter(waiter, newer), "entered 2");
     });
 
+    it("works when the operator process is dead, not only silent", async () => {
+      await w.setClock(T0);
+      const { pid } = await frozen();
+      await w.killOperator();
+      await w.admin.query("UPDATE alm.config SET max_transaction = '0'");
+      const newer = grant("b", 2);
+      check("G6c", "Dead operator process: the waiting owner ends the session", (await evict(b, newer)) === pid, true);
+      await sessionGone(w, pid);
+      check("G6c", "Dead operator process: but it cannot write yet", await enter(b, newer), "operator_absent");
+      w.op = await w.server.connect("op");
+      await w.tick(0);
+      check("G6c", "The operator process is back: the new owner enters", await enter(b, newer), "entered 2");
+    });
+
     it("cannot be hidden from with savepoints", async () => {
       await w.setClock(T0);
       const { pid } = await frozen("SAVEPOINT s1; UPDATE accounts SET v = 'more' WHERE id = 1; RELEASE s1; SAVEPOINT s2");
@@ -131,7 +145,7 @@ describe("the operator process itself, in real time", () => {
   beforeAll(async () => {
     w = await World.create({ simulated: false });
     // A short skew keeps the pause after each start short. The limits' defaults are tested above.
-    await w.admin.query("UPDATE alm.config SET max_transaction = '2 seconds', skew = '2 seconds'");
+    await w.admin.query("UPDATE alm.config SET max_transaction = '2 seconds', skew = '2 seconds', weaker_because = 'shorter waits in this test'");
     state = mkdtempSync(join(tmpdir(), "almop-"));
   });
   afterAll(async () => {
@@ -161,6 +175,8 @@ describe("the operator process itself, in real time", () => {
   it("ends a frozen transaction in time, and is safe to kill, to freeze and to start again", async () => {
     const [a, b] = [await w.server.connect("agent_a"), await w.server.connect("agent_b")];
     let p = await start();
+    await until("it reports the limits", async () => output.includes("WARNING"));
+    check("G5d", "The operator process says at each start that the limits are weaker than tested, and why", output.includes("WARNING: limits are weaker than tested") && output.includes("shorter waits in this test"), true);
     await accepted(a, "a", 1);
 
     await a.query(NO_TIMEOUTS);
@@ -182,8 +198,8 @@ describe("the operator process itself, in real time", () => {
 
     check("G6b", "The new owner, which was waiting in short attempts, enters", [...new Set(attempts)], ["canceling statement due to lock timeout", "entered 2"]);
     p.kill("SIGKILL");
-    await until("writes are refused", async () => (await enter(b, before)) === "time_mark_stale");
-    check("G2n", "Operator process killed: writes are refused", await write(b, before, "x"), "time_mark_stale");
+    await until("writes are refused", async () => (await enter(b, before)) === "operator_absent");
+    check("G2n", "Operator process killed: writes are refused at once, by its missing session", await write(b, before, "x"), "operator_absent");
     p = await start();
     check("G2n", "Started again: a grant from before", await enter(b, before), "issued_before_recovery");
     await accepted(b, "b", 2);
