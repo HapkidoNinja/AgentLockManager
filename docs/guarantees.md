@@ -25,6 +25,8 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 - **Mark:** the newest generation the resource has accepted for a key, stored in the resource.
 - **Skew limit (S):** the largest difference between ALM's clock and the resource's that is tolerated.
 - **Transaction limit (L):** the longest a protected transaction may stay open, enforced by the operator.
+- **Time mark:** the latest time the resource has seen on its own clock, stored in the resource and never lowered.
+- **Operator process:** a small process the operator runs beside the database, under a role no agent can use. About once a second it advances the time mark and ends transactions older than L.
 - **Enter:** the first step of a protected transaction. The resource checks the grant and raises the mark.
 
 **A valid, unexpired grant does not prove current ownership.** It proves that ALM issued it, to whom, for what and until when. Only the mark tells the resource that a newer owner exists.
@@ -34,8 +36,8 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | # | Guarantee | Mechanism | Status today |
 |---|---|---|---|
 | **G1 Authenticity** | A write is refused unless ALM issued its grant, unaltered, for this resource and key | Signature checked inside the database | **Prototyped.** Today's tokens are plain integers, and the examples accept an invented one |
-| **G2 Expiry** | No protected write statement starts once its grant has expired by the resource's clock. A write made *before* expiry can still commit after it, within L and only while no newer generation has entered | Expiry in the grant, checked against the wall clock at enter and at each write. The operator ends transactions older than L | ALM's own leases: **Holds**. At the resource: **Prototyped** |
-| **G3 Supersession** | Once the resource has accepted generation N for a key, no lower generation can commit a write under that key | The mark is raised in the same transaction as the write, and its row lock is held until commit | **Example only** on SQLite, **Prototyped** on PostgreSQL |
+| **G2 Expiry** | No protected write statement starts once its grant has expired by the resource's clock. A write made *before* expiry can still commit after it, within L and only while no newer generation has entered | Expiry in the grant, checked at enter and at each write against the later of the clock and the time mark. The operator ends transactions older than L | ALM's own leases: **Holds**. At the resource: **Prototyped** |
+| **G3 Supersession** | Once the resource has accepted generation N for a key, no lower generation can commit a write under that key. After a restore or failover, writes are refused until an operator reopens the resource | The mark is raised in the same transaction as the write, and its row lock is held until commit. The resource stores which database instance it belongs to | **Example only** on SQLite, **Prototyped** on PostgreSQL |
 | **G4 Identity** | A grant works only for the agent it names | One database role per agent, compared with the grant | ALM's API: **Holds**. At the resource: **Prototyped** |
 | **G5 No bypass** | An agent's own database role cannot write to a protected table without a grant, or change what enforces this | Guard trigger; the agent's role owns nothing and cannot read the signing secret | **Prototyped** |
 | **G6 Partition** | Losing contact with ALM never lets a second owner in, and never extends a grant | The resource decides alone, from the grant and the mark. No contact means no renewal | ALM and CLI: **Holds**. At the resource: **Missing** |
@@ -60,16 +62,21 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | Behind ALM's by up to S | Accepted. The window grows by the difference |
 | Behind by more than S | A grant whose time of issue is more than S in the future is refused, and the operator is alerted |
 | Ahead | Grants are refused early, or always. Safe, but blocked |
-| Moves backward | Time is taken as the later of the clock and the newest time of issue accepted for that key, so it never falls behind what ALM has signed |
-| Cannot be trusted | The operator disables the key, and every protected write is refused until the clock is fixed |
+| Moves backward by up to S | The time mark is used instead. An expired grant stays expired |
+| More than S behind the time mark | Every protected write is refused until an operator resets it. A clock that jumps far ahead and returns ends here too |
+| More than S ahead of the time mark | Refused: either the clock jumped or the operator process has stopped |
 
-**What remains:** if the clock steps back by S or less, a grant that had just expired can work again for up to that long. If it steps back further and no newer grant arrives, old grants issued more than S ahead of it are refused. A clock an attacker controls defeats G2, but not G1, G3 or G4.
+- **Why the operator process keeps the time mark.** A refused request rolls back, so it cannot record the time at which it was refused. The process advances the mark whether or not anyone is writing.
+- **What remains.** If the clock steps back after a grant expires but before the next advance, about a second, that grant can work again for up to the size of the step, at most S. A clock an attacker controls defeats G2, but not G1, G3 or G4.
+- **Isolation level.** Protected transactions must use `READ COMMITTED`. Under a stricter level PostgreSQL would show the check an old time mark, so enter refuses them.
 
 **G3.**
 - **A newer generation that exists but has not entered fences nobody.** In the prototype, the old holder could still write after generation 2 was issued. So a new owner must enter, and commit that, *before* it reads or plans anything. In the prototype, entering without writing was enough to stop the old holder.
 - This matters most after a takeover, because the old lease may have time left. With default settings a takeover is possible after 3 minutes, on a lease that would have run for 15. Revocation and release leave the same gap.
 - An old transaction that is already open finishes before the new owner gets in. It is ordered before the new owner, not refused.
-- Restoring the database from a backup restores an old mark. The runbook must raise the marks before agents reconnect.
+- **Restore and failover can lose the mark, and the time mark with it.** In the prototype, a standby was promoted that had not received generation 2. The old owner could then write again with its unexpired grant. So the resource stores its system identifier and timeline, and refuses every protected write once they differ. The operator then raises each mark to the highest generation ALM has issued for its key, and reopens.
+- The timeline must come from the current write-ahead log position. PostgreSQL's checkpoint record still showed the old timeline just after promotion.
+- **Not detected:** a disk or volume snapshot put back under the same identifier and timeline. That needs the runbook. Until the marks are raised, G2 and G3 do not hold.
 
 **G4.**
 - Two processes using the same agent's credentials are one agent. They are not fenced from each other.
@@ -86,7 +93,11 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | ALM is down | No new grants. No new protected write starts after one grant lifetime plus S, and open transactions end within L |
 | Owner freezes inside an open transaction | Nobody else can enter until it ends. **Safe, but blocked** |
 
-**The last case blocks the new owner, so L is a requirement and not a tuning option.** PostgreSQL's own timeouts are not enough: an agent can switch them off for its session. An operator process, under a role the agent cannot use, must end any agent transaction older than L, whether it is idle or running. In the prototype such a process ended a frozen session that had switched its timeout off, the write was not kept, and the waiting owner entered. If that process is down, writes stay safe but the new owner can wait without limit, so it has to be monitored.
+**The last case blocks the new owner, so L is a requirement and not a tuning option.** PostgreSQL's own timeouts are not enough: an agent can switch them off for its session. An operator process, under a role the agent cannot use, must end any agent transaction older than L, whether it is idle or running. In the prototype such a process ended a frozen session that had switched its timeout off, the write was not kept, and the waiting owner entered. It records each one it ends: when, which role, how old, the limit, and the reason. It does not record the grant, which other sessions cannot see until the transaction commits.
+
+**If the operator process stops,** the time mark goes stale and new protected writes are refused within S. A transaction already open then has no limit until the process returns, so it must be monitored.
+
+**Prepared transactions must be off** (`max_prepared_transactions = 0`, PostgreSQL's default). One would keep the lock after its session was ended. The setup check verifies this.
 
 **G7.** `released` does not mean the work succeeded. ALM reports only how the lease ended: `released`, `expired`, `revoked`, `superseded`, `restored` or unknown.
 
@@ -103,19 +114,27 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL. "Exists" 
 | **G2a** Enter with an expired grant | Refused | Prototype |
 | **G2b** Grant expires between enter and a write | Refused, nothing is kept | Prototype |
 | **G2c** Renew by heartbeat: same generation, later expiry | Accepted | Prototype, without the heartbeat |
-| **G2d** Resource clock behind by less than S, by more than S, ahead, and stepping back | As the table above | Prototype, with a simulated clock |
+| **G2d** Resource clock behind ALM's by less than S, by more than S, and ahead | As the clock table | Prototype, with a simulated clock |
+| **G2i** A grant is accepted, expires, and the clock moves back by 1, 2 and 4 seconds | The grant remains expired | Prototype, with a simulated clock |
+| **G2j** Clock becomes untrusted: far behind the time mark, or jumps an hour ahead and returns | Every protected write is refused, also with a fresh grant, until an operator resets it | Prototype, with a simulated clock |
+| **G2k** Grant expires between two transactions | The next transaction is refused | Prototype |
+| **G2l** Enter under `REPEATABLE READ` | Refused | Prototype |
 | **G2e** **Adversary:** enter, write, force the deferred check early, let the grant expire, commit | The write **may** commit, but only within L, and no newer generation has entered | Prototype: it committed |
 | **G2f** G2e, then try another write in the same transaction after expiry | Refused, nothing is kept | Prototype |
-| **G2g** G2e, held open past L with the session's timeouts off | The operator process ends it, nothing is kept | Prototype, idle session only |
+| **G2g** A transaction passes L with every timeout switched off by the agent, idle and running | The session is ended within L plus 5 seconds, nothing is kept, and the reason is recorded | Prototype: with L at 60 seconds, ended at 60.4 |
+| **G2m** Agent tries to change the time mark, the limit, the record, or end the operator process's session | All refused | Prototype, except the limit |
+| **G2n** Stop the operator process | New protected writes are refused within S | Prototype |
 | **G2h** Grant with a life over the maximum | Refused, even when signed | Prototype |
 | **G3a** Owner stalls, a newer owner writes, the old one resumes with an *unexpired* grant | Refused, nothing is kept | Prototype; `tests/fenced-migration.test.ts` (SQLite, no expiry) |
 | **G3b** New owner enters without writing, then the old one tries | Refused | Prototype |
-| **G3c** Both enter at the same moment, many times over | Commits are never out of generation order | Prototype: 200 generations over 8 connections |
+| **G3c** Both enter at the same moment, many times over | Commits are never out of generation order | Prototype: 200 generations over 8 connections, one run. Must be automated and repeatable in CI |
 | **G3d** One owner, many transactions under one generation | All accepted | Prototype; `tests/partner-demo.test.ts` (SQLite) |
+| **G3e** Fail over to a standby that never received the newest generation, then the old owner writes | Refused until reopened, and still refused after the marks are raised | Prototype |
+| **G3f** Restore from a base backup | As G3e | No |
 | **G4a** Agent B presents agent A's grant | Refused | Prototype |
 | **G5a** Write with no grant | Refused | Prototype |
 | **G5b** As the agent: drop or disable the trigger, replace the guard, edit the mark, read the secret, issue a grant, truncate, switch role | All refused | Prototype |
-| **G5c** Setup check finds an agent role that owns a protected table or is a superuser | Setup fails | No |
+| **G5c** Setup check finds an agent role that owns a protected table or is a superuser, or prepared transactions switched on | Setup fails | No |
 | **G6a** Stop ALM during protected work | No write starts after one grant lifetime plus S, none commits more than L later, and no second owner appears | No |
 | **G6b** Owner freezes in an open transaction | New owner gets in within the stated limit, and the frozen write is not kept | Prototype |
 | **G7a** Lease expires, then another agent claims | Reply says `expired`, outcome unknown | No |
@@ -133,6 +152,7 @@ Accepted by the owner, December 2026:
 2. **Grant lifetime** is at most the lease's remaining time or 5 minutes, whichever is shorter. Renewal is a newly signed grant with the same generation and a later expiry. Five minutes is a first ceiling, configurable downward, to be tested under real workloads.
 3. **Signature:** HMAC, one secret per resource, with a key id. ALM stores the secret, as it already does for probes.
 
-Proposed, for review:
+4. **S = 5 seconds**, as the largest permitted difference between ALM's clock and the resource's.
+5. **L = 60 seconds**, as an operational default only. A long job commits in batches shorter than L, all under one generation (G3d). A grant's life and a transaction's life are separate limits.
 
-4. **S = 5 seconds**, and **L = 60 seconds**. Both are starting values with no workload behind them yet. A long job must commit in batches shorter than L, which it can do under one generation (G3d).
+**The numbers are provisional.** Neither is a design invariant, both are configurable by the operator, and no customer workload supports them yet. What is fixed is that enforcement does not depend on the agent's cooperation, and that every failure above is tested.
