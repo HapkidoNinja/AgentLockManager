@@ -31,6 +31,9 @@ export const T0 = Date.parse("2030-01-01T00:00:00Z");
 
 export const secret = randomBytes(32);
 
+/** The epoch that `grant()` puts in, as an agent last read it. A grant made earlier keeps the one it has. */
+let epoch = "";
+
 export class Server {
   readonly socket: string;
   private readonly clients = new Set<pg.Client>();
@@ -112,10 +115,8 @@ export class World {
       SELECT alm.setup('ws', 'db1'); SELECT alm.protect('accounts', 'backfill'); SELECT alm.protect('entries', 'backfill');
       SELECT alm.add_agent('agent_a', 'a'); SELECT alm.add_agent('agent_b', 'b'); SELECT alm.reopen('op1')`);
     await w.admin.query("INSERT INTO alm.signing_keys VALUES ('k1', $1)", [secret]);
-    // The floor shuts out grants issued up to S after opening. Tests start with it out of the way, but in the past.
-    await w.admin.query("UPDATE alm.state SET floor = time_mark - interval '1 hour'");
     w.op = await w.server.connect("op");
-    if (options.simulated !== false) await w.tick(0);
+    if (options.simulated !== false) await w.operatorStart();
     return w;
   }
 
@@ -153,18 +154,24 @@ export class World {
   operatorStart(lastSeq = this.seq): Promise<string> {
     return outcome(async () => {
       this.seq = Number((await this.op.query("SELECT alm.operator_start('op1', $1) AS seq", [lastSeq])).rows[0].seq);
+      await this.readEpoch();
       return "started";
     });
+  }
+  /** What an agent does before it asks ALM for a grant. */
+  async readEpoch(): Promise<string> {
+    return (epoch = (await this.admin.query("SELECT alm.epoch() AS e")).rows[0].e);
   }
   /** Time passes as it should: the clock is right, and the operator process keeps up. */
   async pass(to: number, from: number): Promise<void> {
     await this.setClock(to);
     await this.tick(to - from);
   }
-  /** What a person does after a recovery or a wrong clock. The operator process then ticks again. */
+  /** What a person does after a recovery or a wrong clock. The operator process then starts again, with what it remembers. */
   async reopen(): Promise<void> {
     await this.admin.query("SELECT alm.reopen('op1')");
-    await this.tick(0);
+    const started = await this.operatorStart();
+    if (started !== "started") throw new Error(started);
   }
   /** The operator process dies: its session goes with it. */
   async killOperator(): Promise<void> {
@@ -175,8 +182,8 @@ export class World {
   /** Back to the start: the clock, the marks and the table. */
   async reset(): Promise<void> {
     await this.setClock(T0);
-    await this.admin.query(`UPDATE alm.state SET time_mark = alm.clock(), floor = alm.clock() - interval '1 hour'; UPDATE alm.operators SET time_mark = alm.clock();
-      UPDATE alm.marks SET generation = 0, issued = '-infinity', entered_by = NULL, expires = NULL; DELETE FROM alm.ended_sessions; UPDATE alm.config SET max_transaction = '60 seconds';
+    await this.admin.query(`UPDATE alm.state SET time_mark = alm.clock(); UPDATE alm.operators SET time_mark = alm.clock();
+      UPDATE alm.marks SET generation = 0, issued = '-infinity', entered_by = NULL, expires = NULL, epoch = NULL; DELETE FROM alm.ended_sessions; UPDATE alm.config SET max_transaction = '60 seconds';
       ALTER TABLE accounts DISABLE TRIGGER alm_guard; UPDATE accounts SET v = 'start'; ALTER TABLE accounts ENABLE ALWAYS TRIGGER alm_guard`);
   }
   async mark(): Promise<number> {
@@ -190,7 +197,7 @@ export class World {
 export function grant(agent: "a" | "b", generation: number, over: Partial<Grant> & { life?: number; kid?: string; secret?: Buffer } = {}): string {
   const { life, kid, secret: other, ...fields } = over;
   const issued = fields.issued ?? T0;
-  return signGrant({ workspace: "ws", resource: "db1", key: "backfill", agent, generation, issued, expires: issued + (life ?? LIFE), ...fields }, kid ?? "k1", other ?? secret);
+  return signGrant({ workspace: "ws", resource: "db1", key: "backfill", agent, generation, issued, expires: issued + (life ?? LIFE), epoch, ...fields }, kid ?? "k1", other ?? secret);
 }
 
 /** The result, or why PostgreSQL refused: ALM's reason, or PostgreSQL's own message. */

@@ -21,13 +21,13 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 ## Terms
 
 - **Generation:** the fencing token. ALM issues a higher one on every grant and takeover.
-- **Grant:** a statement signed by ALM: signing-key id, workspace, resource, key, agent, generation, time of issue, expiry.
+- **Grant:** a statement signed by ALM: signing-key id, workspace, resource, key, agent, generation, time of issue, expiry, and the resource's epoch.
 - **Mark:** the newest generation the resource has accepted for a key, stored in the resource.
 - **Skew limit (S):** the largest difference between ALM's clock and the resource's that is tolerated.
 - **Transaction limit (L):** the longest a protected transaction may stay open, enforced by the operator.
 - **Time mark:** how far time has come, stored in the resource. It follows the later of the resource's clock and what the operator process counts on its own monotonic clock. Only a person can lower it.
 - **Mark age limit (M):** the longest the time mark may go without being advanced. 2 seconds.
-- **Floor:** a time stored in the resource. Grants issued at or before it are refused, whatever their expiry.
+- **Epoch:** a random name that the resource makes each time it is opened: when an operator process starts, and when a person reopens it. A grant that names another epoch is refused, whatever its expiry.
 - **Operator process:** a small process the operator runs beside the database, under a role no agent can use. Twice a second it advances the time mark and ends transactions older than L.
 - **Enter:** the first step of a protected transaction. The resource checks the grant and raises the mark.
 
@@ -39,7 +39,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 |---|---|---|---|
 | **G1 Authenticity** | A write is refused unless ALM issued its grant, unaltered, for this resource and key | Signature checked inside the database | **Prototype in CI.** Today's tokens are plain integers, and the examples accept an invented one |
 | **G2 Expiry** | No protected write statement starts once its grant has expired by ALM's clock, **under the clock and operator conditions in open issue 1**. This is a bound under tested assumptions, not an absolute guarantee. A write made *before* expiry can still commit after it, within L and only while no newer generation has entered | Expiry in the grant, checked at enter and at each write against the later of the clock and the time mark, plus a margin of M + S. The operator ends transactions older than L | ALM's own leases: **Holds**. At the resource: **Prototype in CI** |
-| **G3 Supersession** | Once the resource has accepted generation N for a key, no lower generation can commit a write under that key. After a restore or failover, no grant from before it is accepted | The mark is raised in the same transaction as the write, and its row lock is held until commit. The resource stores which database instance it belongs to, and raises the floor when that changes | **Example only** on SQLite, **Prototype in CI** on PostgreSQL |
+| **G3 Supersession** | Once the resource has accepted generation N for a key, no lower generation can commit a write under that key. After a restore or failover, no grant from before it is accepted | The mark is raised in the same transaction as the write, and its row lock is held until commit. The resource stores which database instance it belongs to, and makes a new epoch each time it is opened | **Example only** on SQLite, **Prototype in CI** on PostgreSQL |
 | **G4 Identity** | A grant works only for the agent it names | One database role per agent, compared with the grant | ALM's API: **Holds**. At the resource: **Prototype in CI** |
 | **G5 No bypass** | An agent's own database role cannot write to a protected table without a grant, or change what enforces this | Guard trigger; the agent's role owns nothing and cannot read the signing secret | **Prototype in CI** |
 | **G6 Partition** | Losing contact with ALM never lets a second owner in, and never extends a grant | The resource decides alone, from the grant and the mark. No contact means no renewal | ALM and CLI: **Holds**. At the resource: **Prototype in CI** |
@@ -47,7 +47,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 
 ## Open issues
 
-1. **Unresolved: the clock steps back while the operator process hangs.** If both happen over the same moment, and the process hangs for longer than M, **an expired grant is accepted**. A test in CI shows it, one millisecond past M. The 7-second margin (M + S) limits this risk. It does not prove that an expired grant can never be revived.
+1. **Unresolved: the clock steps back while the operator process hangs.** If both happen over the same moment, and the process hangs for longer than M, **an expired grant is accepted**. Tests in CI show it: one millisecond past M on a simulated clock, and in real time with the real process frozen, where the expired grant's write is committed. The 7-second margin (M + S) limits this risk. It does not prove that an expired grant can never be revived.
    - **It holds if** the resource's clock is within S of ALM's when the resource is opened, and the operator process is never silent for longer than M while that clock steps back. Under those conditions the tests find no revived grant: at every boundary up to M, and in 2,000 random steps of the clock and the process.
    - **It does not hold** under arbitrary clock behaviour, and nothing may describe it as unconditional.
    - **A process that has died is noticed** by its missing database session, whatever the clock says. One that hangs, is suspended, or sits on a host that vanished without closing the connection still looks present.
@@ -57,11 +57,11 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 
 | Case | What PostgreSQL shows | What keeps the old owner out |
 |---|---|---|
-| A standby is promoted without the newest generation | A new timeline | The instance check, then the floor |
-| A base backup is started | **Nothing**, unless it goes through archive recovery | The server's start time, the operator process's memory, then the floor |
-| A snapshot is put back in place | **Nothing** | The same. If the operator process lost its memory too, the floor alone |
+| A standby is promoted without the newest generation | A new timeline | The instance check, then the new epoch |
+| A base backup is started | **Nothing**, unless it goes through archive recovery | The server's start time, the operator process's memory, then the new epoch |
+| A snapshot is put back in place | **Nothing** | The same. If the operator process lost its memory too, the new epoch alone |
 
-Still open: a virtual machine snapshot that includes memory, where PostgreSQL never restarts; and a failover where the old primary goes on accepting writes. Neither is tested, and neither is claimed. What the tests establish is that the *recovered* database refuses old grants. They say nothing about an old primary that is still running: it has its own marks and its own operator process, so it would go on accepting its owner's grants. The failover procedure must shut it off. The tests run on one machine, with a data directory copied after a crash in place of a real disk snapshot.
+Still open: a virtual machine snapshot that includes memory, where PostgreSQL never restarts and could make the same random epoch twice; and a failover where the old primary goes on accepting writes. Neither is tested, and neither is claimed. What the tests establish is that the *recovered* database refuses old grants. They say nothing about an old primary that is still running: it has its own marks and its own operator process, so it would go on accepting grants that name its own epoch. The failover procedure must shut it off. The tests run on one machine, with a data directory copied after a crash in place of a real disk snapshot.
 
 ## What each one does not cover
 
@@ -90,7 +90,7 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
 | Steps back while the operator process hangs for longer than M | **Not noticed.** Open issue 1 |
 
 - **Why the operator process keeps the time mark.** A refused request rolls back, so it cannot record the time at which it was refused. The process counts on whether or not anyone is writing.
-- **Starting it raises the floor.** Nobody counted while it was away, so every grant issued before is refused, and agents go on once ALM has renewed theirs, after about S.
+- **Starting it makes a new epoch.** Nobody counted while it was away, so every grant from before is refused, and agents go on as soon as ALM has renewed theirs.
 - A clock an attacker controls, together with the operator process's host, defeats G2, but not G1, G3 or G4.
 - **Isolation level.** Protected transactions must use `READ COMMITTED`. Under a stricter level PostgreSQL would show the check an old time mark, so enter refuses them.
 
@@ -100,7 +100,9 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
 - An old transaction that is already open finishes before the new owner gets in. It is ordered before the new owner, not refused.
 - **Restore and failover can lose the mark, and the time mark with it.** The old owner's unexpired grant would then be good again. So the resource stores its system identifier, timeline and server start time, and refuses every protected write once one differs.
 - **After a plain restart** the operator process opens the resource again. **After anything else** it refuses, and a person must check that this is the right database and reopen it. The operator process tells the two apart by the timeline, and by remembering, outside the database, how many ticks the database has confirmed.
-- **Either way the floor goes up, and that is what restores G3.** ALM renews only for the current owner, so a superseded owner holds nothing but grants from before the floor. No mark has to be raised by hand.
+- **Either way there is a new epoch, and that is what restores G3.** ALM renews only for the current owner, so a superseded owner holds nothing but grants that name an old epoch. No mark has to be raised by hand.
+- **It survives the recovery** because the epoch is random and made *after* it. The restored data cannot contain it, no earlier grant can name it, and a crash before it is saved leaves the resource closed. It does not depend on any clock. An earlier version compared times of issue, and with a clock 10 seconds slow at the reopening it let the old owner overwrite data.
+- **It depends on ALM** signing only for the current owner. The agent reads the epoch from the resource and passes it on. ALM signs it as it is: a wrong one only makes the grant useless. If ALM's own state is put back, that is a separate problem, not covered here.
 - The timeline must come from the current write-ahead log position. PostgreSQL's checkpoint record still shows the old one just after promotion.
 - What the lost transactions did is lost. The new owner has to be told (G7).
 
@@ -158,6 +160,7 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 | **G2m** Agent tries to change the time mark, the limit, the record, or end the operator process's session | All refused | CI |
 | **G2n** Stop the operator process | New protected writes are refused, at once if it died and within M if it hangs | CI |
 | **G2o** The clock steps back over a silence of the operator process, at 0, 1, M - 1, M, M + 1 ms and beyond, with the resource's clock already S behind | Up to M: nothing expired is accepted. Beyond M: refused if the process died. **If it hangs, an expired grant is accepted** | CI, with a simulated clock. Known limit |
+| **G2p** The same with the real operator process frozen, in real time, with the default limits | **The expired grant's write is committed.** Refused when only the process is frozen, and when it is dead instead | CI. Known limit |
 | **G3a** Owner stalls, a newer owner writes, the old one resumes with an *unexpired* grant | Refused, nothing is kept | CI; also `tests/fenced-migration.test.ts` (SQLite, no expiry) |
 | **G3b** New owner enters without writing, then the old one tries | Refused | CI |
 | **G3c** Both enter at the same moment, many times over | Commits are never out of generation order | CI: 5 seeds of 200 generations over 8 connections, all 8 waiting at once in every round |
@@ -166,6 +169,8 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 | **G3f** Restore from a base backup | As G3e | CI, started as it is and through archive recovery |
 | **G3g** Put a snapshot back in place, same identifier and timeline | As G3e | CI, with a copied data directory, with and without the operator process's memory |
 | **G3h** PostgreSQL restarts and loses nothing | Refused until the operator process is back, then opened without a person | CI |
+| **G3i** After losing the newest generation: open with the clock up to an hour off, restore one copy four times, crash during the opening, open while a transaction is running | The old grant is refused every time, as the clock goes on too | CI, with a control that puts the old epoch back |
+| **G3j** PostgreSQL recovers from a crash without restarting, and loses the newest generation | As G3i. The start time does not change, so the instance check cannot see it | CI |
 | **G4a** Agent B presents agent A's grant | Refused | CI |
 | **G5a** Write with no grant | Refused | CI |
 | **G5b** As the agent: drop or disable the trigger, replace the guard, edit the mark, read the secret, issue a grant, truncate, switch role | All refused | CI |

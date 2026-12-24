@@ -61,7 +61,7 @@ export async function runOperator(o: OperatorOptions, signal: AbortSignal): Prom
         const tick = await client.query("SELECT alm.tick($1, $2) AS seq", [o.id, now - last]);
         // This process was suspended somewhere inside the tick. The database may have read its clock after the pause, and
         // the next tick would count the pause again, so the mark would run ahead of the clock until every write is refused.
-        // A new session counts from now, and its floor covers what was not counted.
+        // A new session counts from now, and its new epoch covers what was not counted.
         if (performance.now() - now > TICK_LIMIT_MS) throw new Error("suspended during a tick");
         last = now;
         writeSeq(o.stateFile, Number(tick.rows[0].seq));

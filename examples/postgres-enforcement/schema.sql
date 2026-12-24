@@ -38,8 +38,8 @@ CREATE TABLE alm.config (
 CREATE TABLE alm.state (
   one       boolean PRIMARY KEY DEFAULT true CHECK (one),
   time_mark timestamptz NOT NULL,
-  -- Grants issued at or before this are refused, whatever their expiry (see operator_start).
-  floor     timestamptz NOT NULL,
+  -- A random name for the time since the resource was last opened (see operator_start). A grant must carry the current one.
+  epoch     text NOT NULL,
   -- System identifier and WAL timeline: another one means a promotion or a restore.
   lineage   text NOT NULL,
   -- When this server process started: another one means a restart, which any restore needs.
@@ -47,11 +47,12 @@ CREATE TABLE alm.state (
 );
 
 -- `session` and `session_start` are the database session that ticked last.
-CREATE TABLE alm.operators (id text PRIMARY KEY, time_mark timestamptz NOT NULL, seq bigint NOT NULL, session int, session_start timestamptz);
+CREATE TABLE alm.operators (id text PRIMARY KEY, time_mark timestamptz NOT NULL, seq bigint NOT NULL, session int, session_start timestamptz,
+  reopened boolean NOT NULL DEFAULT false); -- a person has decided, so the next start need not remember the same ticks
 CREATE TABLE alm.signing_keys (kid text PRIMARY KEY, secret bytea NOT NULL CHECK (octet_length(secret) >= 32));
 CREATE TABLE alm.agents (role_name name PRIMARY KEY, agent_id text NOT NULL);
--- The mark of each key, the newest time of issue seen for it, and the transaction that entered last, with its grant's expiry.
-CREATE TABLE alm.marks (key text PRIMARY KEY, generation bigint NOT NULL DEFAULT 0, issued timestamptz NOT NULL DEFAULT '-infinity', entered_by xid8, expires timestamptz);
+-- The mark of each key, the newest time of issue seen for it, and the transaction that entered last, with its grant's expiry and epoch.
+CREATE TABLE alm.marks (key text PRIMARY KEY, generation bigint NOT NULL DEFAULT 0, issued timestamptz NOT NULL DEFAULT '-infinity', entered_by xid8, expires timestamptz, epoch text);
 CREATE TABLE alm.protected (relid oid PRIMARY KEY, key text NOT NULL REFERENCES alm.marks);
 CREATE TABLE alm.ended_sessions (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, at timestamptz NOT NULL DEFAULT clock_timestamp(), pid int NOT NULL, role_name name NOT NULL,
@@ -114,7 +115,7 @@ BEGIN
     PERFORM alm.refuse('bad_signature');
   END IF;
   g := convert_from(decode(p[3], 'hex'), 'UTF8')::jsonb;
-  IF NOT (g ?& ARRAY['workspace', 'resource', 'key', 'agent', 'generation', 'issued', 'expires']) THEN PERFORM alm.refuse('malformed_grant'); END IF;
+  IF NOT (g ?& ARRAY['workspace', 'resource', 'key', 'agent', 'generation', 'issued', 'expires', 'epoch']) THEN PERFORM alm.refuse('malformed_grant'); END IF;
   SELECT * INTO c FROM alm.config;
   IF g->>'workspace' <> c.workspace THEN PERFORM alm.refuse('wrong_workspace'); END IF;
   IF g->>'resource' <> c.resource THEN PERFORM alm.refuse('wrong_resource'); END IF;
@@ -124,13 +125,16 @@ BEGIN
   RETURN g;
 END $$;
 
+-- For the agent to pass on to ALM, which puts it in the grants it signs. It is not a secret, and a wrong one is only useless.
+CREATE FUNCTION alm.epoch() RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ SELECT epoch FROM alm.state $$;
+
 -- The first step of a protected transaction. Raises the key's mark and holds its row until the transaction ends, so
 -- transactions under one key happen one after the other, in generation order. Returns the generation.
 CREATE FUNCTION alm.enter(token text) RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE g jsonb := alm.verify(token); gen bigint := (g->>'generation')::bigint; iat timestamptz := (g->>'issued')::timestamptz; exp timestamptz := (g->>'expires')::timestamptz; me xid8 := pg_current_xact_id(); newest timestamptz; writer xid; t timestamptz;
 BEGIN
   PERFORM alm.trusted_now(); -- refuse before waiting for a lock
-  UPDATE alm.marks SET generation = gen, issued = greatest(issued, iat), entered_by = me,
+  UPDATE alm.marks SET generation = gen, issued = greatest(issued, iat), entered_by = me, epoch = g->>'epoch',
       expires = CASE WHEN entered_by = me AND generation = gen THEN greatest(expires, exp) ELSE exp END
     WHERE key = g->>'key' AND generation <= gen RETURNING issued, xmin INTO newest, writer;
   IF NOT FOUND THEN PERFORM alm.refuse('superseded'); END IF;
@@ -138,7 +142,7 @@ BEGIN
   IF writer <> me::xid THEN PERFORM alm.refuse('savepoint_not_allowed'); END IF;
   -- Everything about time comes after the wait for the row.
   t := alm.trusted_now();
-  IF iat <= (SELECT floor FROM alm.state) THEN PERFORM alm.refuse('issued_before_recovery'); END IF;
+  IF g->>'epoch' <> (SELECT epoch FROM alm.state) THEN PERFORM alm.refuse('issued_before_recovery'); END IF;
   IF iat > t + (SELECT skew FROM alm.config) THEN PERFORM alm.refuse('clock_behind_alm'); END IF;
   IF alm.may_have_expired(t, newest, exp) THEN PERFORM alm.refuse('expired'); END IF;
   RETURN gen;
@@ -150,6 +154,8 @@ DECLARE m alm.marks;
 BEGIN
   SELECT * INTO m FROM alm.marks WHERE key = TG_ARGV[0] AND entered_by = pg_current_xact_id();
   IF NOT FOUND THEN PERFORM alm.refuse('no_grant'); END IF;
+  -- The resource was opened again after this transaction entered.
+  IF m.epoch <> (SELECT epoch FROM alm.state) THEN PERFORM alm.refuse('issued_before_recovery'); END IF;
   IF alm.may_have_expired(alm.trusted_now(), m.issued, m.expires) THEN PERFORM alm.refuse('expired'); END IF;
   RETURN NULL;
 END $$;
@@ -157,6 +163,7 @@ END $$;
 -- Runs once more at commit. A safeguard for honest clients only: an agent can run it early with SET CONSTRAINTS.
 CREATE FUNCTION alm.guard_commit() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
+  IF NEW.epoch <> (SELECT epoch FROM alm.state) THEN PERFORM alm.refuse('issued_before_recovery'); END IF;
   IF alm.may_have_expired(alm.trusted_now(), NEW.issued, NEW.expires) THEN PERFORM alm.refuse('expired'); END IF;
   RETURN NULL;
 END $$;
@@ -198,16 +205,16 @@ $$;
 -- Called when the operator process connects after its own start or the server's. `last_seq` is the last tick it saw confirmed,
 -- which it keeps outside the database: a database that remembers fewer ticks has been put back to an earlier state.
 --
--- It always raises the floor. Whatever happened while nobody kept the time mark, no grant issued before now is accepted
--- again. ALM renews only for the current owner, so a superseded owner cannot get a newer one, even if the marks were lost.
+-- It always starts a new epoch, so no grant from before is accepted again, whatever was lost and whatever the clock says. The
+-- epoch is random and made here, after the recovery: no restored copy holds it, and no earlier grant can name it. ALM renews
+-- only for the current owner, so a superseded owner cannot get a grant with the new one, even if the marks were lost.
 CREATE FUNCTION alm.operator_start(op text, last_seq bigint) RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE n bigint; m timestamptz;
+DECLARE n bigint; m timestamptz; decided boolean;
 BEGIN
-  SELECT seq INTO n FROM alm.operators WHERE id = op FOR UPDATE;
-  IF n IS NULL OR n < last_seq OR (SELECT lineage FROM alm.state) <> alm.lineage() THEN PERFORM alm.refuse('recovery_required'); END IF;
-  UPDATE alm.state SET time_mark = greatest(time_mark, alm.clock()), started = pg_postmaster_start_time() RETURNING time_mark INTO m;
-  UPDATE alm.state SET floor = greatest(floor, m + (SELECT skew FROM alm.config));
-  UPDATE alm.operators SET time_mark = m, seq = seq + 1, session = pg_backend_pid(), session_start = alm.session_start() WHERE id = op RETURNING seq INTO n;
+  SELECT seq, reopened INTO n, decided FROM alm.operators WHERE id = op FOR UPDATE;
+  IF n IS NULL OR (n < last_seq AND NOT decided) OR (SELECT lineage FROM alm.state) <> alm.lineage() THEN PERFORM alm.refuse('recovery_required'); END IF;
+  UPDATE alm.state SET time_mark = greatest(time_mark, alm.clock()), started = pg_postmaster_start_time(), epoch = gen_random_uuid()::text RETURNING time_mark INTO m;
+  UPDATE alm.operators SET time_mark = m, seq = greatest(seq, last_seq) + 1, reopened = false, session = pg_backend_pid(), session_start = alm.session_start() WHERE id = op RETURNING seq INTO n;
   RETURN n;
 END $$;
 
@@ -255,6 +262,7 @@ DECLARE g jsonb := alm.verify(token); m alm.marks; holder xid; victim int; since
 BEGIN
   SELECT * INTO m FROM alm.marks WHERE key = g->>'key';
   IF (g->>'generation')::bigint < m.generation THEN PERFORM alm.refuse('superseded'); END IF;
+  IF g->>'epoch' <> (SELECT epoch FROM alm.state) THEN PERFORM alm.refuse('issued_before_recovery'); END IF;
   IF (SELECT alm.may_have_expired(greatest(alm.clock(), time_mark), m.issued, (g->>'expires')::timestamptz) FROM alm.state) THEN PERFORM alm.refuse('expired'); END IF;
   PERFORM pg_stat_clear_snapshot();
   -- An open transaction that raised the mark has put its id in the xmax of the row version everyone else sees.
@@ -275,17 +283,19 @@ END $$;
 CREATE FUNCTION alm.setup(ws text, res text) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   INSERT INTO alm.config (workspace, resource) VALUES (ws, res);
-  INSERT INTO alm.state VALUES (true, alm.clock(), '-infinity', alm.lineage(), pg_postmaster_start_time());
+  INSERT INTO alm.state VALUES (true, alm.clock(), gen_random_uuid()::text, alm.lineage(), pg_postmaster_start_time());
 END $$;
 
 -- Opens the resource for an operator process that is new, or after a recovery or an untrusted clock. Whoever calls it says
--- that this is the right database and that its clock is right. Writes start once the operator process ticks. The floor makes every earlier grant useless.
+-- that this is the right database and that its clock is right. Writes start
+-- once the operator process does. The new epoch makes every earlier grant useless.
 CREATE FUNCTION alm.reopen(op text) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE t timestamptz := alm.clock();
 BEGIN
-  INSERT INTO alm.operators VALUES (op, t, 0) ON CONFLICT (id) DO UPDATE SET time_mark = t, seq = 0, session = NULL, session_start = NULL;
+  INSERT INTO alm.operators (id, time_mark, seq, reopened) VALUES (op, t, 0, true)
+    ON CONFLICT (id) DO UPDATE SET time_mark = t, session = NULL, session_start = NULL, reopened = true;
   DELETE FROM alm.operators WHERE id <> op;
-  UPDATE alm.state SET time_mark = t, floor = t + (SELECT skew FROM alm.config), lineage = alm.lineage(), started = pg_postmaster_start_time();
+  UPDATE alm.state SET time_mark = t, epoch = gen_random_uuid()::text, lineage = alm.lineage(), started = pg_postmaster_start_time();
 END $$;
 
 -- ---------------------------------------------------------------------------------------------------------------------------
@@ -308,6 +318,6 @@ CREATE FUNCTION alm.add_agent(r name, id text) RETURNS void LANGUAGE plpgsql AS 
 BEGIN
   INSERT INTO alm.agents VALUES (r, id);
   EXECUTE format('GRANT USAGE ON SCHEMA alm TO %I', r);
-  EXECUTE format('GRANT EXECUTE ON FUNCTION alm.enter(text), alm.evict(text) TO %I', r);
+  EXECUTE format('GRANT EXECUTE ON FUNCTION alm.epoch(), alm.enter(text), alm.evict(text) TO %I', r);
 END $$;
 REVOKE ALL ON FUNCTION alm.add_agent(name, text) FROM PUBLIC;

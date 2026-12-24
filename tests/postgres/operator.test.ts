@@ -166,8 +166,11 @@ describe("the operator process itself, in real time", () => {
   const fresh = (agent: "a" | "b", generation: number) => grant(agent, generation, { issued: Date.now() });
   const accepted = async (c: pg.Client, agent: "a" | "b", generation: number) => {
     let last = "";
-    await until(`generation ${generation} may write`, async () => (last = await enter(c, fresh(agent, generation))) === `entered ${generation}`).catch(async (e: Error) => {
-      const { rows } = await w.admin.query("SELECT alm.clock() - time_mark AS behind, floor - alm.clock() AS floor FROM alm.state");
+    await until(`generation ${generation} may write`, async () => {
+      await w.readEpoch();
+      return (last = await enter(c, fresh(agent, generation))) === `entered ${generation}`;
+    }).catch(async (e: Error) => {
+      const { rows } = await w.admin.query("SELECT alm.clock() - time_mark AS behind FROM alm.state");
       throw new Error(`${e.message}. Last refusal: ${last}. ${JSON.stringify(rows[0])}. The operator process said:\n${output}`);
     });
   };
@@ -215,6 +218,11 @@ describe("the operator process itself, in real time", () => {
     p = await start();
     await until("it gives up", async () => p.exitCode !== null);
     check("G3g", "A database that remembers fewer ticks: the process stops and asks for a person", [p.exitCode, output.includes("alm.reopen()"), existsSync(join(state, "op1.json")) && JSON.parse(readFileSync(join(state, "op1.json"), "utf8")).seq > 1], [3, true, true]);
+
+    await w.admin.query("SELECT alm.reopen('op1')");
+    p = await start();
+    await accepted(b, "b", 2);
+    check("G3g", "The person reopens it: the same process, with the same memory, starts and stays", [p.exitCode, output.includes("started")], [null, true]);
   });
 
   it("does not count a suspension twice, whatever moment it comes at", async () => {

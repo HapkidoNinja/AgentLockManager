@@ -12,6 +12,8 @@ export interface Grant {
   /** Milliseconds, on ALM's clock. */
   issued: number;
   expires: number;
+  /** The resource's epoch when the agent asked (`SELECT alm.epoch()`). ALM signs it as it is. */
+  epoch: string;
 }
 
 /** `alm1.<key id>.<payload, hex>.<HMAC-SHA256 over what precedes it, hex>`. Hex, because PostgreSQL decodes it natively. */
