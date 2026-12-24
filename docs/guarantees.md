@@ -43,6 +43,20 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | **G6 Partition** | Losing contact with ALM never lets a second owner in, and never extends a grant | The resource decides alone, from the grant and the mark. No contact means no renewal | ALM and CLI: **Holds**. At the resource: **Missing** |
 | **G7 Handoff** | A new owner is told how the previous lease ended, and that the outcome of its work is unknown unless the resource confirms it | Previous lease's end in the claim reply; a completion record committed with the work | **Missing.** ALM records how each token ended, but a claim's reply does not say |
 
+## Open issues
+
+None of these is settled. Each limits what may be claimed today.
+
+1. **"Expired grants stay expired" is not yet true.** If the resource's clock steps back after a grant expires and before the time mark next advances, the grant works again. This is a gap in G2, not part of the skew allowance. The aim is to remove it.
+2. **A failed operator process leaves open transactions without a limit.** New protected writes stop within S, but a transaction that is already open can block the new owner indefinitely. Monitoring detects that and does not fix it. Something that does not depend on the failed process must be able to end the session.
+3. **Recovery can move ownership backward.** If it does, G3 fails. There are three separate cases, and evidence for one says nothing about the others:
+
+| Case | Evidence |
+|---|---|
+| A standby is promoted without the newest generation | Prototype: the old owner could write until the instance check was added |
+| A base backup is restored | None |
+| A disk or volume snapshot is put back in place | None. The instance check cannot see it |
+
 ## What each one does not cover
 
 **G1.** Signatures are HMAC, with a separate secret per resource. It is an ordinary technique, chosen because PostgreSQL can check it without calling anything.
@@ -62,7 +76,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | Behind ALM's by up to S | Accepted. The window grows by the difference |
 | Behind by more than S | A grant whose time of issue is more than S in the future is refused, and the operator is alerted |
 | Ahead | Grants are refused early, or always. Safe, but blocked |
-| Moves backward by up to S | The time mark is used instead. An expired grant stays expired |
+| Moves backward by up to S | The time mark is used instead, so a grant that had expired by the time mark stays expired. See open issue 1 |
 | More than S behind the time mark | Every protected write is refused until an operator resets it. A clock that jumps far ahead and returns ends here too |
 | More than S ahead of the time mark | Refused: either the clock jumped or the operator process has stopped |
 
@@ -95,7 +109,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 
 **The last case blocks the new owner, so L is a requirement and not a tuning option.** PostgreSQL's own timeouts are not enough: an agent can switch them off for its session. An operator process, under a role the agent cannot use, must end any agent transaction older than L, whether it is idle or running. In the prototype such a process ended a frozen session that had switched its timeout off, the write was not kept, and the waiting owner entered. It records each one it ends: when, which role, how old, the limit, and the reason. It does not record the grant, which other sessions cannot see until the transaction commits.
 
-**If the operator process stops,** the time mark goes stale and new protected writes are refused within S. A transaction already open then has no limit until the process returns, so it must be monitored.
+**If the operator process stops,** the time mark goes stale and new protected writes are refused within S. A transaction already open then has no limit until the process returns, so it must be monitored. That is open issue 2.
 
 **Prepared transactions must be off** (`max_prepared_transactions = 0`, PostgreSQL's default). One would keep the lock after its session was ended. The setup check verifies this.
 
@@ -131,6 +145,8 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL. "Exists" 
 | **G3d** One owner, many transactions under one generation | All accepted | Prototype; `tests/partner-demo.test.ts` (SQLite) |
 | **G3e** Fail over to a standby that never received the newest generation, then the old owner writes | Refused until reopened, and still refused after the marks are raised | Prototype |
 | **G3f** Restore from a base backup | As G3e | No |
+| **G3g** Put a snapshot back in place, same identifier and timeline | As G3e | No |
+| **G6c** The operator process is dead and an open transaction blocks the new owner | The session is ended without that process | No |
 | **G4a** Agent B presents agent A's grant | Refused | Prototype |
 | **G5a** Write with no grant | Refused | Prototype |
 | **G5b** As the agent: drop or disable the trigger, replace the guard, edit the mark, read the secret, issue a grant, truncate, switch role | All refused | Prototype |
