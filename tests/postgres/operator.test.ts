@@ -71,6 +71,8 @@ describe("the transaction limit, with the limit moved instead of waiting for it"
 
   it("does not count time twice when two operator processes run", async () => {
     await w.admin.query("INSERT INTO alm.operators SELECT 'op2', time_mark, 0 FROM alm.state");
+    await w.op.query("SELECT alm.operator_start('op2', 0)");
+    await w.readEpoch();
     await w.setClock(T0 - 3_000); // so that only what the operators count moves the mark
     for (let i = 0; i < 4; i++) for (const id of ["op1", "op2"]) await w.op.query("SELECT alm.tick($1, 500)", [id]);
     const mark = (await w.admin.query("SELECT time_mark FROM alm.state")).rows[0].time_mark.getTime();
@@ -108,9 +110,9 @@ describe("the transaction limit, with the limit moved instead of waiting for it"
       check("G6c", "Dead operator process: the waiting owner ends the session", (await evict(b, newer)) === pid, true);
       await sessionGone(w, pid);
       check("G6c", "Dead operator process: but it cannot write yet", await enter(b, newer), "operator_absent");
-      w.op = await w.server.connect("op");
+      await w.restartOperator();
       await w.tick(0);
-      check("G6c", "The operator process is back: the new owner enters", await enter(b, newer), "entered 2");
+      check("G6c", "The operator process is back: the new owner, with a renewed grant", [await enter(b, newer), await enter(b, grant("b", 2))], ["issued_before_recovery", "entered 2"]);
     });
 
     it("cannot be hidden from with savepoints", async () => {

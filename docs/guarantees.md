@@ -102,6 +102,13 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
 - **After a plain restart** the operator process opens the resource again. **After anything else** it refuses, and a person must check that this is the right database and reopen it. The operator process tells the two apart by the timeline, and by remembering, outside the database, how many ticks the database has confirmed.
 - **Either way there is a new epoch, and that is what restores G3.** ALM renews only for the current owner, so a superseded owner holds nothing but grants that name an old epoch. No mark has to be raised by hand.
 - **It survives the recovery** because the epoch is random and made *after* it. The restored data cannot contain it, no earlier grant can name it, and a crash before it is saved leaves the resource closed. It does not depend on any clock. An earlier version compared times of issue, and with a clock 10 seconds slow at the reopening it let the old owner overwrite data.
+- **Its life, step by step:**
+  - It changes in the same database transaction as the rest of the opening. An opening that fails changes nothing, and one cut short by a crash leaves the resource closed.
+  - Openings happen one at a time, and no tick happens during one.
+  - A protected transaction checks its grant's epoch and locks it until it ends. An opening first ends the agent sessions that hold that lock. So once a new epoch can be seen, nothing commits under the old one.
+  - Only the database session that started last under an operator's name may tick. After a reopening, a running operator process is refused and has to start again.
+  - It is 256 bits from pgcrypto's `gen_random_bytes`, which uses the operating system's cryptographic source.
+- **The price:** starting an operator process ends the agents' open protected transactions. Nothing of them is kept, and the agents retry with a renewed grant. Two processes started under the same name keep replacing each other, which is safe but blocks work.
 - **It depends on ALM** signing only for the current owner. The agent reads the epoch from the resource and passes it on. ALM signs it as it is: a wrong one only makes the grant useless. If ALM's own state is put back, that is a separate problem, not covered here.
 - The timeline must come from the current write-ahead log position. PostgreSQL's checkpoint record still shows the old one just after promotion.
 - What the lost transactions did is lost. The new owner has to be told (G7).
@@ -171,6 +178,7 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 | **G3h** PostgreSQL restarts and loses nothing | Refused until the operator process is back, then opened without a person | CI |
 | **G3i** After losing the newest generation: open with the clock up to an hour off, restore one copy four times, crash during the opening, open while a transaction is running | The old grant is refused every time, as the clock goes on too | CI, with a control that puts the old epoch back |
 | **G3j** PostgreSQL recovers from a crash without restarting, and loses the newest generation | As G3i. The start time does not change, so the instance check cannot see it | CI |
+| **G3k** The life of an epoch: an opening abandoned or cut short, eight openings at once, an operator process from before, a transaction in progress, a race of 60 openings against writers | Nothing changes or the resource stays closed; one epoch; it must start again; its session is ended; no commit under a replaced epoch | CI |
 | **G4a** Agent B presents agent A's grant | Refused | CI |
 | **G5a** Write with no grant | Refused | CI |
 | **G5b** As the agent: drop or disable the trigger, replace the guard, edit the mark, read the secret, issue a grant, truncate, switch role | All refused | CI |

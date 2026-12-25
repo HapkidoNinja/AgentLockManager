@@ -48,7 +48,7 @@ COMMIT;
 | Event | What happens | What a person does |
 |---|---|---|
 | The operator process stops | New protected writes are refused: at once if it died, within 2 seconds if it hangs | Start it again |
-| It starts, or PostgreSQL restarts | Every earlier grant is refused. Agents go on once ALM has renewed theirs | Nothing |
+| It starts, or PostgreSQL restarts | Open protected transactions are ended, and every earlier grant is refused. Agents go on once ALM has renewed theirs | Nothing |
 | Promotion, or a restored backup or snapshot | Everything is refused, and the process exits and says so | Check that it is the right database, then `SELECT alm.reopen('<operator id>')` and start the process |
 | The clock is wrong by more than 5 seconds | Everything is refused | Mend the clock, then `alm.reopen` |
 

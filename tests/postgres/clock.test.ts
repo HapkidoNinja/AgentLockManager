@@ -68,7 +68,7 @@ describe("G2i the clock steps back after expiry", () => {
       if (dead) await w.killOperator();
       await w.setClock(tickAt - S + (steppedBack ? 0 : silent));
       const result = await enter(a, grant("a", 1, { issued: tickAt - 60_000, expires }));
-      if (dead) w.op = await w.server.connect("op");
+      if (dead) await w.restartOperator();
       return { result, expired: tickAt + silent >= expires };
     };
 
@@ -92,7 +92,7 @@ describe("G2i the clock steps back after expiry", () => {
       await w.killOperator();
       const next = await outcome(async () => (await a.query("UPDATE accounts SET v = 'y' WHERE id = 1")).command);
       await a.query("ROLLBACK");
-      w.op = await w.server.connect("op");
+      await w.restartOperator();
       check("G2o", "The operator process dies between two writes of one transaction", next, "operator_absent");
     });
   });

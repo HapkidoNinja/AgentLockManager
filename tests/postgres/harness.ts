@@ -179,11 +179,17 @@ export class World {
     await this.op.end();
     await sessionGone(this, pid);
   }
+  /** The operator process connects again, and starts. */
+  async restartOperator(): Promise<void> {
+    this.op = await this.server.connect("op");
+    const started = await this.operatorStart();
+    if (started !== "started") throw new Error(started);
+  }
   /** Back to the start: the clock, the marks and the table. */
   async reset(): Promise<void> {
     await this.setClock(T0);
     await this.admin.query(`UPDATE alm.state SET time_mark = alm.clock(); UPDATE alm.operators SET time_mark = alm.clock();
-      UPDATE alm.marks SET generation = 0, issued = '-infinity', entered_by = NULL, expires = NULL, epoch = NULL; DELETE FROM alm.ended_sessions; UPDATE alm.config SET max_transaction = '60 seconds';
+      UPDATE alm.marks SET generation = 0, issued = '-infinity', entered_by = NULL, expires = NULL; DELETE FROM alm.ended_sessions; UPDATE alm.config SET max_transaction = '60 seconds';
       ALTER TABLE accounts DISABLE TRIGGER alm_guard; UPDATE accounts SET v = 'start'; ALTER TABLE accounts ENABLE ALWAYS TRIGGER alm_guard`);
   }
   async mark(): Promise<number> {

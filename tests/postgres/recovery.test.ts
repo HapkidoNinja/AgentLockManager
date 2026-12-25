@@ -45,7 +45,7 @@ async function afterwards(id: string, expected: { lineageChanged: boolean }): Pr
   check(id, "A person reopens it, without raising a mark: the old owner is still refused", [await w.mark(), await write(a, old, "x"), await w.value()], [1, "issued_before_recovery", "a"]);
 
   // What would have happened without any of this.
-  await w.admin.query("UPDATE alm.state SET epoch = $1", [epoch]);
+  await w.admin.query("UPDATE alm.current_epoch SET epoch = $1", [epoch]);
   check(id, "CONTROL: without the protection, the old owner writes over the lost state", [await write(a, old, "STALE"), await w.value()], ["committed", "STALE"]);
 
   await w.reopen();
@@ -121,7 +121,7 @@ describe("G3g snapshot put back in place", () => {
   const reconnected = async () => {
     // The crash for the copy closed the resource. Opening it again is the ordinary restart below; the new epoch is not the point here.
     check("G3g", "After the restart that made the copy", await w.operatorStart(), "started");
-    await w.admin.query("UPDATE alm.state SET epoch = $1", [epoch]);
+    await w.admin.query("UPDATE alm.current_epoch SET epoch = $1", [epoch]);
   };
 
   it("the operator process remembers more than the database does", async () => {
@@ -188,7 +188,8 @@ describe("G3i the invalidation survives the recovery", () => {
       check("G3i", `Opened by ${by} with the clock ${wrong} ms off: the old grant over the next 30 s, and the value`, [[...seen], await w.value()], [["issued_before_recovery"], "a"]);
       if (wrong === -10_000 && by === "a person") {
         await w.setClock(T0 + 6_000);
-        await w.admin.query("UPDATE alm.state SET epoch = $1, time_mark = alm.clock()", [epoch]);
+        await w.admin.query("UPDATE alm.current_epoch SET epoch = $1", [epoch]);
+        await w.admin.query("UPDATE alm.state SET time_mark = alm.clock()");
         check("G3i", "CONTROL: with the old epoch put back, the same grant works", await write(a, old, "STALE"), "committed");
       }
     }
@@ -266,23 +267,12 @@ describe("G3i the invalidation survives the recovery", () => {
     check("G3j", "And after", [await write(a, old, "STALE"), await w.value()], ["issued_before_recovery", "a"]);
   });
 
-  it("reaches a transaction that was open while the resource was opened again", async () => {
-    await begin();
-    const a = await w.server.connect("agent_a");
-    await a.query("BEGIN");
-    await a.query("SELECT alm.enter($1)", [old]);
-    await w.operatorStart();
-    const next = await outcome(async () => (await a.query("UPDATE accounts SET v = 'STALE' WHERE id = 1")).command);
-    await a.query("ROLLBACK");
-    check("G3i", "Its next write", next, "issued_before_recovery");
-  });
-
   it("does not take an agent's word for the epoch", async () => {
     await begin();
     const forged = grant("a", 1, { epoch: "made-up" });
     const a = await w.server.connect("agent_a");
     check("G3i", "A grant with another epoch, and one without", [await write(a, forged, "x"), await write(a, grant("a", 1, { epoch: undefined }), "x")], ["issued_before_recovery", "malformed_grant"]);
-    check("G3i", "The agent can read the epoch, not set it", [await outcome(async () => (await a.query("SELECT alm.epoch() AS e")).rows[0].e), await outcome(async () => (await a.query("UPDATE alm.state SET epoch = 'x'")).command)], [epoch, "permission denied for table state"]);
+    check("G3i", "The agent can read the epoch, not set it", [await outcome(async () => (await a.query("SELECT alm.epoch() AS e")).rows[0].e), await outcome(async () => (await a.query("UPDATE alm.current_epoch SET epoch = 'x'")).command)], [epoch, "permission denied for table current_epoch"]);
   });
 });
 
