@@ -1,7 +1,8 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AlmClient, AlmError } from "../../src/client/client";
+import { SqlStore } from "../../src/do/sql-store";
 import worker from "../../src/index";
 
 // Signed grants through the Worker and the workspace's Durable Object, with the typed client (docs/design.md "Signed grants").
@@ -87,5 +88,112 @@ describe("signed grants through the Worker", () => {
     expect(await t.admin.listGrantTargets()).toEqual([next.target].map(({ nextKid: _, ...rest }) => ({ ...rest, kid: next.kid })));
     expect(await t.admin.removeGrantTarget("db1")).toBe(true);
     expect(await kid()).toBe("unknown_target");
+  });
+});
+
+describe("a lease that ends while its grant is being issued", () => {
+  afterEach(() => void vi.restoreAllMocks());
+
+  /** Holds the next call of one step of crypto.subtle: resolves `reached` when it is made, and lets it go on after `release`. */
+  function hold(step: "sign" | "digest") {
+    const real = crypto.subtle[step].bind(crypto.subtle) as (...args: unknown[]) => Promise<ArrayBuffer>;
+    let release!: () => void;
+    let arrive!: () => void;
+    const reached = new Promise<void>((r) => (arrive = r));
+    const gate = new Promise<void>((r) => (release = r));
+    let first = true;
+    vi.spyOn(crypto.subtle, step).mockImplementation((async (...args: unknown[]) => {
+      if (first) {
+        first = false;
+        arrive();
+        await gate;
+      }
+      return real(...args);
+    }) as never);
+    return { reached, release };
+  }
+
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  /** Each way a lease ends, and the owner that follows. */
+  const ends: [string, (t: Setup, leaseId: string) => Promise<number>][] = [
+    ["release", async (t, leaseId) => {
+      await t.a.release(leaseId);
+      return next(await t.b.claim("backfill"));
+    }],
+    ["revocation", async (t) => {
+      await t.admin.revoke({ agentId: t.aId });
+      return next(await t.b.claim("backfill"));
+    }],
+    ["takeover", async (t, leaseId) => {
+      const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(t.workspace));
+      // The heartbeat is four minutes old, as if the time had passed.
+      await runInDurableObject(stub, (_i, state) => {
+        const store = new SqlStore(state.storage);
+        store.putLease({ ...store.getLease(leaseId)!, heartbeatAt: Date.now() - 4 * 60_000 });
+      });
+      return next(await t.b.takeover({ leaseId, probeConfirmedFree: true }));
+    }],
+  ];
+  const next = (r: { status: string; lease?: { fencingToken: number } }): number => {
+    if (r.status !== "granted" || !r.lease) throw new Error(r.status);
+    return r.lease.fencingToken;
+  };
+  const events = async (t: Setup) => (await t.admin.ledger()).filter((e) => ["grant_issued", "grant_denied", "release", "takeover"].includes(e.event)).map((e) => e.event);
+
+  it.each(ends)("%s after the decision: the reply is the old decision, not a new right", async (how, end) => {
+    const t = await setup();
+    const claim = await t.a.claim("backfill");
+    if (claim.status !== "granted") throw new Error(claim.status);
+    const ask = { leaseId: claim.lease.id, resource: "db1", epoch: "e1" };
+    const signing = hold("sign");
+    const asked = t.a.grant(ask);
+    await signing.reached;
+    const successor = await end(t, claim.lease.id); // the other requests run while the signature is held
+    const endedAt = Date.now();
+    await new Promise((r) => setTimeout(r, 20));
+    signing.release();
+    const r = await asked;
+    if (r.status !== "granted") throw new Error(r.reason);
+    // It says exactly what was true at the decision, so a resource that has seen the successor refuses it.
+    expect(read(r.grant).payload).toMatchObject({ agent: t.aId, generation: claim.lease.fencingToken, issued: new Date(r.issuedAt).toISOString(), expires: new Date(r.expiresAt).toISOString() });
+    expect(r.issuedAt).toBeLessThanOrEqual(endedAt);
+    // Its life runs from the decision, which the ledger dates, and not from the signature.
+    expect(r.issuedAt).toBe((await t.admin.ledger()).find((e) => e.event === "grant_issued")!.ts);
+    expect(r.expiresAt - r.issuedAt).toBeLessThanOrEqual(300_000);
+    expect(successor).toBeGreaterThan(r.fencingToken);
+    expect(await events(t)).toEqual(["grant_issued", how === "takeover" ? "takeover" : "release"]);
+    if (how === "revocation") await expect(t.a.grant(ask)).rejects.toMatchObject({ status: 401 });
+    else expect(await t.a.grant(ask)).toEqual({ status: "denied", reason: "not_owner" });
+  });
+
+  it.each(ends)("%s before the decision, with the request already on its way: no grant", async (how, end) => {
+    const t = await setup();
+    const claim = await t.a.claim("backfill");
+    if (claim.status !== "granted") throw new Error(claim.status);
+    const arriving = hold("digest"); // the first thing done with a request is to hash its token
+    const signed = vi.spyOn(crypto.subtle, "sign");
+    const asked = t.a.grant({ leaseId: claim.lease.id, resource: "db1", epoch: "e1" }).then((r) => (r.status === "denied" ? r.reason : r.status), (e: AlmError) => e.status);
+    await arriving.reached;
+    await end(t, claim.lease.id);
+    arriving.release();
+    expect(await asked).toBe(how === "revocation" ? 401 : "not_owner");
+    expect(signed).not.toHaveBeenCalled();
+    expect(await events(t)).not.toContain("grant_issued");
+  });
+
+  it("a key that is replaced meanwhile: signed with the old one, and over before that may be dropped", async () => {
+    const t = await setup();
+    const claim = await t.a.claim("backfill");
+    if (claim.status !== "granted") throw new Error(claim.status);
+    const { kid } = await t.admin.issueGrantKey("db1");
+    const signing = hold("sign");
+    const asked = t.a.grant({ leaseId: claim.lease.id, resource: "db1", epoch: "e1" });
+    await signing.reached;
+    const { oldGrantsEndBy } = await t.admin.activateGrantKey("db1", kid);
+    signing.release();
+    const r = await asked;
+    if (r.status !== "granted") throw new Error(r.reason);
+    expect(read(r.grant).kid).toBe(t.target.kid);
+    expect(r.expiresAt).toBeLessThanOrEqual(oldGrantsEndBy!);
   });
 });

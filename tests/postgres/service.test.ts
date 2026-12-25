@@ -75,6 +75,49 @@ const opened = async (who: typeof a, lease: Lease) => {
 };
 
 describe("the running service and a real database", () => {
+  it("holds when grants and the end of the lease are requested at the same time", async () => {
+    // Nothing is held here: fifteen times over, six requests for a grant and one release are in flight together.
+    const wrong: string[] = [];
+    const count = { granted: 0, denied: 0 };
+    let seen = 0;
+    for (let round = 0; round < 15; round++) {
+      const lease = await claim(a);
+      if (round === 0) await opened(a, lease);
+      const epoch = await w.readEpoch();
+      const request = () => a.alm.grant({ leaseId: lease.id, resource: "db1", epoch }).then((r) => (r.status === "granted" ? r.grant : r.reason), (e: AlmError) => e.code);
+      const before = [request(), request(), request()];
+      const released = a.alm.release(lease.id);
+      const requests = [...before, request(), request(), request()];
+      let next: Lease | undefined;
+      await until("agent B owns the key", async () => {
+        const r = await b.alm.claim("backfill");
+        if (r.status === "granted") next = r.lease;
+        return r.status === "granted";
+      });
+      const entered = await enter(b.db, await ask(b, next!));
+      if (entered !== `entered ${next!.fencingToken}`) wrong.push(`round ${round}: B ${entered}`);
+      for (const r of await Promise.all(requests)) {
+        if (!r.startsWith("alm1.")) {
+          count.denied++;
+          if (r !== "not_owner") wrong.push(`round ${round}: ${r}`);
+          continue;
+        }
+        count.granted++;
+        const result = await write(a.db, r, "stale");
+        if (result !== "superseded") wrong.push(`round ${round}: A's grant ${result}`);
+      }
+      // The ledger shows the one order that ALM decided in.
+      if (!(await released)) wrong.push(`round ${round}: not released`);
+      const page = await admin.ledger(seen);
+      seen = page.at(-1)!.seq!;
+      const rows = page.filter((e) => e.leaseId === lease.id).map((e) => e.event);
+      const end = rows.indexOf("release");
+      if (end < 0 || rows.filter((e) => e.startsWith("grant_")).length < 6 || rows.slice(end).includes("grant_issued") || rows.slice(0, end).includes("grant_denied")) wrong.push(`round ${round}: ${rows.join(", ")}`);
+      await b.alm.release(next!.id);
+    }
+    check("G3b", "Service: 15 rounds of grant requests racing a release. Once B entered, none of A's grants works", { wrong, both: count.granted > 0 && count.denied > 0, all: count.granted + count.denied }, { wrong: [], both: true, all: 90 });
+  }, 60_000);
+
   it("takes an owner from the claim to the write, hands over, and stops when ALM does", async () => {
     const first = await claim(a);
     await opened(a, first);

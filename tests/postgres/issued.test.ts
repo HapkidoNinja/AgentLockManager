@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, it } from "vitest";
 import type pg from "pg";
-import { signGrant } from "../../src/core/grants";
+import { signDecision, signGrant } from "../../src/core/grants";
 import { Alm, check, enter, LIFE, MARGIN, World, write } from "./harness";
 import { random } from "./random";
 
@@ -72,6 +72,46 @@ describe("the owner changes", () => {
     const token = await alm.ask(alm.b, next);
     check("G3b", `After a ${how}: the new owner enters, then the old one tries`, [await enter(cb, token), await write(ca, old, "stale"), await w.value()], [`entered ${next.fencingToken}`, "superseded", "between"]);
     check("G3a", `After a ${how}: the new owner writes`, await write(cb, token, "new"), "committed");
+  });
+});
+
+describe("the owner changes while a grant is being signed", () => {
+  // ALM decides, the lease ends, and only then is the signature made. tests/runtime-operator/grants.test.ts holds the same
+  // moment open inside the service. Here: what the database makes of the late grant.
+  const decide = async (lease: ReturnType<Alm["claim"]>) => alm.engine.decideGrant({ agentId: alm.a, leaseId: lease.id, resource: "db1", epoch: await w.readEpoch() });
+  const sign = async (d: Awaited<ReturnType<typeof decide>>): Promise<string> => {
+    const r = await signDecision(d);
+    if (r.status !== "granted") throw new Error(r.reason);
+    return r.grant;
+  };
+  const cases: [string, (lease: ReturnType<Alm["claim"]>) => Promise<ReturnType<Alm["claim"]>>][] = [
+    ["takeover", async (lease) => alm.takeover(alm.b, lease)],
+    ["release", async (lease) => (alm.engine.release(alm.a, lease.id), alm.claim(alm.b))],
+    ["revocation", async () => (alm.engine.revokeAgent(alm.a), alm.claim(alm.b))],
+  ];
+  it.each(cases)("%s", async (how, end) => {
+    const lease = alm.claim(alm.a);
+    await alm.advance(3 * MIN + 1);
+    const decision = await decide(lease);
+    const next = await end(lease);
+    const late = await sign(decision);
+    check("G3", `KNOWN LIMIT ${how} during signing, the new owner has not entered: the late grant works, as any earlier one does`, await write(ca, late, "late"), "committed");
+    const token = await alm.ask(alm.b, next);
+    check("G3b", `${how} during signing, the new owner has entered: the late grant`, [await enter(cb, token), await write(ca, late, "x"), await w.value()], [`entered ${next.fencingToken}`, "superseded", "late"]);
+    check("G3a", `${how} during signing: the new owner writes, and the late grant is tried again`, [await write(cb, token, "new"), await write(ca, late, "x"), await w.value()], ["committed", "superseded", "new"]);
+  });
+
+  it("signed only after the new owner entered, or after its own expiry: never accepted", async () => {
+    const lease = alm.claim(alm.a);
+    const [first, second] = [await decide(lease), await decide(lease)];
+    await alm.advance(3 * MIN + 1);
+    const next = alm.takeover(alm.b, lease);
+    await enter(cb, await alm.ask(alm.b, next));
+    check("G3b", "The new owner enters, and only then is the old decision signed", await write(ca, await sign(first), "x"), "superseded");
+    // Its time runs from the decision. The mark is lowered, so that expiry alone has to refuse it.
+    await w.admin.query("UPDATE alm.marks SET generation = 0, issued = '-infinity', entered_by = NULL, expires = NULL");
+    await alm.advance(2 * MIN);
+    check("G2a", "The signature takes longer than the grant lasts", await write(ca, await sign(second), "x"), "expired");
   });
 });
 

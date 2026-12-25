@@ -148,7 +148,7 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 
 **Between the two:** a unit test shows that the tests' signer and ALM's produce the same text for the same grant. The rows marked CI alone need grants ALM would not issue, or test what the database does with any valid grant.
 
-**The service itself:** `tests/postgres/service.test.ts` runs the ALM service locally, with its real HTTP API, the operator process's code and the real clock: claim, write, renewal, key replacement, a restart of the operator process, handover, revocation, and ALM going away. That is not the same as a deployment on Cloudflare, which no test covers.
+**The service itself:** `tests/postgres/service.test.ts` runs the ALM service locally, with its real HTTP API, the operator process's code and the real clock: claim, write, renewal, key replacement, a restart of the operator process, handover, revocation, and ALM going away. It also races grant requests against a release. `tests/runtime-operator/grants.test.ts` holds a request open just before and just after the decision, and ends the lease in between. That is not the same as a deployment on Cloudflare, which no test covers.
 
 | Test | Expected | Today |
 |---|---|---|
