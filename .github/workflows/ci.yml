@@ -41,6 +41,11 @@ jobs:
       - name: Test, three times
         run: |
           for run in 1 2 3; do npm run test:postgres; done
+      # The demo people are shown (docs/stale-agent-demo.md). It exits 0 only if all of its checks pass.
+      - name: Stale-agent demo, on this machine's PostgreSQL
+        run: npm run demo:stale-agent -- --fast --postgres local
+      - name: Stale-agent demo, on PostgreSQL in Docker
+        run: npm run demo:stale-agent -- --fast --postgres docker
       - name: Keep the expected and actual results
         if: always()
         uses: actions/upload-artifact@v4

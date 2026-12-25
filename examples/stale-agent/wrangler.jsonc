@@ -1,0 +1,22 @@
+{
+  // For `wrangler dev` in the stale-agent demo only (worker.ts). Never deploy this: the takeover timeout is shortened.
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "alm-stale-agent-demo",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "COORDINATOR", "class_name": "Coordinator" },
+      { "name": "TENANTS", "class_name": "TenantRegistry" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Coordinator"] },
+    { "tag": "v2", "new_sqlite_classes": ["TenantRegistry"] }
+  ],
+  "ratelimits": [
+    { "name": "CLIENT_RATE_LIMIT", "namespace_id": "7201", "simple": { "limit": 600, "period": 10 } },
+    { "name": "TENANT_RATE_LIMIT", "namespace_id": "7202", "simple": { "limit": 600000, "period": 60 } }
+  ]
+}

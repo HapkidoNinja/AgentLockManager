@@ -10,7 +10,11 @@
   "include": [
     "src/client/bin.ts",
     "examples/demo/alm-demo.ts",
-    "examples/partner-demo/*.ts"
+    "examples/partner-demo/*.ts",
+    "examples/stale-agent/agent.ts",
+    "examples/stale-agent/lib.ts",
+    "examples/stale-agent/postgres.ts",
+    "examples/stale-agent/run.ts"
   ],
   "exclude": []
 }

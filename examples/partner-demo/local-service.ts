@@ -39,14 +39,15 @@ export class Service {
   private log = "";
   private ended = false;
 
-  constructor(port: number, dir: string, secret: string) {
+  /** `config`: another wrangler configuration than the repository's own. */
+  constructor(port: number, dir: string, secret: string, config?: string) {
     this.url = `http://127.0.0.1:${port}`;
     const envFile = join(dir, "service.env"); // given explicitly, so wrangler does not read .dev.vars
     writeFileSync(envFile, `API_TOKEN=${secret}\n`, { mode: 0o600 });
     const wrangler = join(dirname(createRequire(import.meta.url).resolve("wrangler/package.json")), "bin/wrangler.js");
     this.child = spawn(
       process.execPath,
-      [wrangler, "dev", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", "0", "--persist-to", join(dir, "state"), "--env-file", envFile, "--show-interactive-dev-session=false"],
+      [wrangler, "dev", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", "0", "--persist-to", join(dir, "state"), "--env-file", envFile, "--show-interactive-dev-session=false", ...(config ? ["--config", config] : [])],
       // A process group of its own, so stop() can end wrangler and the runtime it starts.
       { cwd: ROOT, env: { ...process.env, WRANGLER_SEND_METRICS: "false" }, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" },
     );

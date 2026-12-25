@@ -95,8 +95,8 @@ describe("a lease that ends while its grant is being issued", () => {
   afterEach(() => void vi.restoreAllMocks());
 
   /** Holds the next call of one step of crypto.subtle: resolves `reached` when it is made, and lets it go on after `release`. */
-  function hold(step: "sign" | "digest") {
-    const real = crypto.subtle[step].bind(crypto.subtle) as (...args: unknown[]) => Promise<ArrayBuffer>;
+  function hold(step: "importKey" | "digest") {
+    const real = crypto.subtle[step].bind(crypto.subtle) as (...args: unknown[]) => Promise<unknown>;
     let release!: () => void;
     let arrive!: () => void;
     const reached = new Promise<void>((r) => (arrive = r));
@@ -145,7 +145,7 @@ describe("a lease that ends while its grant is being issued", () => {
     const claim = await t.a.claim("backfill");
     if (claim.status !== "granted") throw new Error(claim.status);
     const ask = { leaseId: claim.lease.id, resource: "db1", epoch: "e1" };
-    const signing = hold("sign");
+    const signing = hold("importKey");
     const asked = t.a.grant(ask);
     await signing.reached;
     const successor = await end(t, claim.lease.id); // the other requests run while the signature is held
@@ -158,7 +158,10 @@ describe("a lease that ends while its grant is being issued", () => {
     expect(read(r.grant).payload).toMatchObject({ agent: t.aId, generation: claim.lease.fencingToken, issued: new Date(r.issuedAt).toISOString(), expires: new Date(r.expiresAt).toISOString() });
     expect(r.issuedAt).toBeLessThanOrEqual(endedAt);
     // Its life runs from the decision, which the ledger dates, and not from the signature.
-    expect(r.issuedAt).toBe((await t.admin.ledger()).find((e) => e.event === "grant_issued")!.ts);
+    // The row is written just after the decision reads the clock, so it can be a moment later, and never earlier.
+    const row = (await t.admin.ledger()).find((e) => e.event === "grant_issued")!;
+    expect(r.issuedAt).toBeLessThanOrEqual(row.ts);
+    expect(row.detail).toContain(` life=${r.expiresAt - r.issuedAt}ms`);
     expect(r.expiresAt - r.issuedAt).toBeLessThanOrEqual(300_000);
     expect(successor).toBeGreaterThan(r.fencingToken);
     expect(await events(t)).toEqual(["grant_issued", how === "takeover" ? "takeover" : "release"]);
@@ -186,7 +189,7 @@ describe("a lease that ends while its grant is being issued", () => {
     const claim = await t.a.claim("backfill");
     if (claim.status !== "granted") throw new Error(claim.status);
     const { kid } = await t.admin.issueGrantKey("db1");
-    const signing = hold("sign");
+    const signing = hold("importKey");
     const asked = t.a.grant({ leaseId: claim.lease.id, resource: "db1", epoch: "e1" });
     await signing.reached;
     const { oldGrantsEndBy } = await t.admin.activateGrantKey("db1", kid);

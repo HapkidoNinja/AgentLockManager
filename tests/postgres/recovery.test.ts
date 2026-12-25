@@ -250,6 +250,8 @@ describe("G3i the invalidation survives the recovery", () => {
     process.kill(walwriter, "SIGSTOP");
     const entered = await enter(b, newer);
     process.kill(victim, "SIGKILL"); // PostgreSQL then ends every session and recovers, in the same server process
+    // Not before PostgreSQL has told it to quit, or it could still save the commit. Linux lists the signals that wait for it.
+    await until("the paused writer has been told to quit", async () => (parseInt(/^ShdPnd:\s*(\w+)/m.exec(readFileSync(`/proc/${walwriter}/status`, "utf8"))![1].slice(-8), 16) & 4) !== 0);
     process.kill(walwriter, "SIGCONT");
     await until("it has recovered", async () => {
       try {
