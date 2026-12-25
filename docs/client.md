@@ -70,10 +70,11 @@ const result = await alm.withLease(
   ```ts
   await alm.withEscalation("drop the legacy tables", ({ fencingToken }) => dropLegacyTables({ fence: fencingToken }), { waitMs: 5 * 60_000 });
   ```
+- **Signed grants.** `grant({ leaseId, resource, epoch })` returns a grant that a resource can check by itself, or `denied` with a `reason`. `epoch` is what the resource says its current one is. Ask again after a heartbeat to renew it. `not_owner` means the lease is over: stop working. See [design.md](design.md#signed-grants).
 - **Reachability.** `reachability(agentId?)` calls `GET reachability` and returns `{ serverTime, quietAfterMs, darkAfterMs, agents }`, each agent with its `state` (`active`, `quiet`, `dark` or `unseen`), `lastContactAt`, `via` and live `leases` ([design.md](design.md#reachability)). Every call the client makes with an agent token counts as that agent's contact, so `withLease`'s heartbeats keep it active. Use the view to decide whether to wait for a holder or try a takeover. It is information only: a dark agent's leases end only by release, expiry or takeover.
 - **Token expiry.** Agent tokens expire 90 days after they are issued (admins may ask for another lifetime with `expiresInSeconds` on `POST agents` or `POST tokens`). Past that, every call gets `401`, the same as for a revoked token, and `withLease` treats it as a definite refusal. Ask an admin for a new token before the old one lapses; `GET tokens` shows each token's `expiresAt`. Tokens issued before expiry existed never expire.
 - **Pilot metrics (issue 087).** `metrics(days?)` calls `GET metrics` and returns totals and calendar weeks for the last `days` UTC days (default 7, at most 90). It needs a workspace admin's, tenant administrator's or (default tenant) operator token: an agent token gets `403`. What each number means: [pilot/metrics.md](pilot/metrics.md).
-- Admin helpers: `defineResource`, `registerAgent`, `revoke`, and for probes `defineProbe` (the first returns the workspace's probe `secret`, once), `listProbes`, `removeProbe`, `rotateProbeSecret`. Reads: `state`, `ledger`.
+- Admin helpers: `defineResource`, `registerAgent`, `revoke`, and for probes `defineProbe` (the first returns the workspace's probe `secret`, once), `listProbes`, `removeProbe`, `rotateProbeSecret`, and for signed grants `defineGrantTarget` (a new one returns its signing `secret`, once), `listGrantTargets`, `removeGrantTarget`, `issueGrantKey`, `activateGrantKey`. Reads: `state`, `ledger`.
 
 ## Acquisition order
 

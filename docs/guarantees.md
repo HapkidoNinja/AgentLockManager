@@ -1,12 +1,12 @@
 # Guarantees
 
-**Draft, December 2026. These are acceptance criteria, not achieved guarantees: Phase 1 is not built.** This page says what ALM and a protected resource are to guarantee together, how each guarantee is tested, and where it stands. A prototype in [examples/postgres-enforcement](../examples/postgres-enforcement/README.md) passes them in CI where the table below says so. It is not a product, and ALM does not issue grants yet. Nothing outside this page (README, demo, pitch) should promise more than its status column.
+**Draft, December 2026. These are acceptance criteria, not achieved guarantees: Phase 1 is not finished.** This page says what ALM and a protected resource are to guarantee together, how each guarantee is tested, and where it stands. A prototype in [examples/postgres-enforcement](../examples/postgres-enforcement/README.md) passes them in CI where the table below says so. It is not a product. ALM issues the grants it checks ([design.md](design.md#signed-grants)). Nothing outside this page (README, demo, pitch) should promise more than its status column.
 
 | Status | Meaning |
 |---|---|
 | **Holds** | Implemented in this repository, with a test in CI |
 | **Example only** | Implemented and tested, but only in `examples/`, not as something a customer installs |
-| **Prototype in CI** | A prototype in `examples/postgres-enforcement` does it, and CI tests it on a real PostgreSQL 16. The grants are signed by the tests, not by ALM |
+| **Prototype in CI** | A prototype in `examples/postgres-enforcement` does it, and CI tests it on a real PostgreSQL 16. The table under [Tests](#tests) says where the grants were issued by ALM, and where the tests signed them |
 | **Missing** | Not implemented |
 
 ## Scope
@@ -37,7 +37,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 
 | # | Guarantee | Mechanism | Status today |
 |---|---|---|---|
-| **G1 Authenticity** | A write is refused unless ALM issued its grant, unaltered, for this resource and key | Signature checked inside the database | **Prototype in CI.** Today's tokens are plain integers, and the examples accept an invented one |
+| **G1 Authenticity** | A write is refused unless ALM issued its grant, unaltered, for this resource and key | Signature checked inside the database | **Prototype in CI**, with grants ALM issued. The other examples still accept an invented integer |
 | **G2 Expiry** | No protected write statement starts once its grant has expired by ALM's clock, **under the clock and operator conditions in open issue 1**. This is a bound under tested assumptions, not an absolute guarantee. A write made *before* expiry can still commit after it, within L and only while no newer generation has entered | Expiry in the grant, checked at enter and at each write against the later of the clock and the time mark, plus a margin of M + S. The operator ends transactions older than L | ALM's own leases: **Holds**. At the resource: **Prototype in CI** |
 | **G3 Supersession** | Once the resource has accepted generation N for a key, no lower generation can commit a write under that key. After a restore or failover, no grant from before it is accepted | The mark is raised in the same transaction as the write, and its row lock is held until commit. The resource stores which database instance it belongs to, and makes a new epoch each time it is opened | **Example only** on SQLite, **Prototype in CI** on PostgreSQL |
 | **G4 Identity** | A grant works only for the agent it names | One database role per agent, compared with the grant | ALM's API: **Holds**. At the resource: **Prototype in CI** |
@@ -109,7 +109,7 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
   - Only the database session that started last under an operator's name may tick. After a reopening, a running operator process is refused and has to start again.
   - It is 256 bits from pgcrypto's `gen_random_bytes`, which uses the operating system's cryptographic source.
 - **The price, paid on purpose:** every opening ends the agents' open protected transactions, also when an operator process merely restarts. Waiting for them instead would let one frozen agent keep the resource closed, and letting them commit would break the rule above. What an agent should do is in the [prototype's README](../examples/postgres-enforcement/README.md#when-the-resource-is-opened-again). Two processes started under the same name keep replacing each other, which is safe but blocks work.
-- **It depends on ALM** signing only for the current owner. The agent reads the epoch from the resource and passes it on. ALM signs it as it is: a wrong one only makes the grant useless. If ALM's own state is put back, that is a separate problem, not covered here.
+- **It depends on ALM** signing only for the current owner. The agent reads the epoch from the resource and passes it on. ALM signs it as it is: a wrong one only makes the grant useless. CI tests this with ALM's engine, and with a careless signer as the control: there the old owner writes. If ALM's own state is put back, that is a separate problem, not covered here.
 - The timeline must come from the current write-ahead log position. PostgreSQL's checkpoint record still shows the old one just after promotion.
 - What the lost transactions did is lost. The new owner has to be told (G7).
 
@@ -144,17 +144,21 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
 
 ## Tests
 
-Phase 1 is done when every row passes in CI against a real PostgreSQL, with grants that ALM issued. **CI** means that `npm run test:postgres` covers the row today, with grants signed by the tests. Each run writes down what was expected and what happened.
+Phase 1 is done when every row passes in CI against a real PostgreSQL, with grants that ALM issued. **CI** means that `npm run test:postgres` covers the row today, with grants signed by the tests. **CI, ALM** means that it also does so with grants that ALM's engine decided on and ALM's code signed, in a database that holds no other key. Each run writes down what was expected and what happened.
+
+**Between the two:** a unit test shows that the tests' signer and ALM's produce the same text for the same grant. The rows marked CI alone need grants ALM would not issue, or test what the database does with any valid grant.
+
+**The service itself:** `tests/postgres/service.test.ts` runs the ALM service locally, with its real HTTP API, the operator process's code and the real clock: claim, write, renewal, key replacement, a restart of the operator process, handover, revocation, and ALM going away. It also races grant requests against a release. `tests/runtime-operator/grants.test.ts` holds a request open just before and just after the decision, and ends the lease in between. That is not the same as a deployment on Cloudflare, which no test covers.
 
 | Test | Expected | Today |
 |---|---|---|
-| **G1a** Raise the generation inside a real grant | Refused, and the mark is unchanged | CI |
+| **G1a** Raise the generation inside a real grant | Refused, and the mark is unchanged | CI, ALM |
 | **G1b** Use a grant for another resource, workspace or key | Refused | CI |
 | **G1c** Plain integer, empty, truncated and malformed grants | Refused, and the mark is unchanged | CI |
-| **G1d** Unknown key id, a removed key, and two valid keys during a rotation | Refused, refused, both accepted | CI |
-| **G2a** Enter with an expired grant | Refused | CI |
+| **G1d** Unknown key id, a removed key, and two valid keys during a rotation | Refused, refused, both accepted | CI, ALM |
+| **G2a** Enter with an expired grant | Refused | CI, ALM |
 | **G2b** Grant expires between enter and a write | Refused, nothing is kept | CI |
-| **G2c** Renew by heartbeat: same generation, later expiry | Accepted | CI |
+| **G2c** Renew by heartbeat: same generation, later expiry | Accepted | CI, ALM |
 | **G2d** Resource clock behind ALM's by less than S, by more than S, and ahead | As the clock table | CI, with a simulated clock, also in random mixes |
 | **G2e** **Adversary:** enter, write, force the deferred check early, let the grant expire, commit | The write **may** commit, but only within L, and no newer generation has entered | CI: it commits |
 | **G2f** G2e, then try another write in the same transaction after expiry | Refused, nothing is kept | CI |
@@ -168,23 +172,23 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 | **G2n** Stop the operator process | New protected writes are refused, at once if it died and within M if it hangs | CI |
 | **G2o** The clock steps back over a silence of the operator process, at 0, 1, M - 1, M, M + 1 ms and beyond, with the resource's clock already S behind | Up to M: nothing expired is accepted. Beyond M: refused if the process died. **If it hangs, an expired grant is accepted** | CI, with a simulated clock. Known limit |
 | **G2p** The same with the real operator process frozen, in real time, with the default limits | **The expired grant's write is committed.** Refused when only the process is frozen, and when it is dead instead | CI. Known limit |
-| **G3a** Owner stalls, a newer owner writes, the old one resumes with an *unexpired* grant | Refused, nothing is kept | CI; also `tests/fenced-migration.test.ts` (SQLite, no expiry) |
-| **G3b** New owner enters without writing, then the old one tries | Refused | CI |
+| **G3a** Owner stalls, a newer owner writes, the old one resumes with an *unexpired* grant | Refused, nothing is kept | CI, ALM: after a takeover, a release and a revocation; also `tests/fenced-migration.test.ts` (SQLite, no expiry) |
+| **G3b** New owner enters without writing, then the old one tries | Refused | CI, ALM |
 | **G3c** Both enter at the same moment, many times over | Commits are never out of generation order | CI: 5 seeds of 200 generations over 8 connections, all 8 waiting at once in every round |
-| **G3d** One owner, many transactions under one generation | All accepted | CI; also `tests/partner-demo.test.ts` (SQLite) |
-| **G3e** Fail over to a standby that never received the newest generation, then the old owner writes | Refused until a person reopens it, and still refused afterwards | CI |
+| **G3d** One owner, many transactions under one generation | All accepted | CI, ALM; also `tests/partner-demo.test.ts` (SQLite) |
+| **G3e** Fail over to a standby that never received the newest generation, then the old owner writes | Refused until a person reopens it, and still refused afterwards | CI. With ALM: the refusal to renew, after a loss that is imitated by lowering the mark |
 | **G3f** Restore from a base backup | As G3e | CI, started as it is and through archive recovery |
 | **G3g** Put a snapshot back in place, same identifier and timeline | As G3e | CI, with a copied data directory, with and without the operator process's memory |
-| **G3h** PostgreSQL restarts and loses nothing | Refused until the operator process is back, then opened without a person | CI |
+| **G3h** PostgreSQL restarts and loses nothing | Refused until the operator process is back, then opened without a person | CI. With ALM: a restart of the operator process only |
 | **G3i** After losing the newest generation: open with the clock up to an hour off, restore one copy four times, crash during the opening, open while a transaction is running | The old grant is refused every time, as the clock goes on too | CI, with a control that puts the old epoch back |
 | **G3j** PostgreSQL recovers from a crash without restarting, and loses the newest generation | As G3i. The start time does not change, so the instance check cannot see it | CI |
 | **G3k** The life of an epoch: an opening abandoned or cut short, eight openings at once, the death of whoever holds the opening lock, an operator process from before, one that starts by itself, a transaction in progress, a race of 60 openings against writers | Nothing changes or the resource stays closed; one epoch; the next opening goes ahead; it must start again; it has a new epoch before any write; its session is ended; no commit under a replaced epoch | CI |
-| **G4a** Agent B presents agent A's grant | Refused | CI |
+| **G4a** Agent B presents agent A's grant | Refused | CI, ALM |
 | **G5a** Write with no grant | Refused | CI |
 | **G5b** As the agent: drop or disable the trigger, replace the guard, edit the mark, read the secret, issue a grant, truncate, switch role | All refused | CI |
 | **G5c** Setup check finds an agent role that owns a protected table or is a superuser, or prepared transactions switched on | Setup fails | CI |
 | **G5d** Weaken a limit without a reason, with one, and set a margin longer than a grant | Refused; accepted, and reported by the setup check and the operator process; refused | CI |
-| **G6a** Stop ALM during protected work | No write starts after one grant lifetime, none commits more than L later, and no second owner appears | CI, with ALM's engine for the leases |
+| **G6a** Stop ALM during protected work | No write starts after one grant lifetime, none commits more than L later, and no second owner appears | CI, ALM |
 | **G6b** Owner freezes in an open transaction | New owner gets in within the stated limit, and the frozen write is not kept | CI |
 | **G6c** The operator process is dead and an open transaction blocks the new owner | The session is ended without that process | CI |
 | **G7a** Lease expires, then another agent claims | Reply says `expired`, outcome unknown | No |
@@ -198,7 +202,7 @@ Both `examples/fenced-migration` and `examples/partner-demo` accept any positive
 
 Accepted by the owner, December 2026:
 
-1. **The resource's clock** may be used to refuse a grant, never to extend one. This qualifies design rule 6 ("one clock"), so `docs/design.md` and `CLAUDE.md` change together with the production integration.
+1. **The resource's clock** may be used to refuse a grant, never to extend one. This qualifies design rule 6 ("one clock"), so `docs/design.md` and `CLAUDE.md` say so since ALM issues grants.
 2. **Grant lifetime** is at most the lease's remaining time or 5 minutes, whichever is shorter. Renewal is a newly signed grant with the same generation and a later expiry. Five minutes is a first ceiling, configurable downward, to be tested under real workloads.
 3. **Signature:** HMAC, one secret per resource, with a key id. ALM stores the secret, as it already does for probes.
 4. **S = 5 seconds**, as the largest permitted difference between ALM's clock and the resource's.

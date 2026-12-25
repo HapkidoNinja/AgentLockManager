@@ -1,3 +1,4 @@
+import type { GrantTarget } from "./grants";
 import { MemoryRefusals, type RefusalStore } from "./refusals";
 import { MemoryHistory, type FenceRecord, type GrantSpan, type HistoryStore } from "./token-history";
 import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, RefusedWrite, ResourceSpec, TokenRecord } from "./types";
@@ -82,6 +83,13 @@ export interface Store extends HistoryStore, RefusalStore {
   /** The workspace's probe signing secret. Stored as is: the service needs it to sign. Never listed or logged. */
   getProbeSecret(): string | undefined;
   putProbeSecret(secret: string): void;
+
+  /** Resources that check signed grants, by name, with their signing secrets. Never listed or logged as they are. */
+  getGrantTarget(resource: string): GrantTarget | undefined;
+  listGrantTargets(): GrantTarget[];
+  putGrantTarget(target: GrantTarget): void;
+  deleteGrantTarget(resource: string): void;
+
   /** Lowest and highest sequence number in the ledger, or undefined if it is empty. */
   ledgerBounds(): { minSeq: number; maxSeq: number } | undefined;
   /** Deletes ledger rows by sequence number (retention). Sequence numbers are never reused. */
@@ -106,6 +114,7 @@ export class MemoryStore implements Store {
   private settings = new Map<string, string>();
   private probes = new Map<string, ProbeSpec>();
   private probeSecret: string | undefined;
+  private grantTargets = new Map<string, GrantTarget>();
   private gates = new Map<string, GateRecord>();
   private contacts = new Map<string, AgentContact>();
   private history = new MemoryHistory();
@@ -135,6 +144,7 @@ export class MemoryStore implements Store {
       settings: new Map(this.settings),
       probes: new Map(this.probes),
       probeSecret: this.probeSecret,
+      grantTargets: new Map(this.grantTargets),
       gates: new Map(this.gates),
       contacts: new Map(this.contacts),
       history: this.history.clone(),
@@ -155,6 +165,7 @@ export class MemoryStore implements Store {
     this.settings = s.settings;
     this.probes = s.probes;
     this.probeSecret = s.probeSecret;
+    this.grantTargets = s.grantTargets;
     this.gates = s.gates;
     this.contacts = s.contacts;
     this.history = s.history;
@@ -259,6 +270,10 @@ export class MemoryStore implements Store {
   deleteProbe(prefix: string) { this.probes.delete(prefix); }
   getProbeSecret() { return this.probeSecret; }
   putProbeSecret(secret: string) { this.probeSecret = secret; }
+  getGrantTarget(resource: string) { const t = this.grantTargets.get(resource); return t && structuredClone(t); }
+  listGrantTargets() { return [...this.grantTargets.values()].map((t) => structuredClone(t)).sort((a, b) => (a.resource < b.resource ? -1 : 1)); }
+  putGrantTarget(target: GrantTarget) { this.grantTargets.set(target.resource, structuredClone(target)); }
+  deleteGrantTarget(resource: string) { this.grantTargets.delete(resource); }
   ledgerBounds() {
     return this.ledger.length === 0 ? undefined : { minSeq: this.ledger[0].seq!, maxSeq: this.ledger[this.ledger.length - 1].seq! };
   }

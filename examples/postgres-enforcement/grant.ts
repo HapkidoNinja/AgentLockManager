@@ -1,6 +1,6 @@
 /// <reference types="node" />
-// Signs grants the way ALM would (docs/guarantees.md, G1). ALM itself does not issue grants yet: until it does, this file
-// stands in for it, and only the tests use it.
+// Signs grants in ALM's format (docs/guarantees.md, G1), for the tests alone: also ones that ALM would never issue. The real
+// ones come from src/core/grants.ts, and tests/grants.test.ts shows that both give the same text.
 import { createHmac } from "node:crypto";
 
 export interface Grant {

@@ -8,6 +8,7 @@ import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
 import { escalationSuite } from "../escalation.suite";
 import { fenceSuite } from "../fence.suite";
+import { grantsSuite } from "../grants.suite";
 import { ledgerModeSuite } from "../ledger-mode.suite";
 import { pathNormalizationSuite } from "../path-normalization.suite";
 import { probeSuite } from "../probe.suite";
@@ -51,6 +52,12 @@ describe("fence validation over SqlStore", () =>
 
 describe("probes over SqlStore", () =>
   probeSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("signed grants over SqlStore", () =>
+  grantsSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

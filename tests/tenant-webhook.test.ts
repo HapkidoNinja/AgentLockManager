@@ -86,7 +86,7 @@ describe("the operator's reason", () => {
     expect(checkOperatorReason("x".repeat(512))).toHaveLength(512);
     expect(checkOperatorReason("moved alm_canary to the new tenant")).toContain("alm_canary");
     const token = "A".repeat(43);
-    for (const bad of ["x".repeat(513), "two\nlines", "hidden\u200Bmark", "flip\u202Eped", 7, {}, ["x"], ...["alm_", "almt_", "almenroll_", "almrecover_", "almprobe_", "almhook_"].map((p) => `code ${p}${token}`)]) {
+    for (const bad of ["x".repeat(513), "two\nlines", "hidden\u200Bmark", "flip\u202Eped", 7, {}, ["x"], ...["alm_", "almt_", "almenroll_", "almrecover_", "almprobe_", "almgrant_", "almhook_"].map((p) => `code ${p}${token}`)]) {
       expect(failure(() => checkOperatorReason(bad)), JSON.stringify(bad)).toMatchObject({ code: "invalid_input", field: "reason" });
     }
     // The refusal does not repeat the secret.
