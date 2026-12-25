@@ -103,6 +103,51 @@ describe("G3k-2 openings at the same time", () => {
   });
 });
 
+describe("G3k-2 whoever holds the opening lock dies", () => {
+  const DEATHS = {
+    "its session is ended": async (c: pg.Client, pid: number) => void (await w.admin.query("SELECT pg_terminate_backend($1)", [pid])),
+    "its client vanishes": async (c: pg.Client) => void (c as unknown as { connection: { stream: { destroy(): void } } }).connection.stream.destroy(),
+  };
+  for (const [by, sql] of OPENINGS) for (const [how, die] of Object.entries(DEATHS)) {
+    it(`${by}: ${how}`, async () => {
+      const before = await w.readEpoch();
+      await w.admin.query("UPDATE alm.operators SET seq = 0");
+      const holder = await opener(by);
+      const holderPid = await pidOf(holder);
+      await holder.query("BEGIN");
+      await holder.query(sql);
+      // A person and an operator process are already waiting for the lock.
+      const [person, process] = [await opener("a person"), await opener("the operator process")];
+      const [p1, p2] = [await pidOf(person), await pidOf(process)];
+      const first = outcome(async () => (await person.query("SELECT alm.reopen('op1')")).command);
+      await blockedBy(w, p1, holderPid);
+      const second = outcome(async () => (await process.query("SELECT alm.operator_start('op1', 0)")).command);
+      await blockedBy(w, p2, p1);
+      check("G3k-2", `The holder (${by}) has not committed: the epoch others see`, await w.readEpoch(), before);
+      await die(holder, holderPid);
+      check("G3k-2", `The holder (${by}) dies because ${how}: both waiting openings go through, in order`, [await first, await second], ["SELECT", "SELECT"]);
+      await sessionGone(w, holderPid);
+      const s = await state();
+      check("G3k-2", "One epoch, and a new one", [s.epochs.length, s.epochs[0] !== before, s.operators], [1, true, ["op1"]]);
+      const now = await w.readEpoch();
+      check("G3k-2", "The old grant, and one for the new epoch", [await write(a, grant("a", 1, { epoch: before }), "x"), await write(a, grant("a", 1, { epoch: now }), "ok")], ["issued_before_recovery", "committed"]);
+    });
+  }
+
+  it("nobody else is waiting: the resource goes on as before, and can be opened", async () => {
+    const before = await w.readEpoch();
+    const old = grant("a", 1);
+    const holder = await w.server.connect();
+    const pid = await pidOf(holder);
+    await holder.query("BEGIN");
+    await holder.query("SELECT alm.reopen('op1')");
+    await w.admin.query("SELECT pg_terminate_backend($1)", [pid]);
+    await sessionGone(w, pid);
+    check("G3k-2", "The epoch, the running operator process's tick, and a write", [(await w.readEpoch()) === before, await w.tick(0), await write(a, old, "ok")], [true, "ticked", "committed"]);
+    check("G3k-2", "The next opening", [await w.operatorStart(), (await w.readEpoch()) !== before], ["started", true]);
+  });
+});
+
 describe("G3k-3 an operator process from before", () => {
   it("cannot tick, or keep the resource open, until it starts again", async () => {
     const before = w.op;
@@ -132,6 +177,25 @@ describe("G3k-3 an operator process from before", () => {
       stop.abort();
       await running;
     }
+  });
+});
+
+describe("G3k-3 an operator process that starts by itself", () => {
+  it("has a fresh epoch before it can do anything useful", async () => {
+    const before = await w.readEpoch();
+    const old = grant("a", 1);
+    await w.killOperator();
+    w.op = await w.server.connect("op");
+    check("G3k-3", "Connected, not started: its tick, and a write", [await w.tick(0), await write(a, old, "x")], ["operator_replaced", "operator_absent"]);
+    await w.op.query("BEGIN");
+    await w.op.query("SELECT alm.operator_start('op1', $1)", [w.lastSeq]);
+    check("G3k-3", "Starting, not committed: the epoch others see", await w.readEpoch(), before);
+    // This grant names the old epoch. The write waits for the start, then sees the new one, or finds no operator process.
+    const waiting = write(a, old, "x");
+    await w.op.query("COMMIT");
+    const result = await waiting;
+    check("G3k-3", "A write with the old epoch during the start", ["operator_absent", "issued_before_recovery"].includes(result), true);
+    check("G3k-3", "Started: a new epoch, and only that one works", [(await w.readEpoch()) !== before, await write(a, old, "x"), await write(a, grant("a", 1), "ok")], [true, "issued_before_recovery", "committed"]);
   });
 });
 
