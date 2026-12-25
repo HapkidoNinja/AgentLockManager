@@ -2,7 +2,9 @@
 
 > **ALM decides who the owner is. PostgreSQL makes it count.**
 
-Agent A freezes, loses its ownership to Agent B, wakes up, and writes. The demo runs this twice. The first time, the database knows nothing of ALM, and Agent A's late write replaces Agent B's. The second time, PostgreSQL checks ALM's signed grants, and refuses it.
+Agent A freezes, loses its ownership to Agent B, wakes up, and writes. The demo runs this twice. The first time, PostgreSQL does not check ALM's signed grants, and Agent A's late write replaces Agent B's. The second time it checks them, and refuses the write.
+
+**What it covers:** tables in PostgreSQL 16, with a prototype that is not for production. ALM cannot call a grant back: an old one works until a new owner enters the database, or until it expires. [More below](#what-it-does-not-show).
 
 ```
 npm ci
@@ -11,7 +13,7 @@ npm run demo:stale-agent
 
 | Command | What it does |
 |---|---|
-| `npm run demo:stale-agent` | About 65 seconds, paced for watching |
+| `npm run demo:stale-agent` | About 70 seconds, paced for watching |
 | `npm run demo:stale-agent -- --present` | Waits for Enter between the parts |
 | `npm run demo:stale-agent -- --fast` | No pauses. This is what CI runs |
 
@@ -32,7 +34,28 @@ The demo says so on screen, before anything starts and again in both runs. ALM h
 | Agent A really resumes | `SIGCONT`. It goes on from the line where it stopped, with the database session it had. Between Agent B's takeover and Agent A's write, ALM's ledger must have no contact with Agent A |
 | The late write reaches PostgreSQL | Agent A sends its grant and its `UPDATE` in one message. PostgreSQL's own log shows both, with the reason |
 | PostgreSQL refuses, not a wrapper | The refusal is SQLSTATE `ALM01`, raised in the database. Then Agent A ignores it and sends a bare `UPDATE`, and that is refused too |
-| The control run | The same agents, the same freeze and the same code, without ALM's schema in the database |
+
+## Why the two runs can be compared
+
+Only the database's checks differ.
+
+- **The databases** are copies of one original: the same tables, logins, permissions and ALM schema, with the operator process running beside each. In the control run's copy, `alm.enter` accepts anything, and the triggers on the two tables are off. The demo compares every table, function, trigger and permission in the two, and fails if anything else differs.
+- **The agents** run the same code and are not told which run they are in. Both times they get signed grants and send them. The demo compares what PostgreSQL received from each agent, message by message, and fails if the two runs differ in anything but the grants' contents and how often Agent B had to ask before it could take over.
+- **The timing** comes from the same steps and the same pauses.
+
+Each run has its own ALM workspace, so both begin at generation 1.
+
+## Where the evidence comes from
+
+The agents say how far they are, never how a write went. The demo's own code does not say it either:
+
+| On screen | Read from |
+|---|---|
+| The generations ALM gave | ALM's ledger |
+| The newest generation recorded | The database's own mark for the key |
+| Accepted | The row, read by the database's administrator. PostgreSQL fills in who wrote it |
+| Rejected, and why | PostgreSQL's log: the message it received, the grant in it, the SQLSTATE and the reason |
+| How long the grant had left | The expiry in the grant that PostgreSQL received, and the time in its log |
 
 ## Three different refusals
 
@@ -46,7 +69,7 @@ The demo says so on screen, before anything starts and again in both runs. ALM h
 
 ## Why a lease is not enough
 
-ALM is right in both runs: Agent B is the owner. In the first run that changes nothing, because ALM is not in the path of the write. Agent A could ask ALM before each write, but it can freeze between the answer and the write. The check has to happen where the write happens, in the same transaction.
+ALM is right in both runs: Agent B is the owner, and holds the newer grant. In the first run that changes nothing, because ALM is not in the path of the write. Agent A could ask ALM before each write, but it can freeze between the answer and the write. The check has to happen where the write happens, in the same transaction.
 
 ## What it does not show
 

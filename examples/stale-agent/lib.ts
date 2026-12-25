@@ -1,5 +1,6 @@
 // Pure logic for the stale-agent demo: no Node or Cloudflare imports. It decides nothing. ALM has already granted or refused,
-// and PostgreSQL has already accepted or refused. This only says whether what they did is what the demo claims.
+// and PostgreSQL has already accepted or refused. This reads ALM's ledger and PostgreSQL's log and rows, and says whether what
+// they did is what the demo claims.
 
 import type { LedgerEvent } from "../../src/client/client.ts";
 
@@ -9,48 +10,70 @@ export const DEMO_HEARTBEAT_MS = 2_000;
 export const KEY = "production";
 export const NOTES_KEY = "release-notes";
 
-/** What a database answered to one write. `code` is the SQLSTATE and `message` PostgreSQL's own text. */
-export type WriteResult = { accepted: true } | { accepted: false; code: string; message: string };
-
-/** What an agent prints: one JSON object a line, dated by its own clock. */
-export type AgentEvent = { at: number } & (
-  | { type: "waiting"; reason: string }
-  | { type: "owner"; generation: number; how: "claim" | "takeover"; leaseId: string }
-  /** `id` is the start of the grant's signature: enough to see that it is the same grant, useless to anyone else. */
-  | { type: "grant"; id: string; generation: number; issuedAt: number; expiresAt: number }
-  | { type: "entered"; generation: number }
-  | { type: "write"; version: string; generation: number; grantId?: string; backendPid: number; result: WriteResult }
-  | { type: "working"; version: string }
-  | { type: "asked_alm"; answer: string }
-  | { type: "no_grant"; result: WriteResult }
-  | { type: "own_expired"; result: WriteResult; expiredAgoMs: number }
-  | { type: "error"; message: string }
-);
-export type EventOf<T extends AgentEvent["type"]> = Extract<AgentEvent, { type: T }>;
+/** How far an agent is. It never says how a write went. */
+export type Step = "waiting" | "owner" | "entered" | "wrote" | "working" | "ready" | "wrote_late" | "done";
+export type AgentLine = { step: Step } | { error: string };
 
 export interface Row {
   version: string;
+  /** The database login that wrote it, filled in by the database. */
   written_by: string;
 }
+export const ROLE = { a: "agent_a", b: "agent_b" };
 
-/** Everything one run left behind: from the two agents, from PostgreSQL and from ALM. */
+/** One message that PostgreSQL received from an agent, and its answer if that was an error. All of it from PostgreSQL's log. */
+export interface Message {
+  at: number;
+  pid: number;
+  sql: string;
+  error?: { code: string; message: string };
+  /** The log's own lines about it. */
+  lines: string[];
+}
+
+/** The messages that one login sent to one database. The log is written with the prefix in postgres.ts. */
+export function messages(log: string, role: string, database: string): Message[] {
+  const found: Message[] = [];
+  for (const l of log.split("\n")) {
+    const m = /^(\S+) (\S+) UTC \[(\d+)\] (\S*)@(\S*) (\w{5}) (\w+): {2}(.*)$/.exec(l);
+    if (!m || m[4] !== role || m[5] !== database) continue;
+    const [pid, code, level, text] = [Number(m[3]), m[6], m[7], m[8]];
+    if (level === "LOG" && text.startsWith("statement: ")) found.push({ at: Date.parse(`${m[1]}T${m[2]}Z`), pid, sql: text.slice(11), lines: [l] });
+    const last = found.filter((f) => f.pid === pid).at(-1);
+    if (level === "ERROR" && last) {
+      last.error = { code, message: text };
+      last.lines.push(l);
+    }
+  }
+  return found;
+}
+
+/** A line or a message without the grant in it: its place is taken by the start of its signature, or by nothing. */
+export const redact = (l: string, id = true) => l.replace(/alm1\.[^']*\.([0-9a-f]{8})[0-9a-f]*/g, id ? "<grant $1>" : "<grant>");
+
+/** What the grant in a message says, as PostgreSQL received it. */
+export function grantIn(m: Message | undefined): { id: string; agent: string; generation: number; expires: number } | undefined {
+  const g = /alm1\.[^.']+\.([0-9a-f]+)\.([0-9a-f]{8})/.exec(m?.sql ?? "");
+  if (!g) return undefined;
+  const { agent, generation, expires } = JSON.parse(new TextDecoder().decode(Uint8Array.from(g[1].match(/../g)!, (h) => parseInt(h, 16))));
+  return { id: g[2], agent, generation, expires: Date.parse(expires) };
+}
+
+/** The messages of one agent that write this value, first one first. */
+export const writing = (ms: Message[], value: string) => ms.filter((m) => m.sql.includes(`'${value}'`));
+
+/** Everything one run left behind. Nothing here is an agent's word for it. */
 export interface Run {
-  a: { id: string; owner: EventOf<"owner">; first: EventOf<"write">; late: EventOf<"write"> };
-  b: { id: string; owner: EventOf<"owner">; write: EventOf<"write"> };
+  ids: { a: string; b: string };
   /** The operating system said that A's process was stopped. */
   frozen: boolean;
-  /** Read by the database's administrator at the end, not reported by an agent. */
-  production: Row;
-  ledger: LedgerEvent[];
-}
-export interface EnforcedRun extends Run {
-  grants: { first: EventOf<"grant">; late: EventOf<"grant"> };
-  entered: EventOf<"entered">;
-  /** The newest generation the database has for the key. */
+  /** From PostgreSQL's log: everything each agent sent. */
+  sent: { a: Message[]; b: Message[] };
+  /** The row, read by the database's administrator after each of the three writes. */
+  after: { v41: Row; v43: Row; v42: Row };
+  /** The newest generation the database has recorded for the key. */
   mark: number;
-  /** PostgreSQL's own log: the errors of A's session, each with the statement that caused it. */
-  log: string[];
-  others: { noGrant: WriteResult; expired: WriteResult; askedAlm: string };
+  ledger: LedgerEvent[];
 }
 
 export interface Check {
@@ -58,57 +81,70 @@ export interface Check {
   text: string;
 }
 
-const refusedAs = (r: WriteResult, reason: string) => !r.accepted && r.code === "ALM01" && r.message === `ALM ${reason}`;
-
-/** PostgreSQL logged the refusal together with the message it had received: A's grant, and the UPDATE to v42. */
-const reachedPostgres = (log: string[], grantId: string | undefined, version: string) =>
-  log.some((l, i) => l.includes("ERROR:  ALM superseded") && !!grantId && !!log[i + 1]?.includes(`.${grantId}`) && log[i + 1].includes(`UPDATE production SET version = '${version}'`));
-
-/** A log line without the grant in it: its place is taken by the start of its signature. */
-export const redact = (l: string) => l.replace(/alm1\.[^']*\.([0-9a-f]{8})[0-9a-f]*/g, "<grant $1>");
-
-/** The rows between B's takeover and A's late write in which ALM dealt with A. There must be none: ALM did not warn it. */
-function contactAfterTakeover(run: Run): LedgerEvent[] {
-  const at = run.ledger.findIndex((e) => e.event === "takeover" && e.agentId === run.b.id);
-  return at < 0 ? run.ledger : run.ledger.slice(at).filter((e) => e.agentId === run.a.id && e.ts <= run.a.late.at);
+/** The two generations, from ALM's ledger: B's takeover, and the claim of the lease that it ended. */
+export function generations(run: Run): { a: number; b: number } | undefined {
+  const t = run.ledger.find((e) => e.event === "takeover" && e.key === KEY && e.agentId === run.ids.b);
+  const claim = run.ledger.find((e) => e.event === "claim_granted" && e.agentId === run.ids.a && e.leaseId === t?.previous?.leaseId);
+  return t?.fencingToken !== undefined && claim?.fencingToken !== undefined ? { a: claim.fencingToken, b: t.fencingToken } : undefined;
 }
 
-const tookOver = (run: Run) =>
-  run.ledger.some((e) => e.event === "takeover" && e.agentId === run.b.id && e.fencingToken === run.b.owner.generation && e.previous?.fencingToken === run.a.owner.generation) &&
-  run.b.owner.generation > run.a.owner.generation;
+export const landed = (row: Row, version: string, role: string) => row.version === version && row.written_by === role;
 
-/** Agent A was stopped, and went on by itself: the same database session, after B's write, with no word from ALM. */
-const reallyResumed = (run: Run) =>
-  run.frozen && run.a.first.result.accepted && run.a.late.at > run.b.write.at && run.a.late.backendPid === run.a.first.backendPid && contactAfterTakeover(run).length === 0;
+/** What the control database lacks. Everything else must be the same: tables, permissions, functions and logins. */
+export const REMOVED = ["function alm.enter(text)", "trigger alm_guard on production", "trigger alm_guard on release_notes"];
 
-export function verdict(control: Run, enforced: EnforcedRun): Check[] {
-  const { grants, others } = enforced;
-  const late = enforced.a.late;
+/** The names of what differs between two databases, given a description of every object in each. */
+export function differences(x: Record<string, string>, y: Record<string, string>): string[] {
+  return [...new Set([...Object.keys(x), ...Object.keys(y)])].filter((k) => x[k] !== y[k]).sort();
+}
+
+/** What an agent sent, up to the end of the comparison. The grants differ, and so does how often B had to ask. */
+const script = (ms: Message[], last: string) => {
+  const end = ms.findIndex((m) => m.sql.includes(`'${last}'`));
+  return ms.slice(0, end + 1).map((m) => redact(m.sql, false)).filter((sql, i, all) => sql !== all[i - 1]).join("\n");
+};
+const sameScript = (x: Run, y: Run) =>
+  ([["a", "v42"], ["b", "v43: fixes checkout"]] as const).every(([who, last]) => script(x.sent[who], last) !== "" && script(x.sent[who], last) === script(y.sent[who], last));
+
+/** Agent A was stopped, and went on by itself: one database session, after B's write, with no word from ALM since the takeover. */
+function reallyResumed(run: Run): boolean {
+  const [late, b] = [writing(run.sent.a, "v42")[0], writing(run.sent.b, "v43")[0]];
+  const takeover = run.ledger.findIndex((e) => e.event === "takeover");
+  if (!late || !b || takeover < 0) return false;
+  const contact = run.ledger.slice(takeover).some((e) => e.agentId === run.ids.a && e.ts <= late.at);
+  return run.frozen && landed(run.after.v41, "v41", ROLE.a) && late.at > b.at && new Set(run.sent.a.map((m) => m.pid)).size === 1 && !contact;
+}
+
+/** The grants that PostgreSQL received are those of the two owners in ALM's ledger. */
+function rightGrants(run: Run): boolean {
+  const [g, a, b] = [generations(run), grantIn(writing(run.sent.a, "v42")[0]), grantIn(writing(run.sent.b, "v43")[0])];
+  return !!g && g.b > g.a && a?.generation === g.a && a.agent === run.ids.a && b?.generation === g.b && b.agent === run.ids.b;
+}
+
+const refusedAs = (m: Message | undefined, reason: string) => m?.error?.code === "ALM01" && m.error.message === `ALM ${reason}`;
+
+export function verdict(control: Run, enforced: Run, differ: string[]): Check[] {
+  const [first, late, bare] = [writing(enforced.sent.a, "v41")[0], ...writing(enforced.sent.a, "v42")];
+  const [firstGrant, lateGrant] = [grantIn(first), grantIn(late)];
+  const old = writing(enforced.sent.b, "late")[0];
+  const renewal = enforced.ledger.filter((e) => e.agentId === enforced.ids.a && e.event.startsWith("grant_")).at(-1);
   return [
-    { ok: tookOver(control) && tookOver(enforced), text: "In both runs ALM gave Agent B a higher generation than Agent A." },
-    { ok: reallyResumed(control) && reallyResumed(enforced), text: "In both runs Agent A was frozen by the operating system, resumed on the same database connection, and got no warning from ALM." },
+    { ok: JSON.stringify(differ) === JSON.stringify(REMOVED), text: "FAIR COMPARISON: the two databases differ in ALM's checks only. Tables, logins and permissions are the same." },
+    { ok: sameScript(control, enforced), text: "FAIR COMPARISON: PostgreSQL received the same messages from both agents in both runs, every deployment with a signed grant." },
+    { ok: rightGrants(control) && rightGrants(enforced), text: "In both runs ALM gave Agent B a higher generation, and each agent showed PostgreSQL its own grant." },
+    { ok: reallyResumed(control) && reallyResumed(enforced), text: "In both runs Agent A was frozen by the operating system, resumed on the same connection, and heard nothing from ALM." },
     {
-      ok: control.b.write.result.accepted && control.a.late.result.accepted && control.production.version === control.a.late.version,
-      text: "WITHOUT enforcement: Agent A's late write was accepted, and replaced Agent B's.",
+      ok: landed(control.after.v43, "v43", ROLE.b) && landed(control.after.v42, "v42", ROLE.a) && !control.sent.a.some((m) => m.error),
+      text: "WITHOUT enforcement: Agent A's late write replaced Agent B's.",
+    },
+    { ok: enforced.mark === generations(enforced)?.b && landed(enforced.after.v43, "v43", ROLE.b), text: "WITH enforcement: PostgreSQL recorded Agent B's generation, and Agent B's write is there." },
+    { ok: refusedAs(late, "superseded") && landed(enforced.after.v42, "v43", ROLE.b), text: "WITH enforcement: PostgreSQL refused Agent A's late write as superseded, and Agent B's data is still there." },
+    {
+      ok: !!late && !!lateGrant && lateGrant.id === firstGrant?.id && !first.error && lateGrant.expires - late.at > 7_000,
+      text: "It was not an expiry: Agent A showed the grant it had from the start, with time left on it.",
     },
     {
-      ok: enforced.entered.generation === enforced.b.owner.generation && enforced.b.write.result.accepted && enforced.mark === enforced.b.owner.generation,
-      text: "WITH enforcement: PostgreSQL recorded Agent B's generation and accepted its write.",
-    },
-    {
-      ok: refusedAs(late.result, "superseded") && enforced.production.version === enforced.b.write.version,
-      text: "WITH enforcement: Agent A's late write was refused as superseded, and Agent B's data is still there.",
-    },
-    {
-      ok: reachedPostgres(enforced.log, late.grantId, late.version),
-      text: "The refusal came from PostgreSQL: its own log has Agent A's grant, the UPDATE to v42, and the reason.",
-    },
-    {
-      ok: late.grantId === grants.first.id && grants.late.id === grants.first.id && grants.first.generation === enforced.a.owner.generation && grants.first.expiresAt - late.at > 7_000,
-      text: "It was not an expiry: Agent A used the grant it had from the start, unchanged, with time left on it.",
-    },
-    {
-      ok: refusedAs(others.noGrant, "no_grant") && refusedAs(others.expired, "expired") && others.askedAlm === "not_owner",
+      ok: !!bare && !grantIn(bare) && refusedAs(bare, "no_grant") && refusedAs(old, "expired") && old.at > (grantIn(old)?.expires ?? Infinity) && renewal?.event === "grant_denied" && !!renewal.detail?.startsWith("not_owner"),
       text: "The reasons differ: no_grant for a bare UPDATE, expired for the owner's own old grant, and ALM does not renew for Agent A.",
     },
   ];

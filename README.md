@@ -78,7 +78,7 @@ npm run demo:partner
 
 No account, deployment, or customer data required.
 
-**The same question, with a real PostgreSQL.** `npm run demo:stale-agent` runs two agent processes against PostgreSQL 16, first without and then with checks inside the database. The first time, the late write replaces the new owner's data. The second time, PostgreSQL refuses it. This enforcement is a prototype, for PostgreSQL tables only. It needs PostgreSQL 16 or Docker: see the [stale-agent demo](docs/stale-agent-demo.md).
+**The same question, with a real PostgreSQL.** `npm run demo:stale-agent` runs two agent processes against PostgreSQL 16, first without and then with checks inside the database. The first time, the late write replaces the new owner's data. The second time, PostgreSQL refuses it. This enforcement is a prototype, for PostgreSQL tables only, and a grant cannot be called back: an old one works until the new owner enters the database or it expires. It needs PostgreSQL 16 or Docker: see the [stale-agent demo](docs/stale-agent-demo.md).
 
 For the full demonstration, including the live dashboard, event timeline, and multi-agent scenario, see the [Partner Demo Guide](docs/partner-demo.md). For three agents on two machines, with takeover and the GitHub merge check, see [docs/demo.md](docs/demo.md).
 

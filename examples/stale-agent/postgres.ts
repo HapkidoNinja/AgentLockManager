@@ -16,7 +16,7 @@ const HELP = `This demo needs PostgreSQL 16 (free), in one of these forms:
   Docker           start Docker, and the demo uses the postgres:16 image
 If the programs are somewhere else, set ALM_PG_BIN to their folder.`;
 
-const SETTINGS = { log_line_prefix: "%m [%p] %u ", max_prepared_transactions: "0" };
+const SETTINGS = { log_line_prefix: "%m [%p] %u@%d %e ", log_timezone: "UTC", max_prepared_transactions: "0" };
 
 export interface Postgres {
   what: string;

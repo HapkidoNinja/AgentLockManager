@@ -7,83 +7,72 @@
 //
 // The agent is honest but not careful: when its work is done it writes, without asking ALM again. Asking would not help. It
 // could freeze just after the answer.
+//
+// It does not know which of the two runs it is in. It says how far it is, and never how a write went: run.ts reads that from
+// PostgreSQL.
 
 import { writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import pg from "pg";
 import { AlmClient, type Lease } from "../../src/client/client.ts";
-import { DEMO_HEARTBEAT_MS, KEY, NOTES_KEY, type AgentEvent, type WriteResult } from "./lib.ts";
+import { DEMO_HEARTBEAT_MS, KEY, NOTES_KEY, type AgentLine, type Step } from "./lib.ts";
 
-type Said = AgentEvent extends infer E ? (E extends AgentEvent ? Omit<E, "at"> & { at?: number } : never) : never;
 /** Synchronous, so a line is out before the process can be frozen. */
-const say = (e: Said) => void writeSync(1, `${JSON.stringify({ at: Date.now(), ...e })}\n`);
+const print = (line: AgentLine) => void writeSync(1, `${JSON.stringify(line)}\n`);
+const say = (step: Step) => print({ step });
 
-const { ALM_URL, ALM_WORKSPACE, ALM_TOKEN, DATABASE_URL, DEMO_NAME, DEMO_ENFORCED } = process.env;
-if (!ALM_URL || !ALM_WORKSPACE || !ALM_TOKEN || !DATABASE_URL || !DEMO_NAME) {
+const { ALM_URL, ALM_WORKSPACE, ALM_TOKEN, DATABASE_URL } = process.env;
+if (!ALM_URL || !ALM_WORKSPACE || !ALM_TOKEN || !DATABASE_URL) {
   console.error("This is a helper process. Run `npm run demo:stale-agent` instead.");
   process.exit(2);
 }
-const enforced = DEMO_ENFORCED === "1";
 const alm = new AlmClient({ baseUrl: ALM_URL, workspace: ALM_WORKSPACE, token: ALM_TOKEN });
 const db = new pg.Client({ connectionString: DATABASE_URL });
 db.on("error", () => {});
 
 interface Grant {
   text: string;
-  id: string;
-  generation: number;
-  issuedAt: number;
   expiresAt: number;
 }
 
-/** With enforcement on: reads the database's epoch and gets a signed grant from ALM. */
+/** Reads the database's epoch and gets a signed grant from ALM. */
 async function getGrant(lease: Lease): Promise<Grant> {
   const { epoch } = (await db.query("SELECT alm.epoch() AS epoch")).rows[0];
   const r = await alm.grant({ leaseId: lease.id, resource: "production-db", epoch });
   if (r.status !== "granted") throw new Error(`no grant: ${r.reason}`);
-  return { text: r.grant, id: r.grant.split(".")[3].slice(0, 8), generation: r.fencingToken, issuedAt: r.issuedAt, expiresAt: r.expiresAt };
+  return { text: r.grant, expiresAt: r.expiresAt };
 }
 
 /**
  * One transaction, sent as one message: the grant and the write reach PostgreSQL together, and nothing on this side waits for
- * an answer in between. PostgreSQL decides. This only passes on what it said.
+ * an answer in between. PostgreSQL decides, and its log has the message and the decision.
  */
-async function transaction(grant: Grant | undefined, write?: string): Promise<WriteResult> {
+async function transaction(grant: Grant | undefined, write?: string): Promise<void> {
   const enter = grant ? [`SELECT alm.enter(${db.escapeLiteral(grant.text)})`] : [];
   try {
     await db.query(["BEGIN", ...enter, ...(write ? [write] : []), "COMMIT"].join("; "));
-    return { accepted: true };
   } catch (e) {
-    await db.query("ROLLBACK").catch(() => {});
-    const { code, message } = e as { code?: string; message: string };
-    if (code === undefined) throw e; // not PostgreSQL's answer
-    return { accepted: false, code, message };
+    if ((e as { code?: string }).code === undefined) throw e; // not PostgreSQL's answer
+    await db.query("ROLLBACK");
   }
 }
 
-const update = (version: string) => `UPDATE production SET version = ${db.escapeLiteral(version)}, written_by = ${db.escapeLiteral(DEMO_NAME!)}`;
-async function deploy(version: string, lease: Lease, grant?: Grant): Promise<void> {
-  const at = Date.now();
-  const result = await transaction(grant, update(version));
-  const backendPid = (await db.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
-  say({ type: "write", at, version, generation: lease.fencingToken, ...(grant ? { grantId: grant.id } : {}), backendPid, result });
-}
-
-const announce = ({ id, generation, issuedAt, expiresAt }: Grant) => say({ type: "grant", id, generation, issuedAt, expiresAt });
+/** `current_user`: the database fills in who is writing. */
+const deploy = (version: string) => `UPDATE production SET version = ${db.escapeLiteral(version)}, written_by = current_user`;
 
 async function first(): Promise<void> {
   const claim = await alm.claim(KEY, { purpose: "deploy to production" });
   if (claim.status !== "granted") throw new Error(`claim: ${claim.status}`);
   const { lease } = claim;
-  say({ type: "owner", generation: lease.fencingToken, how: "claim", leaseId: lease.id });
-  const grant = enforced ? await getGrant(lease) : undefined;
-  if (grant) announce(grant);
-  await deploy("v41", lease, grant);
+  const grant = await getGrant(lease);
+  say("owner");
+  await transaction(grant, deploy("v41"));
+  say("wrote");
 
   // The next version takes a few seconds to build. The agent heartbeats meanwhile, and writes as soon as it is ready.
   await alm.heartbeat();
-  say({ type: "working", version: "v42" });
+  say("working");
   const ready = performance.now() + 5_000;
   for (;;) {
     await sleep(DEMO_HEARTBEAT_MS);
@@ -91,13 +80,13 @@ async function first(): Promise<void> {
     if (performance.now() >= ready) break;
     await alm.heartbeat();
   }
-  if (grant) announce(grant);
-  await deploy("v42", lease, grant);
+  await transaction(grant, deploy("v42"));
+  say("wrote_late");
 
   await command();
-  if (!enforced) return;
-  say({ type: "no_grant", result: await transaction(undefined, update("v42")) });
-  say({ type: "asked_alm", answer: await getGrant(lease).then(() => "renewed", (e: Error) => e.message.replace("no grant: ", "")) });
+  await transaction(undefined, deploy("v42"));
+  await getGrant(lease).catch(() => {}); // ALM's ledger has the answer
+  say("done");
 }
 
 /** The second signal a takeover needs: is anyone in the middle of a write? PostgreSQL's row lock says so. */
@@ -106,7 +95,7 @@ const nobodyIsWriting = () => db.query("SELECT 1 FROM production FOR UPDATE NOWA
 async function successor(): Promise<void> {
   const refused = await alm.claim(KEY, { purpose: "deploy to production" });
   if (refused.status !== "conflict") throw new Error(`claim: ${refused.status}`);
-  say({ type: "waiting", reason: "conflict" });
+  say("waiting");
   const held = (await alm.state()).leases.find((l) => l.key === KEY)!;
   let lease: Lease | undefined;
   while (!lease) {
@@ -115,32 +104,26 @@ async function successor(): Promise<void> {
     else if (r.reason !== "heartbeat_fresh" && r.reason !== "probe_not_confirmed") throw new Error(`takeover: ${r.reason}`);
     else await sleep(1_000);
   }
-  say({ type: "owner", generation: lease.fencingToken, how: "takeover", leaseId: lease.id });
   const beat = setInterval(() => void alm.heartbeat().catch(() => {}), DEMO_HEARTBEAT_MS);
-
-  let short: Grant | undefined;
-  if (enforced) {
-    const grant = await getGrant(lease);
-    announce(grant);
-    // Before anything else, a new owner enters: from this commit on, the database refuses every older generation.
-    const entered = await transaction(grant);
-    if (!entered.accepted) throw new Error(entered.message);
-    say({ type: "entered", generation: grant.generation });
-    await deploy("v43", lease, grant);
-    // For the end of the demo: a second key, held with a lease so short that its grant soon expires.
-    const notes = await alm.claim(NOTES_KEY, { ttlMs: 10_000 });
-    if (notes.status !== "granted") throw new Error(`claim: ${notes.status}`);
-    short = await getGrant(notes.lease);
-    const inTime = await transaction(short, "UPDATE release_notes SET body = 'v43: fixes checkout'");
-    if (!inTime.accepted) throw new Error(inTime.message);
-  } else await deploy("v43", lease);
+  const grant = await getGrant(lease);
+  say("owner");
+  // Before anything else, a new owner enters: from this commit on, a database that checks refuses every older generation.
+  await transaction(grant);
+  say("entered");
+  await transaction(grant, deploy("v43"));
+  say("wrote");
+  // For the end of the demo: a second key, held with a lease so short that its grant soon expires.
+  const notes = await alm.claim(NOTES_KEY, { ttlMs: 10_000 });
+  if (notes.status !== "granted") throw new Error(`claim: ${notes.status}`);
+  const short = await getGrant(notes.lease);
+  await transaction(short, "UPDATE release_notes SET body = 'v43: fixes checkout'");
+  say("ready");
 
   await command();
-  if (short) {
-    await sleep(Math.max(0, short.expiresAt + 100 - Date.now()));
-    say({ type: "own_expired", result: await transaction(short, "UPDATE release_notes SET body = 'late'"), expiredAgoMs: Date.now() - short.expiresAt });
-  }
+  await sleep(Math.max(0, short.expiresAt + 100 - Date.now()));
+  await transaction(short, "UPDATE release_notes SET body = 'late'");
   clearInterval(beat);
+  say("done");
 }
 
 const lines = createInterface({ input: process.stdin });
@@ -153,7 +136,7 @@ try {
   await db.connect();
   await (process.argv[2] === "successor" ? successor() : first());
 } catch (e) {
-  say({ type: "error", message: e instanceof Error ? e.message : String(e) });
+  print({ error: e instanceof Error ? e.message : String(e) });
   process.exitCode = 1;
 }
 await db.end().catch(() => {});
