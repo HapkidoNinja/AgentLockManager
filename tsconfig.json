@@ -20,7 +20,8 @@
   },
   "include": [
     "src",
-    "tests"
+    "tests",
+    "examples/stale-agent/worker.ts"
   ],
   "exclude": [
     "src/client/bin.ts"

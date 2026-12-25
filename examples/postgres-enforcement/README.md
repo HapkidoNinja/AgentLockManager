@@ -10,6 +10,8 @@ A PostgreSQL 16 database that refuses writes from an agent whose authority is mi
 | `operator.ts` | The operator process: keeps the time mark and ends transactions that are open too long |
 | `grant.ts` | Signs grants in ALM's format, also ones ALM would never issue. Only the tests use it |
 
+To see it work, run the [stale-agent demo](../../docs/stale-agent-demo.md): `npm run demo:stale-agent`.
+
 ## Run the tests
 
 You need Node 22.18 or newer and PostgreSQL 16's server programs (`ALM_PG_BIN` if they are not in `/usr/lib/postgresql/16/bin`).
