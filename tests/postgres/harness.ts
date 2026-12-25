@@ -233,7 +233,13 @@ export async function write(c: pg.Client, token: string | null, v: string): Prom
 }
 
 /** Enters without writing, which is how a new owner should begin. */
-export const enter = (c: pg.Client, token: string): Promise<string> => outcome(async () => `entered ${(await c.query("SELECT alm.enter($1) AS g", [token])).rows[0].g}`);
+export async function enter(c: pg.Client, token: string): Promise<string> {
+  const result = await outcome(async () => `entered ${(await c.query("SELECT alm.enter($1) AS g", [token])).rows[0].g}`);
+  // PostgreSQL sends a refusal before it has undone the transaction, which holds the epoch's lock until then. An opening in
+  // that instant ends the session, as it should. So wait until the session is ready again.
+  if (!result.startsWith("entered")) await c.query("SELECT 1").catch(() => {});
+  return result;
+}
 
 export const pidOf = async (c: pg.Client): Promise<number> => (await c.query("SELECT pg_backend_pid() AS p")).rows[0].p;
 
