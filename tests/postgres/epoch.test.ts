@@ -17,8 +17,8 @@ beforeAll(async () => {
 });
 afterAll(() => w?.destroy());
 beforeEach(async () => {
+  await w.reopen(); // first: a test may have left the resource without an operator process, and the reset writes to it
   await w.reset();
-  await w.reopen();
   a = await w.server.connect("agent_a");
 });
 
@@ -103,6 +103,51 @@ describe("G3k-2 openings at the same time", () => {
   });
 });
 
+describe("G3k-2 whoever holds the opening lock dies", () => {
+  const DEATHS = {
+    "its session is ended": async (c: pg.Client, pid: number) => void (await w.admin.query("SELECT pg_terminate_backend($1)", [pid])),
+    "its client vanishes": async (c: pg.Client) => void (c as unknown as { connection: { stream: { destroy(): void } } }).connection.stream.destroy(),
+  };
+  for (const [by, sql] of OPENINGS) for (const [how, die] of Object.entries(DEATHS)) {
+    it(`${by}: ${how}`, async () => {
+      const before = await w.readEpoch();
+      await w.admin.query("UPDATE alm.operators SET seq = 0");
+      const holder = await opener(by);
+      const holderPid = await pidOf(holder);
+      await holder.query("BEGIN");
+      await holder.query(sql);
+      // A person and an operator process are already waiting for the lock.
+      const [person, process] = [await opener("a person"), await opener("the operator process")];
+      const [p1, p2] = [await pidOf(person), await pidOf(process)];
+      const first = outcome(async () => (await person.query("SELECT alm.reopen('op1')")).command);
+      await blockedBy(w, p1, holderPid);
+      const second = outcome(async () => (await process.query("SELECT alm.operator_start('op1', 0)")).command);
+      await blockedBy(w, p2, p1);
+      check("G3k-2", `The holder (${by}) has not committed: the epoch others see`, await w.readEpoch(), before);
+      await die(holder, holderPid);
+      check("G3k-2", `The holder (${by}) dies because ${how}: both waiting openings go through, in order`, [await first, await second], ["SELECT", "SELECT"]);
+      await sessionGone(w, holderPid);
+      const s = await state();
+      check("G3k-2", "One epoch, and a new one", [s.epochs.length, s.epochs[0] !== before, s.operators], [1, true, ["op1"]]);
+      const now = await w.readEpoch();
+      check("G3k-2", "The old grant, and one for the new epoch", [await write(a, grant("a", 1, { epoch: before }), "x"), await write(a, grant("a", 1, { epoch: now }), "ok")], ["issued_before_recovery", "committed"]);
+    });
+  }
+
+  it("nobody else is waiting: the resource goes on as before, and can be opened", async () => {
+    const before = await w.readEpoch();
+    const old = grant("a", 1);
+    const holder = await w.server.connect();
+    const pid = await pidOf(holder);
+    await holder.query("BEGIN");
+    await holder.query("SELECT alm.reopen('op1')");
+    await w.admin.query("SELECT pg_terminate_backend($1)", [pid]);
+    await sessionGone(w, pid);
+    check("G3k-2", "The epoch, the running operator process's tick, and a write", [(await w.readEpoch()) === before, await w.tick(0), await write(a, old, "ok")], [true, "ticked", "committed"]);
+    check("G3k-2", "The next opening", [await w.operatorStart(), (await w.readEpoch()) !== before], ["started", true]);
+  });
+});
+
 describe("G3k-3 an operator process from before", () => {
   it("cannot tick, or keep the resource open, until it starts again", async () => {
     const before = w.op;
@@ -128,6 +173,58 @@ describe("G3k-3 an operator process from before", () => {
       await w.admin.query("SELECT alm.reopen('op9')");
       await until("it has started again", async () => starts() === 2);
       check("G3k-3", "The real process, reopened under it: what it reports, and the epochs", [lines.some((l) => l.includes("operator_replaced")), (await w.readEpoch()) !== first], [true, true]);
+    } finally {
+      stop.abort();
+      await running;
+    }
+  });
+});
+
+describe("G3k-3 an operator process that starts by itself", () => {
+  it("has a fresh epoch before it can do anything useful", async () => {
+    const before = await w.readEpoch();
+    const old = grant("a", 1);
+    await w.killOperator();
+    w.op = await w.server.connect("op");
+    check("G3k-3", "Connected, not started: its tick, and a write", [await w.tick(0), await write(a, old, "x")], ["operator_replaced", "operator_absent"]);
+    await w.op.query("BEGIN");
+    await w.op.query("SELECT alm.operator_start('op1', $1)", [w.lastSeq]);
+    check("G3k-3", "Starting, not committed: the epoch others see", await w.readEpoch(), before);
+    // This grant names the old epoch. The write waits for the start, then sees the new one, or finds no operator process.
+    const waiting = write(a, old, "x");
+    await w.op.query("COMMIT");
+    const result = await waiting;
+    check("G3k-3", "A write with the old epoch during the start", ["operator_absent", "issued_before_recovery"].includes(result), true);
+    check("G3k-3", "Started: a new epoch, and only that one works", [(await w.readEpoch()) !== before, await write(a, old, "x"), await write(a, grant("a", 1), "ok")], [true, "issued_before_recovery", "committed"]);
+  });
+});
+
+describe("G3k-3 the operator process's session is killed", () => {
+  it("the process that comes back cannot go on with the previous epoch", async () => {
+    const stop = new AbortController();
+    const lines: string[] = [];
+    await w.admin.query("SELECT alm.reopen('op8')");
+    const session = async () => (await w.admin.query("SELECT session FROM alm.operators WHERE id = 'op8'")).rows[0].session as number | null;
+    const starts = () => lines.filter((l) => l === "started").length;
+    const running = runOperator({ id: "op8", connect: w.server.config("op"), stateFile: join(w.server.root, "op8.json"), intervalMs: 50, log: (l) => lines.push(l) }, stop.signal);
+    try {
+      await until("it runs", async () => starts() === 1);
+      const epoch = await w.readEpoch();
+      const old = grant("a", 1);
+      const pid = (await session())!;
+      check("G3k-3", "Before: a write under the epoch the process made", await write(a, old, "before"), "committed");
+      // Held here, the process cannot start again, so what happens in between can be seen.
+      const gate = await w.server.connect();
+      await gate.query("BEGIN; LOCK TABLE alm.operators IN SHARE MODE");
+      await w.admin.query("SELECT pg_terminate_backend($1)", [pid]);
+      await sessionGone(w, pid);
+      check("G3k-3", "Its session is killed, and it has not started again: the epoch, and a write", [(await w.readEpoch()) === epoch, await write(a, old, "x")], [true, "operator_absent"]);
+      await gate.query("COMMIT");
+      await until("it has started again", async () => starts() === 2);
+      check("G3k-3", "It is back, on another session: its epoch is a new one", [(await session()) !== pid, (await w.readEpoch()) !== epoch], [true, true]);
+      check("G3k-3", "The grant with the previous epoch, a renewed one, and the value", [await write(a, old, "STALE"), await write(a, grant("a", 1), "renewed"), await w.value()], ["issued_before_recovery", "committed", "renewed"]);
+      const other = await w.server.connect("op");
+      check("G3k-3", "Another session under the same name, without starting: its tick", await outcome(async () => (await other.query("SELECT alm.tick('op8', 0)")).rowCount), "operator_replaced");
     } finally {
       stop.abort();
       await running;
