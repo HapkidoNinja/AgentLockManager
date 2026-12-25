@@ -1,3 +1,4 @@
+import type { GrantTarget } from "../core/grants";
 import { isTrustedReport } from "../core/refusals";
 import type { Store } from "../core/store";
 import { spanPrefix, type FenceRecord, type GrantSpan } from "../core/token-history";
@@ -29,6 +30,7 @@ CREATE INDEX IF NOT EXISTS gates_agent ON gates(agent_id, seq);
 CREATE TABLE IF NOT EXISTS ledger (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS probes (prefix TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS grant_targets (resource TEXT PRIMARY KEY, target TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS contacts (agent_id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, via TEXT NOT NULL, dark_since INTEGER);
 CREATE INDEX IF NOT EXISTS contacts_reachable ON contacts(last_at) WHERE dark_since IS NULL;
 CREATE TABLE IF NOT EXISTS token_history (token INTEGER PRIMARY KEY, lease_id TEXT NOT NULL, ended TEXT, seq INTEGER NOT NULL, record TEXT NOT NULL);
@@ -324,6 +326,17 @@ export class SqlStore implements Store {
   putProbeSecret(secret: string) {
     this.storage.sql.exec("INSERT OR REPLACE INTO secrets (name, value) VALUES ('probe', ?)", secret);
   }
+  getGrantTarget(resource: string) {
+    const row = this.rows<{ target: string }>("SELECT target FROM grant_targets WHERE resource = ?", resource)[0];
+    return row && (JSON.parse(row.target) as GrantTarget);
+  }
+  listGrantTargets() {
+    return this.rows<{ target: string }>("SELECT target FROM grant_targets ORDER BY resource").map((r) => JSON.parse(r.target) as GrantTarget);
+  }
+  putGrantTarget(target: GrantTarget) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO grant_targets (resource, target) VALUES (?, ?)", target.resource, JSON.stringify(target));
+  }
+  deleteGrantTarget(resource: string) { this.storage.sql.exec("DELETE FROM grant_targets WHERE resource = ?", resource); }
   ledgerBounds() {
     const r = this.rows<{ lo: number | null; hi: number | null }>("SELECT MIN(seq) AS lo, MAX(seq) AS hi FROM ledger")[0];
     return r && r.lo !== null && r.hi !== null ? { minSeq: Number(r.lo), maxSeq: Number(r.hi) } : undefined;

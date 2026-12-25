@@ -49,6 +49,10 @@ export { Coordinator, TenantRegistry };
 //   GET  probes                                                    admin, operator
 //   POST probes/remove { prefix }                                  admin, operator
 //   POST probes/secret  -> a new probe secret, once                 admin, operator
+//   POST grant-targets { resource, keys, maxLifeMs? }  a resource that checks signed grants (docs/design.md)  admin, operator
+//   GET  grant-targets | POST grant-targets/remove { resource }     admin, operator
+//   POST grant-targets/key { resource }  -> the next signing key, once | POST grant-targets/key/activate { resource, kid }  admin, operator
+//   POST grant      { leaseId, resource, epoch }  -> a signed grant for a lease the agent holds  agent
 //   POST gates      { sha, status, detail? }  gate result (018)     agent
 //   POST write-refused { key, fencingToken|null, reason, attemptedBy?, nonce }  a write a resource refused (130)  agent
 //   GET  write-refused?before=<seq>&limit=<n>  those reports, newest first, with the current lease  any

@@ -19,6 +19,17 @@ import {
   clampDetail,
   InputError,
 } from "./limits";
+import {
+  checkEpoch,
+  checkGrantLife,
+  checkTargetKeys,
+  checkTargetName,
+  GRANT_LIMITS,
+  grantTargetInfo,
+  newGrantKey,
+  type GrantDecision,
+  type GrantTarget,
+} from "./grants";
 import { expireMetrics, metricsReport, nextMetricsExpiry, rollUpMetrics, type MergeVerdict } from "./metrics";
 import { describeTarget, type RestoreCarry, type RestoreTarget } from "./restore";
 import {
@@ -120,6 +131,8 @@ import {
   type GateCheck,
   type GateRecord,
   type GateStatus,
+  type GrantResult,
+  type GrantTargetInfo,
   type KeyOrder,
   type Lease,
   type LeaseHolder,
@@ -269,6 +282,10 @@ export type Operation =
   | "release"
   | "takeover"
   | "manage_probes"
+  /** Which resources check signed grants, and their signing keys. */
+  | "manage_grant_targets"
+  /** A signed grant for a lease the agent holds. */
+  | "grant"
   | "record_gate"
   | "escalate"
   /** Report a write that a resource refused (docs/issues/130). */
@@ -276,7 +293,7 @@ export type Operation =
   /** The pilot metrics (docs/issues/087): admins only, not agents. */
   | "read_metrics";
 
-const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "release", "takeover", "record_gate", "escalate", "report_refusal"]);
+const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "grant", "release", "takeover", "record_gate", "escalate", "report_refusal"]);
 
 /** A bearer credential, reduced to what can be checked synchronously inside a transaction. */
 export type Credential =
@@ -763,6 +780,114 @@ export class CoordinationEngine {
     this.store.putProbeSecret(secret);
     this.log({ event: "probe_secret_issued", actor });
     return secret;
+  }
+
+  // ----- Signed grants (docs/design.md "Signed grants") -----
+
+  /**
+   * Defines a resource that checks grants, or changes its keys and grant life. A new one gets its first signing key, whose
+   * secret is returned here once. `workspace` comes from the adapter, never from a request.
+   */
+  defineGrantTarget(input: { resource?: unknown; keys?: unknown; maxLifeMs?: unknown }, workspace: string, by?: Principal): { target: GrantTargetInfo; secret?: string } {
+    const resource = checkTargetName(input.resource);
+    const keys = checkTargetKeys(input.keys);
+    const maxLifeMs = checkGrantLife(input.maxLifeMs);
+    return this.store.transaction(() => {
+      const existing = this.store.getGrantTarget(resource);
+      if (!existing && this.store.listGrantTargets().length >= GRANT_LIMITS.maxTargets) {
+        throw new InputError("resource", `A workspace has at most ${GRANT_LIMITS.maxTargets} grant targets. Remove one first.`);
+      }
+      const now = this.now();
+      const target: GrantTarget = { ...(existing ?? { resource, workspace, current: newGrantKey(now) }), keys, maxLifeMs, definedAt: now };
+      this.store.putGrantTarget(target);
+      const actor = this.actorFor(by);
+      this.log({ event: "grant_target_defined", detail: `resource=${resource} life=${maxLifeMs}ms keys=${keys.length}: ${keys.join(", ")}`, actor });
+      if (!existing) this.log({ event: "grant_key_issued", detail: `resource=${resource} kid=${target.current.kid}`, actor });
+      return { target: grantTargetInfo(target), ...(existing ? {} : { secret: target.current.secret }) };
+    });
+  }
+
+  listGrantTargets(): GrantTargetInfo[] {
+    return this.store.listGrantTargets().map(grantTargetInfo);
+  }
+
+  /** No more grants for this resource. Those already issued stay good until they expire: only the resource can refuse them sooner. */
+  removeGrantTarget(resource: unknown, by?: Principal): boolean {
+    const name = checkTargetName(resource);
+    return this.store.transaction(() => {
+      if (!this.store.getGrantTarget(name)) return false;
+      this.store.deleteGrantTarget(name);
+      this.log({ event: "grant_target_removed", detail: `resource=${name}`, actor: this.actorFor(by) });
+      return true;
+    });
+  }
+
+  /**
+   * Issues the next signing key and returns its secret once. It signs nothing until activateGrantKey, because the resource
+   * refuses grants signed with a key it does not have yet. It replaces a next key that was never activated.
+   */
+  issueGrantKey(resource: unknown, by?: Principal): { target: GrantTargetInfo; kid: string; secret: string } {
+    return this.store.transaction(() => {
+      const target = this.grantTarget(resource);
+      const next = newGrantKey(this.now());
+      const changed = { ...target, next };
+      this.store.putGrantTarget(changed);
+      this.log({ event: "grant_key_issued", detail: `resource=${target.resource} kid=${next.kid}`, actor: this.actorFor(by) });
+      return { target: grantTargetInfo(changed), kid: next.kid, secret: next.secret };
+    });
+  }
+
+  /**
+   * Signs with the next key from now on and forgets the old one. `oldGrantsEndBy` is when the last grant signed with the old
+   * key has expired, so that the resource can drop it too. Naming the key that already signs changes nothing.
+   */
+  activateGrantKey(resource: unknown, kid: unknown, by?: Principal): { target: GrantTargetInfo; oldGrantsEndBy?: number } {
+    return this.store.transaction(() => {
+      const target = this.grantTarget(resource);
+      if (kid === target.current.kid) return { target: grantTargetInfo(target) };
+      if (!target.next || kid !== target.next.kid) throw new InputError("kid", "kid must name the key that was issued last for this resource.");
+      const { next, ...rest } = target;
+      const changed: GrantTarget = { ...rest, current: next };
+      this.store.putGrantTarget(changed);
+      this.log({ event: "grant_key_activated", detail: `resource=${target.resource} kid=${next.kid} instead of ${target.current.kid}`, actor: this.actorFor(by) });
+      // The ceiling, not maxLifeMs, which may have been lowered since the last grant.
+      return { target: grantTargetInfo(changed), oldGrantsEndBy: this.now() + GRANT_LIMITS.maxLifeMs };
+    });
+  }
+
+  private grantTarget(resource: unknown): GrantTarget {
+    const target = this.store.getGrantTarget(checkTargetName(resource));
+    if (!target) throw new InputError("resource", "No such grant target.");
+    return target;
+  }
+
+  /**
+   * Decides on a grant for a lease the agent holds now. The caller signs it (signDecision): signing is asynchronous, the
+   * decision is not. Asking again is a renewal: the same generation, expiring as late as the lease's last heartbeat allows.
+   * It is not a heartbeat itself, so an agent that stops heartbeating runs out of grants with its lease.
+   */
+  decideGrant(input: { agentId?: unknown; leaseId?: unknown; resource?: unknown; epoch?: unknown }): GrantDecision {
+    const agentId = checkId("agentId", input.agentId);
+    const leaseId = checkId("leaseId", input.leaseId);
+    const resource = checkTargetName(input.resource);
+    const epoch = checkEpoch(input.epoch);
+    return this.store.transaction(() => {
+      const now = this.now();
+      const lease = this.liveLeases(this.store.leasesForAgent(agentId)).find((l) => l.id === leaseId);
+      const deny = (reason: Extract<GrantResult, { status: "denied" }>["reason"]): GrantDecision => {
+        this.log({ event: "grant_denied", agentId, key: lease?.key, leaseId, fencingToken: lease?.fencingToken, detail: `${reason}: resource=${resource}` });
+        return { status: "denied", reason };
+      };
+      if (!lease || !this.isActiveAgent(agentId)) return deny("not_owner");
+      // Two shared holders have different generations, and the resource keeps only the newest.
+      if (lease.mode !== "exclusive") return deny("shared_lease");
+      const target = this.store.getGrantTarget(resource);
+      if (!target) return deny("unknown_target");
+      if (!target.keys.includes(lease.key)) return deny("key_not_covered");
+      const expires = Math.min(now + target.maxLifeMs, lease.heartbeatAt + lease.ttlMs);
+      this.log({ event: "grant_issued", agentId, key: lease.key, leaseId, fencingToken: lease.fencingToken, detail: `resource=${resource} kid=${target.current.kid} life=${expires - now}ms` });
+      return { status: "sign", key: target.current, payload: { workspace: target.workspace, resource, key: lease.key, agent: agentId, generation: lease.fencingToken, issued: now, expires, epoch } };
+    });
   }
 
   // ----- Identity and access -----

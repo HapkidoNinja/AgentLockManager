@@ -13,9 +13,9 @@
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -379,6 +379,14 @@ export class AlmClient {
     return this.request<GateRecord>("POST", "gates", { sha, status, detail }, signal);
   }
 
+  /**
+   * A signed grant for a lease this agent holds. `epoch` is what the resource says is its current one. Asking again after a
+   * heartbeat renews it. `denied` with `not_owner` means that the lease is over: stop working.
+   */
+  grant(input: { leaseId: string; resource: string; epoch: string }, signal?: AbortSignal): Promise<GrantResult> {
+    return this.request("POST", "grant", input, signal);
+  }
+
   // ----- Admin operations (admin token or operator secret) -----
 
   defineResource(spec: ResourceSpec, signal?: AbortSignal): Promise<ResourceSpec> {
@@ -415,6 +423,34 @@ export class AlmClient {
   /** Issues a new probe secret for the workspace, returned once. Every probe endpoint must switch to it. */
   rotateProbeSecret(signal?: AbortSignal): Promise<{ secret: string }> {
     return this.request("POST", "probes/secret", {}, signal);
+  }
+
+  /**
+   * Defines a resource that checks signed grants (docs/design.md "Signed grants"), or changes its keys. A new one gets a
+   * signing key: `secret` is returned here once, and goes into the resource with `target.kid`.
+   */
+  defineGrantTarget(target: { resource: string; keys: string[]; maxLifeMs?: number }, signal?: AbortSignal): Promise<{ target: GrantTargetInfo; secret?: string }> {
+    return this.request("POST", "grant-targets", target, signal);
+  }
+
+  /** The resources that check signed grants (without the secrets). */
+  listGrantTargets(signal?: AbortSignal): Promise<GrantTargetInfo[]> {
+    return this.request("GET", "grant-targets", undefined, signal);
+  }
+
+  /** Stops issuing grants for this resource. Those already issued stay good until they expire. */
+  async removeGrantTarget(resource: string, signal?: AbortSignal): Promise<boolean> {
+    return (await this.request<{ removed: boolean }>("POST", "grant-targets/remove", { resource }, signal)).removed;
+  }
+
+  /** Issues the resource's next signing key, returned once. Give it to the resource, then call `activateGrantKey`. */
+  issueGrantKey(resource: string, signal?: AbortSignal): Promise<{ target: GrantTargetInfo; kid: string; secret: string }> {
+    return this.request("POST", "grant-targets/key", { resource }, signal);
+  }
+
+  /** Signs with that key from now on. The resource can drop the old one after `oldGrantsEndBy`. */
+  activateGrantKey(resource: string, kid: string, signal?: AbortSignal): Promise<{ target: GrantTargetInfo; oldGrantsEndBy?: number }> {
+    return this.request("POST", "grant-targets/key/activate", { resource, kid }, signal);
   }
 
   /** Revokes one token, or an agent (all its tokens and leases). */

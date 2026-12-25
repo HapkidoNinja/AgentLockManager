@@ -16,6 +16,7 @@ Use it when a workspace's data is damaged or was changed by mistake, and the cha
 | **Requests during the restore** | Get `503 restoring`, usually for a few seconds. The client retries. |
 | **Revoked tokens and agents** | Stay revoked. |
 | **Tokens and agents created since that moment** | Are gone, and answer `401`. Register them again. |
+| **Signing keys for grants** | Are as they were then. If one was replaced since, the resource refuses every new grant with `unknown_key_id`: issue, install and activate a new key ([design.md](../design.md#signed-grants)). |
 | **Settings, resources, probes and the probe secret** | Are as they were then. If a setting was tightened, or the probe secret was rotated since, do it again. |
 | **The ledger** | Rows written since that moment are gone. A `workspace_restored` row says which. |
 | **Suspension and the tenant's limits** | Stay as they are now. A workspace that is over a limit loses nothing; more is refused. |

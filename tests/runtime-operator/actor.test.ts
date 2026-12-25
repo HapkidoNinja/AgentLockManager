@@ -45,6 +45,10 @@ async function everyAdminRoute(w: ReturnType<typeof workspace>, token: string, t
   ok(await w.post("probes", token, { prefix: `res:${tag}`, url: "https://probe.example.com/free" }));
   ok(await w.post("probes/secret", token, {}));
   ok(await w.post("probes/remove", token, { prefix: `res:${tag}` }));
+  ok(await w.post("grant-targets", token, { resource: `db-${tag}`, keys: [`res:${tag}`] }));
+  const { kid } = ok(await w.post("grant-targets/key", token, { resource: `db-${tag}` }));
+  ok(await w.post("grant-targets/key/activate", token, { resource: `db-${tag}`, kid }));
+  ok(await w.post("grant-targets/remove", token, { resource: `db-${tag}` }));
   ok(await w.post("revoke", token, { agentId: agent.id }));
   return { agent, second };
 }
@@ -52,6 +56,7 @@ async function everyAdminRoute(w: ReturnType<typeof workspace>, token: string, t
 const ADMIN_EVENTS = [
   "resource_defined", "agent_registered", "token_issued", "token_revoked", "settings_changed",
   "probe_defined", "probe_secret_issued", "probe_removed", "agent_revoked",
+  "grant_target_defined", "grant_key_issued", "grant_key_activated", "grant_target_removed",
 ];
 
 describe("ledger actor through the Worker", () => {
@@ -130,7 +135,7 @@ describe("ledger actor through the Worker", () => {
     const w = workspace();
     const admin = (await w.post("tokens", OPERATOR, { role: "admin" })).body;
     await everyAdminRoute(w, admin.token, "leak");
-    const secrets = [OPERATOR, admin.token, "almprobe_"];
+    const secrets = [OPERATOR, admin.token, "almprobe_", "almgrant_"];
     const text = JSON.stringify(await w.ledger(OPERATOR));
     for (const s of secrets) expect(text).not.toContain(s);
     expect(text).not.toContain("probe.example.com/free");

@@ -2,13 +2,13 @@
 
 A PostgreSQL 16 database that refuses writes from an agent whose authority is missing, expired or superseded. It is the test bed for [docs/guarantees.md](../../docs/guarantees.md), which says what is and is not guaranteed.
 
-**Do not use this in production.** ALM does not issue signed grants yet: `grant.ts` stands in for it, in tests only. There is no upgrade path, no packaging and no security review.
+**Do not use this in production.** ALM issues the grants it checks ([design.md](../../docs/design.md#signed-grants)), but there is no upgrade path, no packaging and no security review.
 
 | File | What it is |
 |---|---|
 | `schema.sql` | Everything inside the database: grant checks, marks, the guard trigger, the operator's and the recovery functions |
 | `operator.ts` | The operator process: keeps the time mark and ends transactions that are open too long |
-| `grant.ts` | Signs grants the way ALM would |
+| `grant.ts` | Signs grants in ALM's format, also ones ALM would never issue. Only the tests use it |
 
 ## Run the tests
 
@@ -26,10 +26,30 @@ Each test file starts its own servers in a temporary folder and removes them. Th
 - **CONTROL** checks remove a protection and show that the same test then catches the failure.
 - **KNOWN LIMIT** checks show a failure that is not prevented.
 
+## Connect it to ALM
+
+An admin defines the database as a grant target, and gets the signing key once:
+
+```
+POST grant-targets {"resource": "db1", "keys": ["backfill"]}
+-> {"target": {"workspace": "my-repo", "kid": "k...", ...}, "secret": "almgrant_..."}
+```
+
+In the database, as a superuser, with the `workspace` and `kid` from that reply:
+
+```sql
+SELECT alm.setup('my-repo', 'db1');
+SELECT alm.protect('accounts', 'backfill');
+SELECT alm.add_agent('agent_a', '<agent id in ALM>');
+INSERT INTO alm.signing_keys VALUES ('k...', convert_to('almgrant_...', 'UTF8'));
+```
+
+The secret can appear in the server's statement log and the client's history. To replace a key, install the next one here before you activate it in ALM.
+
 ## How an agent uses it
 
 ```sql
-SELECT alm.epoch();            -- pass this to ALM when asking for a grant or a renewal
+SELECT alm.epoch();            -- pass this to ALM: POST grant {leaseId, resource, epoch}
 
 BEGIN;
 SELECT alm.enter('<grant>');   -- checks the grant, raises the mark, holds the key until the end

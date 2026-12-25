@@ -112,7 +112,7 @@ export const checkReason = (v: unknown): string => {
   return checkString("reason", v, { max: LIMITS.purpose, trimmed: true });
 };
 /** Something shaped like one of the service's own secrets: its prefix and a long random part (mintToken makes 43 characters). */
-const SECRET_SHAPE = /alm(?:t|enroll|recover|probe|hook)?_[A-Za-z0-9_-]{32,}/;
+const SECRET_SHAPE = /alm(?:t|enroll|recover|probe|grant|hook)?_[A-Za-z0-9_-]{32,}/;
 /**
  * Why the operator does something to a tenant (issue 074): required on every such call, one line. The tenant reads it
  * in its events and its security webhook, so text that holds one of the service's secrets is refused.

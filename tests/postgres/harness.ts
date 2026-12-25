@@ -12,6 +12,10 @@ import { join } from "node:path";
 import pg from "pg";
 import { expect } from "vitest";
 import { signGrant, type Grant } from "../../examples/postgres-enforcement/grant";
+import { CoordinationEngine } from "../../src/core/engine";
+import { signDecision } from "../../src/core/grants";
+import { MemoryStore } from "../../src/core/store";
+import type { Lease } from "../../src/core/types";
 import { writeCheck } from "./report";
 
 const BIN = process.env.ALM_PG_BIN ?? "/usr/lib/postgresql/16/bin";
@@ -256,5 +260,55 @@ export function check(id: string, what: string, actual: unknown, expected: unkno
     throw e;
   } finally {
     writeCheck({ id, what, expected, actual, ok });
+  }
+}
+
+/**
+ * ALM's own engine and signer beside a World, on the same simulated clock. The database gets the secret that ALM issued,
+ * and loses the tests' own, so in these tests it accepts nothing that ALM did not sign.
+ */
+export class Alm {
+  t = T0;
+  readonly engine: CoordinationEngine;
+  a!: string;
+  b!: string;
+  private n = 0;
+  constructor(readonly w: World) {
+    this.engine = new CoordinationEngine(new MemoryStore(), () => this.t, () => `id${++this.n}`);
+  }
+  static async create(w: World): Promise<Alm> {
+    const alm = new Alm(w);
+    alm.engine.defineResource({ key: "backfill", rank: 1 });
+    alm.engine.defineResource({ key: "other", rank: 2 });
+    alm.a = alm.engine.registerAgent("agent-a").id;
+    alm.b = alm.engine.registerAgent("agent-b").id;
+    await w.admin.query("UPDATE alm.agents SET agent_id = CASE role_name WHEN 'agent_a' THEN $1 ELSE $2 END", [alm.a, alm.b]);
+    await w.admin.query("DELETE FROM alm.signing_keys");
+    const { target, secret: issued } = alm.engine.defineGrantTarget({ resource: "db1", keys: ["backfill"] }, "ws");
+    await alm.install(target.kid, issued!);
+    return alm;
+  }
+  /** What a person does with the secret that ALM shows once. */
+  async install(kid: string, issued: string): Promise<void> {
+    await this.w.admin.query("INSERT INTO alm.signing_keys VALUES ($1, convert_to($2, 'UTF8'))", [kid, issued]);
+  }
+  claim(agentId: string, over: { key?: string; ttlMs?: number; mode?: "shared" | "exclusive" } = {}): Lease {
+    const r = this.engine.claim({ agentId, key: "backfill", nonce: `n${++this.n}`, ...over });
+    if (r.status !== "granted") throw new Error(r.status);
+    return r.lease;
+  }
+  takeover(agentId: string, lease: Lease): Lease {
+    const r = this.engine.takeover({ agentId, leaseId: lease.id, nonce: `n${++this.n}`, probeConfirmedFree: true });
+    if (r.status !== "granted") throw new Error(`${r.status} ${"reason" in r ? r.reason : ""}`);
+    return r.lease;
+  }
+  /** What an agent does: read the epoch, ask ALM. The grant, or why ALM refused. */
+  async ask(agentId: string, lease: Lease, over: { epoch?: string } = {}): Promise<string> {
+    const r = await signDecision(this.engine.decideGrant({ agentId, leaseId: lease.id, resource: "db1", epoch: over.epoch ?? (await this.w.readEpoch()) }));
+    return r.status === "granted" ? r.grant : r.reason;
+  }
+  async advance(ms: number): Promise<void> {
+    await this.w.pass(this.t + ms, this.t);
+    this.t += ms;
   }
 }

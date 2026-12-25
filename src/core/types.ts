@@ -136,6 +136,13 @@ export const LEDGER_EVENTS = [
   "agent_back",
   // Point-in-time restore (docs/issues/078): the first row after the restored ones.
   "workspace_restored",
+  // Signed grants (docs/design.md "Signed grants"). Neither a grant nor a signing secret is ever written to the ledger.
+  "grant_target_defined",
+  "grant_target_removed",
+  "grant_key_issued",
+  "grant_key_activated",
+  "grant_issued",
+  "grant_denied",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -207,6 +214,28 @@ export type ClaimResult =
    * they can finish and drain). `escalation` is its lease. Retry after it ends.
    */
   | { status: "escalated"; escalation: Lease };
+
+/** A resource that checks signed grants (docs/design.md "Signed grants"), without its secrets. */
+export interface GrantTargetInfo {
+  /** The name the resource knows itself by. */
+  resource: string;
+  /** What its grants name as the workspace. The resource must be set up with the same. */
+  workspace: string;
+  /** The exact keys it protects. */
+  keys: string[];
+  /** The longest life of a grant. A grant never outlives its lease. */
+  maxLifeMs: number;
+  definedAt: number;
+  /** The key that signs. */
+  kid: string;
+  /** A key that was issued and does not sign yet. */
+  nextKid?: string;
+}
+
+/** The reply to a grant request. A `not_owner` agent must stop: its lease was released, taken over or revoked, or has lapsed. */
+export type GrantResult =
+  | { status: "granted"; grant: string; fencingToken: number; issuedAt: number; expiresAt: number }
+  | { status: "denied"; reason: "not_owner" | "shared_lease" | "unknown_target" | "key_not_covered" };
 
 /**
  * The reply to a batch claim (issue 096): every key granted, or none.

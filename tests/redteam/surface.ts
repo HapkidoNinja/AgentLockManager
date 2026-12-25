@@ -14,6 +14,8 @@ export interface Target {
   agentId: string;
   /** A token nobody uses, to revoke. */
   spareTokenId: string;
+  /** The signing key of its grant target `db1`. */
+  kid: string;
 }
 
 /**
@@ -61,6 +63,12 @@ export const WORKSPACE_ROUTES: Record<string, WorkspaceRoute> = {
   "POST probes": { who: "admin", body: () => ({ prefix: "planted:", url: "https://probe.example.com/free" }) },
   "POST probes/remove": { who: "admin", body: () => ({ prefix: "vault:" }) },
   "POST probes/secret": { who: "admin", body: () => ({}) },
+  "GET grant-targets": { who: "admin" },
+  "POST grant-targets": { who: "admin", body: () => ({ resource: "planted", keys: ["vault:gold"] }) },
+  "POST grant-targets/key": { who: "admin", body: () => ({ resource: "db1" }) },
+  "POST grant-targets/key/activate": { who: "admin", body: (t) => ({ resource: "db1", kid: t.kid }) },
+  "POST grant": { who: "agent", body: (t) => ({ leaseId: t.leaseId, resource: "db1", epoch: "e1" }) },
+  "POST grant-targets/remove": { who: "admin", body: () => ({ resource: "planted" }) },
   "POST gates": { who: "agent", body: () => ({ sha: "a".repeat(40), status: "passed" }) },
   "POST write-refused": { who: "agent", body: (t) => ({ key: t.key, fencingToken: t.fencingToken, reason: "stale_token", nonce: crypto.randomUUID() }) },
   "GET write-refused": { who: "any", query: "limit=10" },

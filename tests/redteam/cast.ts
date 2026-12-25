@@ -100,6 +100,7 @@ export async function makeCrew(base: string, mcp: string, minter: string, object
   const peer = await post("agents", admin, { name: "peer" });
   const spare = await post("tokens", admin, { role: "admin", label: "spare" });
   await post("probes", admin, { prefix: "vault:", url: "https://probe.example.com/free" });
+  const { target } = await post("grant-targets", admin, { resource: "db1", keys: ["vault:gold"] });
   const { lease } = await post("claim", agent.token, { key: "vault:gold", nonce: "setup" });
 
   const revokedAdmin = await post("tokens", admin, { role: "admin" });
@@ -122,7 +123,7 @@ export async function makeCrew(base: string, mcp: string, minter: string, object
       "a revoked admin token": revokedAdmin.token,
       "a revoked agent's token": revokedAgent.token,
     },
-    target: { key: "vault:gold", leaseId: lease.id, fencingToken: lease.fencingToken, agentId: agent.id, spareTokenId: spare.id },
+    target: { key: "vault:gold", leaseId: lease.id, fencingToken: lease.fencingToken, agentId: agent.id, spareTokenId: spare.id, kid: target.kid },
     snapshot: (contacts = true) => storedIn(objectName, contacts),
   };
 }

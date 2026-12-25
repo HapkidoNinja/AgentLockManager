@@ -246,6 +246,12 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | GET | `probes` | the configured probes, without the secret | admin, operator |
 | POST | `probes/remove` | `{ prefix }` | admin, operator |
 | POST | `probes/secret` | `{}`: issues a new probe secret, returned once | admin, operator |
+| POST | `grant-targets` | `{ resource, keys, maxLifeMs? }`: a resource that checks [signed grants](docs/design.md#signed-grants). A new one returns its signing `secret`, once | admin, operator |
+| GET | `grant-targets` | those resources, without the secrets | admin, operator |
+| POST | `grant-targets/remove` | `{ resource }` | admin, operator |
+| POST | `grant-targets/key` | `{ resource }`: issues the next signing key, returned once. It signs nothing until it is activated | admin, operator |
+| POST | `grant-targets/key/activate` | `{ resource, kid }` | admin, operator |
+| POST | `grant` | `{ leaseId, resource, epoch }`: a signed grant for an exclusive lease the agent holds, or `denied` with a `reason` | agent |
 | GET | `state` | returns `{ resources, leases, nextExpiryAt?, escalation? }` | any |
 | GET | `ledger?since=<seq>` | | any |
 | GET | `holders?key=<key>` | live leases on the key, or on any path key overlapping it | any |

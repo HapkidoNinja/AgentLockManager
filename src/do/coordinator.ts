@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Credential, type Operation, type Principal } from "../core/engine";
+import { signDecision } from "../core/grants";
 import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
 import type { RefusedWrite } from "../core/types";
 import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
@@ -80,6 +81,13 @@ export const ROUTES: Record<string, Operation> = {
   "POST probes": "manage_probes",
   "POST probes/remove": "manage_probes",
   "POST probes/secret": "manage_probes",
+  // Signed grants (docs/design.md "Signed grants"). A signing secret is returned once, when issued.
+  "GET grant-targets": "manage_grant_targets",
+  "POST grant-targets": "manage_grant_targets",
+  "POST grant-targets/remove": "manage_grant_targets",
+  "POST grant-targets/key": "manage_grant_targets",
+  "POST grant-targets/key/activate": "manage_grant_targets",
+  "POST grant": "grant", // agent token
   "POST gates": "record_gate", // a gate result for a commit (docs/issues/018): agent token
   // Refused writes (docs/issues/130): a resource reports one with its agent token. Reading them shows the current lease, so it is a read like GET state.
   "POST write-refused": "report_refusal",
@@ -355,6 +363,27 @@ export class Coordinator extends DurableObject<Env> {
           break;
         case "POST probes/secret":
           result = this.engine.rotateProbeSecret(principal);
+          break;
+        case "GET grant-targets":
+          return read(this.engine.listGrantTargets());
+        case "POST grant-targets": {
+          const workspace = this.ctx.id.name;
+          if (workspace === undefined) throw new Error("This runtime does not say which workspace this is.");
+          result = this.engine.defineGrantTarget(body, workspace, principal);
+          break;
+        }
+        case "POST grant-targets/remove":
+          result = { removed: this.engine.removeGrantTarget(body.resource, principal) };
+          break;
+        case "POST grant-targets/key":
+          result = this.engine.issueGrantKey(body.resource, principal);
+          break;
+        case "POST grant-targets/key/activate":
+          result = this.engine.activateGrantKey(body.resource, body.kid, principal);
+          break;
+        case "POST grant":
+          // Decided, and in the ledger, before anything is awaited. Only the signature comes after.
+          result = await signDecision(this.engine.decideGrant({ agentId, leaseId: body.leaseId, resource: body.resource, epoch: body.epoch }));
           break;
         case "POST gates":
           requireFields({ ...body, agentId }, ["agentId", "sha", "status"]);
