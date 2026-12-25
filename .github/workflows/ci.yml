@@ -24,3 +24,26 @@ jobs:
         run: npx wrangler deploy --dry-run --outdir dist
         env:
           WRANGLER_SEND_METRICS: "false"
+
+  # The PostgreSQL enforcement prototype (docs/guarantees.md), against real servers that the tests start and stop.
+  postgres:
+    runs-on: ubuntu-24.04 # comes with PostgreSQL 16
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: /usr/lib/postgresql/16/bin/postgres --version
+      # Three times: a test that passes only when the timing is right should not get through.
+      - name: Test, three times
+        run: |
+          for run in 1 2 3; do npm run test:postgres; done
+      - name: Keep the expected and actual results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-results
+          path: postgres-results/
