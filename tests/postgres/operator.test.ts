@@ -198,7 +198,10 @@ describe("the operator process itself, in real time", () => {
       return attempts.at(-1) === "entered 2";
     });
     await sessionGone(w, pid);
-    const [{ age, reason }] = (await w.admin.query("SELECT extract(epoch FROM age)::float8 AS age, reason FROM alm.ended_sessions")).rows;
+    // The session ends first. The record of it is committed a moment later, with the operator's statement.
+    let ended: { age: number; reason: string }[] = [];
+    await until("the end is on record", async () => (ended = (await w.admin.query("SELECT extract(epoch FROM age)::float8 AS age, reason FROM alm.ended_sessions")).rows).length > 0);
+    const [{ age, reason }] = ended;
     check("G2g", "Limit 2 s: ended after it, and within 5 s of it (real time)", { after: age > 2, within: age < 7, reason, value: await w.value() }, { after: true, within: true, reason: "transaction_limit", value: "start" });
 
     check("G6b", "The new owner, which was waiting in short attempts, enters", [...new Set(attempts)], ["canceling statement due to lock timeout", "entered 2"]);
