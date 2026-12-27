@@ -60,6 +60,7 @@ import {
   type PathPattern,
 } from "./paths";
 import { DEFAULT_TENANT, equalHashes } from "./tenancy";
+import { checkWaitAsk, checkWaiting, overlapFinder, readWaiting, Waits } from "./waiting";
 import {
   applyReachability,
   CONTACT_RESOLUTION_MS,
@@ -142,6 +143,10 @@ import {
   type MergeGateResult,
   type MetricsReport,
   type NeedsToken,
+  type NoticeAddressInfo,
+  type NoticeKind,
+  type NoticeMessage,
+  type NoticeOutcome,
   type ReachabilityState,
   type ReachabilityView,
   type RefusalConfidence,
@@ -156,6 +161,9 @@ import {
   type TokenInfo,
   type TokenRecord,
   type TokenRole,
+  type WaitAsk,
+  type WaitingPolicy,
+  type WaitView,
 } from "./types";
 
 export interface ClaimRequest {
@@ -167,6 +175,8 @@ export interface ClaimRequest {
   purpose?: string;
   /** Required. A retry with the same nonce returns the original result. */
   nonce: string;
+  /** The agent will ask again until it gets the key (docs/design.md "Waiting agents"). Information only: it never changes the decision. */
+  wait?: WaitAsk;
 }
 
 /**
@@ -290,10 +300,12 @@ export type Operation =
   | "escalate"
   /** Report a write that a resource refused (docs/issues/130). */
   | "report_refusal"
+  /** Say that the agent no longer waits (docs/design.md "Waiting agents"). */
+  | "withdraw_wait"
   /** The pilot metrics (docs/issues/087): admins only, not agents. */
   | "read_metrics";
 
-const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "grant", "release", "takeover", "record_gate", "escalate", "report_refusal"]);
+const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "grant", "release", "takeover", "record_gate", "escalate", "report_refusal", "withdraw_wait"]);
 
 /** A bearer credential, reduced to what can be checked synchronously inside a transaction. */
 export type Credential =
@@ -473,6 +485,7 @@ function checkMergeGate(input: unknown): MergeGateMode {
 
 const RETENTION_SETTING = "retention";
 const REACHABILITY_SETTING = "reachability";
+const WAITING_SETTING = "waiting";
 /** Issue 077: when "true", the merge check recognises only agents with a matching `meta.github`. */
 const REQUIRE_GITHUB_BINDING_SETTING = "requireGithubBinding";
 
@@ -489,6 +502,8 @@ const PRUNE_NOT_BEFORE = "prune_not_before";
 export const EXPIRY_RETRY_MS = 30_000;
 /** The alarm never sleeps longer than this. A far-off or unrepresentable due time just means a re-plan. */
 export const MAX_ALARM_DELAY_MS = 24 * 60 * 60_000;
+/** After a fault in the waiting code: how long the alarm leaves it alone. Longer than for an expiry, since no lease depends on it. */
+export const WAIT_RETRY_MS = 5 * 60_000;
 
 /**
  * When a lease lapses, on the service clock. A due time that is not a number (a malformed
@@ -586,6 +601,10 @@ export class CoordinationEngine {
   private pathCaseCache?: PathCase;
   /** The tenant that owns this workspace (docs/issues/049). Set once by the service; unset only when the engine is used directly. */
   private tenantId?: string;
+  /** Who is waiting (docs/design.md "Waiting agents"). Reached only through `waiting`, or by a call that is about nothing else. */
+  private readonly waits: Waits;
+  /** After a fault in the waiting code: the alarm does not come back for it before this. In memory, so that it cannot spin. */
+  private waitRetryAt = 0;
 
   constructor(
     private readonly store: Store,
@@ -594,6 +613,7 @@ export class CoordinationEngine {
     config: Partial<EngineConfig> = {},
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config };
+    this.waits = this.makeWaits();
   }
 
   /**
@@ -1048,6 +1068,7 @@ export class CoordinationEngine {
    *  - fencing tokens and ledger sequence numbers continue above every one already used (invariant 5);
    *  - every restored lease ends. It says who held what then, not now, and its holder may have released it since;
    *  - what was revoked since stays revoked;
+   *  - nobody waits any more, and an address for notices that was changed or removed since does not come back;
    *  - nonce results are dropped: they answer with leases that no longer exist;
    *  - a `workspace_restored` row names the actor and the reason.
    */
@@ -1085,6 +1106,7 @@ export class CoordinationEngine {
         this.store.deleteContact(id);
         this.log({ event: "agent_revoked", agentId: id, detail: "revoked before the restore", actor });
       }
+      this.waiting(undefined, (w) => w.restored(carry.noticeAddressId, actor));
       this.store.deleteNoncesBefore(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
       return { leasesEnded: leases.length, fence };
     });
@@ -1108,7 +1130,7 @@ export class CoordinationEngine {
     this.log({ event: "token_revoked", agentId: token.agentId, detail: `${token.id} role=${token.role}`, actor });
   }
 
-  /** Releases every lease an agent holds, live or lapsed. */
+  /** Releases every lease an agent holds, live or lapsed, and ends its waits: it can no longer act. */
   private releaseAllFor(agentId: string, actor?: Actor): Lease[] {
     const leases = this.store.leasesForAgent(agentId);
     for (const l of leases) {
@@ -1116,6 +1138,7 @@ export class CoordinationEngine {
       this.log({ event: "release", agentId, key: l.key, mode: l.mode, leaseId: l.id, fencingToken: l.fencingToken, detail: "revoked", actor });
       this.logEscalationEnd(l, "revoked", actor);
     }
+    this.waiting(undefined, (w) => w.revoked(agentId, actor));
     return leases;
   }
 
@@ -1142,6 +1165,7 @@ export class CoordinationEngine {
       purpose: checkPurpose(input.purpose),
       nonce: checkNonce(input.nonce),
     };
+    const ask = checkWaitAsk(input.wait);
     return this.store.transaction(() => {
       const prior = this.store.getNonceResult(req.agentId, req.nonce);
       if (prior) return JSON.parse(prior) as ClaimResult;
@@ -1149,10 +1173,28 @@ export class CoordinationEngine {
       // Lapsed leases are logged as expired before the decision, so a re-claim after a lapse
       // is a new lease (new id) and the old one still gets its single `expire` row.
       this.sweepLapsed(this.now());
-      const result = this.decideClaim(req);
+      const result = this.noteWait(req, ask, this.decideClaim(req));
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
+  }
+
+  /**
+   * After a claim is decided: what it means for the agent's waits (docs/design.md "Waiting agents"). Adds `wait` to a
+   * `conflict` reply if the claim declared one, and changes nothing else about the result.
+   */
+  private noteWait(req: ClaimRequest, ask: WaitAsk | undefined, result: ClaimResult): ClaimResult {
+    if (result.status === "granted") this.endWaits([result.lease]);
+    if (ask === undefined) return result;
+    // A workspace escalation holds the agent up for now. It is still asking, so a wait it has goes on.
+    if (result.status === "escalated") this.waiting(undefined, (w) => void w.refresh(req, ask));
+    if (result.status !== "conflict") return result;
+    return { ...result, wait: this.waiting({ notRecorded: "error" }, (w) => w.ask(req, ask)) };
+  }
+
+  /** The agent holds these now: a wait that one of them covers is over. */
+  private endWaits(leases: Lease[]): void {
+    this.waiting(undefined, (w) => leases.forEach((l) => w.granted(l)));
   }
 
   /**
@@ -1179,6 +1221,7 @@ export class CoordinationEngine {
         if (prior) return JSON.parse(prior) as BatchClaimResult;
         this.sweepLapsed(this.now());
         const result = this.decideBatch(base, keys);
+        if (result.status === "granted") this.endWaits(result.leases);
         this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(result), this.now());
         return result;
       });
@@ -1410,6 +1453,7 @@ export class CoordinationEngine {
       if (prior) return JSON.parse(prior) as EscalationResult;
       this.sweepLapsed(this.now());
       const result = this.decideEscalation(req);
+      if (result.status === "granted") this.endWaits([result.lease]);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
@@ -1537,6 +1581,7 @@ export class CoordinationEngine {
       if (prior) return JSON.parse(prior) as TakeoverResult;
 
       const result = this.decideTakeover(req, probes);
+      if (result.status === "granted") this.endWaits([result.lease]);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
@@ -1675,12 +1720,15 @@ export class CoordinationEngine {
    * Reclaims every lease that is no longer live, logging one `expire` row each, in one
    * transaction. Idempotent: a lease is deleted with its row, so a retry finds nothing to do,
    * and a throw rolls back every deletion and row together. Returns the next expiry time, if any.
+   * Once that has committed, the waits get their own sweep, which cannot undo or fail it.
    */
   expireStale(): { expired: Lease[]; nextExpiryAt?: number } {
-    return this.store.transaction(() => {
+    const result = this.store.transaction(() => {
       const expired = this.sweepLapsed(this.now());
       return { expired, nextExpiryAt: this.nextExpiryAt() };
     });
+    this.sweepWaits();
+    return result;
   }
 
   /** The earliest time a live lease lapses, or undefined if none can. Read-only; for display. */
@@ -1694,9 +1742,10 @@ export class CoordinationEngine {
   }
 
   /**
-   * Decides the alarm, from the leases as they are now and the next agent due to go dark
-   * (reachability, docs/issues/019). Call it synchronously after the caller's last await, so it
-   * sees every commit, including ones made while an alarm ran.
+   * Decides the alarm, from the leases as they are now, the next agent due to go dark
+   * (reachability, docs/issues/019), and the next thing due about a wait (docs/design.md "Waiting
+   * agents"). Call it synchronously after the caller's last await, so it sees every commit,
+   * including ones made while an alarm ran.
    *
    * `current` is the alarm already set: a time, null if none is set, or undefined if
    * unknown or about to be cleared (inside the alarm handler), which forces a write.
@@ -1707,7 +1756,9 @@ export class CoordinationEngine {
    */
   planAlarm(current: number | null | undefined, opts: { afterFailure?: boolean } = {}): AlarmPlan {
     const t = this.now();
-    const wake = opts.afterFailure ? t + EXPIRY_RETRY_MS : earliest(this.nextSweepAt(t), this.nextDarkWake(t));
+    const wake = opts.afterFailure
+      ? t + EXPIRY_RETRY_MS
+      : earliest(earliest(this.nextSweepAt(t), this.nextDarkWake(t)), this.nextWaitWake(t, current === undefined));
     if (wake === undefined) return current === null ? { action: "keep" } : { action: "delete" };
     const at = Math.min(wake, t + MAX_ALARM_DELAY_MS);
     if (typeof current === "number" && current <= at) return { action: "keep" }; // never postpone a wake-up
@@ -1718,6 +1769,16 @@ export class CoordinationEngine {
   private nextDarkWake(t: number): number | undefined {
     const at = this.nextDarkAt();
     return at === undefined ? undefined : Math.max(at, t);
+  }
+
+  /**
+   * When the alarm must next lapse a wait or send a message about one. What is overdue is due at once, except in the
+   * alarm handler: it has just had its turn, so whatever it left (a message nobody took) must not wake it straight away.
+   */
+  private nextWaitWake(t: number, inHandler: boolean): number | undefined {
+    const at = this.nextWaitAt();
+    if (at === undefined) return undefined;
+    return Math.max(at, this.waitRetryAt, at <= t && inHandler ? t + EXPIRY_RETRY_MS : t);
   }
 
   /**
@@ -1745,6 +1806,130 @@ export class CoordinationEngine {
       this.logEscalationEnd(l, "expired");
     }
     return lapsed;
+  }
+
+  // ----- Waiting agents (docs/issues/143, docs/design.md "Waiting agents"). The rules are in waiting.ts. -----
+
+  /**
+   * The only way waiting code runs as part of anything else. It gets a transaction inside the caller's, so a fault undoes
+   * what it did and nothing more, and the caller carries on with `fallback`: no wait can fail a claim, a release, an
+   * expiry, a revocation or a restore.
+   */
+  private waiting<T>(fallback: T, fn: (waits: Waits) => T): T {
+    return this.faultless(fallback, () => this.store.transaction(() => fn(this.waits)));
+  }
+
+  private faultless<T>(fallback: T, fn: () => T): T {
+    try {
+      return fn();
+    } catch (err) {
+      this.waitRetryAt = this.now() + WAIT_RETRY_MS;
+      this.config.onWaitFault?.(err);
+      return fallback;
+    }
+  }
+
+  private makeWaits(): Waits {
+    return new Waits(this.store, {
+      now: () => this.now(),
+      newId: () => this.newId(),
+      log: (event) => this.log(event),
+      policy: () => this.waitingPolicy(),
+      allowLocal: this.config.allowLocalProbes,
+      sameKey: (a, b) => this.sameKey(a, b),
+      covers: (lease, wait) => {
+        if (isEscalation(lease)) return lease.escalation?.state === "active"; // it covers every key
+        if (lease.mode === "shared" && wait.mode === "exclusive") return false;
+        if (this.sameKey(lease.key, wait.key)) return true;
+        return isPathKey(lease.key) && isPathKey(wait.key) && patternCovers(this.pathPattern(lease.key), this.pathPattern(wait.key));
+      },
+      blockerFinder: () => {
+        // The overlap and mode rules of evaluateClaim, with the leases read once, and each key that is waited for looked up once.
+        const live = this.liveLeases(this.store.allLeases())
+          .filter((l) => !isEscalation(l))
+          .sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken);
+        const area = (key: string) => (isPathKey(key) ? this.pathPattern(key) : key);
+        const find = overlapFinder(live.map((l) => area(l.key)));
+        const found = new Map<string, Lease[]>();
+        return (wait) => {
+          let over = found.get(wait.key);
+          if (!over) found.set(wait.key, (over = find(area(wait.key)).map((i) => live[i])));
+          return over.filter((l) => l.agentId !== wait.agentId && modesConflict(l.mode, wait.mode));
+        };
+      },
+      liveLeaseIds: () => new Set(this.liveLeases(this.store.allLeases()).map((l) => l.id)),
+      leaseEndsAt: (lease) => leaseDueAt(lease),
+      contact: (agentId) => {
+        const c = this.store.getContact(agentId);
+        return { state: reachabilityState(c, this.reachabilityPolicy(), this.now()), ...(c ? { lastContactAt: c.lastContactAt } : {}) };
+      },
+      agentName: (agentId) => this.store.getAgent(agentId)?.name,
+    });
+  }
+
+  /** The `waiting` setting in force: when a person is told, unless the claim says otherwise. */
+  waitingPolicy(): WaitingPolicy {
+    return readWaiting(this.store.getSetting(WAITING_SETTING));
+  }
+
+  /** Lapses waits and tends notices (Waits.sweep). Part of expireStale, so it runs after every commit and in every alarm. Never throws. */
+  private sweepWaits(): void {
+    this.faultless(undefined, () => {
+      if (!this.waits.idle()) this.store.transaction(() => this.waits.sweep());
+      this.waitRetryAt = 0;
+    });
+  }
+
+  /**
+   * When anything about a wait is next due: one lapses, or a message must be sent. Undefined: nothing is, so the workspace
+   * may sleep. planAlarm uses it. After a fault, a while from now. Read-only.
+   */
+  nextWaitAt(): number | undefined {
+    return this.faultless(this.now() + WAIT_RETRY_MS, () => this.waits.nextAt());
+  }
+
+  /**
+   * An agent says it no longer waits. Repeatable: false means that it has no such wait now, whether it never had it, it
+   * is another agent's, or it is over already.
+   */
+  withdrawWait(agentId: string, waitId: string): { withdrawn: boolean } {
+    agentId = checkId("agentId", agentId);
+    waitId = checkId("waitId", waitId);
+    return this.store.transaction(() => ({ withdrawn: this.waits.withdraw(agentId, waitId) }));
+  }
+
+  /**
+   * The next message to send now, with its address, or undefined. For the sender only (the alarm, never a request): it
+   * opens the notice and counts the attempt before anything is sent. Say how it went with settleNotice, then ask again.
+   * Never throws.
+   */
+  takeNotice(): NoticeMessage | undefined {
+    return this.waiting<NoticeMessage | undefined>(undefined, (w) => w.take());
+  }
+
+  /**
+   * How an attempt went:
+   *  - delivered, or gave_up: that message is settled.
+   *  - retry: takeNotice hands it out again when it is due.
+   *  - dropped: nobody was waiting for this outcome, for example because the address was changed meanwhile.
+   * Never throws. After a fault it is `retry`: an attempt with no outcome is handed out again.
+   */
+  settleNotice(noticeId: string, kind: NoticeKind, outcome: NoticeOutcome): "delivered" | "retry" | "gave_up" | "dropped" {
+    return this.waiting<"delivered" | "retry" | "gave_up" | "dropped">("retry", (w) => w.settle(noticeId, kind, outcome));
+  }
+
+  /** Where notices go, without its URL, or undefined if they go nowhere. An admin operation, as are the next two. */
+  noticeAddress(): NoticeAddressInfo | undefined {
+    return this.waits.address();
+  }
+
+  setNoticeAddress(input: { kind?: unknown; url?: unknown; dashboardUrl?: unknown }, by?: Principal): NoticeAddressInfo {
+    return this.store.transaction(() => this.waits.setAddress(input, this.actorFor(by)));
+  }
+
+  /** False: there was none. */
+  removeNoticeAddress(by?: Principal): boolean {
+    return this.store.transaction(() => this.waits.removeAddress(this.actorFor(by)));
   }
 
   /** True only if a live lease with this token covers all of `key` (see fence). Use it to reject stale writers. */
@@ -2145,13 +2330,14 @@ export class CoordinationEngine {
   }
 
   /** The workspace's settings (docs/design.md, Path resources, Merge check and Retention). */
-  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy; reachability: ReachabilityPolicy; requireGithubBinding: boolean } {
+  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy; reachability: ReachabilityPolicy; requireGithubBinding: boolean; waiting: WaitingPolicy } {
     return {
       pathCase: this.pathCase,
       mergeGate: this.mergeGate,
       retention: this.retention(),
       reachability: this.reachabilityPolicy(),
       requireGithubBinding: this.requireGithubBinding,
+      waiting: this.waitingPolicy(),
     };
   }
 
@@ -2160,10 +2346,10 @@ export class CoordinationEngine {
    * `retention` (a partial policy, applyRetention). One transaction: every value is checked first,
    * a refused path case changes nothing, and one that is not valid changes nothing. The reply names
    * the settings that were in the request, with their values now in force. Retention takes effect
-   * at the next alarm. `requireGithubBinding` (issue 077) is a boolean.
+   * at the next alarm. `requireGithubBinding` (issue 077) is a boolean. `waiting` holds for waits already open too.
    */
   updateSettings(
-    input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown; reachability?: unknown; requireGithubBinding?: unknown },
+    input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown; reachability?: unknown; requireGithubBinding?: unknown; waiting?: unknown },
     by?: Principal,
   ): SettingsResult {
     if (
@@ -2171,7 +2357,8 @@ export class CoordinationEngine {
       input.mergeGate === undefined &&
       input.retention === undefined &&
       input.reachability === undefined &&
-      input.requireGithubBinding === undefined
+      input.requireGithubBinding === undefined &&
+      input.waiting === undefined
     ) {
       this.setPathCase(undefined); // as before: names the field that is missing
     }
@@ -2183,6 +2370,7 @@ export class CoordinationEngine {
     const nextRetention = input.retention === undefined ? undefined : applyRetention(before, input.retention);
     const reachBefore = this.reachabilityPolicy();
     const nextReach = input.reachability === undefined ? undefined : applyReachability(reachBefore, input.reachability);
+    const nextWaiting = input.waiting === undefined ? undefined : checkWaiting(input.waiting);
     try {
       return this.store.transaction((): SettingsResult => {
         const reply: Extract<SettingsResult, { status: "updated" | "unchanged" }> = { status: "unchanged" };
@@ -2226,6 +2414,15 @@ export class CoordinationEngine {
             note("updated");
           }
           reply.requireGithubBinding = nextBinding;
+        }
+        if (nextWaiting !== undefined) {
+          const current = this.waitingPolicy();
+          if (nextWaiting.pingAfterMs !== current.pingAfterMs) {
+            this.store.putSetting(WAITING_SETTING, JSON.stringify(nextWaiting));
+            this.log({ event: "settings_changed", detail: `waiting: pingAfterMs ${current.pingAfterMs} -> ${nextWaiting.pingAfterMs}`, actor: this.actorFor(by) });
+            note("updated");
+          }
+          reply.waiting = nextWaiting;
         }
         return reply;
       });
@@ -2317,14 +2514,16 @@ export class CoordinationEngine {
   /**
    * `nextExpiryAt` is when the earliest live lease lapses (service clock), for the dashboard.
    * `escalation` is the live workspace escalation (issue 017), which is also among `leases`.
+   * `waits` are the agents that said they are waiting, oldest first (docs/design.md "Waiting agents").
    */
-  state(): { resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease } {
+  state(): { resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease; waits: WaitView[] } {
     const escalation = this.liveEscalation();
     return {
       resources: this.store.listResources(),
       leases: this.liveLeases(this.store.allLeases()),
       nextExpiryAt: this.nextExpiryAt(),
       ...(escalation ? { escalation } : {}),
+      waits: this.faultless<WaitView[]>([], () => this.waits.list()),
     };
   }
 

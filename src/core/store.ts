@@ -2,12 +2,13 @@ import type { GrantTarget } from "./grants";
 import { MemoryRefusals, type RefusalStore } from "./refusals";
 import { MemoryHistory, type FenceRecord, type GrantSpan, type HistoryStore } from "./token-history";
 import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, RefusedWrite, ResourceSpec, TokenRecord } from "./types";
+import { MemoryWaits, type NoticeAddressRecord, type NoticeRecord, type WaitRecord, type WaitStore } from "./waiting";
 
 /**
  * Persistence used by the engine. Every engine operation runs inside transaction(),
  * so a state change and its ledger entry commit together or not at all.
  */
-export interface Store extends HistoryStore, RefusalStore {
+export interface Store extends HistoryStore, RefusalStore, WaitStore {
   transaction<T>(fn: () => T): T;
 
   getResource(key: string): ResourceSpec | undefined;
@@ -119,6 +120,7 @@ export class MemoryStore implements Store {
   private contacts = new Map<string, AgentContact>();
   private history = new MemoryHistory();
   private refusals = new MemoryRefusals();
+  private waiting = new MemoryWaits();
 
   transaction<T>(fn: () => T): T {
     const snapshot = this.snapshot();
@@ -149,6 +151,7 @@ export class MemoryStore implements Store {
       contacts: new Map(this.contacts),
       history: this.history.clone(),
       refusals: this.refusals.clone(),
+      waiting: this.waiting.clone(),
     };
   }
 
@@ -170,6 +173,7 @@ export class MemoryStore implements Store {
     this.contacts = s.contacts;
     this.history = s.history;
     this.refusals = s.refusals;
+    this.waiting = s.waiting;
   }
 
   getResource(key: string) { return this.resources.get(key); }
@@ -257,6 +261,20 @@ export class MemoryStore implements Store {
   capRefusals(trusted: boolean, keep: number) { this.refusals.capRefusals(trusted, keep); }
   deleteRefusalsUpTo(line: number) { return this.refusals.deleteRefusalsUpTo(line); }
   oldestRefusalAt() { return this.refusals.oldestRefusalAt(); }
+
+  // Waiting agents (docs/design.md "Waiting agents").
+  getWait(id: string) { return this.waiting.getWait(id); }
+  waitsForAgent(agentId: string) { return this.waiting.waitsForAgent(agentId); }
+  listWaits() { return this.waiting.listWaits(); }
+  putWait(wait: WaitRecord) { this.waiting.putWait(wait); }
+  deleteWait(id: string) { this.waiting.deleteWait(id); }
+  getNotice(id: string) { return this.waiting.getNotice(id); }
+  listNotices() { return this.waiting.listNotices(); }
+  putNotice(notice: NoticeRecord) { this.waiting.putNotice(notice); }
+  deleteNotice(id: string) { this.waiting.deleteNotice(id); }
+  getNoticeAddress() { return this.waiting.getNoticeAddress(); }
+  putNoticeAddress(address: NoticeAddressRecord) { this.waiting.putNoticeAddress(address); }
+  deleteNoticeAddress() { this.waiting.deleteNoticeAddress(); }
 
   appendLedger(event: LedgerEvent) {
     this.ledger.push({ ...event, seq: ++this.lastSeq });

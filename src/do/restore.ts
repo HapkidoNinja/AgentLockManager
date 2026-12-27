@@ -312,7 +312,9 @@ export function readCarry(sql: SqlStorage): RestoreCarry {
         return [];
       }
     });
+  const address = sql.exec("SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.id') END AS id FROM secrets WHERE name = 'notice_address'").toArray()[0]?.id;
   return {
+    ...(typeof address === "string" ? { noticeAddressId: address } : {}),
     fence: Math.max(max("SELECT CAST(value AS INTEGER) AS v FROM counters WHERE name = 'fence'"), token("leases", "lease"), token("ledger", "body")),
     ledgerSeq: max("SELECT MAX(seq) AS v FROM ledger"),
     revokedTokens: revoked("tokens", "token"),

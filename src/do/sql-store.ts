@@ -3,6 +3,7 @@ import { isTrustedReport } from "../core/refusals";
 import type { Store } from "../core/store";
 import { spanPrefix, type FenceRecord, type GrantSpan } from "../core/token-history";
 import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, RefusedWrite, ResourceSpec, TokenRecord } from "../core/types";
+import type { NoticeAddressRecord, NoticeRecord, WaitRecord } from "../core/waiting";
 
 // Store backed by a Durable Object's SQLite storage. transaction() uses
 // transactionSync, so the engine's state change and its ledger line commit together.
@@ -41,6 +42,9 @@ CREATE INDEX IF NOT EXISTS lease_spans_seq ON lease_spans(seq, key, agent_id);
 CREATE TABLE IF NOT EXISTS write_refusals (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, reporter TEXT NOT NULL, nonce TEXT NOT NULL, trusted INTEGER NOT NULL, report TEXT NOT NULL, UNIQUE (reporter, nonce));
 CREATE INDEX IF NOT EXISTS write_refusals_ts ON write_refusals(ts);
 CREATE INDEX IF NOT EXISTS write_refusals_kept ON write_refusals(trusted, seq);
+CREATE TABLE IF NOT EXISTS waits (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, wait TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS waits_agent ON waits(agent_id);
+CREATE TABLE IF NOT EXISTS wait_notices (id TEXT PRIMARY KEY, notice TEXT NOT NULL);
 `;
 
 /** A change was refused because the workspace is stopped for a restore (docs/issues/078). The API answers 503. */
@@ -300,6 +304,35 @@ export class SqlStore implements Store {
     const v = this.rows<{ ts: number | null }>("SELECT MIN(ts) AS ts FROM write_refusals")[0]?.ts;
     return v === null || v === undefined ? undefined : Number(v);
   }
+
+  // Waiting agents (docs/design.md "Waiting agents"). The address holds a secret URL, so it is kept with the secrets.
+  private waits(query: string, ...bindings: unknown[]): WaitRecord[] {
+    return this.rows<{ wait: string }>(query, ...bindings).map((r) => JSON.parse(r.wait) as WaitRecord);
+  }
+  getWait(id: string) { return this.waits("SELECT wait FROM waits WHERE id = ?", id)[0]; }
+  waitsForAgent(agentId: string) { return this.waits("SELECT wait FROM waits WHERE agent_id = ?", agentId); }
+  listWaits() { return this.waits("SELECT wait FROM waits"); }
+  putWait(w: WaitRecord) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO waits (id, agent_id, wait) VALUES (?, ?, ?)", w.id, w.agentId, JSON.stringify(w));
+  }
+  deleteWait(id: string) { this.storage.sql.exec("DELETE FROM waits WHERE id = ?", id); }
+  private notices(query: string, ...bindings: unknown[]): NoticeRecord[] {
+    return this.rows<{ notice: string }>(query, ...bindings).map((r) => JSON.parse(r.notice) as NoticeRecord);
+  }
+  getNotice(id: string) { return this.notices("SELECT notice FROM wait_notices WHERE id = ?", id)[0]; }
+  listNotices() { return this.notices("SELECT notice FROM wait_notices"); }
+  putNotice(n: NoticeRecord) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO wait_notices (id, notice) VALUES (?, ?)", n.id, JSON.stringify(n));
+  }
+  deleteNotice(id: string) { this.storage.sql.exec("DELETE FROM wait_notices WHERE id = ?", id); }
+  getNoticeAddress() {
+    const row = this.rows<{ value: string }>("SELECT value FROM secrets WHERE name = 'notice_address'")[0];
+    return row && (JSON.parse(row.value) as NoticeAddressRecord);
+  }
+  putNoticeAddress(address: NoticeAddressRecord) {
+    this.storage.sql.exec("INSERT OR REPLACE INTO secrets (name, value) VALUES ('notice_address', ?)", JSON.stringify(address));
+  }
+  deleteNoticeAddress() { this.storage.sql.exec("DELETE FROM secrets WHERE name = 'notice_address'"); }
 
   raiseLedgerFloor(floor: number) {
     if (floor <= (this.ledgerBounds()?.maxSeq ?? 0)) return;

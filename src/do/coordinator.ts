@@ -65,7 +65,7 @@ export const ROUTES: Record<string, Operation> = {
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
   "GET settings": "read",
-  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018), retention (docs/issues/020), reachability (docs/issues/019): admin or operator
+  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018), retention (docs/issues/020), reachability (docs/issues/019), waiting (docs/issues/143): admin or operator
   "GET reachability": "read", // which agents have gone quiet or dark (docs/issues/019): information only
   "POST resources": "define_resource",
   "POST agents": "register_agent",
@@ -76,6 +76,7 @@ export const ROUTES: Record<string, Operation> = {
   "POST release": "release",
   "POST takeover": "takeover",
   "POST escalate": "escalate", // workspace escalation for a destructive operation (docs/issues/017): agent token
+  "POST wait/withdraw": "withdraw_wait", // the agent no longer waits (docs/design.md "Waiting agents"): agent token
   // Server-side probes (docs/issues/016): admin only. A probe's secret is returned once, when issued.
   "GET probes": "manage_probes",
   "POST probes": "manage_probes",
@@ -141,7 +142,7 @@ export class Coordinator extends DurableObject<Env> {
   /** Builds the in-memory state from storage: at start, and again after a purge has emptied it. */
   private open(): void {
     this.store = new SqlStore(this.ctx.storage);
-    this.engine = new CoordinationEngine(this.store, Date.now, undefined, { allowLocalProbes: allowLocalProbes(this.env) });
+    this.engine = new CoordinationEngine(this.store, Date.now, undefined, { allowLocalProbes: allowLocalProbes(this.env), onWaitFault: (err) => this.noteWaitFault(err) });
     this.tenant = this.ctx.storage.kv.get<TenantBinding>(TENANT_KEY);
     if (this.tenant) this.engine.bindTenant(this.tenant.tenantId);
     this.github = new GitHubWatcher(this.ctx.storage, this.engine, this.env, {}, this.ctx.id.name);
@@ -185,6 +186,11 @@ export class Coordinator extends DurableObject<Env> {
     } catch (err) {
       console.error("lease history: checking pull requests again after the failed build failed", errorFields(err));
     }
+  }
+
+  /** The waiting code failed (docs/design.md "Waiting agents"). The engine has undone it and carried on, so this is only for the log. */
+  private noteWaitFault(err: unknown): void {
+    console.error("waiting agents: a fault was undone; no lease is affected", errorFields(err));
   }
 
   /** When the alarm is next to try again, or undefined once the history is complete. A fault here must not stop the alarm from being armed. */
@@ -285,7 +291,7 @@ export class Coordinator extends DurableObject<Env> {
           return read(this.engine.reachability(url.searchParams.get("agentId") ?? undefined));
         case "POST settings":
           result = this.engine.updateSettings(
-            { pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention, reachability: body.reachability, requireGithubBinding: body.requireGithubBinding },
+            { pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention, reachability: body.reachability, requireGithubBinding: body.requireGithubBinding, waiting: body.waiting },
             principal,
           );
           break;
@@ -352,6 +358,10 @@ export class Coordinator extends DurableObject<Env> {
         case "POST escalate":
           requireFields({ ...body, agentId }, ["agentId", "reason", "nonce"]);
           result = this.engine.escalate({ agentId: agentId!, reason: body.reason, ttlMs: body.ttlMs, etaAt: body.etaAt, nonce: body.nonce });
+          break;
+        case "POST wait/withdraw":
+          requireFields({ ...body, agentId }, ["agentId", "waitId"]);
+          result = this.engine.withdrawWait(agentId!, body.waitId);
           break;
         case "GET probes":
           return read(this.engine.listProbes());
@@ -422,6 +432,7 @@ export class Coordinator extends DurableObject<Env> {
    * Safe to retry: expiry is one idempotent transaction, and each socket is only sent events
    * past its cursor. The alarm is re-armed even when expiry throws; then the error is logged
    * and rethrown so the platform retries, with the re-armed alarm as a backstop.
+   * The sweep also lapses the waits of agents that stopped asking (docs/issues/143).
    * It also records agents that have gone dark (docs/issues/019), which never touches a lease,
    * tries again to complete the token history if it is not (docs/issues/129), and posts the merge
    * checks that are due (docs/issues/007). Posting never throws: GitHub failures are kept and

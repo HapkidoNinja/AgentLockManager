@@ -59,6 +59,7 @@ export const WORKSPACE_ROUTES: Record<string, WorkspaceRoute> = {
   "POST release": { who: "agent", body: (t) => ({ leaseId: t.leaseId }) },
   "POST takeover": { who: "agent", body: (t) => ({ leaseId: t.leaseId, nonce: crypto.randomUUID(), probeConfirmedFree: true }) },
   "POST escalate": { who: "agent", body: () => ({ reason: "red team", nonce: crypto.randomUUID() }) },
+  "POST wait/withdraw": { who: "agent", body: () => ({ waitId: "red-team" }) },
   "GET probes": { who: "admin" },
   "POST probes": { who: "admin", body: () => ({ prefix: "planted:", url: "https://probe.example.com/free" }) },
   "POST probes/remove": { who: "admin", body: () => ({ prefix: "vault:" }) },

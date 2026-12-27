@@ -14,6 +14,7 @@
 - **Probe**: an https endpoint a workspace admin configures for a key prefix. Before a takeover of a lease under that prefix, the service calls it, signed, to ask whether the resource is free. See [Probes](#probes).
 - **Escalation**: one exclusive hold over the whole workspace, for a destructive operation such as a force-push to `main`, a destructive migration or a production deploy. It waits for other agents' leases to drain while new work is stopped, then stops everyone else. See [Escalation](#escalation).
 - **Reachability**: whether an agent is `active`, `quiet`, `dark` or `unseen`, from its last authenticated request. Information only: it never ends a lease. See [Reachability](#reachability).
+- **Wait**: an agent's statement that it will keep asking for a resource another agent holds. When one lasts too long, a **notice** for a person falls due. Information only: it never changes who gets a lease. See [Waiting agents](#waiting-agents).
 
 ## Invariants
 
@@ -35,8 +36,8 @@
 |---|---|---|
 | operator | the deployment secret `API_TOKEN` | **tenant lifecycle**: create, list, suspend, resume and delete tenants, set their limits, bind a GitHub installation to a tenant, each change with a reason (issue 074). It never receives, rotates or resets a tenant's credential (issue 070). In the `default` tenant's workspaces (those that existed before tenants) it is also everything an admin may. In any other tenant's workspace it may do nothing (refused). |
 | tenant administrator | a tenant's credential (`almt_...`), issued when the tenant redeems its enrollment code | in its own tenant only: create and delete workspaces, delete the tenant, mint a workspace's admin token, and do everything an admin may in each of the tenant's workspaces. It cannot act as an agent or open a dashboard socket. See [Tenants](#tenants). |
-| admin | a workspace admin token | define resources, register agents, issue, list and revoke tokens, change workspace settings (path case, merge gate, retention, reachability), configure probes and [grant targets](#signed-grants), read state and ledger, read the pilot metrics |
-| agent | an agent token | claim, heartbeat, get signed grants for its own leases, release, take over, escalate, record gate results (as its own agent only), report writes it refused ([Refused writes](#refused-writes)), read state and ledger |
+| admin | a workspace admin token | define resources, register agents, issue, list and revoke tokens, change workspace settings (path case, merge gate, retention, reachability, [waiting](#waiting-agents)), configure probes and [grant targets](#signed-grants), read state and ledger, read the pilot metrics |
+| agent | an agent token | claim, heartbeat, get signed grants for its own leases, release, take over, escalate, record gate results (as its own agent only), report writes it refused ([Refused writes](#refused-writes)), withdraw its own [waits](#waiting-agents), read state and ledger |
 | open | none, `API_TOKEN` is unset and `ALLOW_OPEN_MODE=true` | everything; agent routes trust the body's `agentId`. Local development only. |
 
 **Fail closed (issue 069).** Open mode is opt-in. With no `API_TOKEN` and no `ALLOW_OPEN_MODE=true`, every route except `/health` (and `/`) answers 503 `not_configured`, so a deployment that forgot its secret serves nothing instead of serving everyone. `API_TOKEN` always wins: with it set, `ALLOW_OPEN_MODE` has no effect. `/health` reports `secured`: true when `API_TOKEN` is set, false otherwise. A flag is on only for `true` or `1`. The rules are in `src/core/config.ts`; the Worker applies them before routing. `ALLOW_OPEN_MODE` is for `.dev.vars` and tests. Never set it on a deployment.
@@ -52,7 +53,7 @@
 - The ledger records `token_issued`, `token_revoked` and `agent_revoked`. Retention and reachability changes are recorded as `settings_changed` (see [Retention](#retention) and [Reachability](#reachability)).
 - **Who acted (issue 056).** Every ledger row for an administrative action carries an `actor`: the credential that caused it. The engine derives it from the principal the adapter authenticated and writes it in the same transaction as the state change (invariant 7). It never comes from a request body: a body that names an `actor` has it ignored, and agent-written text is data (invariant 9). The Durable Object passes its `Principal` into each engine method; a caller that passes none (the engine used directly) writes a row without an actor.
   - **Shape.** `actor` is `{"role":"operator"}` for the deployment secret, `{"role":"tenant_admin","tenantId"}` for a tenant administrator, `{"role":"admin","tokenId","label"?}` for a workspace admin token, `{"role":"agent","tokenId","agentId","label"?}` for an agent token, and `{"role":"open"}` in open development mode. **Tenant (issue 049):** every actor also carries `tenantId`, the tenant that owns the workspace the row is in. The engine takes it from the workspace's own binding, as it takes the rest of the actor from the principal, so a request cannot name it. A row's actor therefore says both which credential acted and in which tenant; `operator` rows in the default tenant say `"tenantId":"default"`. Rows written before tenants have no `tenantId`; they are in the default tenant and are not backfilled. It holds stable ids only: never a secret, a hash, a probe URL or a probe secret. `label` is the text the token was issued with, copied into the row when it is written, so the row still says which token acted after that token is revoked. Like every label it is data: the REST API wraps it with `?untrusted=wrap` and dashboard frames always wrap it (invariant 9). The operator secret is one credential for the whole deployment, so `operator` does not say who held it. Operator actions on a tenant (create, suspend, bind an installation) are recorded as tenant events, not in a workspace ledger (see [Tenants](#tenants)).
-  - **Which rows.** `resource_defined`, `agent_registered`, `token_issued`, `token_revoked`, `agent_revoked`, `settings_changed` (path case, merge gate, retention and reachability), `probe_defined`, `probe_removed`, `probe_secret_issued`, `grant_target_defined`, `grant_target_removed`, `grant_key_issued` and `grant_key_activated` carry the actor of the request. So do the `release` rows a revocation writes (`detail: "revoked"`), because the revoking credential caused them. `gate_result` carries the agent token that recorded it: admins and the operator cannot record a gate result, so neither appears on one. Rows the service writes by itself (`expire`, `ledger_pruned`, `agent_dark`) and an agent's own `claim_*`, `grant_issued`, `grant_denied`, `heartbeat`, `release`, `takeover` and `agent_back` rows have no `actor`: the first have no credential, and the others already name the agent in `agentId`. A request that changes nothing or is refused writes no row.
+  - **Which rows.** `resource_defined`, `agent_registered`, `token_issued`, `token_revoked`, `agent_revoked`, `settings_changed` (path case, merge gate, retention, reachability and waiting), `notice_address_set`, `notice_address_removed`, `probe_defined`, `probe_removed`, `probe_secret_issued`, `grant_target_defined`, `grant_target_removed`, `grant_key_issued` and `grant_key_activated` carry the actor of the request. So do the `release` rows a revocation writes (`detail: "revoked"`) and the `wait_ended` rows of a revocation or a restore, because that credential caused them. `gate_result` carries the agent token that recorded it: admins and the operator cannot record a gate result, so neither appears on one. Rows the service writes by itself (`expire`, `ledger_pruned`, `agent_dark`, `notice_opened` and the rest about one notice) and an agent's own `claim_*`, `wait_*`, `grant_issued`, `grant_denied`, `heartbeat`, `release`, `takeover` and `agent_back` rows have no `actor`: the first have no credential, and the others already name the agent in `agentId`. A request that changes nothing or is refused writes no row.
   - **Reading it.** `GET ledger` returns `actor` on each row. The dashboard ledger has an "Acted by" column (the role and the first characters of the token id, with the full ids and label as its tooltip). Retention treats rows with an actor like any other: they age out by the same limits, and the `ledger_pruned` summary has none.
   - **Revocation.** Rows keep naming a token after it is revoked: the id is stable, and the `token_revoked` row says who revoked it. Revoking a token does not rewrite the rows it wrote. Rows written before issue 056 have no actor and are not backfilled.
 
@@ -230,6 +231,7 @@ Issue 078. The operator can put one workspace's storage back to a moment in the 
 - *Suspension and limits.* The binding takes the tenant's status from the registry. The tenant's [limits](#limits) are in the registry too, so those in force now apply. A restored state that is over one loses nothing; more is refused.
 - *Dashboard tickets* are held in memory, so the restart drops them. A new one needs a credential that is valid in the restored state.
 - *Nonce results* are dropped, because they would answer with leases that have ended.
+- *Waits* end as `revoked`: they are from then ([Waiting agents](#waiting-agents)). The address for notices is kept only if it is still the one in force just before the restore. One that was changed or removed since is dropped with its notices, so nothing goes to an address an admin has taken away, and an admin sets the present one again. A notice opened since the chosen moment is forgotten and gets no `resolved` message, and one that was closed since can get a second.
 - *Ledger sequence numbers* continue above the highest used, so a reader's cursor stays valid. The rows since the chosen moment are gone; the `workspace_restored` row names their range, and verify accepts that gap.
 - *Merge checks.* What a watch says was posted may not be what GitHub shows. Every watched pull request is fetched and posted again, and one that cannot be is treated as a stale pass (issue 057). A post whose answer was lost, or could not be stored because the workspace had stopped, is sent again (issue 107). The restore then resyncs with GitHub, for pull requests opened since, within the tenant's `watchesPerWorkspace`. Restored watches of pull requests closed since count until they have been fetched, so near the limit some can be `skipped`; the next resync takes them on.
 
@@ -424,8 +426,8 @@ The rules live in the engine (`leaseDueAt`, `expireStale`, `planAlarm`). The Dur
 
 - **One rule, one clock.** A lease is due at `heartbeatAt + ttlMs`, on the service clock. It is live while `due > now`, and the sweep removes exactly the leases with `due <= now`, so the two can never disagree, even at the boundary. A due time that is not a number counts as lapsed, so a malformed stored lease (for example one written before `ttlMs` was validated) can neither block anyone nor stall the alarm.
 - **The alarm is a wake-up, not evidence.** Its scheduled time is never used as "now". An alarm that fires early, by the service clock, sweeps nothing and re-arms. An alarm that fires twice finds nothing the second time. Clock steps between hosts can only delay an expiry: they cannot repeat or skip one.
-- **Exactly once.** `expireStale` deletes each lapsed lease and writes its `expire` row in one transaction. A throw rolls back every deletion with its row, and a retry finds only what is still there. `claim` sweeps first too, so re-claiming after a lapse logs the old lease's `expire` and grants a new lease id. Each lease ends with at most one `expire`, `release` or takeover.
-- **Planning.** `planAlarm(current)` runs synchronously after the adapter's last await, so it sees every commit, including one made while an alarm ran. It wakes for the earliest due time of any stored lease, or now if one has lapsed but not yet been swept (time moves on between a sweep and the plan), or when the next agent goes dark if that is sooner (`nextDarkAt`, see [Reachability](#reachability)). An alarm already set at or before that time is kept, so heartbeats and later claims never rewrite it: waking early costs one empty sweep and a re-plan. With no leases the alarm is deleted. The alarm never sleeps longer than `MAX_ALARM_DELAY_MS` (one day).
+- **Exactly once.** `expireStale` deletes each lapsed lease and writes its `expire` row in one transaction. A throw rolls back every deletion with its row, and a retry finds only what is still there. `claim` sweeps first too, so re-claiming after a lapse logs the old lease's `expire` and grants a new lease id. Each lease ends with at most one `expire`, `release` or takeover. Once that transaction has committed, `expireStale` sweeps the [waits](#waiting-agents) in one of their own, which cannot undo or fail it.
+- **Planning.** `planAlarm(current)` runs synchronously after the adapter's last await, so it sees every commit, including one made while an alarm ran. It wakes for the earliest due time of any stored lease, or now if one has lapsed but not yet been swept (time moves on between a sweep and the plan), or when the next agent goes dark if that is sooner (`nextDarkAt`, see [Reachability](#reachability)), or when a [wait](#waiting-agents) next lapses or a message about one falls due (`nextWaitAt`). An alarm already set at or before that time is kept, so heartbeats and later claims never rewrite it: waking early costs one empty sweep and a re-plan. With no leases, and nothing else due, the alarm is deleted. The alarm never sleeps longer than `MAX_ALARM_DELAY_MS` (one day).
 - **Merge checks.** The adapter brings the plan forward to the next due merge check, the next retry of a [token history](#token-history) that is not complete, or the deletion of old reports of [refused writes](#refused-writes), if that is sooner, and otherwise leaves it as the engine planned it. The sweep, re-arm and dashboard frames come first; due checks are posted after them, and the plan is written again from the state as it is then. Posting handles GitHub errors itself, with backoff. Should it throw anyway, the due checks wait `EXPIRY_RETRY_MS` so a persistent fault cannot spin the alarm.
 - **Failure.** Inside `alarm()` the plan is always written, because the alarm that fired is cleared when the handler returns. If the sweep throws, the handler still sets a backstop alarm `EXPIRY_RETRY_MS` (30 s) ahead, logs the error and rethrows so that the platform retries. Outside the handler a failure never postpones an alarm that is already set sooner. Each socket receives only events past its cursor, so retries never repeat a dashboard frame. After a request, a failed sweep or re-arm is logged and not returned: the request's own change has already committed.
 - **Fencing.** Tokens come from a stored counter that expiry never touches, so they keep increasing across expiry, takeover and eviction, whatever the clocks do.
@@ -471,7 +473,7 @@ Issue 129. The merge check has to know what became of a token whose lease is gon
 
 Without limits the ledger gets a row for every transition, heartbeats included (about 1,440 a day for each agent that heartbeats once a minute), and the nonce table a row for every claim, takeover and escalation request. Retention bounds both. The rules and the policy live in the engine (`src/core/retention.ts`, `pruneRetention`, `nextPruneAt`). The Durable Object stores the policy, passes in what only it knows, and schedules the work from its alarm.
 
-- **The policy.** Per workspace, with defaults: `ledgerMaxAgeMs` (30 days), `ledgerMaxRows` (100,000) and `nonceWindowMs` (24 hours). It is part of the workspace settings (the mechanism of issue 037): `GET settings` returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding }` to any credential for the workspace, and `POST settings {"retention": {...}}` changes any of the three limits (admin or operator; an agent token gets 403). The update is partial. A request may carry any combination of `pathCase`, `mergeGate`, `retention`, `reachability` and `requireGithubBinding`: every value is checked first, and it applies entirely or not at all. The reply names the settings that were in the request with their values now in force. `null` removes the age limit or the row cap; the nonce window cannot be removed. Values are whole numbers within bounds (age 1 hour to 10 years, rows 1,000 to 100 million, window 1 minute to 30 days) or the request is `invalid_input` and nothing changes. Each change is one transaction with a `settings_changed` ledger row naming what changed (`retention: ledgerMaxRows 100000 -> 5000`), and takes effect at the next alarm. A request that changes nothing writes nothing. The policy is stored in the `settings` table, separate from leases and tokens.
+- **The policy.** Per workspace, with defaults: `ledgerMaxAgeMs` (30 days), `ledgerMaxRows` (100,000) and `nonceWindowMs` (24 hours). It is part of the workspace settings (the mechanism of issue 037): `GET settings` returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding, waiting }` to any credential for the workspace, and `POST settings {"retention": {...}}` changes any of the three limits (admin or operator; an agent token gets 403). The update is partial. A request may carry any combination of `pathCase`, `mergeGate`, `retention`, `reachability`, `requireGithubBinding` and `waiting`: every value is checked first, and it applies entirely or not at all. The reply names the settings that were in the request with their values now in force. `null` removes the age limit or the row cap; the nonce window cannot be removed. Values are whole numbers within bounds (age 1 hour to 10 years, rows 1,000 to 100 million, window 1 minute to 30 days) or the request is `invalid_input` and nothing changes. Each change is one transaction with a `settings_changed` ledger row naming what changed (`retention: ledgerMaxRows 100000 -> 5000`), and takes effect at the next alarm. A request that changes nothing writes nothing. The policy is stored in the `settings` table, separate from leases and tokens.
 - **Age and cap.** A ledger row is over the age limit when it is older than `ledgerMaxAgeMs` on the service clock. It is over the cap when its sequence number is not among the newest `ledgerMaxRows`, counting the summary row a run writes. Counting sequence numbers needs no row count, so the check is two indexed reads. A row is pruned if it is over either limit. Sequence numbers are never reused (`AUTOINCREMENT`), so a deleted row leaves a gap and a cursor that points into it still works.
 - **Nonce window.** A nonce result is stamped with the service time of its request. Within `nonceWindowMs` a retry gets the original answer (invariant 8). After the window and a prune, the same nonce is a new request, so a client must not retry later than that. The default is 24 hours; the clients retry within seconds. Results stored before the stamp existed are stamped when the object first opens after the upgrade, so each gets a full window.
 - **Never pruned.** (1) Rows the merge check watcher has not read yet: the adapter passes the first unread sequence number, and nothing from there on is deleted (`GitHubWatcher.unreadFrom`). (2) Any row that names a lease that is still live (its grant, upgrade or takeover): it is kept until the lease ends, even past both limits. (3) The `gate_result` rows of every commit that is the head of a pull request still watched (`GitHubWatcher.watchedHeadShas`; the merge check reads its verdicts from the gate table, so these rows are the audit and the trigger that re-checks the pull request). (4) Nonce results inside their window. (5) The `agent_dark` row of an agent that is still dark (issue 019). Reachability itself is not read from the ledger: last contact lives in its own table, which retention never touches, so pruning heartbeat rows changes nothing about who is reachable. A protected row simply waits; it is deleted by a later run once nothing needs it. (6) Rows the pilot metrics have not counted yet (see [Pilot metrics](#pilot-metrics)). Dashboard sockets are not protected: a socket far behind misses the pruned events, and the dashboard is a hint (invariant 1).
@@ -520,6 +522,161 @@ Issue 019: telling "the agent is slow" from "the agent cannot reach us". The rul
 - **Scheduling.** `nextDarkAt` is the oldest contact among agents not recorded dark plus `darkAfterMs`: one indexed read, folded into `planAlarm` (see [Expiry and the alarm](#expiry-and-the-alarm)). Contact only ever moves an agent's due time later, so an alarm already set stays early enough and is kept. The exceptions are contact from an unseen or dark agent, which adds a new due time: then the adapter re-plans the alarm after the request, as after any commit, even for a read or a refused request. When every agent is dark or unseen, reachability needs no alarm, so an idle workspace settles. If recording throws, the alarm handler treats it like a failed sweep: a backstop alarm `EXPIRY_RETRY_MS` ahead, then the platform's retry, so a persistent fault cannot spin the alarm.
 - **Reads.** `GET reachability` (any credential, the `read` operation; `?agentId=` for one agent) returns `{ serverTime, quietAfterMs, darkAfterMs, agents }`. Each agent has `agentId`, `name` (untrusted text), `state`, `lastContactAt`, `via`, `silentMs`, `quietAt`, `darkAt`, `darkSince` when recorded dark, and its live `leases` (`id`, `key`, `mode`, `heartbeatAt`, `ttlMs`), dark agents first, then quiet, active and unseen. Between alarms, an agent past `darkAfterMs` already reads as dark, as a lapsed lease already blocks nobody before the sweep. The same view goes to the MCP tool `reachability`, the client's `reachability()`, `alm agents`, and every dashboard frame, where the page re-derives quiet and dark between frames from the service clock and marks the holders of leases who are quiet or dark. A dark escalator (issue 017) is shown in the escalation banner too. It is decided there and not by a rule: escalations are never taken over, so dark only tells others that the workspace frees when the escalation lapses (at most `escalationMaxTtlMs`). The escalation lease is listed among the agent's `leases` like any other.
 
+## Waiting agents
+
+Issue 143: who is waiting for what, and when a person should be told. The rules are in `src/core/waiting.ts`, and every type named here is in `src/core/types.ts`. The engine calls the rules, both stores hold the records, and the Durable Object only passes requests on and plans its alarm. **Nothing is sent yet, and no route sets an address:** see [Delivery](#delivery).
+
+- **Information only (invariant 1).** No wait or notice grants, orders, delays, refuses or ends a lease, and no rule that decides about one reads them. A wait is not a place in a queue: when the lease ends, whoever claims first gets it.
+- **A fault stays inside.** The waiting code runs in a transaction of its own inside the engine's. If it throws, only its own work is undone, the fault is logged without its text, and the claim, release, expiry, revocation or restore goes on. The alarm leaves waits alone for 5 minutes then (`WAIT_RETRY_MS`). Only `POST wait/withdraw` and changes to the address, which are about nothing else, can fail because of it.
+- **One clock (invariant 6).** The service stamps every time. A client may send one duration, `pingAfterMs`, and never a time.
+
+### Waits
+
+**Declaring one.** `POST claim` takes an optional `wait`: the agent will ask again until it gets the key.
+
+```
+POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new>", "wait": {"pingAfterMs": 120000}}
+
+{"status": "conflict", "holders": [...], "wait": {"id", "since", "lapsesAt", "pingAt"?, "notifiedAt"?}}
+{"status": "conflict", "holders": [...], "wait": {"notRecorded": "agent_limit" | "workspace_limit" | "error"}}
+```
+
+- **`wait`** is `{}` or `{pingAfterMs}`, and `null` means none. Any other field, or a value out of bounds, is 400 `invalid_input`, and nothing happens. Without `wait` the claim and its reply are what they always were.
+- **Only `conflict` records a wait.** `granted` and every other refusal have no `wait` in the reply. While a workspace [escalation](#escalation) is live the claim gets `escalated`: that keeps a wait the agent has, but starts none. A refused upgrade is `upgrade_conflict`, so it records none. `POST claim/batch`, escalations and takeovers ignore `wait`.
+- **The reply.** `since` is when the agent first asked, and `lapsesAt` when the wait ends unless it asks again. `pingAt` is the earliest a message about it can fall due, and is absent when the workspace has no address, so that nobody will be told. `notifiedAt` is there only once a message was delivered. It can be earlier than `since`: the wait joined a notice that was already out.
+- **`notRecorded`** means that the claim was answered as usual but the wait is not on record, so nobody will be told about it. The agent goes on asking, and is recorded once there is room.
+- **A service without this feature** ignores the field, and its `conflict` has no `wait`.
+
+**A wait is one agent, key and mode.** The same key in another spelling is the same wait; another mode is another wait. An agent can have several, and can wait while it holds leases.
+
+- **Asking again** is the same claim with a new nonce. It keeps `id` and `since` and moves `lapsesAt`. The purpose and `pingAfterMs` are those of the last ask, so one that leaves `pingAfterMs` out goes back to the workspace's setting. It writes no `wait_*` row.
+- **Replaying a nonce** returns the stored reply, with the times of then, and changes nothing (invariant 8). It does not keep a wait alive.
+- **It lapses 7 minutes after the last ask.** A heartbeat does not count: a live agent may have moved on. Ask about once a minute all the same, because a wait opens a [notice](#notices) only soon after an ask. The 7 minutes are for an agent that goes quiet, during a build say. One that is quiet for longer starts a new wait when it asks again.
+
+**It ends once,** in one of four ways (`WaitEnd`):
+
+| How | When |
+|---|---|
+| `granted` | The agent holds a lease that covers the key and mode, however it got it: a claim, a batch, a takeover or an active escalation. A shared lease does not end an exclusive wait. |
+| `withdrawn` | `POST wait/withdraw {"waitId"}` (agent token). The reply is `{"withdrawn": true}`, or `false` if the agent has no such wait: it is over, unknown, or another agent's. Repeating it is no error. |
+| `lapsed` | The agent stopped asking. Whatever ends it after `lapsesAt`, it counts as lapsed. |
+| `revoked` | The agent or its last token was revoked, or the workspace was [restored](#restore). |
+
+**Reading them.** `GET state` returns `waits`, oldest first, to any credential that can read the state (`WaitView`):
+
+```
+{"id", "agentId", "key", "mode", "purpose"?, "since", "askedAt", "lapsesAt", "pingAt"?, "notifiedAt"?,
+ "blockedBy": [{"leaseId", "agentId", "key", "mode"}]}
+```
+
+`blockedBy` is worked out at each read: the live leases of other agents that a claim would name as `holders`. It is empty when the way is free and the agent has not asked again yet, and it leaves out an escalation, which `state` shows by itself. A wait past `lapsesAt` is not listed, even before the sweep. `purpose` is the agent's own text and is wrapped like any other ([Untrusted text](#untrusted-text-and-limits)).
+
+### Notices
+
+A notice is one blockage that a person is told about. It has at most two messages, `ping` and `resolved`, with the same id.
+
+- **A ping falls due** when a wait is older than its `pingAfterMs`, another agent's lease is in its way, and the workspace has an address. The limit is the claim's, or else the workspace setting `waiting: {pingAfterMs}` (`GET settings`, `POST settings`, admin or operator, one `settings_changed` row). A change applies to open waits too.
+- **Only a fresh wait opens a notice:** one that was asked for less than 2 minutes before. So an agent that crashed before that causes none. A ping whose wait is not fresh stays due, and goes out after the next ask. An agent that asks every minute is reported at its limit; one that asks every 6 minutes, with a limit of 5, at 6 minutes. The others in the notice need not be fresh.
+- **One notice per blockage.** The notice opens when its ping is first taken for sending, so a wait that ends before that leaves nothing to call off. Everyone already waiting on the same leases is in it from the start. A later wait on one of them joins once it is past its own limit, with no second message. There are no reminders. If the resource passes to another holder, the notice stays open and is not repeated.
+- **It closes** when its last wait has ended. If the ping was delivered, or may have been (a timeout, a broken connection, or an attempt that never reported back), a `resolved` message falls due that says how each wait ended. If the ping is still on its way, its outcome decides. Otherwise nobody was told, and nothing more is sent.
+- **Cooldown.** For 30 minutes after a notice that someone was, or may have been, told about, its leases open no new one. That holds for every agent: one that starts to wait on such a lease can be told about up to 30 minutes later than its limit says, if it still waits then.
+- **Hourly cap.** A workspace opens at most 10 notices in any hour. A ping over the cap waits, and is sent later if it is still true.
+
+**What it says** (`WaitNotice`). It knows nothing of where it is sent, and is put together anew for each attempt.
+
+```
+{"id", "kind": "ping" | "resolved", "at", "key", "openedAt", "dashboardUrl"?,
+ "holders": [{"agentId", "name"?, "key", "mode", "purpose"?, "leaseEndsAt", "reachability", "lastContactAt"?, "silent"}], "moreHolders",
+ "waiters": [{"agentId", "name"?, "key", "mode", "purpose"?, "since", "askedAt", "waitedMs", "ended"?: {"at", "how"}}], "moreWaiters"}
+```
+
+- `key` is what the wait that opened the notice asked for. `at` is when the message was put together, and `waitedMs` runs until then, or in a `resolved` message until the wait ended.
+- `holders` are the leases in the way now, in acquisition order, and empty in a `resolved` message. `leaseEndsAt` is when the lease ends if its holder is not heard from again. `silent` is true when the holder is `dark` ([Reachability](#reachability)): it may be gone, but it keeps the lease until that ends.
+- `waiters` are those waiting now, longest first. `askedAt` can be up to 7 minutes ago, and one that has been quiet for minutes may be gone. In a `resolved` message they are those who were, in the order they stopped, each with `ended` and without a purpose.
+- Lists stop at 20, and `moreHolders` and `moreWaiters` count the rest.
+- `name`, `purpose` and `key` are text that agents and admins wrote. Show them as data (invariant 9). They must not become a mention, a link or formatting.
+- The workspace's name is not in it. The Durable Object knows it.
+
+### Sending a notice
+
+For the sender, which runs in the workspace's alarm and never in a request. The engine decides what to send and when; the sender only makes the attempt.
+
+```ts
+for (let m = engine.takeNotice(); m; m = engine.takeNotice()) {   // NoticeMessage: { notice, address: { kind, url }, attempt }
+  const outcome = await send(m);                                  // NoticeOutcome
+  engine.settleNotice(m.notice.id, m.notice.kind, outcome);       // "delivered" | "retry" | "gave_up" | "dropped"
+}
+// then plan the alarm again
+```
+
+- **`takeNotice()`** returns the next message to send now, or nothing. First attempts go before retries, pings before resolved messages, then the one due longest. It opens the notice and counts the attempt before anything is sent, so an attempt that crashes the workspace is not repeated for ever.
+- **`settleNotice(id, kind, outcome)`** takes `{ok: true}` or `{ok: false, error, status?, retry, retryAfterMs?}`. `retry: false` is final. `error` is `timeout`, `network`, `http_status`, `redirect`, `blocked_url` or `suspended` (the tenant is, so nothing was sent); `expired` is the engine's own. After `timeout` and `network` the message counts as one that may have arrived, so a `resolved` message can follow a ping that nobody saw.
+- **What it returns.** `retry`: it is handed out again when due. `gave_up`: it is not. `dropped`: nobody was waiting for this outcome, for example because the address was changed meanwhile.
+- **Finish an attempt within 10 seconds.** One without an outcome is handed out again at its next retry time, the first after 10 seconds. The tenant webhook allows 5 ([Security webhook](#security-webhook)).
+- **Retries** follow the tenant webhook: after 10 seconds, 1, 5 and 30 minutes, five attempts in all, and none once the message is an hour old. `retryAfterMs` holds back every message to the address, for at most 30 minutes.
+- **A message can arrive twice,** when the answer to an attempt was lost.
+- **Neither call throws.** After a fault, `takeNotice` returns nothing and `settleNotice` returns `retry`.
+- **The alarm.** `nextWaitAt()` is when a wait next lapses or a message next falls due, and `planAlarm` includes it ([Expiry and the alarm](#expiry-and-the-alarm)). Inside the alarm handler, a message that is due and was not taken is planned 30 seconds ahead (`EXPIRY_RETRY_MS`), so it cannot spin the alarm. A ping that would fall due when its wait is no longer fresh is not planned at all: the next ask plans it, and until then the alarm wakes only to lapse the wait.
+
+### The address for notices
+
+One per workspace, off until it is set. A record in the `secrets` table (`notice_address`), read and changed only through the engine:
+
+| Call | Does |
+|---|---|
+| `setNoticeAddress({kind, url, dashboardUrl?}, by?)` | Sets or replaces it. `kind` is `slack`, and another kind is another entry in `NOTICE_ADDRESS_KINDS`. Both URLs follow the rules for a probe's ([Probes](#probes), "Where URLs may point"). Refused input is `InputError`. |
+| `noticeAddress()` | `{kind, host, dashboardUrl?, setAt, undelivered, lastDeliveredAt?, lastFailure?: {at, error, status?}}` (`NoticeAddressInfo`), or nothing. `undelivered` counts the messages given up since it was set. |
+| `removeNoticeAddress(by?)` | Removes it, or returns `false` if there was none. |
+
+- **The URL is a secret.** Whoever has it can write to that channel. Only `takeNotice` returns it, for the sender. Everything else, the ledger included, has the host.
+- **Another kind or URL, or removing it, drops every notice,** also one waiting for a retry. The old address gets nothing more, not even a `resolved` message. A new one hears about waits that are still open as if for the first time, without a cooldown. Setting the same URL again changes nothing, and changing only `dashboardUrl` keeps the notices.
+- **Which hosts a kind accepts** is not checked yet. That rule belongs in `checkNoticeAddress`.
+
+### Waiting limits
+
+All in `WAIT_LIMITS`.
+
+| Limit | Value |
+|---|---|
+| A wait lapses after the last ask (`lapseMs`) | 7 minutes |
+| A wait can open a notice after the last ask (`freshMs`) | for 2 minutes |
+| Open waits | 20 per agent, 200 per workspace |
+| `pingAfterMs` | 5 minutes by default, from 30 seconds to 24 hours |
+| Cooldown of a lease after a notice | 30 minutes |
+| Notices opened in any hour | 10 per workspace |
+| Holders, and waiters, listed in a message | 20 each |
+| Attempts and age of a message | 5 attempts (after 10 seconds, 1, 5 and 30 minutes), 1 hour |
+| Longest pause an address can ask for | 30 minutes |
+
+### Ledger events for waiting
+
+Each is written in the transaction of the change it records (invariant 7). `waitId` and `noticeId` are fields of the row. Asking again and trying a message again write none, and [pilot metrics](#pilot-metrics) count none of them.
+
+| Event | Fields | `detail` |
+|---|---|---|
+| `wait_started` | agent, key, mode, `waitId` | the purpose |
+| `wait_ended` | the same, and `noticeId` if it was in one; `actor` for a revocation or restore | `granted after 42s`, or another of the four ways |
+| `notice_opened` | agent, key, mode, `waitId` of the wait that opened it, `noticeId` | `waited 300s; leases in the way: 1` |
+| `notice_joined` | the same, of the wait that joined | |
+| `notice_delivered` | key, `noticeId` | `ping: attempt 1` |
+| `notice_failed` | key, `noticeId` | `ping: http_status 500 after 5 attempt(s)` |
+| `notice_closed` | key, `noticeId` | `open for 95s; ping delivered` |
+| `notice_address_set`, `notice_address_removed` | `actor` | `kind=slack host=hooks.example.com` |
+
+**What is kept.** A wait's row goes when it ends. A closed notice loses its waiters once nothing more is to be sent. Its id, key, lease ids and times stay for the cooldown and the hourly cap, and are deleted at the first change or alarm after neither needs them. They never wake the workspace, so an unused one can keep a few such rows. Everything survives a restart and goes with the workspace.
+
+### Delivery
+
+Not built: issue 144 writes this part (the routes for the address, and the Slack sender).
+
+### Clients
+
+Not built: issue 145 writes this part (the client, the CLI and MCP).
+
+### Dashboard
+
+Not built: issue 114 writes this part.
+
 ## Monitoring
 
 Issue 075: knowing that the hosted service works, and that its own rules still hold. Monitoring is a hint (invariant 1): it observes, alerts and changes nothing in a workspace except the canary's own short lease. The runbook is [operations.md](operations.md).
@@ -549,7 +706,7 @@ agent (MCP / HTTP) ──▶ Worker (routing, tenant check) ─▶ Durable Objec
 GitHub webhook ──────▶ Worker (signature check, installation → tenant) ─RPC─▶ │
                                                    ├─ CoordinationEngine (rules, authn/authz)
                                                    ├─ SqlStore (SQLite, transactionSync)
-                                                   ├─ alarm → expireStale() → markDarkAgents() → token history retry → pruneRetention() → planAlarm() → re-arm
+                                                   ├─ alarm → expireStale() (leases, then waits) → markDarkAgents() → token history retry → pruneRetention() → planAlarm() → re-arm
                                                    │        → post due merge checks → re-arm
                                                    ├─ dashboard sockets (hibernation API)
                                                    ├─ takeover probes (signed) ──▶ probe endpoints
@@ -572,7 +729,9 @@ The engine is runtime-agnostic and tested with an in-memory store. The Durable O
 - The ledger's `actor` names a credential and a tenant, not a person: an admin token shared by several people names the token, and `operator` is one secret for the whole deployment (issues 056, 049).
 - The limits per client address and per tenant are approximate and per Cloudflare location, and made-up tokens count against the tenant they are aimed at ([Limits](#limits)). A flood from very many addresses is left to Cloudflare's edge protections (WAF).
 - Text validation is not Unicode normalization: visually similar characters from different scripts (homoglyphs) are accepted.
-- Conflicts are reported, not queued: callers retry. A fair queue is issue 013. A pending escalation becomes active only when its agent calls `escalate` again after the drain; the client's `withEscalation` and `alm escalate` poll for it.
+- Conflicts are reported, not queued: callers retry. An agent can say that it is waiting ([Waiting agents](#waiting-agents)), which gives it no priority. A fair queue is issue 013.
+- Waits are what agents say. One that crashed is still listed, can be named in a message that another agent's wait opened, and keeps an open notice open, for up to 7 minutes after it last asked. It can open one itself for up to 2 minutes. An agent that asks less often than every 7 minutes is never reported, however long it is blocked. An agent that claims without `wait` is not seen waiting at all. A wait can also be held up by a rule rather than a holder (an escalation, the ranked order), and that opens no notice.
+- Waits add to the cost of each commit while there are any. At the limits (200 waits, 500 path leases), measured in memory on one development machine, a commit took 5 to 11 ms while none was overdue and 15 to 25 ms when all were, against 2 to 7 ms without waits. With 500 patterns that all have a wildcard near the root (`src/**/x*`) it took 70 to 120 ms. It was not measured on Cloudflare. A pending escalation becomes active only when its agent calls `escalate` again after the drain; the client's `withEscalation` and `alm escalate` poll for it.
 - Any agent may escalate, as any agent may claim `path:**` exclusively. A drain lasts as long as the holders take: agents that hold leases may keep claiming in order while it is pending. An escalation's reason is shown to every agent and is data, never an instruction.
 - Retention (issue 020) bounds the ledger and the nonce table, but the ledger is not archived: pruned rows are gone. Archiving old pages to R2 and paginated ledger reads (a `next` cursor) are not built; `GET ledger` still returns at most 500 events a read.
 - Path keys are case-sensitive by default, so on case-insensitive file systems `src/A.ts` and `src/a.ts` do not conflict until an admin sets `pathCase` to `insensitive`. The insensitive fold is one code point for one, so expansions such as `ß` to `ss` and locale rules such as the Turkish dotted `İ` are not applied, and visually similar characters from different scripts stay distinct. The merge check scans every stored changed-file name for each lease change in an insensitive workspace (a case-sensitive one narrows by prefix).

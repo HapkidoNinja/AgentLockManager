@@ -1,5 +1,6 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CoordinationEngine } from "../../src/core/engine";
 import { METRICS_KEEP_DAYS, rollUpMetrics } from "../../src/core/metrics";
 import type { PointInTime } from "../../src/do/restore";
 import { SqlStore } from "../../src/do/sql-store";
@@ -152,6 +153,32 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("waiting agents across a restore (docs/issues/143)", () => {
+  const url = "https://hooks.example.com/services/T0/B0/not-a-real-one";
+  const engineOf = <T>(ws: Ws, fn: (engine: CoordinationEngine) => T) => runInDurableObject(ws.history.stub(), (instance) => fn((instance as any).engine));
+
+  it.each([
+    ["kept", "kept if it is still the same", () => {}],
+    ["gone", "not brought back once it was removed", (e: CoordinationEngine): void => void e.removeNoticeAddress()],
+    ["gone", "not brought back once it was changed", (e: CoordinationEngine): void => void e.setNoticeAddress({ kind: "slack", url: `${url}-2` })],
+  ] as const)("the waits end as revoked, and the address is %s: %s", async (fate, _why, since) => {
+    const ws = await defaultWs();
+    const [a, b] = [await agent(ws, "a"), await agent(ws, "b")];
+    await engineOf(ws, (e) => void e.setNoticeAddress({ kind: "slack", url }));
+    await granted(ws, a.token, "res:a");
+    const asked = await post(`${ws.base}/claim`, b.token, { key: "res:a", nonce: "w1", wait: {} });
+    expect(asked.body.wait).toMatchObject({ id: expect.any(String), pingAt: expect.any(Number) });
+    await ws.history.save(10);
+    await engineOf(ws, since);
+
+    expect((await restore(ws)).body).toMatchObject({ restored: true });
+    expect((await get(`${ws.base}/state`, b.token)).body.waits).toEqual([]);
+    expect((await ledger(ws)).filter((e) => e.event === "wait_ended")).toEqual([expect.objectContaining({ waitId: asked.body.wait.id, detail: expect.stringMatching(/^revoked after \d+s; workspace restored$/) })]);
+    expect((await engineOf(ws, (e) => e.noticeAddress())) === undefined).toBe(fate === "gone");
+    expect((await get(`${ws.base}/verify`, ws.admin)).body).toMatchObject({ ok: true, violations: [] });
+  });
 });
 
 describe("fencing across a restore", () => {

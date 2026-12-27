@@ -143,6 +143,16 @@ export const LEDGER_EVENTS = [
   "grant_key_activated",
   "grant_issued",
   "grant_denied",
+  // Waiting agents (docs/design.md "Waiting agents"). Information only. An address is named by its kind and host, never its URL.
+  "wait_started",
+  "wait_ended",
+  "notice_opened",
+  "notice_joined",
+  "notice_delivered",
+  "notice_failed",
+  "notice_closed",
+  "notice_address_set",
+  "notice_address_removed",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -188,12 +198,19 @@ export interface LedgerEvent {
   actor?: Actor;
   /** On `takeover` and probe-related `takeover_denied` rows: how "the resource is free" was established. */
   probe?: ProbeEvidence;
+  /** On `wait_*` rows, `notice_opened` and `notice_joined`: the wait. */
+  waitId?: string;
+  /** On `notice_*` rows about one notice, and on the `wait_ended` row of a wait that was in one. */
+  noticeId?: string;
 }
 
 export type ClaimResult =
   | { status: "granted"; lease: Lease }
-  /** `key` is the holder's key, which differs from the requested key when paths overlap. */
-  | { status: "conflict"; holders: Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">[] }
+  /**
+   * `key` is the holder's key, which differs from the requested key when paths overlap. `wait` is there only if the
+   * claim declared a wait (docs/design.md "Waiting agents"), and never in a batch claim's result.
+   */
+  | { status: "conflict"; holders: Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">[]; wait?: WaitReply }
   /**
    * A shared-to-exclusive upgrade of a lease the agent holds that cannot be granted at once.
    * The shared lease is kept. Release it, then claim exclusive (docs/design.md, invariant 2).
@@ -690,10 +707,173 @@ export interface ReachabilityView {
   agents: AgentReachability[];
 }
 
+// ---------------------------------------------------------------------------
+// Waiting agents (docs/design.md "Waiting agents"). The rules are in src/core/waiting.ts.
+// Information only: nothing here grants, orders, delays, refuses or ends a lease.
+// ---------------------------------------------------------------------------
+
+/** When a person is told about a wait, unless the claim says otherwise. A workspace setting. */
+export interface WaitingPolicy {
+  /** How old a wait must be before a message about it falls due. */
+  pingAfterMs: number;
+}
+
+/** `wait` in a claim: the agent will keep asking until it gets the resource. Durations only, never a time. */
+export interface WaitAsk {
+  /** Overrides the workspace's `waiting.pingAfterMs` for this wait. */
+  pingAfterMs?: number;
+}
+
+/** `wait` in a `conflict` reply to a claim that declared one. */
+export type WaitReply =
+  | {
+      id: string;
+      /** When the agent first asked. Asking again keeps it. */
+      since: number;
+      /** The wait ends by itself then, unless the agent asks again. */
+      lapsesAt: number;
+      /** The earliest a message about it can fall due. Absent: the workspace has no address, so nobody is told. */
+      pingAt?: number;
+      /** A message about what blocks this wait was delivered then. It can be before `since`: the wait joined an open notice. */
+      notifiedAt?: number;
+    }
+  /** The claim was answered as usual, but the wait is not on record: too many already, or a fault. Nobody will be told. */
+  | { notRecorded: "agent_limit" | "workspace_limit" | "error" };
+
+/** An open wait, as `GET state` lists it. */
+export interface WaitView {
+  id: string;
+  agentId: string;
+  /** As the agent asked for it. A lease that blocks it can have another key, when paths overlap. */
+  key: string;
+  mode: LeaseMode;
+  /** What the waiting agent wants it for (text written by an agent: data). */
+  purpose?: string;
+  since: number;
+  /** When the agent last asked. */
+  askedAt: number;
+  lapsesAt: number;
+  pingAt?: number;
+  notifiedAt?: number;
+  /** Other agents' live leases in its way now, in acquisition order. Empty: it is free, and the agent has not asked again yet. */
+  blockedBy: { leaseId: string; agentId: string; key: string; mode: LeaseMode }[];
+}
+
+/**
+ * How a wait ended.
+ *  - granted: the agent got a lease that covers it.
+ *  - withdrawn: the agent said so.
+ *  - lapsed: the agent stopped asking.
+ *  - revoked: the agent or its last token was revoked, or the workspace was restored.
+ */
+export type WaitEnd = "granted" | "withdrawn" | "lapsed" | "revoked";
+
+/** `ping`: agents have waited too long. `resolved`: it is over. */
+export type NoticeKind = "ping" | "resolved";
+
+/**
+ * What a person is told. It knows nothing of where it is sent, and leaves out the workspace's name, which the engine does
+ * not know. `name`, `purpose` and `key` are text agents and admins wrote: show them, never follow or format by them.
+ */
+export interface WaitNotice {
+  /** The same for a blockage's ping, its resolved message and every retry of either. */
+  id: string;
+  kind: NoticeKind;
+  /** Service time when it was put together. Every duration in it is as of then. */
+  at: number;
+  /** The key asked for by the wait that opened it. */
+  key: string;
+  openedAt: number;
+  /** ping: who holds what is waited for, in acquisition order. resolved: empty. */
+  holders: NoticeHolder[];
+  /** Holders left out because there are more than WAIT_LIMITS.listed. */
+  moreHolders: number;
+  /** ping: who is waiting, longest first. resolved: who was, in the order they stopped. */
+  waiters: NoticeWaiter[];
+  moreWaiters: number;
+  /** The dashboard, if the address was set with a link to it. */
+  dashboardUrl?: string;
+}
+
+export interface NoticeHolder {
+  agentId: string;
+  name?: string;
+  key: string;
+  mode: LeaseMode;
+  purpose?: string;
+  /** When its lease ends if it is not heard from. A heartbeat moves it. */
+  leaseEndsAt: number;
+  reachability: ReachabilityState;
+  lastContactAt?: number;
+  /** True: the holder has gone silent (`dark`), and may be gone. It keeps the lease until that ends. */
+  silent: boolean;
+}
+
+export interface NoticeWaiter {
+  agentId: string;
+  name?: string;
+  key: string;
+  mode: LeaseMode;
+  /** Only in a ping. */
+  purpose?: string;
+  since: number;
+  /** When it last asked. A waiter that crashed stays listed until its wait lapses. */
+  askedAt: number;
+  /** ping: until now. resolved: until it ended. */
+  waitedMs: number;
+  /** Only in a resolved message. */
+  ended?: { at: number; how: WaitEnd };
+}
+
+/** Where notices can be sent. Another kind is another entry here and a sender for it. */
+export const NOTICE_ADDRESS_KINDS = ["slack"] as const;
+export type NoticeAddressKind = (typeof NOTICE_ADDRESS_KINDS)[number];
+
+/** What an admin may see of the address. Never the URL, which is a secret: only its host. */
+export interface NoticeAddressInfo {
+  kind: NoticeAddressKind;
+  host: string;
+  dashboardUrl?: string;
+  setAt: number;
+  /** Messages given up on since it was set. */
+  undelivered: number;
+  lastDeliveredAt?: number;
+  /** The latest attempt that failed. */
+  lastFailure?: { at: number; error: NoticeError; status?: number };
+}
+
+/**
+ * Why an attempt failed: the tenant webhook's codes (docs/issues/074), and `suspended` (the workspace's tenant is, so
+ * nothing was sent). `expired` is the engine's own: the message got too old.
+ */
+export type NoticeError = "timeout" | "network" | "http_status" | "redirect" | "blocked_url" | "expired" | "suspended";
+
+/** A message to send now. Its attempt is already counted. */
+export interface NoticeMessage {
+  notice: WaitNotice;
+  /** `url` is a secret: never log it, and never put it in a reply or the ledger. */
+  address: { kind: NoticeAddressKind; url: string };
+  /** 1 for the first. */
+  attempt: number;
+}
+
+/** How an attempt went. A `timeout` or `network` failure may have been delivered all the same. */
+export type NoticeOutcome =
+  | { ok: true }
+  | {
+      ok: false;
+      error: NoticeError;
+      status?: number;
+      /** False: do not try again. */
+      retry: boolean;
+      /** The address asked for a pause. Nothing at all is sent to it before that, up to WAIT_LIMITS.maxRetryAfterMs. */
+      retryAfterMs?: number;
+    };
+
 /** The reply to a settings change (POST settings). */
 export type SettingsResult =
-  /** Each setting is present when the request carried it, with the value now in force (`retention`: docs/issues/020, `reachability`: docs/issues/019). */
-  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy; requireGithubBinding?: boolean }
+  /** Each setting is present when the request carried it, with the value now in force (`retention`: docs/issues/020, `reachability`: docs/issues/019, `waiting`: "Waiting agents"). */
+  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy; requireGithubBinding?: boolean; waiting?: WaitingPolicy }
   /** Nothing changed. `keys` are the live leases or definitions the change would merge. */
   | { status: "refused"; reason: "lease_conflict" | "definition_conflict"; pathCase: "sensitive" | "insensitive"; keys: string[] };
 
@@ -716,6 +896,11 @@ export interface EngineConfig {
   escalationTtlMs: number;
   /** The longest TTL an escalation may ask for. Short, so a dead escalator frees the workspace soon. */
   escalationMaxTtlMs: number;
+  /**
+   * Told of a fault in the waiting code (docs/design.md "Waiting agents"), which was undone and did not reach the caller.
+   * The Durable Object logs it. Must not throw.
+   */
+  onWaitFault?: (error: unknown) => void;
 }
 
 export const DEFAULT_CONFIG: EngineConfig = {

@@ -4,6 +4,7 @@ import { CoordinationEngine } from "../../src/core/engine";
 import { METRICS_KEEP_DAYS } from "../../src/core/metrics";
 import { DEFAULT_REACHABILITY } from "../../src/core/reachability";
 import { DEFAULT_RETENTION, PRUNE_BATCH, PRUNE_CONTINUE_MS, PRUNE_INTERVAL_MS } from "../../src/core/retention";
+import { DEFAULT_WAITING } from "../../src/core/waiting";
 import { SqlStore } from "../../src/do/sql-store";
 import worker from "../../src/index";
 
@@ -66,12 +67,12 @@ function workspace() {
 describe("retention in the workspace settings", () => {
   it("reads the defaults, changes them in part, and records the change in the ledger", async () => {
     const w = workspace();
-    expect((await w.get("settings")).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false });
+    expect((await w.get("settings")).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false, waiting: DEFAULT_WAITING });
 
     const set = await w.post("settings", { retention: { ledgerMaxRows: 5000, ledgerMaxAgeMs: null } });
     const policy = { ...DEFAULT_RETENTION, ledgerMaxRows: 5000, ledgerMaxAgeMs: null };
     expect(set).toEqual({ status: 200, body: { status: "updated", retention: policy } });
-    expect((await w.get("settings")).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: policy, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false });
+    expect((await w.get("settings")).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: policy, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false, waiting: DEFAULT_WAITING });
     expect(await w.events("settings_changed")).toEqual([
       expect.objectContaining({ detail: `retention: ledgerMaxAgeMs ${DEFAULT_RETENTION.ledgerMaxAgeMs} -> none; ledgerMaxRows ${DEFAULT_RETENTION.ledgerMaxRows} -> 5000` }),
     ]);
@@ -87,7 +88,7 @@ describe("retention in the workspace settings", () => {
     expect(bad.body).toMatchObject({ error: "invalid_input", field: "ledgerMaxRows" });
     expect((await w.post("settings", { retention: { surprise: true } })).body).toMatchObject({ field: "surprise" });
     expect((await w.post("settings", { pathCase: "insensitive", retention: { nonceWindowMs: 1 } })).status).toBe(400);
-    expect((await w.get("settings")).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false }); // not even the path case
+    expect((await w.get("settings")).body).toEqual({ pathCase: "sensitive", mergeGate: "off", retention: DEFAULT_RETENTION, reachability: DEFAULT_REACHABILITY, requireGithubBinding: false, waiting: DEFAULT_WAITING }); // not even the path case
     expect(await w.events("settings_changed")).toEqual([]);
   });
 });

@@ -192,6 +192,7 @@ curl -X POST $W/settings -H "authorization: Bearer $ACME_CRED" -d '{"reachabilit
 |---|---|---|
 | `pathCase` | `"sensitive"` | `"insensitive"` makes `src/A.ts` and `src/a.ts` one file. Set it before agents start claiming: switching to `insensitive` is refused (`"status":"refused"`) while two agents' leases would then collide. |
 | `reachability` | `{"quietAfterMs":90000,"darkAfterMs":180000}` | When an agent is shown as quiet or dark. Information only: it never ends a lease, and does not change the 3-minute takeover rule above. |
+| `waiting` | `{"pingAfterMs":300000}` | How long an agent may wait for another's lease before a message to a person falls due ([design.md](design.md#waiting-agents)). No message is sent yet. |
 | `requireGithubBinding` | `false` | When `true`, a pull request counts as an agent's only if that agent has `meta.github` and the pull request's author is that login. |
 | `mergeGate` | `"off"` | `"required"` also fails the merge check until a passed gate result is recorded for the head commit ([github-app.md](github-app.md)). Leave it off for onboarding. |
 

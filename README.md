@@ -235,9 +235,10 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `revoke` | `{ tokenId }` or `{ agentId }` | admin, operator |
 | POST | `resources` | `{ key, rank, modes? }` | admin, operator |
 | POST | `agents` | `{ name, meta?, label? }` | admin, operator |
-| POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? }, requireGithubBinding: true \| false }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
-| GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding }` | any |
-| POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce }` | agent |
+| POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? }, requireGithubBinding: true \| false, waiting: { pingAfterMs } }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
+| GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding, waiting }` | any |
+| POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce, wait? }`. `wait: { pingAfterMs? }` says that the agent will ask again on a `conflict`, and the reply then has `wait`. Information only ([Waiting agents](docs/design.md#waiting-agents)) | agent |
+| POST | `wait/withdraw` | `{ waitId }`: the agent no longer waits. Returns `{ withdrawn: true \| false }` | agent |
 | POST | `claim/batch` | `{ keys, mode?, ttlMs?, etaAt?, purpose?, nonce }`: up to 100 keys in any order. The service sorts them and grants all or none: `granted` with `leases`, or the first refused key's claim result plus `failedKey` and `order`, with nothing new held | agent |
 | POST | `sort` | `{ keys }`: returns `{ order, invalid }`, the keys in acquisition order and those that cannot be claimed. Claims nothing | any |
 | POST | `heartbeat` | `{ etaAt? }` | agent |
@@ -254,7 +255,7 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `grant-targets/key` | `{ resource }`: issues the next signing key, returned once. It signs nothing until it is activated | admin, operator |
 | POST | `grant-targets/key/activate` | `{ resource, kid }` | admin, operator |
 | POST | `grant` | `{ leaseId, resource, epoch }`: a signed grant for an exclusive lease the agent holds, or `denied` with a `reason` | agent |
-| GET | `state` | returns `{ resources, leases, nextExpiryAt?, escalation? }` | any |
+| GET | `state` | returns `{ resources, leases, nextExpiryAt?, escalation?, waits }` | any |
 | GET | `ledger?since=<seq>` | | any |
 | GET | `holders?key=<key>` | live leases on the key, or on any path key overlapping it | any |
 | GET | `reachability[?agentId=<id>]` | `{ serverTime, quietAfterMs, darkAfterMs, agents }`: each agent's `state` (`active`, `quiet`, `dark` or `unseen`), last contact and live leases. Information only | any |
