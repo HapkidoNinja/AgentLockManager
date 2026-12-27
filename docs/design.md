@@ -551,7 +551,7 @@ POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new
 
 - **Asking again** is the same claim with a new nonce. It keeps `id` and `since` and moves `lapsesAt`. The purpose and `pingAfterMs` are those of the last ask, so one that leaves `pingAfterMs` out goes back to the workspace's setting. It writes no `wait_*` row.
 - **Replaying a nonce** returns the stored reply, with the times of then, and changes nothing (invariant 8). It does not keep a wait alive.
-- **It lapses 2 minutes after the last ask.** Ask about once a minute. A heartbeat does not count: a live agent may have moved on.
+- **It lapses 7 minutes after the last ask.** A heartbeat does not count: a live agent may have moved on. Ask about once a minute all the same, because a wait opens a [notice](#notices) only soon after an ask. The 7 minutes are for an agent that goes quiet, during a build say. One that is quiet for longer starts a new wait when it asks again.
 
 **It ends once,** in one of four ways (`WaitEnd`):
 
@@ -576,6 +576,7 @@ POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new
 A notice is one blockage that a person is told about. It has at most two messages, `ping` and `resolved`, with the same id.
 
 - **A ping falls due** when a wait is older than its `pingAfterMs`, another agent's lease is in its way, and the workspace has an address. The limit is the claim's, or else the workspace setting `waiting: {pingAfterMs}` (`GET settings`, `POST settings`, admin or operator, one `settings_changed` row). A change applies to open waits too.
+- **Only a fresh wait opens a notice:** one that was asked for less than 2 minutes before. So an agent that crashed before that causes none. A ping whose wait is not fresh stays due, and goes out after the next ask. An agent that asks every minute is reported at its limit; one that asks every 6 minutes, with a limit of 5, at 6 minutes. The others in the notice need not be fresh.
 - **One notice per blockage.** The notice opens when its ping is first taken for sending, so a wait that ends before that leaves nothing to call off. Everyone already waiting on the same leases is in it from the start. A later wait on one of them joins once it is past its own limit, with no second message. There are no reminders. If the resource passes to another holder, the notice stays open and is not repeated.
 - **It closes** when its last wait has ended. If the ping was delivered, or may have been (a timeout, a broken connection, or an attempt that never reported back), a `resolved` message falls due that says how each wait ended. If the ping is still on its way, its outcome decides. Otherwise nobody was told, and nothing more is sent.
 - **Cooldown.** For 30 minutes after a notice that someone was, or may have been, told about, its leases open no new one. That holds for every agent: one that starts to wait on such a lease can be told about up to 30 minutes later than its limit says, if it still waits then.
@@ -591,7 +592,7 @@ A notice is one blockage that a person is told about. It has at most two message
 
 - `key` is what the wait that opened the notice asked for. `at` is when the message was put together, and `waitedMs` runs until then, or in a `resolved` message until the wait ended.
 - `holders` are the leases in the way now, in acquisition order, and empty in a `resolved` message. `leaseEndsAt` is when the lease ends if its holder is not heard from again. `silent` is true when the holder is `dark` ([Reachability](#reachability)): it may be gone, but it keeps the lease until that ends.
-- `waiters` are those waiting now, longest first. In a `resolved` message they are those who were, in the order they stopped, each with `ended` and without a purpose.
+- `waiters` are those waiting now, longest first. `askedAt` can be up to 7 minutes ago, and one that has been quiet for minutes may be gone. In a `resolved` message they are those who were, in the order they stopped, each with `ended` and without a purpose.
 - Lists stop at 20, and `moreHolders` and `moreWaiters` count the rest.
 - `name`, `purpose` and `key` are text that agents and admins wrote. Show them as data (invariant 9). They must not become a mention, a link or formatting.
 - The workspace's name is not in it. The Durable Object knows it.
@@ -615,7 +616,7 @@ for (let m = engine.takeNotice(); m; m = engine.takeNotice()) {   // NoticeMessa
 - **Retries** follow the tenant webhook: after 10 seconds, 1, 5 and 30 minutes, five attempts in all, and none once the message is an hour old. `retryAfterMs` holds back every message to the address, for at most 30 minutes.
 - **A message can arrive twice,** when the answer to an attempt was lost.
 - **Neither call throws.** After a fault, `takeNotice` returns nothing and `settleNotice` returns `retry`.
-- **The alarm.** `nextWaitAt()` is when a wait next lapses or a message next falls due, and `planAlarm` includes it ([Expiry and the alarm](#expiry-and-the-alarm)). Inside the alarm handler, a message that is due and was not taken is planned 30 seconds ahead (`EXPIRY_RETRY_MS`), so it cannot spin the alarm.
+- **The alarm.** `nextWaitAt()` is when a wait next lapses or a message next falls due, and `planAlarm` includes it ([Expiry and the alarm](#expiry-and-the-alarm)). Inside the alarm handler, a message that is due and was not taken is planned 30 seconds ahead (`EXPIRY_RETRY_MS`), so it cannot spin the alarm. A ping that would fall due when its wait is no longer fresh is not planned at all: the next ask plans it, and until then the alarm wakes only to lapse the wait.
 
 ### The address for notices
 
@@ -637,7 +638,8 @@ All in `WAIT_LIMITS`.
 
 | Limit | Value |
 |---|---|
-| A wait lapses after the last ask | 2 minutes |
+| A wait lapses after the last ask (`lapseMs`) | 7 minutes |
+| A wait can open a notice after the last ask (`freshMs`) | for 2 minutes |
 | Open waits | 20 per agent, 200 per workspace |
 | `pingAfterMs` | 5 minutes by default, from 30 seconds to 24 hours |
 | Cooldown of a lease after a notice | 30 minutes |
@@ -728,7 +730,7 @@ The engine is runtime-agnostic and tested with an in-memory store. The Durable O
 - The limits per client address and per tenant are approximate and per Cloudflare location, and made-up tokens count against the tenant they are aimed at ([Limits](#limits)). A flood from very many addresses is left to Cloudflare's edge protections (WAF).
 - Text validation is not Unicode normalization: visually similar characters from different scripts (homoglyphs) are accepted.
 - Conflicts are reported, not queued: callers retry. An agent can say that it is waiting ([Waiting agents](#waiting-agents)), which gives it no priority. A fair queue is issue 013.
-- Waits are what agents say. One that crashed is still listed, and can be named in a message, for up to 2 minutes after it last asked. An agent that claims without `wait` is not seen waiting at all. A wait can also be held up by a rule rather than a holder (an escalation, the ranked order), and that opens no notice.
+- Waits are what agents say. One that crashed is still listed, can be named in a message that another agent's wait opened, and keeps an open notice open, for up to 7 minutes after it last asked. It can open one itself for up to 2 minutes. An agent that asks less often than every 7 minutes is never reported, however long it is blocked. An agent that claims without `wait` is not seen waiting at all. A wait can also be held up by a rule rather than a holder (an escalation, the ranked order), and that opens no notice.
 - Waits add to the cost of each commit while there are any. At the limits (200 waits, 500 path leases), measured in memory on one development machine, a commit took 5 to 11 ms while none was overdue and 15 to 25 ms when all were, against 2 to 7 ms without waits. With 500 patterns that all have a wildcard near the root (`src/**/x*`) it took 70 to 120 ms. It was not measured on Cloudflare. A pending escalation becomes active only when its agent calls `escalate` again after the drain; the client's `withEscalation` and `alm escalate` poll for it.
 - Any agent may escalate, as any agent may claim `path:**` exclusively. A drain lasts as long as the holders take: agents that hold leases may keep claiming in order while it is pending. An escalation's reason is shown to every agent and is data, never an instruction.
 - Retention (issue 020) bounds the ledger and the nonce table, but the ledger is not archived: pruned rows are gone. Archiving old pages to R2 and paginated ledger reads (a `next` cursor) are not built; `GET ledger` still returns at most 500 events a read.
