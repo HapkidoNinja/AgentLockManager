@@ -1,0 +1,745 @@
+// Waiting agents (docs/issues/143, docs/design.md "Waiting agents"): who is waiting for what, and when a person is told.
+//
+// Information only. Nothing here grants, orders, delays, refuses or ends a lease, and nothing that decides one reads it.
+// The engine runs every call in here so that a fault undoes only what this file did (CoordinationEngine.waiting).
+//
+// Two records. A wait is one agent asking for one key in one mode. A notice is one blockage a person is told about: it
+// exists from the moment its ping is first handed out, so a wait that ends before that leaves nothing to call off.
+// Sending is the adapter's: it takes the next message (take) and says how that went (settle).
+//
+// No Cloudflare imports: unit tests run this in Node.
+
+import { InputError } from "./limits";
+import { pathsOverlap, type PathPattern } from "./paths";
+import { checkProbeUrl, probeHost, probeUrlProblem } from "./probes";
+import { WEBHOOK_LIMITS } from "./tenant-webhook";
+import {
+  NOTICE_ADDRESS_KINDS,
+  type Actor,
+  type Lease,
+  type LeaseMode,
+  type LedgerEvent,
+  type NoticeAddressInfo,
+  type NoticeAddressKind,
+  type NoticeError,
+  type NoticeHolder,
+  type NoticeKind,
+  type NoticeMessage,
+  type NoticeOutcome,
+  type NoticeWaiter,
+  type ReachabilityState,
+  type WaitAsk,
+  type WaitEnd,
+  type WaitingPolicy,
+  type WaitNotice,
+  type WaitReply,
+  type WaitView,
+} from "./types";
+
+const SECOND = 1_000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+
+export const WAIT_LIMITS = {
+  /** A wait lapses this long after the agent last asked. A heartbeat does not count: a live agent may have moved on. */
+  lapseMs: 2 * MINUTE,
+  /** Open waits of one agent, and of the workspace. */
+  perAgent: 20,
+  perWorkspace: 200,
+  /** Bounds on `pingAfterMs`, in the settings and in a claim. */
+  minPingAfterMs: 30 * SECOND,
+  maxPingAfterMs: 24 * HOUR,
+  /** After a notice a person was told about closes, its leases cause no new one for this long. */
+  cooldownMs: 30 * MINUTE,
+  /** Notices a workspace opens in any hour. A ping over it waits, and is sent if it is still true then. */
+  noticesPerHour: 10,
+  /** Holders, and waiters, that one notice lists. The rest are counted. */
+  listed: 20,
+  /** The longest pause an address can ask for. */
+  maxRetryAfterMs: 30 * MINUTE,
+  /** Attempts and age of one message: the tenant webhook's (docs/issues/074). */
+  retryDelaysMs: WEBHOOK_LIMITS.retryDelaysMs,
+  maxAgeMs: WEBHOOK_LIMITS.maxAgeMs,
+} as const;
+
+export const DEFAULT_WAITING: WaitingPolicy = { pingAfterMs: 5 * MINUTE };
+
+// ----- Input -----
+
+function checkPingAfter(field: string, v: unknown): number {
+  const { minPingAfterMs: min, maxPingAfterMs: max } = WAIT_LIMITS;
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < min || v > max) {
+    throw new InputError(field, `${field} must be a whole number of milliseconds from ${min} to ${max}.`);
+  }
+  return v;
+}
+
+function onlyField(field: string, input: unknown): unknown {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) throw new InputError(field, `${field} must be an object, such as {"pingAfterMs": 300000}.`);
+  const other = Object.keys(input).find((k) => k !== "pingAfterMs");
+  if (other !== undefined) throw new InputError(field, `${field} takes only pingAfterMs, a duration.`);
+  return (input as { pingAfterMs?: unknown }).pingAfterMs;
+}
+
+/** `wait` in a claim. Undefined: none was declared. A field it does not know, such as a time, is refused. */
+export function checkWaitAsk(input: unknown): WaitAsk | undefined {
+  if (input === undefined || input === null) return undefined;
+  const pingAfterMs = onlyField("wait", input);
+  return pingAfterMs === undefined ? {} : { pingAfterMs: checkPingAfter("wait.pingAfterMs", pingAfterMs) };
+}
+
+/** The `waiting` workspace setting. */
+export function checkWaiting(input: unknown): WaitingPolicy {
+  return { pingAfterMs: checkPingAfter("waiting.pingAfterMs", onlyField("waiting", input)) };
+}
+
+/** The stored setting. One that is no longer valid falls back to the default. */
+export function readWaiting(stored: string | undefined): WaitingPolicy {
+  if (!stored) return { ...DEFAULT_WAITING };
+  try {
+    return checkWaiting(JSON.parse(stored));
+  } catch {
+    return { ...DEFAULT_WAITING };
+  }
+}
+
+// ----- Records -----
+
+export interface WaitRecord {
+  id: string;
+  agentId: string;
+  key: string;
+  mode: LeaseMode;
+  purpose?: string;
+  /** Only if the last ask gave one. */
+  pingAfterMs?: number;
+  since: number;
+  askedAt: number;
+  /** The notice it is in. */
+  noticeId?: string;
+}
+
+/** One of a notice's two messages. */
+export interface MessageState {
+  /**
+   *  - waiting: to be sent, or sent again, at `nextAt`.
+   *  - sending: handed out, and its outcome not known. Handed out again at `nextAt` if that stays so.
+   *  - delivered, failed: settled.
+   */
+  state: "waiting" | "sending" | "delivered" | "failed";
+  createdAt: number;
+  attempts: number;
+  nextAt: number;
+  /** An attempt may have arrived without us knowing. */
+  maybe?: true;
+  deliveredAt?: number;
+}
+
+export interface NoticeRecord {
+  id: string;
+  key: string;
+  openedAt: number;
+  /** The live leases it is about. While it is open they draw later waits into it, and afterwards they are in cooldown. */
+  leases: string[];
+  ended: Omit<NoticeWaiter, "name" | "purpose" | "waitedMs">[];
+  /** Ended waits that `ended` has no room for. */
+  endedMore: number;
+  ping: MessageState;
+  closedAt?: number;
+  /** Once it is closed and a person was, or may have been, told. */
+  resolved?: MessageState;
+  /** Nothing more to send. Kept, without its waiters, for as long as the cooldown and the hourly limit need it. */
+  done?: true;
+}
+
+export interface NoticeAddressRecord {
+  /** New whenever the kind or URL changes, so that a restore can tell whether it is still the same address. */
+  id: string;
+  kind: NoticeAddressKind;
+  /** A secret. Never listed, logged or written to the ledger. */
+  url: string;
+  dashboardUrl?: string;
+  setAt: number;
+  undelivered: number;
+  lastDeliveredAt?: number;
+  lastFailure?: NoticeAddressInfo["lastFailure"];
+  /** It asked for a pause: nothing is sent before this. */
+  notBefore?: number;
+}
+
+/** The part of a Store that holds them. Lists come in any order. */
+export interface WaitStore {
+  getWait(id: string): WaitRecord | undefined;
+  waitsForAgent(agentId: string): WaitRecord[];
+  listWaits(): WaitRecord[];
+  putWait(wait: WaitRecord): void;
+  deleteWait(id: string): void;
+  getNotice(id: string): NoticeRecord | undefined;
+  listNotices(): NoticeRecord[];
+  putNotice(notice: NoticeRecord): void;
+  deleteNotice(id: string): void;
+  getNoticeAddress(): NoticeAddressRecord | undefined;
+  putNoticeAddress(address: NoticeAddressRecord): void;
+  deleteNoticeAddress(): void;
+}
+
+/** What the rules need from the engine. */
+export interface WaitHost {
+  now(): number;
+  newId(): string;
+  /** Appends a ledger row. Every call in here runs in a transaction, so it commits with the change. */
+  log(event: Omit<LedgerEvent, "ts">): void;
+  policy(): WaitingPolicy;
+  allowLocal: boolean;
+  sameKey(a: string, b: string): boolean;
+  /** Whether holding `lease` is what the wait was for. */
+  covers(lease: Lease, wait: Pick<WaitRecord, "key" | "mode">): boolean;
+  /** Reads the live leases once, and finds those of other agents in a wait's way, in acquisition order: what a claim's `conflict` is about. */
+  blockerFinder(): (wait: Pick<WaitRecord, "agentId" | "key" | "mode">) => Lease[];
+  liveLeaseIds(): ReadonlySet<string>;
+  leaseEndsAt(lease: Lease): number;
+  contact(agentId: string): { state: ReachabilityState; lastContactAt?: number };
+  agentName(agentId: string): string | undefined;
+}
+
+/** What was asked for, by whom. */
+type Asker = Pick<WaitRecord, "agentId" | "key" | "purpose"> & { mode?: LeaseMode };
+
+/** Something that is, or will be, due. */
+interface Due {
+  at: number;
+  /** `open`: a wait's ping, which opens a notice. `join`: a wait goes into an open one. `send`: a notice's message. `settle`: an outcome that never came. */
+  act: "open" | "join" | "send" | "settle";
+  wait?: WaitRecord;
+  notice?: NoticeRecord;
+}
+
+const lapsesAt = (w: WaitRecord): number => w.askedAt + WAIT_LIMITS.lapseMs;
+const byAge = (a: WaitRecord, b: WaitRecord): number => a.since - b.since || (a.id < b.id ? -1 : 1);
+const freshMessage = (now: number): MessageState => ({ state: "waiting", createdAt: now, attempts: 0, nextAt: now });
+const isPending = (m: MessageState): boolean => m.state === "waiting" || m.state === "sending";
+const wholeSeconds = (ms: number): number => Math.max(0, Math.round(ms / 1000));
+/** Failures after which the message may have arrived all the same: the answer was lost, not the request. */
+const MAYBE_ARRIVED: ReadonlySet<NoticeError> = new Set(["timeout", "network"]);
+
+/** The waits, notices and blocking leases as they are now, read once and used for one decision. */
+class Board {
+  readonly waits: WaitRecord[];
+  readonly notices: NoticeRecord[];
+  private readonly found: Map<string, Lease[]>;
+  private find?: ReturnType<WaitHost["blockerFinder"]>;
+
+  /** `before`: a board from the same step. No lease changed since, so what it found still holds. */
+  constructor(store: WaitStore, private readonly host: WaitHost, before?: Board) {
+    this.found = before?.found ?? new Map();
+    this.find = before?.find;
+    this.waits = store.listWaits().sort(byAge);
+    this.notices = store.listNotices().sort((a, b) => a.openedAt - b.openedAt || (a.id < b.id ? -1 : 1));
+  }
+
+  blockers(w: WaitRecord): Lease[] {
+    let leases = this.found.get(w.id);
+    if (!leases) this.found.set(w.id, (leases = (this.find ??= this.host.blockerFinder())(w)));
+    return leases;
+  }
+  members(n: NoticeRecord): WaitRecord[] {
+    return this.waits.filter((w) => w.noticeId === n.id);
+  }
+  /** The leases a notice is about: those on record, and those in its waits' way now, since a resource can change hands. */
+  leasesOf(n: NoticeRecord): Set<string> {
+    const leases = new Set(n.leases);
+    if (n.closedAt === undefined) for (const w of this.members(n)) for (const l of this.blockers(w)) leases.add(l.id);
+    return leases;
+  }
+}
+
+/**
+ * The rules. Call every method inside a transaction, except those that change nothing: `idle`, `list`, `address` and
+ * `nextAt`.
+ */
+export class Waits {
+  constructor(
+    private readonly store: WaitStore,
+    private readonly host: WaitHost,
+  ) {}
+
+  /** Nobody waits, and no notice is on record: there is nothing to sweep or to plan. Two small reads. */
+  idle(): boolean {
+    return this.store.listWaits().length === 0 && this.store.listNotices().length === 0;
+  }
+
+  // ----- Waits -----
+
+  /** A claim that declared a wait got `conflict`: records the wait, or notes that the agent is still asking. */
+  ask(req: Asker, ask: WaitAsk): WaitReply {
+    const now = this.host.now();
+    const known = this.refresh(req, ask);
+    if (known) return this.replyTo(known);
+    for (const w of this.store.listWaits()) if (lapsesAt(w) <= now) this.end(w, "lapsed");
+    if (this.store.waitsForAgent(req.agentId).length >= WAIT_LIMITS.perAgent) return { notRecorded: "agent_limit" };
+    if (this.store.listWaits().length >= WAIT_LIMITS.perWorkspace) return { notRecorded: "workspace_limit" };
+    const wait: WaitRecord = { id: this.host.newId(), agentId: req.agentId, key: req.key, mode: req.mode ?? "exclusive", since: now, askedAt: now, ...asked(req, ask) };
+    this.store.putWait(wait);
+    this.host.log({ event: "wait_started", agentId: wait.agentId, key: wait.key, mode: wait.mode, waitId: wait.id, detail: wait.purpose });
+    return this.replyTo(wait);
+  }
+
+  /** Notes that the agent asked again, if it has this wait. Writes no ledger row. Its purpose and limit are those of the last ask. */
+  refresh(req: Asker, ask: WaitAsk): WaitRecord | undefined {
+    const now = this.host.now();
+    const mode = req.mode ?? "exclusive";
+    const known = this.store.waitsForAgent(req.agentId).find((w) => w.mode === mode && lapsesAt(w) > now && this.host.sameKey(w.key, req.key));
+    if (!known) return undefined;
+    const { purpose: _purpose, pingAfterMs: _limit, ...rest } = known;
+    const wait: WaitRecord = { ...rest, askedAt: now, ...asked(req, ask) };
+    this.store.putWait(wait);
+    return wait;
+  }
+
+  /** An agent got a lease, however that came about: ends the waits it covers. */
+  granted(lease: Lease): void {
+    for (const w of this.store.waitsForAgent(lease.agentId)) if (this.host.covers(lease, w)) this.end(w, "granted");
+  }
+
+  /** False if the agent has no such wait, or no longer. Another agent's wait is no such wait. */
+  withdraw(agentId: string, waitId: string): boolean {
+    const wait = this.store.getWait(waitId);
+    if (!wait || wait.agentId !== agentId) return false;
+    return this.end(wait, "withdrawn") === "withdrawn";
+  }
+
+  /** The agent, or its last token, was revoked. */
+  revoked(agentId: string, actor?: Actor): void {
+    for (const w of this.store.waitsForAgent(agentId)) this.end(w, "revoked", { actor });
+  }
+
+  /**
+   * The workspace's storage was put back to an earlier moment. Its waits are from then, so they end. An address that was
+   * changed or removed since is not brought back: `addressId` is the one that was in force just before.
+   */
+  restored(addressId: string | undefined, actor?: Actor): void {
+    if (this.store.getNoticeAddress()?.id !== addressId) this.removeAddress(actor, "changed or removed since the moment restored to");
+    for (const w of this.store.listWaits().sort(byAge)) this.end(w, "revoked", { actor, note: "workspace restored" });
+  }
+
+  /** The open waits, oldest first. One that has lapsed is not open, even before the sweep. */
+  list(): WaitView[] {
+    const now = this.host.now();
+    const board = new Board(this.store, this.host);
+    return board.waits.filter((w) => lapsesAt(w) > now).map((w) => {
+      const { id: _id, since: _since, ...times } = this.replyTo(w);
+      return {
+        id: w.id, agentId: w.agentId, key: w.key, mode: w.mode,
+        ...(w.purpose !== undefined ? { purpose: w.purpose } : {}),
+        since: w.since, askedAt: w.askedAt, ...times,
+        blockedBy: board.blockers(w).map((l) => ({ leaseId: l.id, agentId: l.agentId, key: l.key, mode: l.mode })),
+      };
+    });
+  }
+
+  private replyTo(w: WaitRecord): Exclude<WaitReply, { notRecorded: unknown }> {
+    const notifiedAt = w.noticeId === undefined ? undefined : this.store.getNotice(w.noticeId)?.ping.deliveredAt;
+    return {
+      id: w.id, since: w.since, lapsesAt: lapsesAt(w),
+      ...(this.store.getNoticeAddress() ? { pingAt: this.pingAt(w) } : {}),
+      ...(notifiedAt !== undefined ? { notifiedAt } : {}),
+    };
+  }
+
+  private pingAt(w: WaitRecord, policy = this.host.policy()): number {
+    return w.since + (w.pingAfterMs ?? policy.pingAfterMs);
+  }
+
+  /** Ends a wait, once. One past its time has lapsed, whatever ends it now. Returns how it ended. */
+  private end(w: WaitRecord, how: WaitEnd, opts: { actor?: Actor; note?: string } = {}): WaitEnd {
+    const now = this.host.now();
+    if (how !== "revoked" && lapsesAt(w) <= now) how = "lapsed";
+    const at = how === "lapsed" ? Math.min(lapsesAt(w), now) : now;
+    this.store.deleteWait(w.id);
+    this.host.log({
+      event: "wait_ended", agentId: w.agentId, key: w.key, mode: w.mode, waitId: w.id, ...(w.noticeId ? { noticeId: w.noticeId } : {}),
+      detail: `${how} after ${wholeSeconds(at - w.since)}s${opts.note ? `; ${opts.note}` : ""}`,
+      ...(opts.actor ? { actor: opts.actor } : {}),
+    });
+    const n = w.noticeId === undefined ? undefined : this.store.getNotice(w.noticeId);
+    if (!n) return how;
+    const full = n.ended.length >= WAIT_LIMITS.listed;
+    const next: NoticeRecord = {
+      ...n,
+      ended: full ? n.ended : [...n.ended, { agentId: w.agentId, key: w.key, mode: w.mode, since: w.since, askedAt: w.askedAt, ended: { at, how } }],
+      endedMore: n.endedMore + (full ? 1 : 0),
+    };
+    if (this.store.listWaits().some((other) => other.noticeId === n.id)) this.store.putNotice(next);
+    else this.close(next, now);
+    return how;
+  }
+
+  // ----- Notices -----
+
+  /** The notice's last wait has ended. */
+  private close(n: NoticeRecord, now: number): void {
+    this.host.log({ event: "notice_closed", key: n.key, noticeId: n.id, detail: `open for ${wholeSeconds(now - n.openedAt)}s; ping ${fate(n.ping)}` });
+    this.afterClose({ ...n, closedAt: now }, now);
+  }
+
+  /** Once it is known whether anyone was told: the resolved message falls due, or there is nothing to take back. */
+  private afterClose(n: NoticeRecord, now: number): void {
+    if (n.ping.state === "sending" && now < n.ping.nextAt) return this.store.putNotice(n); // its outcome may still come
+    if (n.ping.state === "delivered" || n.ping.state === "sending" || n.ping.maybe) return this.store.putNotice({ ...n, resolved: freshMessage(now) });
+    if (n.ping.state === "waiting") this.host.log({ event: "notice_failed", key: n.key, noticeId: n.id, detail: "ping: not sent again, the wait is over" });
+    this.finish(n, false);
+  }
+
+  /** Nothing more to send. What waited is forgotten. The leases are kept for the cooldown, if anyone was told. */
+  private finish(n: NoticeRecord, told: boolean): void {
+    this.store.putNotice({ ...n, leases: told ? n.leases : [], ended: [], endedMore: 0, done: true });
+  }
+
+  /**
+   * Everything that time alone brings about, except sending: waits lapse, waits past their limit join an open notice,
+   * messages get too old, and what is no longer needed is deleted. Run it after every change to a lease, too: a notice
+   * learns here which leases its waits are now behind. Idempotent.
+   */
+  sweep(): void {
+    const now = this.host.now();
+    for (const w of this.store.listWaits().sort(byAge)) if (lapsesAt(w) <= now) this.end(w, "lapsed");
+    let board = new Board(this.store, this.host);
+    if (board.notices.length > 0) {
+      const live = this.host.liveLeaseIds();
+      for (const n of board.notices) this.tend(n, board, live, now);
+    }
+    if (!this.store.getNoticeAddress()) return;
+    for (;;) {
+      board = new Board(this.store, this.host, board);
+      const joins = this.agenda(board, now).filter((d) => d.act === "join" && d.at <= now);
+      if (joins.length === 0) return;
+      for (const d of joins) this.join(d.notice!.id, d.wait!, board); // which can bring others in, so look again
+    }
+  }
+
+  private tend(n: NoticeRecord, board: Board, live: ReadonlySet<string>, now: number): void {
+    const leases = [...board.leasesOf(n)].filter((id) => live.has(id)); // an ended lease never comes back
+    if (leases.length !== n.leases.length || leases.some((id) => !n.leases.includes(id))) this.store.putNotice((n = { ...n, leases }));
+    if (n.done) {
+      const cooling = leases.length > 0 && now < n.closedAt! + WAIT_LIMITS.cooldownMs;
+      if (!cooling && now >= n.openedAt + HOUR) this.store.deleteNotice(n.id);
+      return;
+    }
+    if (n.closedAt !== undefined && !n.resolved) return this.afterClose(n, now);
+    const kind: NoticeKind = n.closedAt === undefined ? "ping" : "resolved";
+    const m = n[kind]!;
+    const unanswered = m.state === "sending" && now >= m.nextAt;
+    if (!isPending(m) || (m.state === "sending" && !unanswered)) return;
+    if (now - m.createdAt >= WAIT_LIMITS.maxAgeMs || (unanswered && m.attempts > WAIT_LIMITS.retryDelaysMs.length)) {
+      this.giveUp(unanswered ? { ...n, [kind]: { ...m, maybe: true } } : n, kind, { error: "expired" }, now);
+    }
+  }
+
+  private join(noticeId: string, w: WaitRecord, board: Board): void {
+    const n = this.store.getNotice(noticeId)!;
+    this.store.putWait({ ...w, noticeId: n.id });
+    this.store.putNotice({ ...n, leases: [...new Set([...n.leases, ...board.blockers(w).map((l) => l.id)])] });
+    this.host.log({ event: "notice_joined", agentId: w.agentId, key: w.key, mode: w.mode, waitId: w.id, noticeId: n.id });
+  }
+
+  /** Opens a notice for a wait past its limit. Everyone already waiting on the same leases is in it from the start. */
+  private open(w: WaitRecord, board: Board, now: number): NoticeRecord {
+    const leases = new Set(board.blockers(w).map((l) => l.id));
+    const others: WaitRecord[] = [];
+    for (const other of board.waits) {
+      if (other.id === w.id || other.noticeId !== undefined) continue;
+      const blockers = board.blockers(other);
+      if (!blockers.some((l) => leases.has(l.id))) continue;
+      others.push(other);
+      for (const l of blockers) leases.add(l.id);
+    }
+    const n: NoticeRecord = { id: this.host.newId(), key: w.key, openedAt: now, leases: [...leases], ended: [], endedMore: 0, ping: freshMessage(now) };
+    this.store.putNotice(n);
+    this.store.putWait({ ...w, noticeId: n.id });
+    this.host.log({ event: "notice_opened", agentId: w.agentId, key: w.key, mode: w.mode, waitId: w.id, noticeId: n.id, detail: `waited ${wholeSeconds(now - w.since)}s; leases in the way: ${leases.size}` });
+    for (const other of others) {
+      this.store.putWait({ ...other, noticeId: n.id });
+      this.host.log({ event: "notice_joined", agentId: other.agentId, key: other.key, mode: other.mode, waitId: other.id, noticeId: n.id });
+    }
+    return n;
+  }
+
+  /**
+   * What is due, now or later, and when. The one rule for the alarm and for `take`, so they cannot disagree. A ping is
+   * due only while something is in the way: what was just released is not reported, though its waiter has not asked again.
+   */
+  private agenda(board: Board, now: number): Due[] {
+    const address = this.store.getNoticeAddress();
+    if (!address) return []; // nobody to tell
+    const pause = address.notBefore ?? 0;
+    const out: Due[] = [];
+    for (const n of board.notices) {
+      if (n.done) continue;
+      if (n.resolved) {
+        if (isPending(n.resolved)) out.push({ at: Math.max(n.resolved.nextAt, pause), act: "send", notice: n });
+      } else if (n.closedAt !== undefined) {
+        out.push({ at: n.ping.nextAt, act: "settle", notice: n });
+      } else if (isPending(n.ping) && board.members(n).some((w) => board.blockers(w).length > 0)) {
+        out.push({ at: Math.max(n.ping.nextAt, pause), act: "send", notice: n });
+      }
+    }
+
+    const open = board.notices.filter((n) => n.closedAt === undefined).map((n) => ({ n, leases: board.leasesOf(n) }));
+    const coolUntil = (leaseId: string) =>
+      board.notices.reduce((until, n) => (n.closedAt !== undefined && n.leases.includes(leaseId) ? Math.max(until, n.closedAt + WAIT_LIMITS.cooldownMs) : until), 0);
+    const lastHour = board.notices.map((n) => n.openedAt).filter((at) => at > now - HOUR);
+    const roomAt = lastHour.length < WAIT_LIMITS.noticesPerHour ? 0 : lastHour[lastHour.length - WAIT_LIMITS.noticesPerHour] + HOUR;
+    const policy = this.host.policy();
+    for (const w of board.waits) {
+      if (w.noticeId !== undefined) continue;
+      const at = this.pingAt(w, policy);
+      if (at > now) {
+        out.push({ at, act: "open", wait: w }); // what is in the way is looked at then
+        continue;
+      }
+      const blockers = board.blockers(w);
+      if (blockers.length === 0) continue;
+      const known = open.find(({ leases }) => blockers.some((l) => leases.has(l.id)));
+      if (known) out.push({ at, act: "join", wait: w, notice: known.n });
+      else out.push({ at: Math.max(at, pause, roomAt, Math.min(...blockers.map((l) => coolUntil(l.id)))), act: "open", wait: w });
+    }
+    return out;
+  }
+
+  /** When anything here next needs the alarm: a wait lapses, or something falls due. Undefined: nothing does. */
+  nextAt(): number | undefined {
+    const board = new Board(this.store, this.host);
+    if (board.waits.length === 0 && board.notices.length === 0) return undefined;
+    const times = [...board.waits.map(lapsesAt), ...this.agenda(board, this.host.now()).map((d) => d.at)];
+    return times.length === 0 ? undefined : Math.min(...times);
+  }
+
+  /**
+   * The next message to send now, or undefined. The attempt is counted and the next one planned here, before it is made,
+   * so one that crashes the workspace is not repeated for ever. First attempts go before retries, pings before resolved
+   * messages, then the one due longest.
+   */
+  take(): NoticeMessage | undefined {
+    this.sweep();
+    const now = this.host.now();
+    const board = new Board(this.store, this.host);
+    const rank = (d: Due) => (d.act === "open" ? 0 : (d.notice!.resolved ?? d.notice!.ping).attempts === 0 ? 1 : 2);
+    const due = this.agenda(board, now).filter((d) => (d.act === "open" || d.act === "send") && d.at <= now).sort((a, b) => rank(a) - rank(b) || a.at - b.at)[0];
+    if (!due) return undefined;
+    const n = due.act === "open" ? this.open(due.wait!, board, now) : due.notice!;
+    const kind: NoticeKind = n.resolved ? "resolved" : "ping";
+    const m = n[kind]!;
+    const attempts = m.attempts + 1;
+    const next: MessageState = { ...m, state: "sending", attempts, nextAt: now + (WAIT_LIMITS.retryDelaysMs[m.attempts] ?? WAIT_LIMITS.retryDelaysMs[0]) };
+    if (m.state === "sending") next.maybe = true; // the last attempt never reported back
+    this.store.putNotice({ ...n, [kind]: next });
+    const { kind: to, url, dashboardUrl } = this.store.getNoticeAddress()!;
+    const notice: WaitNotice = { id: n.id, kind, at: now, key: n.key, openedAt: n.openedAt, ...this.people(n, kind, now), ...(dashboardUrl ? { dashboardUrl } : {}) };
+    return { notice, address: { kind: to, url }, attempt: attempts };
+  }
+
+  /** Who a message names, as things are now. */
+  private people(n: NoticeRecord, kind: NoticeKind, now: number): Pick<WaitNotice, "holders" | "moreHolders" | "waiters" | "moreWaiters"> {
+    const named = (agentId: string) => {
+      const name = this.host.agentName(agentId);
+      return { agentId, ...(name !== undefined ? { name } : {}) };
+    };
+    if (kind === "resolved") {
+      const waiters = n.ended.map(({ agentId, ...w }): NoticeWaiter => ({ ...named(agentId), ...w, waitedMs: Math.max(0, w.ended!.at - w.since) }));
+      return { holders: [], moreHolders: 0, waiters, moreWaiters: n.endedMore };
+    }
+    const board = new Board(this.store, this.host);
+    const waits = board.members(n);
+    const leases = new Map(waits.flatMap((w) => board.blockers(w)).map((l) => [l.id, l]));
+    const holders = [...leases.values()].map((l): NoticeHolder => {
+      const { state, lastContactAt } = this.host.contact(l.agentId);
+      return {
+        ...named(l.agentId), key: l.key, mode: l.mode, ...(l.purpose !== undefined ? { purpose: l.purpose } : {}),
+        leaseEndsAt: this.host.leaseEndsAt(l), reachability: state, ...(lastContactAt !== undefined ? { lastContactAt } : {}), silent: state === "dark",
+      };
+    });
+    const waiters = waits.map((w): NoticeWaiter => ({
+      ...named(w.agentId), key: w.key, mode: w.mode, ...(w.purpose !== undefined ? { purpose: w.purpose } : {}),
+      since: w.since, askedAt: w.askedAt, waitedMs: Math.max(0, now - w.since),
+    }));
+    const { listed } = WAIT_LIMITS;
+    return {
+      holders: holders.slice(0, listed), moreHolders: Math.max(0, holders.length - listed),
+      waiters: waiters.slice(0, listed), moreWaiters: Math.max(0, waiters.length - listed),
+    };
+  }
+
+  /** Records how an attempt went. `dropped`: the notice is gone or did not ask, for example because the address was changed meanwhile. */
+  settle(noticeId: string, kind: NoticeKind, outcome: NoticeOutcome): "delivered" | "retry" | "gave_up" | "dropped" {
+    const now = this.host.now();
+    const n = this.store.getNotice(noticeId);
+    const m = n?.[kind];
+    const address = this.store.getNoticeAddress();
+    if (!n || n.done || !m || !address || m.state !== "sending") return "dropped";
+    if (outcome.ok) {
+      this.store.putNoticeAddress({ ...address, lastDeliveredAt: now });
+      this.host.log({ event: "notice_delivered", key: n.key, noticeId: n.id, detail: `${kind}: attempt ${m.attempts}` });
+      this.settled({ ...n, [kind]: { ...m, state: "delivered", deliveredAt: now } }, kind, now);
+      return "delivered";
+    }
+    const { error, status, retry, retryAfterMs } = outcome;
+    const failure = { error, ...(status !== undefined ? { status } : {}) };
+    const pause = typeof retryAfterMs === "number" && retryAfterMs > 0 ? now + Math.min(retryAfterMs, WAIT_LIMITS.maxRetryAfterMs) : undefined;
+    this.store.putNoticeAddress({ ...address, lastFailure: { at: now, ...failure }, ...(pause !== undefined ? { notBefore: pause } : {}) });
+    const missed: MessageState = { ...m, state: "waiting", ...(MAYBE_ARRIVED.has(error) ? { maybe: true } : {}) };
+    if (!retry || m.attempts > WAIT_LIMITS.retryDelaysMs.length) {
+      this.giveUp({ ...n, [kind]: missed }, kind, failure, now);
+      return "gave_up";
+    }
+    if (kind === "ping" && n.resolved) {
+      this.store.putNotice({ ...n, ping: { ...missed, state: "failed" } }); // so late that the resolved message is on its way
+      return "gave_up";
+    }
+    if (kind === "ping" && n.closedAt !== undefined) {
+      this.afterClose({ ...n, ping: missed }, now); // over meanwhile, so it is not tried again
+      return "gave_up";
+    }
+    this.store.putNotice({ ...n, [kind]: missed });
+    return "retry";
+  }
+
+  private giveUp(n: NoticeRecord, kind: NoticeKind, failure: { error: NoticeError; status?: number }, now: number): void {
+    const m = n[kind]!;
+    const address = this.store.getNoticeAddress();
+    if (address) this.store.putNoticeAddress({ ...address, undelivered: address.undelivered + 1, lastFailure: { at: now, ...failure } });
+    this.host.log({ event: "notice_failed", key: n.key, noticeId: n.id, detail: `${kind}: ${failure.error}${failure.status !== undefined ? ` ${failure.status}` : ""} after ${m.attempts} attempt(s)` });
+    this.settled({ ...n, [kind]: { ...m, state: "failed" } }, kind, now);
+  }
+
+  /** One of its messages is delivered or given up. */
+  private settled(n: NoticeRecord, kind: NoticeKind, now: number): void {
+    if (kind === "resolved") this.finish(n, true);
+    else if (n.closedAt !== undefined && !n.resolved) this.afterClose(n, now);
+    else this.store.putNotice(n);
+  }
+
+  // ----- The address -----
+
+  /** What an admin may see of it. */
+  address(): NoticeAddressInfo | undefined {
+    const a = this.store.getNoticeAddress();
+    return a && {
+      kind: a.kind, host: probeHost(a.url), ...(a.dashboardUrl ? { dashboardUrl: a.dashboardUrl } : {}), setAt: a.setAt, undelivered: a.undelivered,
+      ...(a.lastDeliveredAt !== undefined ? { lastDeliveredAt: a.lastDeliveredAt } : {}),
+      ...(a.lastFailure ? { lastFailure: a.lastFailure } : {}),
+    };
+  }
+
+  /**
+   * Sets or replaces it. Notices belong to the address they were opened for, so another kind or URL drops them all: the
+   * old one gets nothing more, and the new one hears about waits that are still open, as if for the first time.
+   */
+  setAddress(input: { kind?: unknown; url?: unknown; dashboardUrl?: unknown }, actor?: Actor): NoticeAddressInfo {
+    const { kind, url, dashboardUrl } = checkNoticeAddress(input, this.host.allowLocal);
+    const old = this.store.getNoticeAddress();
+    const same = old?.kind === kind && old.url === url;
+    if (same && old.dashboardUrl === dashboardUrl) return this.address()!;
+    if (old && !same) this.dropNotices("the address was changed");
+    const { dashboardUrl: _link, ...kept } = old ?? {};
+    const base = same ? (kept as NoticeAddressRecord) : { id: this.host.newId(), kind, url, setAt: this.host.now(), undelivered: 0 };
+    this.store.putNoticeAddress({ ...base, ...(dashboardUrl ? { dashboardUrl } : {}) });
+    this.host.log({ event: "notice_address_set", detail: `kind=${kind} host=${probeHost(url)}`, ...(actor ? { actor } : {}) });
+    return this.address()!;
+  }
+
+  /** False: there was none. Nothing more is sent. The waits stay. */
+  removeAddress(actor?: Actor, note?: string): boolean {
+    const old = this.store.getNoticeAddress();
+    if (!old) return false;
+    this.dropNotices("the address was removed");
+    this.store.deleteNoticeAddress();
+    this.host.log({ event: "notice_address_removed", detail: `kind=${old.kind} host=${probeHost(old.url)}${note ? `; ${note}` : ""}`, ...(actor ? { actor } : {}) });
+    return true;
+  }
+
+  private dropNotices(why: string): void {
+    for (const { noticeId, ...w } of this.store.listWaits()) if (noticeId !== undefined) this.store.putWait(w);
+    for (const n of this.store.listNotices()) {
+      this.store.deleteNotice(n.id);
+      if (n.closedAt === undefined) this.host.log({ event: "notice_closed", key: n.key, noticeId: n.id, detail: `dropped: ${why}` });
+      else if (!n.done) this.host.log({ event: "notice_failed", key: n.key, noticeId: n.id, detail: `resolved: ${why}` });
+    }
+  }
+}
+
+/**
+ * Finds which of `areas` overlap a wanted one, as indexes in ascending order. An area is a path pattern, or another key,
+ * which overlaps only itself. Two paths can only overlap if the literal start of one, before any wildcard, is the start
+ * of the other's, so only those are compared: hundreds of waits and leases must not slow a commit down.
+ */
+export function overlapFinder(areas: (PathPattern | string)[]): (wanted: PathPattern | string) => number[] {
+  const DEPTH = 6; // segments of the start that are looked at
+  const start = (p: PathPattern, length = DEPTH) => p.literalPrefix.slice(0, Math.min(DEPTH, length)).join("/");
+  const depth = (p: PathPattern) => Math.min(DEPTH, p.literalPrefix.length);
+  const add = (map: Map<string, number[]>, key: string, i: number) => void (map.get(key)?.push(i) ?? map.set(key, [i]));
+  const [plain, at, below] = [new Map<string, number[]>(), new Map<string, number[]>(), new Map<string, number[]>()];
+  areas.forEach((area, i) => {
+    if (typeof area === "string") return add(plain, area, i);
+    add(at, start(area), i);
+    for (let d = 0; d < depth(area); d++) add(below, start(area, d), i);
+  });
+  return (wanted) => {
+    if (typeof wanted === "string") return plain.get(wanted) ?? [];
+    const near = [...(below.get(start(wanted)) ?? [])];
+    for (let d = 0; d <= depth(wanted); d++) near.push(...(at.get(start(wanted, d)) ?? []));
+    return near.filter((i) => pathsOverlap(areas[i] as PathPattern, wanted)).sort((a, b) => a - b);
+  };
+}
+
+/** The parts of a wait that follow the last ask. */
+function asked(req: Asker, ask: WaitAsk): Pick<WaitRecord, "purpose" | "pingAfterMs"> {
+  return { ...(req.purpose !== undefined ? { purpose: req.purpose } : {}), ...(ask.pingAfterMs !== undefined ? { pingAfterMs: ask.pingAfterMs } : {}) };
+}
+
+/** What became of a ping, for the ledger. */
+function fate(m: MessageState): string {
+  if (m.state === "delivered") return "delivered";
+  if (m.state === "sending") return "still being sent";
+  return m.maybe ? "may have been delivered" : "not delivered";
+}
+
+/**
+ * An address as an admin gives it. The URL follows the rules for a probe's (src/core/probes.ts): https, a public host.
+ * Which hosts a kind accepts is for its sender's rules to add here.
+ */
+export function checkNoticeAddress(input: { kind?: unknown; url?: unknown; dashboardUrl?: unknown }, allowLocal = false): { kind: NoticeAddressKind; url: string; dashboardUrl?: string } {
+  if (!(NOTICE_ADDRESS_KINDS as readonly unknown[]).includes(input.kind)) throw new InputError("kind", `kind must be one of: ${NOTICE_ADDRESS_KINDS.join(", ")}.`);
+  const url = checkProbeUrl(input.url, allowLocal);
+  const link = input.dashboardUrl;
+  if (link === undefined || link === null) return { kind: input.kind as NoticeAddressKind, url };
+  const problem = probeUrlProblem(link as string, allowLocal);
+  if (problem) throw new InputError("dashboardUrl", `dashboardUrl: ${problem}.`);
+  return { kind: input.kind as NoticeAddressKind, url, dashboardUrl: link as string };
+}
+
+/** In memory, for MemoryStore. Records are copied in and out, as a database would. */
+export class MemoryWaits implements WaitStore {
+  private waits = new Map<string, WaitRecord>();
+  private notices = new Map<string, NoticeRecord>();
+  private addressRecord?: NoticeAddressRecord;
+
+  clone(): MemoryWaits {
+    const copy = new MemoryWaits();
+    copy.waits = new Map(this.waits);
+    copy.notices = new Map(this.notices);
+    copy.addressRecord = this.addressRecord;
+    return copy;
+  }
+  getWait(id: string) { return structuredClone(this.waits.get(id)); }
+  waitsForAgent(agentId: string) { return this.listWaits().filter((w) => w.agentId === agentId); }
+  listWaits() { return [...this.waits.values()].map((w) => structuredClone(w)); }
+  putWait(wait: WaitRecord) { this.waits.set(wait.id, structuredClone(wait)); }
+  deleteWait(id: string) { this.waits.delete(id); }
+  getNotice(id: string) { return structuredClone(this.notices.get(id)); }
+  listNotices() { return [...this.notices.values()].map((n) => structuredClone(n)); }
+  putNotice(notice: NoticeRecord) { this.notices.set(notice.id, structuredClone(notice)); }
+  deleteNotice(id: string) { this.notices.delete(id); }
+  getNoticeAddress() { return structuredClone(this.addressRecord); }
+  putNoticeAddress(address: NoticeAddressRecord) { this.addressRecord = structuredClone(address); }
+  deleteNoticeAddress() { this.addressRecord = undefined; }
+}

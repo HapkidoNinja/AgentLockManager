@@ -31,6 +31,8 @@ export interface RestoreCarry {
   revokedAgents: { id: string; revokedAt: number }[];
   /** Stored credential or agent rows too damaged to read: whether they were revoked is not known. */
   unreadable: number;
+  /** The address for notices in force now, by id (docs/design.md "Waiting agents"). Another one in the restored state is dropped. */
+  noticeAddressId?: string;
 }
 
 /** Where to restore to: a moment, or the state just before the workspace's last restore. */

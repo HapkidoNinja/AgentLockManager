@@ -16,6 +16,7 @@ import { reachabilitySuite } from "../reachability.suite";
 import { refusalSuite } from "../refusal.suite";
 import { retentionSuite } from "../retention.suite";
 import { tokenHistorySuite } from "../token-history.suite";
+import { waitingSuite } from "../waiting.suite";
 
 let counter = 0;
 
@@ -64,6 +65,12 @@ describe("signed grants over SqlStore", () =>
 
 describe("refused writes over SqlStore", () =>
   refusalSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("waiting agents over SqlStore", () =>
+  waitingSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));
