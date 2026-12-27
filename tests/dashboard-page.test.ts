@@ -147,7 +147,7 @@ describe("dashboard page script", () => {
     expect(script).toContain("function renderAgents()");
     const banner = script.slice(script.indexOf("function renderEscalation()"), script.indexOf("function reachState("));
     expect(banner).toContain("agentStates().get(e.agentId)");
-    expect(banner).toContain("escalator dark: never taken over, the workspace frees when it lapses");
+    expect(banner).toContain("escalator inactive: never taken over, the workspace frees when it lapses");
   });
 
   it("serves the page and the socket for a tenant's workspace, and names a tenant administrator (issue 049)", async () => {
@@ -229,23 +229,24 @@ describe("dashboard page: revoking agents (issue 149)", () => {
   const agent = (agentId: string, state: string, more: object = {}) => ({ agentId, name: { untrusted_text: `<b>${agentId}</b>` }, state, leases: [], ...more });
   const reachability = { quietAfterMs: 1_000, darkAfterMs: 2_000, serverTime: Date.now(), agents: [agent("d1", "dark", { lastContactAt: 1 }), agent("u1", "unseen")] };
   const snapshot = (more: object = {}) => ({ type: "snapshot", serverTime: Date.now(), events: [], refusals: [], resources: [], leases: [], waits: [], reachability, ...more });
-  const action = (page: ReturnType<typeof runPage>) => page.node("agents").children.map((tr) => tr.children[4]);
+  const action = (page: ReturnType<typeof runPage>) => page.node("agents").children.map((tr) => tr.children[0]);
 
-  it("offers it only when the service says so, and to clear in one step only what is dark", async () => {
+  it("offers it only when the service says so, and ticks nothing by itself", async () => {
     const page = runPage((await servedPage()).html);
     for (const mayRevoke of [undefined, false, "yes"]) {
       page.frame(snapshot({ mayRevoke }));
       expect(action(page).map((td) => td.hidden)).toEqual([true, true]);
-      expect([page.node("agents-act").hidden, page.node("revoke-bar").hidden]).toEqual([true, true]);
+      expect([page.node("agents-tick").hidden, page.node("revoke-bar").hidden]).toEqual([true, true]);
     }
     page.frame(snapshot({ mayRevoke: true }));
     expect(action(page).map((td) => td.hidden)).toEqual([false, false]);
-    expect(action(page).map((td) => td.children[0].hidden)).toEqual([false, true]);
-    expect(page.node("select-dark").textContent).toBe("Select all dark agents that hold nothing (1)");
-    expect(page.rows("agents")[0][0]).toBe("<b>d1</b> (d1)");
+    expect([page.node("agents-tick").hidden, page.node("revoke-bar").hidden]).toEqual([false, false]);
+    expect([page.node("revoke-ticked").textContent, page.node("revoke-ticked").disabled]).toEqual(["Revoke (0)", true]);
+    // The API's "dark" is "inactive" to a reader.
+    expect(page.rows("agents").map((r) => r.slice(1, 3))).toEqual([["<b>d1</b> (d1)", "inactive"], ["<b>u1</b> (u1)", "unseen"]]);
   });
 
-  it("keeps each agent's row while the list updates, so that focus and ticks stay", async () => {
+  it("keeps each agent's row while the list updates, so that the focus stays", async () => {
     const page = runPage((await servedPage()).html);
     page.frame(snapshot({ mayRevoke: true }));
     const [dark, unseen] = page.node("agents").children;

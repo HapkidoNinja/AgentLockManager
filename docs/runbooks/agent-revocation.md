@@ -30,15 +30,16 @@ Issue the new token **first**. When an agent's last token is revoked, its leases
 
 ### From the dashboard
 
-Open `/dashboard/<workspace>` with an administrator's token and use **Revoke** in the Agents list. It needs an admin token or the operator's: with an agent's token there is no button, and the service refuses the request. A tenant's credential cannot open the dashboard; use the command below.
+Open `/dashboard/<workspace>` with an administrator's token. It needs an admin token or the operator's: with an agent's token there is nothing to tick, and the service refuses the request. A tenant's credential cannot open the dashboard; use the command below.
 
-1. The dialog shows the agent's name and full id, and the leases and waits that end with it. If the agent holds a lease or was heard from recently, type its name. If another agent has the same name, type the first 8 characters of the id instead.
-2. **Stop its process first if you can.** Revoking frees its files at once, but the process can still write to anything that does not check with ALM.
-3. If it has an open pull request, merge it or hand it over first. Afterwards the merge check fails, because the agent's `ALM-Fence` lines stop passing. The dashboard cannot see pull requests.
-4. If it holds the active escalation, revoking it lets every other agent start again at once. Make sure that its operation is over.
-5. Read the result. If the agent changed after you opened the dialog, nothing is sent and you are asked again. If the answer was lost, the dialog says whether the agent is still there. Trying again is safe.
+1. Tick the agents in the list and press **Revoke**. Nothing is ticked for you. The page says *inactive* for the state that the API calls `dark`.
+2. The dialog lists each agent with its short id, its state, and what it holds or waits for. Those that are active or hold something come first.
+3. **Stop the process of an active agent first if you can.** Revoking frees its files at once, but the process can still write to anything that does not check with ALM.
+4. If an agent has an open pull request, merge it or hand it over first. Afterwards the merge check fails, because the agent's `ALM-Fence` lines stop passing. The dashboard cannot see pull requests.
+5. If one holds the active escalation, revoking it lets every other agent start again at once. Make sure that its operation is over.
+6. Read the result for each agent. If one changed after you opened the dialog, nothing is sent and you are asked again. One that changes just before its turn is left alone. If an answer was lost, the result says whether the agent is still there.
 
-To clear old agents, select those that are **dark** and neither hold a lease nor wait for one, then **Revoke selected**. The dialog lists each by name and id, and asks you to type how many will be revoked. Each one is checked again just before its turn, and an agent that came back is left alone.
+Agents that were not revoked stay ticked. Trying again is safe. Cancel, or Escape, keeps every tick.
 
 Close the tab when you are done: it keeps the token until then, and anyone at that tab can revoke agents.
 

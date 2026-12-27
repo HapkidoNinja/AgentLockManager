@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser, type Page, type Request, type Route } from "playwright-core";
+import { chromium, type Browser, type Locator, type Page, type Request, type Route } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { freePort, removeFolder, Service } from "../../examples/partner-demo/local-service";
 
@@ -69,8 +69,8 @@ async function until(ok: () => Promise<boolean> | boolean, ms = 10_000) {
 const isRevoke = (r: Request) => r.method() === "POST" && new URL(r.url()).pathname.endsWith("/revoke");
 
 /** The dashboard of a workspace, connected as a person would. Fails the test if the page errs or its security policy is hit. */
-async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; before?: (page: Page) => Promise<void> } = {}) {
-  const context = await browser.newContext({ viewport: opts.viewport ?? WIDE });
+async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; touch?: boolean; before?: (page: Page) => Promise<void> } = {}) {
+  const context = await browser.newContext({ viewport: opts.viewport ?? WIDE, hasTouch: opts.touch, isMobile: opts.touch });
   const page = await context.newPage();
   const token = opts.token ?? s.admin.token;
   const problems: string[] = [];
@@ -89,17 +89,30 @@ async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; be
   await page.waitForSelector("#status.live");
   await page.waitForSelector("#agents .reach");
   const dialog = page.locator("dialog#revoke");
+  const row = (a: Agent) => page.locator("#agents tr", { has: page.locator(`td[title="${a.id}"]`) });
+  const button = page.locator("#revoke-ticked");
+  const tick = async (on: boolean, ...agents: Agent[]) => {
+    for (const a of agents) await row(a).getByRole("checkbox").setChecked(on);
+  };
   return {
-    page, dialog,
+    page, dialog, row, tick,
+    /** The one button above the list. */
+    button,
     go: page.locator("#revoke-go"),
-    typed: page.locator("#revoke-typed"),
     cancel: page.locator("#revoke-cancel"),
-    row: (a: Agent) => page.locator("#agents tr", { has: page.locator(`td[title="${a.id}"]`) }),
-    ask: async (a: Agent) => {
-      await page.locator("#agents tr", { has: page.locator(`td[title="${a.id}"]`) }).getByRole("button").click();
+    ask: async (...agents: Agent[]) => {
+      await tick(true, ...agents);
+      await button.click();
       await dialog.waitFor({ state: "visible" });
     },
-    says: (text: string | RegExp) => dialog.getByText(text).first().waitFor({ state: "visible" }),
+    /** The ids of the ticked agents. */
+    ticks: async () => (await page.locator("#agents tr:has(input:checked) td[title]").evaluateAll((cells: any[]) => cells.map((c) => String(c.title)))).sort(),
+    lines: () => page.locator("#revoke-list li").allInnerTexts(),
+    focused: () => page.evaluate("document.activeElement.ariaLabel || document.activeElement.id") as Promise<string>,
+    says: (text: string | RegExp) =>
+      dialog.getByText(text).first().waitFor({ state: "visible" }).catch(async () => {
+        throw new Error(`The dialog does not say ${text}. It says:\n${await dialog.innerText()}\nProblems: ${problems.join("; ") || "none"}`);
+      }),
     revokes: () => revokes,
     done: async () => {
       expect(problems).toEqual([]);
@@ -127,93 +140,180 @@ afterAll(async () => {
 
 // All at once: an agent takes 20 seconds to go dark, and the others need not wait for that.
 describe.concurrent("revoking agents from the dashboard", () => {
-  // ----- Clearing several dark agents: first, because these wait longest -----
+  // ----- The list. The first test waits longest: an agent takes 20 seconds to go dark. -----
 
-  it("offers only dark agents with no lease and no wait, lists each by name and id, and asks for their number", async () => {
+  it("shows inactive agents without alarm, and in the dialog puts first what is active or holds something", async () => {
     const s = await Space.create();
-    const [one, two, holds, waits, unseen, awake] = [await s.agent("one"), await s.agent("two"), await s.agent("holds"), await s.agent("waits"), await s.agent("unseen"), await s.agent("awake")];
+    const [idle, holds, awake, unseen] = [await s.agent("idle"), await s.agent("holds"), await s.agent("awake"), await s.agent("unseen")];
+    await s.heard(idle);
     await s.claim(holds, "path:src/a.ts");
-    await s.claim(waits, "path:src/a.ts", { wait: {} });
-    await Promise.all([one, two].map(s.heard));
-    await s.dark(one, two, holds, waits);
-    await s.heard(awake);
+    await s.dark(idle, holds);
+    await s.claim(awake, "path:src/b.ts");
+    await s.claim(awake, "path:src/a.ts", { wait: {} }).catch(() => undefined);
     const d = await open(s);
-    const boxes = await Promise.all([one, two, holds, waits, unseen, awake].map((a) => d.row(a).getByRole("checkbox").isVisible().catch(() => false)));
-    expect(boxes).toEqual([true, true, false, false, false, false]);
-    await d.row(one).getByRole("checkbox").check();
-    expect(await d.page.locator("#revoke-selected").innerText()).toBe("Revoke selected (1)");
-    await d.page.click("#select-dark");
-    await d.page.click("#revoke-selected");
-    const items = await d.page.locator("#revoke-body li").allInnerTexts();
-    expect(items.sort()).toEqual([`one (${one.id})`, `two (${two.id})`]);
-    await d.says(/open pull request/);
-    if (process.env.ALM_SHOTS) await d.page.screenshot({ path: join(process.env.ALM_SHOTS, "revoke-several.png") });
-    for (const wrong of ["", "1", "3", "two"]) {
-      await d.typed.fill(wrong);
-      expect(await d.go.isDisabled()).toBe(true);
-    }
-    await d.typed.fill("2");
-    await d.go.click();
-    await d.says("Revoked 2 of 2.");
-    expect((await s.listed()).sort()).toEqual([holds.id, waits.id, unseen.id, awake.id].sort());
+    const badge = d.row(idle).locator(".reach");
+    expect(await badge.innerText()).toBe("inactive");
+    const look = (scheme: "light" | "dark") => d.page.emulateMedia({ colorScheme: scheme }).then(() => badge.evaluate((e: any) => { const c = e.ownerDocument.defaultView.getComputedStyle(e); return [c.color, c.backgroundColor, c.borderRadius].join(" "); }));
+    expect([await look("light"), await look("dark")]).toEqual(Array(2).fill("rgb(255, 255, 255) rgb(90, 96, 106) 8px"));
+    // Nowhere does a reader find the API's word, also not in the ledger's events.
+    await until(async () => (await d.page.locator("#ledger").innerText()).includes("agent_inactive"));
+    // The one exception is the name of an API setting, in the row of the change that this test made.
+    expect((await d.page.locator("main").innerText()).replaceAll("darkAfterMs", "")).not.toMatch(/dark/i);
+
+    await d.ask(idle, unseen, holds, awake);
+    expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 4 agents?");
+    const lines = (await d.lines()).map((l) => l.replace(/\s+/g, " "));
+    const id = (a: Agent) => a.id.slice(0, 8);
+    expect(lines.slice(0, 2).sort()).toEqual([`awake ${id(awake)} active holds path:src/b.ts`, `holds ${id(holds)} inactive holds path:src/a.ts`]);
+    expect(lines.slice(2).sort()).toEqual([`idle ${id(idle)} inactive`, `unseen ${id(unseen)} unseen`]);
+    await d.says("1 of these is still active, and 1 more still holds files. Revoking frees their files, but doesn't stop their windows.");
+    await d.says("If any has an open pull request, its merge check will fail.");
+    expect(await d.dialog.innerText()).not.toMatch(/dark/i);
+    await d.cancel.click();
+    // Nothing to warn of when none is active or holds anything.
+    await d.tick(false, holds, awake);
+    await d.button.click();
+    expect(await d.page.locator("dialog .warning:visible").count()).toBe(0);
     await d.done();
   });
-
-  it("takes an agent that comes back off the list, and asks for the new number", async () => {
-    const s = await Space.create();
-    const [one, two] = [await s.agent("one"), await s.agent("two")];
-    await Promise.all([one, two].map(s.heard));
-    await s.dark(one, two);
-    const d = await open(s);
-    await d.page.click("#select-dark");
-    await d.page.click("#revoke-selected");
-    await d.typed.fill("2");
-    await s.heard(two);
-    await d.says(/^two \(.*was heard from again\. It was taken off the list\.$/);
-    expect(await d.go.isDisabled()).toBe(true);
-    await d.typed.fill("1");
-    await d.go.click();
-    await d.says("Revoked 1 of 1.");
-    expect(await s.listed()).toEqual([two.id]);
-    await d.done();
-  });
-
-  it("goes on past an agent that woke up, stops at a lost connection, and says what became of each", async () => {
-    const s = await Space.create();
-    const all = [await s.agent("a1"), await s.agent("a2"), await s.agent("a3"), await s.agent("a4")];
-    await Promise.all(all.map(s.heard));
-    await s.dark(...all);
-    const d = await open(s);
-    const [, wakes, lost] = all;
-    // The second is heard from just before its own turn. The third's request is lost.
-    await d.page.route(`**/reachability?agentId=${wakes.id}`, async (route) => (await s.heard(wakes), route.continue()));
-    await onRevoke(d.page, (route) => (route.request().postData()!.includes(lost.id) ? route.abort() : route.continue()));
-    await d.page.click("#select-dark");
-    await d.page.click("#revoke-selected");
-    await d.typed.fill("4");
-    await d.go.click();
-    await d.says("Revoked 1 of 4.");
-    await d.says(/^a2 \(.*was left alone: it was heard from again\.$/);
-    await d.says(/a3 \(.*is still listed, so it was probably not revoked/);
-    await d.says(/Not tried: a4 \(/);
-    expect((await s.listed()).sort()).toEqual(all.slice(1).map((a) => a.id).sort());
-    await d.done();
-  });
-
-  // ----- One agent -----
 
   it("offers nothing to an agent's token, and the service refuses the request made by hand", async () => {
     const s = await Space.create();
     const [a, b] = [await s.agent("east"), await s.agent("west")];
     const d = await open(s, { token: a.token });
-    expect(await d.page.locator("#agents button:visible, #agents input:visible, #revoke-bar:visible, #agents-act:visible").count()).toBe(0);
+    expect(await d.page.locator("#agents input:visible, #tick-all:visible, #revoke-ticked:visible").count()).toBe(0);
     const status = await d.page.evaluate(`fetch("/v1/workspaces/${s.name}/revoke", { method: "POST", headers: { authorization: "Bearer ${a.token}", "content-type": "application/json" }, body: JSON.stringify({ agentId: "${b.id}" }) }).then((r) => r.status)`);
     expect(status).toBe(403);
     expect(await s.listed()).toContain(b.id);
     await d.done();
   });
 
-  it("says what ends, asks for the name, revokes, and names the admin's token in the ledger", async () => {
+  it("ticks only what the reader ticks, counts it, and keeps it while the list updates", async () => {
+    const s = await Space.create();
+    const [a, b, c] = [await s.agent("east"), await s.agent("west"), await s.agent("north")];
+    await s.heard(a); // an active agent can be ticked too
+    const d = await open(s);
+    const all = d.page.locator("#tick-all");
+    const state = async () => [await d.ticks(), await d.button.innerText(), await d.button.isDisabled(), await all.isChecked(), await all.evaluate((e: any) => e.indeterminate)];
+    expect(await state()).toEqual([[], "Revoke (0)", true, false, false]);
+    await d.tick(true, a, b);
+    expect(await state()).toEqual([[a.id, b.id].sort(), "Revoke (2)", false, false, true]);
+
+    // Rows change, move and arrive, and the page's own refresh passes. A new agent is not ticked.
+    await s.claim(b, "path:src/b.ts");
+    const late = await s.agent("late");
+    await d.row(late).waitFor();
+    await d.row(b).getByText("path:src/b.ts").waitFor();
+    await new Promise((r) => setTimeout(r, 1_300));
+    expect(await state()).toEqual([[a.id, b.id].sort(), "Revoke (2)", false, false, true]);
+
+    // One that somebody else revokes disappears, and its tick with it.
+    await s.post("revoke", { agentId: b.id });
+    await d.row(b).waitFor({ state: "detached" });
+    expect(await state()).toEqual([[a.id], "Revoke (1)", false, false, true]);
+
+    // The box in the header: from some to all, and from all to none. With all ticked, a new agent makes it mixed again.
+    await all.click();
+    expect(await state()).toEqual([[a.id, c.id, late.id].sort(), "Revoke (3)", false, true, false]);
+    const later = await s.agent("later");
+    await d.row(later).waitFor();
+    expect(await state()).toEqual([[a.id, c.id, late.id].sort(), "Revoke (3)", false, false, true]);
+    await all.click();
+    await all.click();
+    expect(await state()).toEqual([[], "Revoke (0)", true, false, false]);
+    await d.done();
+  });
+
+  // ----- After the dialog: what happens to the ticks -----
+
+  it("keeps every tick and the count when it is cancelled, by button or Escape, and sends nothing", async () => {
+    const s = await Space.create();
+    const [a, b, c] = [await s.agent("east"), await s.agent("west"), await s.agent("north")];
+    const d = await open(s);
+    await d.tick(true, a, b);
+    for (const leave of [() => d.cancel.click(), () => d.page.keyboard.press("Escape")]) {
+      await d.button.click();
+      await until(async () => (await d.focused()) === "revoke-cancel"); // it starts on Cancel
+      await leave();
+      await d.dialog.waitFor({ state: "hidden" });
+      expect(await d.ticks()).toEqual([a.id, b.id].sort());
+      expect(await d.button.innerText()).toBe("Revoke (2)");
+      expect(await d.focused()).toBe("revoke-ticked");
+    }
+    expect(d.revokes()).toBe(0);
+    expect((await s.listed()).sort()).toEqual([a.id, b.id, c.id].sort());
+    await d.done();
+  });
+
+  it("removes the rows of revoked agents, and their ticks with them", async () => {
+    const s = await Space.create();
+    const [a, b, c] = [await s.agent("east"), await s.agent("west"), await s.agent("north")];
+    const d = await open(s);
+    await d.ask(a, b);
+    await d.go.click();
+    await d.says("Revoked 2 of 2.");
+    for (const x of [a, b]) await d.row(x).waitFor({ state: "detached" });
+    await d.cancel.click();
+    expect(await d.ticks()).toEqual([]);
+    expect([await d.button.innerText(), await d.button.isDisabled()]).toEqual(["Revoke (0)", true]);
+    expect(await d.focused()).toBe("agents-title"); // the button is disabled now
+    expect(await s.listed()).toEqual([c.id]);
+    await d.done();
+  });
+
+  it("leaves the rows it could not revoke, still ticked, says why for each, and can try again", async () => {
+    const s = await Space.create();
+    const all = [await s.agent("a1"), await s.agent("a2"), await s.agent("a3"), await s.agent("a4"), await s.agent("a5")];
+    const d = await open(s);
+    const [, wakes, gets, lost] = all;
+    // The second is heard from, and the third gets a lease, just before its own turn. The fourth's request is lost.
+    await d.page.route(`**/reachability?agentId=${wakes.id}`, async (route) => (await s.heard(wakes), route.continue()));
+    await d.page.route(`**/reachability?agentId=${gets.id}`, async (route) => (await s.claim(gets, "path:src/a.ts"), route.continue()), { times: 1 });
+    await onRevoke(d.page, (route) => (route.request().postData()!.includes(lost.id) ? route.abort() : route.continue()));
+    await d.ask(...all);
+    // The order is the list's, which the test does not choose: only what became of each matters.
+    await d.go.click();
+    await d.says(/^Revoked \d of 5\.$/);
+    const said = await d.dialog.innerText();
+    const left = await s.listed();
+    expect(left).toContain(lost.id);
+    expect(said).toMatch(/a4 \(.*is still listed, so it was probably not revoked/);
+    for (const a of all) expect(said).toContain(`${a.name} (`);
+    await d.cancel.click();
+    await until(async () => (await d.page.locator("#agents tr").count()) === left.length);
+    expect(await d.ticks()).toEqual([...left].sort());
+    expect(await d.button.innerText()).toBe(`Revoke (${left.length})`);
+
+    await d.page.unrouteAll();
+    await d.button.click();
+    await d.go.click();
+    await d.says(/is revoked/);
+    await until(async () => (await s.listed()).length === 0);
+    await d.done();
+  });
+
+  it("leaves alone an agent that came back or got a lease before its turn, and goes on with the rest", async () => {
+    const s = await Space.create();
+    const all = [await s.agent("a1"), await s.agent("a2"), await s.agent("a3"), await s.agent("a4")];
+    const d = await open(s);
+    await d.ask(...all);
+    const order = (await d.lines()).map((l) => all.find((a) => l.includes(a.id.slice(0, 8)))!);
+    const [, wakes, gets] = order;
+    await d.page.route(`**/reachability?agentId=${wakes.id}`, async (route) => (await s.heard(wakes), route.continue()));
+    await d.page.route(`**/reachability?agentId=${gets.id}`, async (route) => (await s.claim(gets, "path:src/a.ts"), route.continue()));
+    await d.go.click();
+    await d.says("Revoked 2 of 4.");
+    await d.says(`${wakes.name} (${wakes.id.slice(0, 8)}) was left alone: it was heard from again.`);
+    await d.says(`${gets.name} (${gets.id.slice(0, 8)}) was left alone: it was just granted path:src/a.ts.`);
+    await d.cancel.click();
+    expect(await d.ticks()).toEqual([wakes.id, gets.id].sort());
+    expect((await s.listed()).sort()).toEqual([wakes.id, gets.id].sort());
+    await d.done();
+  });
+
+  // ----- The dialog -----
+
+  it("says what ends, revokes, and names the admin's token in the ledger", async () => {
     const s = await Space.create();
     const [a, b] = [await s.agent("East lane"), await s.agent("west")];
     await s.claim(b, "path:docs/");
@@ -224,18 +324,13 @@ describe.concurrent("revoking agents from the dashboard", () => {
     const d = await open(s);
     await d.ask(a);
     const text = await d.dialog.innerText();
-    for (const part of ["Revoke East lane?", a.id, "permanent", "path:src/a.ts (exclusive)", "path:src/b.ts (shared)", "path:tests/ (exclusive)", "does not stop its process", "open pull request"]) expect(text).toContain(part);
+    for (const part of ["Revoke 1 agent?", "Permanent. Its tokens stop working.", "East lane", a.id.slice(0, 8), "active", "holds path:src/a.ts, path:src/b.ts; waits for path:tests/",
+      "It is still active. Revoking frees its files, but doesn't stop its window.", "If it has an open pull request, its merge check will fail."]) expect(text).toContain(part);
     expect(text).not.toContain("path:docs/");
-    expect(await d.go.isDisabled()).toBe(true);
-    await d.typed.fill("East");
-    expect(await d.go.isDisabled()).toBe(true);
-    await d.typed.fill("East lane");
+    expect(await d.page.locator("dialog input").count()).toBe(0); // no typing
     await d.go.click();
-    await d.says(/is revoked\. Leases ended: path:src\/a\.ts/);
-    await d.row(a).waitFor({ state: "detached" }); // the list updates by itself
-    await d.cancel.click();
-    expect(await d.page.locator("#revoke-note").innerText()).toContain("is revoked");
-    await until(async () => (await d.page.evaluate("document.activeElement.id")) === "agents-title"); // its button is gone
+    await d.says(/is revoked\. Leases ended: path:src\/a\.ts \(exclusive\), path:src\/b\.ts \(shared\)\./);
+    await d.row(a).waitFor({ state: "detached" });
     expect(await s.listed()).toEqual([b.id]);
     expect((await s.get("state")).leases.map((l: any) => l.agentId)).toEqual([b.id, b.id]);
     const row = (await s.get("ledger")).find((e: any) => e.event === "agent_revoked");
@@ -244,39 +339,26 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.done();
   });
 
-  it("sends nothing when it is cancelled, by button or Escape, and gives the focus back", async () => {
+  it("says so when an agent gets a lease while the dialog is open, and does not take a click at that moment", async () => {
     const s = await Space.create();
-    const a = await s.agent("east");
+    const [a, b] = [await s.agent("east"), await s.agent("west")];
     const d = await open(s);
-    for (const leave of [() => d.cancel.click(), () => d.page.keyboard.press("Escape")]) {
-      await d.ask(a);
-      await leave();
-      await d.dialog.waitFor({ state: "hidden" });
-      await until(async () => String(await d.page.evaluate("document.activeElement.ariaLabel")).startsWith("Revoke east"));
-    }
+    await d.ask(a, b);
+    await s.claim(b, "path:src/late.ts");
+    await d.says(/Since you opened this, west \(.*\) was granted: path:src\/late\.ts\./);
+    await d.go.evaluate((e: any) => e.click()); // a click that was already on its way
+    expect(await d.go.getAttribute("aria-disabled")).toBe("true");
     expect(d.revokes()).toBe(0);
-    expect(await s.listed()).toEqual([a.id]);
-    await d.done();
-  });
-
-  it("says so when the agent gets a lease while the dialog is open, and then asks for the name", async () => {
-    const s = await Space.create();
-    const a = await s.agent("east");
-    const d = await open(s);
-    await d.ask(a);
-    expect(await d.go.isEnabled()).toBe(true); // never heard from, holds nothing
-    await s.claim(a, "path:src/late.ts");
-    await d.says("Since you opened this, it was granted: path:src/late.ts (exclusive).");
-    expect(await d.go.isDisabled()).toBe(true);
-    await d.typed.fill("east");
+    expect((await d.lines())[0]).toContain("west"); // it moved to the top
+    await d.says("1 of these is still active. Revoking frees their files, but doesn't stop their windows.");
     await d.go.click();
-    await d.says(/is revoked\. Leases ended: path:src\/late\.ts/);
+    await d.says("Revoked 2 of 2.");
     await d.done();
   });
 
   it("asks the service again before it sends: with no live update it still stops, says what is new, and sends nothing", async () => {
     const s = await Space.create();
-    const a = await s.agent("east");
+    const [a, b, c] = [await s.agent("east"), await s.agent("west"), await s.agent("north")];
     let muted = false;
     const d = await open(s, {
       before: (page) => page.routeWebSocket(/\/live\?/, (ws) => {
@@ -284,17 +366,19 @@ describe.concurrent("revoking agents from the dashboard", () => {
         server.onMessage((m) => { if (!muted) ws.send(m); });
       }),
     });
-    await d.ask(a);
+    await d.ask(a, b, c);
     muted = true;
     await s.claim(a, "path:src/late.ts");
+    await s.post("revoke", { agentId: c.id });
     await d.go.click();
-    await d.says("Since you opened this, it was granted: path:src/late.ts (exclusive).");
+    await d.says(/Since you opened this, east \(.*\) was granted: path:src\/late\.ts\./);
+    await d.says(/north \(.*\) is already revoked\./);
     await d.says("Nothing was sent. Look again, then confirm.");
+    expect(await d.focused()).toBe("revoke-cancel");
+    expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 2 agents?");
     expect(d.revokes()).toBe(0);
-    expect(await s.listed()).toEqual([a.id]);
-    await d.typed.fill("east");
     await d.go.click();
-    await d.says(/is revoked/);
+    await d.says("Revoked 2 of 2.");
     await d.done();
   });
 
@@ -305,7 +389,21 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await onRevoke(d.page, async (route) => (await s.claim(a, "path:src/last.ts"), route.continue()));
     await d.ask(a);
     await d.go.click();
-    await d.says(/It had been granted more at the last moment, which ended too: path:src\/last\.ts/);
+    await d.says(/Granted at the last moment: path:src\/last\.ts \(exclusive\)\./);
+    await d.done();
+  });
+
+  it("reports the leases that the service ended, not those it saw before", async () => {
+    const s = await Space.create();
+    const a = await s.agent("east");
+    await s.claim(a, "path:src/a.ts");
+    const gone = (await s.claim(a, "path:src/b.ts")).lease;
+    const d = await open(s);
+    await onRevoke(d.page, async (route) => (await s.post("release", { leaseId: gone.id }, a.token), route.continue()));
+    await d.ask(a);
+    await d.go.click();
+    await d.says(/is revoked\. Leases ended: path:src\/a\.ts \(exclusive\)\.$/);
+    expect(await d.dialog.innerText()).not.toContain(gone.key);
     await d.done();
   });
 
@@ -318,6 +416,9 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.go.click();
     await d.says(/was not revoked\. This token may not do that \(403\): An agent token cannot/);
     expect(await s.listed()).toContain(a.id);
+    await d.cancel.click();
+    expect(await d.ticks()).toEqual([a.id]);
+    await d.button.click();
     await d.go.click();
     await d.says(/is revoked/);
     await d.done();
@@ -340,11 +441,41 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.go.click();
     await d.says(/is still listed, so it was probably not revoked\. Trying again is safe/);
     expect(await s.listed()).toEqual([a.id]);
+    await d.cancel.click();
     // The answer is lost.
     await onRevoke(d.page, async (route) => (await route.fetch(), route.abort()), 1);
+    await d.button.click();
     await d.go.click();
     await d.says(/The answer was lost, but .* is revoked\./);
     expect(await s.listed()).toEqual([]);
+    await d.done();
+  });
+
+  it("does not say that nothing was sent after a request whose answer was lost", async () => {
+    const s = await Space.create();
+    const [a, b] = [await s.agent("east"), await s.agent("west")];
+    const d = await open(s);
+    const down = (route: Route) => route.abort();
+    await onRevoke(d.page, down);
+    await d.ask(a);
+    await d.go.click();
+    await d.says(/is still listed, so it was probably not revoked/);
+    await d.cancel.click();
+    // A second try does not get as far as sending.
+    await d.page.route("**/reachability*", down);
+    await d.button.click();
+    await d.go.click();
+    await d.says("Nothing more was sent. The service did not answer.");
+    // The first request arrives after all.
+    await s.post("revoke", { agentId: a.id });
+    await d.says(/east \(.*is revoked\. A request sent from here got no answer, and may have done it\./);
+    expect(await d.dialog.innerText()).not.toContain("Nothing was sent");
+    await d.cancel.click();
+    // Another agent, revoked by someone else while the dialog is open: here nothing was sent.
+    await d.ask(b);
+    await s.post("revoke", { agentId: b.id });
+    await d.says(/west \(.*is already revoked\./);
+    await d.says("Nothing was sent.");
     await d.done();
   });
 
@@ -360,48 +491,46 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.done();
   });
 
-  it("shows a hostile name as text everywhere", async () => {
+  it("shows hostile and shared names as text, for one agent and for several", async () => {
     const s = await Space.create();
-    const a = await s.agent(`<img src=x onerror="document.title='owned'"><script>1</script> & "x"`);
+    const hostile = `<img src=x onerror="document.title='owned'"><script>1</script> & "x"`;
+    const [a, twin, b] = [await s.agent(hostile), await s.agent(hostile), await s.agent("east")];
     await s.claim(a, "path:src/<b>.ts");
     const d = await open(s);
-    await d.ask(a);
-    expect(await d.page.locator("#revoke-title").innerText()).toBe(`Revoke ${a.name}?`);
-    await d.typed.fill(a.name);
+    const clean = async () => {
+      expect(await d.page.locator("img, main script, dialog script, dialog b, main b").count()).toBe(0);
+      expect(await d.page.title()).toBe("Agent Lock Manager · live");
+    };
+    await d.ask(a, b);
+    const line = (await d.lines()).find((l) => l.includes(a.id.slice(0, 8)))!; // the id tells it from its twin
+    expect([line.includes(hostile), line.includes("path:src/<b>.ts")]).toEqual([true, true]);
+    await clean();
     await d.go.click();
-    await d.says(/is revoked/);
+    await d.says("Revoked 2 of 2.");
+    await d.says(`${hostile} (${a.id.slice(0, 8)}) is revoked.`);
+    await clean();
+    expect(await s.listed()).toEqual([twin.id]);
     await d.cancel.click();
-    expect(await d.page.locator("#revoke-note").innerText()).toContain(a.name);
-    expect(await d.page.locator("img, main script, dialog script, dialog b, main b").count()).toBe(0);
-    expect(await d.page.title()).toBe("Agent Lock Manager · live");
-    await d.done();
-  });
-
-  it("asks for the id when two agents share a name", async () => {
-    const s = await Space.create();
-    const [a, b] = [await s.agent("east"), await s.agent("East")];
-    await s.claim(a, "path:src/a.ts");
-    const d = await open(s);
-    await d.ask(a);
-    await d.says(/Another agent has this name\. Type the first 8 characters/);
-    await d.typed.fill("east");
-    expect(await d.go.isDisabled()).toBe(true);
-    await d.typed.fill(a.id.slice(0, 8));
+    await d.ask(twin);
     await d.go.click();
-    await d.says(/is revoked/);
-    expect(await s.listed()).toEqual([b.id]);
+    await d.says(`${hostile} (${twin.id.slice(0, 8)}) is revoked.`);
+    await clean();
     await d.done();
   });
 
-  it("warns separately about an active escalation", async () => {
+  it("warns separately, and more strongly, about an active escalation", async () => {
     const s = await Space.create();
-    const a = await s.agent("east");
+    const [a, b] = [await s.agent("east"), await s.agent("west")];
     await s.post("escalate", { reason: "drop old tables", nonce: "e1" }, a.token);
     const d = await open(s);
-    await d.ask(a);
-    await d.says(/It holds the active workspace escalation\. Revoking it lets every other agent start again at once/);
-    expect(await d.page.locator("#revoke-body .warning.severe").count()).toBe(1);
+    await d.ask(a, b);
+    await d.says(/^east \(.*\) holds the active workspace escalation\. Every other agent starts again at once/);
+    expect(await d.page.locator("#revoke-escalation.severe:visible").count()).toBe(1);
+    expect((await d.lines())[0]).toContain("holds the workspace escalation (active)");
     await d.cancel.click();
+    await d.tick(false, a);
+    await d.button.click();
+    expect(await d.page.locator("#revoke-escalation:visible").count()).toBe(0);
     await d.done();
   });
 
@@ -410,45 +539,60 @@ describe.concurrent("revoking agents from the dashboard", () => {
     const [a, b] = [await s.agent("east"), await s.agent("west")];
     await s.claim(a, "path:src/a.ts");
     const d = await open(s);
-    const focused = () => d.page.evaluate("document.activeElement.ariaLabel || document.activeElement.id") as Promise<string>;
-    for (let i = 0; i < 40 && !(await focused()).startsWith("Revoke east"); i++) await d.page.keyboard.press("Tab");
-    expect(await focused()).toContain("Revoke east");
+    const tabTo = async (name: string) => {
+      for (let i = 0; i < 40 && !(await d.focused()).startsWith(name); i++) await d.page.keyboard.press("Tab");
+      expect(await d.focused()).toContain(name);
+    };
+    await tabTo("Select east");
+    await d.page.keyboard.press("Space");
     await s.claim(b, "path:src/b.ts"); // reorders and changes the rows
     await d.row(b).getByText("path:src/b.ts").waitFor();
     await new Promise((r) => setTimeout(r, 1_300)); // longer than the page's own refresh
-    expect(await focused()).toContain("Revoke east");
+    expect(await d.focused()).toContain("Select east");
+    expect(await d.ticks()).toEqual([a.id]);
+    for (let i = 0; i < 6 && (await d.focused()) !== "revoke-ticked"; i++) await d.page.keyboard.press("Shift+Tab");
     await d.page.keyboard.press("Enter");
     await d.dialog.waitFor({ state: "visible" });
-    expect(await focused()).toBe("revoke-typed");
-    await d.page.keyboard.type("east");
+    expect(await d.focused()).toBe("revoke-cancel");
     await d.page.keyboard.press("Tab");
-    await d.page.keyboard.press("Tab");
-    expect(await focused()).toBe("revoke-go");
+    expect(await d.focused()).toBe("revoke-go");
     await d.page.keyboard.press("Enter");
     await d.says(/is revoked/);
-    expect(await focused()).toBe("revoke-cancel");
+    expect(await d.focused()).toBe("revoke-cancel");
     await d.page.keyboard.press("Enter");
     await d.dialog.waitFor({ state: "hidden" });
     expect(await s.listed()).toEqual([b.id]);
     await d.done();
   });
 
-  it("fits a narrow screen", async () => {
+  it("fits a narrow screen, and works by touch", async () => {
     const s = await Space.create();
-    const a = await s.agent("Release agent with a deliberately long display name to test wrapping");
+    const [a, b] = [await s.agent("Release agent with a deliberately long display name to test wrapping"), await s.agent("east")];
     for (let i = 0; i < 12; i++) await s.claim(a, `path:src/${"deep/".repeat(12)}${String(i).padStart(2, "0")}.ts`);
-    const d = await open(s, { viewport: { width: 390, height: 700 } });
-    const button = (await d.row(a).getByRole("button").boundingBox())!;
-    expect(button.x + button.width).toBeLessThanOrEqual(390);
-    await d.ask(a);
+    const d = await open(s, { viewport: { width: 390, height: 700 }, touch: true });
+    const inside = async (what: Locator) => {
+      const box = (await what.boundingBox())!;
+      expect([box.x >= 0, box.x + box.width <= 390]).toEqual([true, true]);
+      return box;
+    };
+    for (const tick of [d.page.locator(".tick label").first(), d.row(a).locator("label"), d.row(b).locator("label")]) {
+      const box = await inside(tick);
+      expect([box.width >= 44, box.height >= 44]).toEqual([true, true]);
+    }
+    await d.page.getByText("Select all").tap();
+    expect(await d.ticks()).toEqual([a.id, b.id].sort());
+    await d.row(b).locator("label").tap();
+    expect(await d.button.innerText()).toBe("Revoke (1)");
+    expect((await inside(d.button)).height).toBeGreaterThanOrEqual(44);
+    await d.button.tap();
+    await d.dialog.waitFor({ state: "visible" });
     expect(await d.page.evaluate("document.documentElement.scrollWidth")).toBeLessThanOrEqual(390);
-    const box = (await d.dialog.boundingBox())!;
-    expect([box.x >= 0, box.x + box.width <= 390, box.y >= 0, box.y + box.height <= 700]).toEqual([true, true, true, true]);
-    expect(await d.page.evaluate("(function (e) { return e.scrollWidth <= e.clientWidth; })(document.getElementById('revoke'))")).toBe(true);
-    if (process.env.ALM_SHOTS) await d.page.screenshot({ path: join(process.env.ALM_SHOTS, "revoke-narrow.png") });
-    await d.typed.fill(a.name);
-    await d.go.click(); // scrolls to it
+    const box = await inside(d.dialog);
+    expect([box.y >= 0, box.y + box.height <= 700]).toEqual([true, true]);
+    expect(await d.dialog.evaluate((e: any) => e.scrollWidth <= e.clientWidth)).toBe(true);
+    await d.go.tap();
     await d.says(/is revoked/);
+    expect(await s.listed()).toEqual([b.id]);
     await d.done();
   });
 });
