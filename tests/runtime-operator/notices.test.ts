@@ -60,7 +60,12 @@ async function scene(answers: string) {
   const tenant = `note${counter}x${Math.random().toString(36).slice(2, 6)}`;
   const { code } = (await call("POST", "/v1/tenants", OPERATOR, { id: tenant, reason: "test" })).body.enrollment;
   const cred = (await call("POST", `/v1/tenants/${tenant}/enroll`, undefined, { code })).body.credential as string;
-  await call("POST", `/v1/tenants/${tenant}/workspaces`, cred, { name: "main" });
+  return { ...s, tenant, cred, ...(await fill(s.url, tenant, cred)) };
+}
+
+/** Creates the workspace "main" of a tenant, up to the moment when its first message is due. */
+async function fill(url: string, tenant: string, cred: string) {
+  expect((await call("POST", `/v1/tenants/${tenant}/workspaces`, cred, { name: "main" })).status).toBeLessThan(300);
   const base = `/v1/tenants/${tenant}/workspaces/main`;
   const post = (path: string, token: string, body: unknown = {}) => call("POST", `${base}/${path}`, token, body);
   const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(`${tenant}:main`));
@@ -68,12 +73,12 @@ async function scene(answers: string) {
   const admin = (await post("tokens", cred, { role: "admin" })).body.token as string;
   await post("resources", admin, { key: "res:a", rank: 10 });
   const [holder, waiter] = await Promise.all(["holder", "waiter"].map(async (name) => (await post("agents", admin, { name })).body as { id: string; token: string }));
-  expect((await post("notice-address", admin, { kind: "slack", url: s.url })).status).toBe(200);
+  expect((await post("notice-address", admin, { kind: "slack", url })).status).toBe(200);
   await post("claim", holder.token, { key: "res:a", nonce: "h" });
   const ask = async () => (await post("claim", waiter.token, { key: "res:a", nonce: crypto.randomUUID(), wait: { pingAfterMs: 30_000 } })).body.wait;
   clock.now = (await ask()).pingAt;
   const ledger = async (...names: string[]) => ((await call("GET", `${base}/ledger?since=0`, admin)).body as any[]).filter((e) => names.includes(e.event));
-  return { ...s, tenant, base, cred, admin, holder, waiter, post, stub, clock, ask, ledger, alarm: () => runDurableObjectAlarm(stub), idle: () => idle(stub) };
+  return { base, admin, holder, waiter, post, stub, clock, ask, ledger, alarm: () => runDurableObjectAlarm(stub), idle: () => idle(stub) };
 }
 
 const noSecretInLogs = (channel: string) => expect(captured().some((line) => line.includes(channel))).toBe(false);
@@ -139,6 +144,43 @@ describe("a deleted workspace", () => {
     expect(await s.seen()).toHaveLength(1);
     expect(errors.mock.calls).toEqual([]);
     noSecretInLogs(s.channel);
+  });
+
+  it("whose name is used again does not get its messages from the old run", async () => {
+    const s = await scene("hang,200");
+    await s.alarm();
+    await s.arrived(1);
+    expect((await call("DELETE", s.base, s.cred)).status).toBe(200);
+    const again = await fill(s.url, s.tenant, s.cred);
+    s.clock.now = again.clock.now; // due by the old run's clock too
+    await s.letGo();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await s.seen()).toHaveLength(1);
+    await again.alarm(); // the new workspace's own run
+    await s.arrived(2);
+    await again.idle();
+    expect((await again.ledger("notice_delivered")).map((e) => e.detail)).toEqual(["ping: attempt 1"]);
+  });
+});
+
+describe("a workspace that is stopped for a restore", () => {
+  it("records nothing about a message that was on its way, and sends it again if the restore is called off", async () => {
+    const s = await scene("hang,200");
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const freeze = (frozen: boolean) => runInDurableObject(s.stub, (i) => void ((i as any).store.frozen = frozen));
+    await s.alarm();
+    await s.arrived(1);
+    await freeze(true);
+    await s.letGo();
+    await s.idle();
+    expect(errors.mock.calls).toEqual([]);
+    await freeze(false);
+    expect(await s.ledger("notice_delivered")).toEqual([]);
+    s.clock.now += WAIT_LIMITS.retryDelaysMs[0];
+    await s.alarm();
+    await s.arrived(2);
+    await s.idle();
+    expect((await s.ledger("notice_delivered")).map((e) => e.detail)).toEqual(["ping: attempt 2"]);
   });
 });
 

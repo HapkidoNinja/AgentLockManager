@@ -239,6 +239,9 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding, waiting }` | any |
 | POST | `claim` | `{ key, mode?, ttlMs?, etaAt?, purpose?, nonce, wait? }`. `wait: { pingAfterMs? }` says that the agent will ask again on a `conflict`, and the reply then has `wait`. Information only ([Waiting agents](docs/design.md#waiting-agents)) | agent |
 | POST | `wait/withdraw` | `{ waitId }`: the agent no longer waits. Returns `{ withdrawn: true \| false }` | agent |
+| POST | `notice-address` | `{ kind: "slack", url, dashboardUrl? }`: the Slack incoming webhook that is told when an agent has waited too long, and when that is over ([Delivery](docs/design.md#delivery)). The URL is a secret and is never shown again | admin, operator |
+| GET | `notice-address` | `{ address }`: its kind, host and delivery health, or `null` | admin, operator |
+| POST | `notice-address/remove` | `{}` | admin, operator |
 | POST | `claim/batch` | `{ keys, mode?, ttlMs?, etaAt?, purpose?, nonce }`: up to 100 keys in any order. The service sorts them and grants all or none: `granted` with `leases`, or the first refused key's claim result plus `failedKey` and `order`, with nothing new held | agent |
 | POST | `sort` | `{ keys }`: returns `{ order, invalid }`, the keys in acquisition order and those that cannot be claimed. Claims nothing | any |
 | POST | `heartbeat` | `{ etaAt? }` | agent |

@@ -73,10 +73,10 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 |---|---|---|
 | GitHub logins of agents' owners | W2 (`meta.github`) | Until the workspace is deleted |
 | GitHub logins of pull request authors | W13 | While the pull request is open, or longer if GitHub's notice of its closing is missed |
-| GitHub account names, alone or in repository and workspace names | W13, W19, R2, R4, R6, R7, L9, X5 | As the inventory says for each row |
-| Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, W21, R1, R4, R5, R7, R10 | As the inventory says for each row |
-| Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12, W20, W21, W22 | W9: 30 days by default. W20: 30 days. W7: 90 days. W5: 24 hours by default. W12: until revoked. W21 and W22: as the inventory says |
-| Personal data in branch names and file paths | W4, W5, W7, W9, W13, W14, W20, W21, W22 | As the inventory says for each row |
+| GitHub account names, alone or in repository and workspace names | W13, W19, R2, R4, R6, R7, L9, X5, X7 | As the inventory says for each row |
+| Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, W21, R1, R4, R5, R7, R10, X7 | As the inventory says for each row |
+| Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12, W20, W21, W22, X7 | W9: 30 days by default. W20: 30 days. W7: 90 days. W5: 24 hours by default. W12: until revoked. W21 and W22: as the inventory says |
+| Personal data in branch names and file paths | W4, W5, W7, W9, W13, W14, W20, W21, W22, X7 | As the inventory says for each row |
 | IP address, approximate location, client details | L9; the IP address alone also in M5 | L9: at most 7 days. M5: not stored; counted over 10-second periods |
 | Pull request descriptions and diffs | M1, M2 | Not stored; in memory while handled |
 
@@ -85,7 +85,7 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 **In place, in the code:**
 
 - Every route except the health check, the static dashboard page, GitHub's signed webhook, and enrollment and recovery with a one-time code needs a bearer credential. A deployment without its operator secret serves nothing.
-- Tokens, credentials and codes are 256-bit random values, stored only as SHA-256 hashes. The exceptions are the signing secrets of probes (W11) and of the Partner's security webhook (R9, R10), stored readable because the Service signs with them.
+- Tokens, credentials and codes are 256-bit random values, stored only as SHA-256 hashes. The exceptions are the signing secrets of probes (W11) and of the Partner's security webhook (R9, R10), stored readable because the Service signs with them, and the address of the Partner's Slack channel (W11), if it set one, stored readable because the Service sends to it.
 - Agent tokens expire after 90 days by default. Tokens can be revoked at once.
 - Tenants are separated by two independent checks, in the router and in each workspace. Refusals are logged.
 - The operator credential cannot open a tenant's workspaces or reset its credential.
@@ -108,4 +108,5 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 |---|---|---|---|
 | Cloudflare, Inc. | Hosting, storage, recovery history, logs | All rows | Not restricted by the Service |
 | GitHub, Inc. | Sends pull request notifications and receives check results, if the Partner installs the App | W13, W14, W19, X1 | GitHub's terms. [Counsel: subprocessor, or the Partner's own provider?] |
+| Slack (Slack Technologies, LLC) | Receives messages about waiting agents, if the Partner sets the address of a channel | X7 | Slack's terms with the Partner. [Counsel: subprocessor, or the Partner's own provider?] |
 | [Support channel provider] | Support messages | What the Partner sends | [LOCATION] |
