@@ -94,7 +94,7 @@ describe("a client that waits", () => {
 
   it("alm claim --wait sends the ping limit, and says once that a person was notified", async () => {
     const w = await workspace();
-    await w.inObject((instance) => void instance.engine.setNoticeAddress({ kind: "slack", url: "https://hooks.example.com/services/T0/B0/not-a-real-one" }));
+    await w.inObject((instance) => void instance.engine.setNoticeAddress({ kind: "slack", url: "https://hooks.slack.com/services/T0/B0/not-a-real-one" }));
     const h = cli(w.name, w.waiter.token);
     const running = runCli(["claim", "migrations", "--wait", "1m", "--ping-after", "30s"], h.io);
     const wait = await w.waitListed();
@@ -108,6 +108,9 @@ describe("a client that waits", () => {
     });
     while (!h.stderr().includes("notified")) await pause();
     await pause(50); // several more asks
+    // Removing the address drops the notice. Otherwise the grant would make "resolved" fall due, and a workspace with a
+    // sender would post it to Slack.
+    await w.inObject((instance) => void instance.engine.removeNoticeAddress());
     await w.holder.client.release(w.lease.id);
     expect(await running).toBe(0);
     expect(h.stderr()).toBe("alm: a person was notified about what is blocking migrations\n");
