@@ -229,7 +229,7 @@ export function waitingSuite(
   });
 
   describe("a wait ends once, as", () => {
-    itClean("lapsed, two minutes after the last ask, whatever the heartbeats say", () => {
+    itClean("lapsed, seven minutes after the last ask, whatever the heartbeats say", () => {
       hold(a, "db");
       const w = wait(b, "db");
       hold(b, "docs");
@@ -241,7 +241,7 @@ export function waitingSuite(
       expect(waits()).toEqual([]); // not listed, even before the sweep
       engine.expireStale();
       engine.expireStale();
-      expect(events("wait_ended")).toEqual([expect.objectContaining({ agentId: b, key: "db", mode: "exclusive", waitId: w.id, detail: "lapsed after 120s" })]);
+      expect(events("wait_ended")).toEqual([expect.objectContaining({ agentId: b, key: "db", mode: "exclusive", waitId: w.id, detail: "lapsed after 420s" })]);
     });
 
     itClean("lapsed, when the agent comes back too late, and a new wait starts", () => {
@@ -275,16 +275,15 @@ export function waitingSuite(
       const two = hold(a, "path:src/");
       wait(c, "path:src/");
       clock += 4 * MIN;
-      reply(c, "path:src/");
       expect(engine.takeover({ agentId: c, leaseId: two.id, probeConfirmedFree: true, nonce: nonce() }).status).toBe("granted");
-      expect(ends()).toEqual(["granted", "lapsed", "granted"]);
+      expect(ends()).toEqual(["granted", "granted"]);
 
       const three = hold(a, "docs");
       wait(d, "docs");
       release(three);
       for (const l of store.allLeases()) release(l);
       expect(engine.escalate({ agentId: d, reason: "restore", nonce: nonce() }).status).toBe("granted");
-      expect(ends()).toEqual(["granted", "lapsed", "granted", "granted"]);
+      expect(ends()).toEqual(["granted", "granted", "granted"]);
     });
 
     itClean("granted, only by a lease that covers the whole path in a sufficient mode", () => {
@@ -566,6 +565,124 @@ export function waitingSuite(
       engine.recordContact(c, "heartbeat");
       keepAsking(100 * SEC, [b, "db"]);
       expect(take().notice.holders.map((h) => [h.agentId, h.reachability, h.silent])).toEqual([[a, "dark", true], [c, "quiet", false], [d, "unseen", false]]);
+    });
+  });
+
+  describe("an agent that asks less often", () => {
+    /**
+     * b asks for what a holds at these times, up to an hour from the start. In between, the alarm wakes when it is planned
+     * and sends what is due. Without `alarm`, that is only looked at right after an ask. Times are in minutes.
+     */
+    const blocked = (asks: number[], { alarm = true, until = 60 } = {}) => {
+      address();
+      hold(a, "db");
+      const sent: [NoticeKind, number][] = [];
+      const wakes: number[] = [];
+      const send = () => {
+        for (let m = engine.takeNotice(); m; m = engine.takeNotice()) {
+          sent.push([m.notice.kind, (clock - T0) / MIN]);
+          settle(m, OK);
+        }
+      };
+      for (const next of [...asks.filter((t) => t <= until), Infinity]) {
+        const end = T0 + Math.min(next, until) * MIN;
+        for (let at = engine.nextWaitAt(); alarm && at !== undefined && at < end; at = engine.nextWaitAt()) {
+          clock = Math.max(clock, at);
+          wakes.push((clock - T0) / MIN);
+          if (wakes.length > 200) throw new Error(`the alarm spins: ${wakes.slice(-3)}`);
+          engine.expireStale();
+          send();
+        }
+        clock = end;
+        if (next === Infinity) break;
+        wait(b, "db");
+        if (!alarm) send();
+      }
+      return { sent, wakes };
+    };
+    const every = (minutes: number) => Array.from({ length: Math.floor(60 / minutes) + 1 }, (_, i) => i * minutes);
+
+    // At its limit if it asked less than 2 minutes before, and otherwise when it next asks.
+    for (const [minutes, at, atAsk] of [[1, 5, 5], [2, 5, 6], [3, 6, 6], [4, 5, 8], [6, 6, 6]]) {
+      itClean(`every ${minutes} min, blocked for an hour, is reported once, after ${at} min`, () => {
+        expect(blocked(every(minutes)).sent).toEqual([["ping", at]]);
+        expect(events("wait_started")).toHaveLength(1);
+        expect(events("wait_ended")).toEqual([]);
+      });
+      itClean(`every ${minutes} min, is reported once at its first ask from 5 min on, if only asks lead to a look`, () => {
+        expect(atAsk).toBe(Math.ceil(5 / minutes) * minutes);
+        expect(blocked(every(minutes), { alarm: false }).sent).toEqual([["ping", atAsk]]);
+      });
+    }
+
+    itClean("and crashed 2 minutes or more before its limit is not reported, and lapses", () => {
+      expect(blocked([0, 1, 2, 3])).toEqual({ sent: [], wakes: [10] }); // woken once, to lapse it
+      expect(events("wait_ended").map((e) => [e.ts, e.detail])).toEqual([[T0 + 10 * MIN, "lapsed after 600s"]]);
+      expect(events("notice_opened")).toEqual([]);
+    });
+
+    itClean("and crashed just before its limit is reported, and then that it stopped asking", () => {
+      expect(blocked([0, 1, 2, 3, 3.5]).sent).toEqual([["ping", 5], ["resolved", 10.5]]);
+      expect(ends()).toEqual(["lapsed"]);
+    });
+
+    itClean("and stops for 7 minutes starts again from nothing", () => {
+      expect(blocked([0, 7, 14, 21])).toMatchObject({ sent: [] });
+      expect(events("wait_started")).toHaveLength(4);
+      expect(ends()).toEqual(["lapsed", "lapsed", "lapsed", "lapsed"]);
+    });
+
+    itClean("does not have the alarm wake for an overdue ping, until it asks again", () => {
+      address();
+      hold(a, "db");
+      const w = wait(b, "db");
+      const lapse = { action: "set", at: w.lapsesAt };
+      expect(w.pingAt).toBeLessThan(w.lapsesAt);
+      for (const t of [0, 2 * MIN, PING - 1, PING, PING + 1, LAPSE - 1]) {
+        clock = T0 + t;
+        engine.expireStale();
+        expect(engine.takeNotice()).toBeUndefined();
+        expect([engine.planAlarm(null), engine.planAlarm(undefined)]).toEqual([lapse, lapse]); // after a request, and in the handler
+      }
+      wait(b, "db");
+      expect(engine.planAlarm(null)).toEqual({ action: "set", at: clock });
+      expect(engine.planAlarm(undefined)).toEqual({ action: "set", at: clock + EXPIRY_RETRY_MS });
+      clock += WAIT_LIMITS.freshMs; // nobody sent it, so it is left alone again
+      expect(engine.planAlarm(undefined)).toEqual({ action: "set", at: T0 + 2 * LAPSE - 1 });
+      wait(b, "db");
+      expect(deliver().waiters).toEqual([expect.objectContaining({ since: T0, askedAt: clock })]);
+    });
+
+    itClean("does not have the alarm wake for the end of a cooldown either", () => {
+      pinged();
+      engine.withdrawWait(b, waits()[0].id);
+      deliver("resolved");
+      const cooled = clock + WAIT_LIMITS.cooldownMs;
+      for (const before of [30, 24, 18, 12, 6, 3, 2]) {
+        clock = cooled - before * MIN;
+        const w = wait(c, "db");
+        expect(w.since).toBe(cooled - 30 * MIN);
+        expect(engine.nextWaitAt()).toBe(w.lapsesAt);
+      }
+      clock = cooled - MIN;
+      wait(c, "db");
+      expect(engine.nextWaitAt()).toBe(cooled); // asked for within 2 minutes of it
+      clock = cooled;
+      deliver();
+    });
+
+    itClean("is still named with others: only the wait that opens a notice must be fresh", () => {
+      address();
+      hold(a, "db");
+      wait(b, "db");
+      clock += MIN;
+      wait(c, "db");
+      clock = T0 + PING;
+      expect(engine.takeNotice()).toBeUndefined(); // b is past its limit, but not fresh
+      wait(c, "db");
+      expect(engine.takeNotice()).toBeUndefined(); // c is fresh, but not past its limit
+      clock += MIN;
+      expect(deliver().waiters.map((w) => [w.agentId, w.askedAt - T0])).toEqual([[b, 0], [c, PING]]);
     });
   });
 
@@ -1048,11 +1165,11 @@ export function waitingSuite(
     });
 
     it("leaves the leases' alarm as it is, and is not tried again at once", () => {
-      hold(a, "db", { ttlMs: 2 * MIN });
+      hold(a, "db", { ttlMs: LAPSE });
       wait(b, "db");
       const mend = breakStore();
-      expect(engine.planAlarm(null)).toEqual({ action: "set", at: T0 + 2 * MIN }); // the lease
-      clock += 2 * MIN;
+      expect(engine.planAlarm(null)).toEqual({ action: "set", at: T0 + WAIT_RETRY_MS });
+      clock += LAPSE;
       engine.expireStale();
       expect(store.allLeases()).toEqual([]);
       expect(engine.planAlarm(undefined)).toEqual({ action: "set", at: clock + WAIT_RETRY_MS });

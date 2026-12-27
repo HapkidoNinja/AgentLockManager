@@ -41,8 +41,13 @@ const MINUTE = 60 * SECOND;
 const HOUR = 60 * MINUTE;
 
 export const WAIT_LIMITS = {
-  /** A wait lapses this long after the agent last asked. A heartbeat does not count: a live agent may have moved on. */
-  lapseMs: 2 * MINUTE,
+  /**
+   * A wait lapses this long after the agent last asked. A heartbeat does not count: a live agent may have moved on. Longer
+   * than an agent often goes quiet, during a build say: a wait that lapses starts again from nothing.
+   */
+  lapseMs: 7 * MINUTE,
+  /** A wait opens a notice only this soon after the agent last asked, so that one that is gone is not reported. */
+  freshMs: 2 * MINUTE,
   /** Open waits of one agent, and of the workspace. */
   perAgent: 20,
   perWorkspace: 200,
@@ -215,6 +220,7 @@ interface Due {
 }
 
 const lapsesAt = (w: WaitRecord): number => w.askedAt + WAIT_LIMITS.lapseMs;
+const freshUntil = (w: WaitRecord): number => w.askedAt + WAIT_LIMITS.freshMs;
 const byAge = (a: WaitRecord, b: WaitRecord): number => a.since - b.since || (a.id < b.id ? -1 : 1);
 const freshMessage = (now: number): MessageState => ({ state: "waiting", createdAt: now, attempts: 0, nextAt: now });
 const isPending = (m: MessageState): boolean => m.state === "waiting" || m.state === "sending";
@@ -467,6 +473,7 @@ export class Waits {
   /**
    * What is due, now or later, and when. The one rule for the alarm and for `take`, so they cannot disagree. A ping is
    * due only while something is in the way: what was just released is not reported, though its waiter has not asked again.
+   * One that would open a notice when its wait is no longer fresh is left out, so it wakes nobody. The next ask puts it back.
    */
   private agenda(board: Board, now: number): Due[] {
     const address = this.store.getNoticeAddress();
@@ -484,7 +491,7 @@ export class Waits {
       }
     }
 
-    const open = board.notices.filter((n) => n.closedAt === undefined).map((n) => ({ n, leases: board.leasesOf(n) }));
+    const opened = board.notices.filter((n) => n.closedAt === undefined).map((n) => ({ n, leases: board.leasesOf(n) }));
     const coolUntil = (leaseId: string) =>
       board.notices.reduce((until, n) => (n.closedAt !== undefined && n.leases.includes(leaseId) ? Math.max(until, n.closedAt + WAIT_LIMITS.cooldownMs) : until), 0);
     const lastHour = board.notices.map((n) => n.openedAt).filter((at) => at > now - HOUR);
@@ -493,15 +500,16 @@ export class Waits {
     for (const w of board.waits) {
       if (w.noticeId !== undefined) continue;
       const at = this.pingAt(w, policy);
+      const open = (due: number) => void (Math.max(due, now) < freshUntil(w) && out.push({ at: due, act: "open", wait: w }));
       if (at > now) {
-        out.push({ at, act: "open", wait: w }); // what is in the way is looked at then
+        open(at); // what is in the way is looked at then
         continue;
       }
       const blockers = board.blockers(w);
       if (blockers.length === 0) continue;
-      const known = open.find(({ leases }) => blockers.some((l) => leases.has(l.id)));
+      const known = opened.find(({ leases }) => blockers.some((l) => leases.has(l.id)));
       if (known) out.push({ at, act: "join", wait: w, notice: known.n });
-      else out.push({ at: Math.max(at, pause, roomAt, Math.min(...blockers.map((l) => coolUntil(l.id)))), act: "open", wait: w });
+      else open(Math.max(at, pause, roomAt, Math.min(...blockers.map((l) => coolUntil(l.id)))));
     }
     return out;
   }

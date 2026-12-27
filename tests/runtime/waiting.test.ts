@@ -138,7 +138,7 @@ describe("the one alarm", () => {
     expect(await w.alarmAt()).toBe(again.lapsesAt);
     clock.now = again.lapsesAt;
     expect(await runDurableObjectAlarm(w.stub)).toBe(true);
-    expect((await w.events("wait_ended")).map((e: any) => [e.waitId, e.detail])).toEqual([[wait.id, "lapsed after 180s"]]);
+    expect((await w.events("wait_ended")).map((e: any) => [e.waitId, e.detail])).toEqual([[wait.id, "lapsed after 480s"]]);
     expect((await w.get("state")).leases).toEqual([expect.objectContaining({ id: lease.id })]);
     // Back to what it was: only what the workspace needs without waits.
     expect(await w.alarmAt()).toBeGreaterThanOrEqual(before!);
@@ -174,6 +174,25 @@ describe("the one alarm", () => {
     clock.now = wait.pingAt;
     expect(await runDurableObjectAlarm(w.stub)).toBe(true);
     expect(await w.alarmAt()).toBe(clock.now + EXPIRY_RETRY_MS);
+  });
+
+  it("does not wake for an overdue ping while the agent is quiet, and is planned again when it asks", async () => {
+    const w = await workspace();
+    const clock = await w.useClock();
+    const start = clock.now;
+    await w.engine((e) => void e.setNoticeAddress({ kind: "slack", url: URL_SECRET }));
+    await w.claim(w.a, "db");
+    const { wait } = await w.claim(w.b, "db", { wait: {} });
+    expect(await w.alarmAt()).toBe(wait.lapsesAt); // not at pingAt, which comes first
+    clock.now = start + 6 * MIN;
+    await runDurableObjectAlarm(w.stub); // early, for whatever reason: it goes back to sleep
+    expect(await w.alarmAt()).toBe(wait.lapsesAt);
+    const again = (await w.claim(w.b, "db", { wait: {} })).wait;
+    expect(again).toMatchObject({ id: wait.id, since: wait.since });
+    expect(await w.alarmAt()).toBe(clock.now);
+    clock.now += WAIT_LIMITS.freshMs; // nothing sent it in that time
+    await runDurableObjectAlarm(w.stub);
+    expect(await w.alarmAt()).toBe(again.lapsesAt);
   });
 });
 
