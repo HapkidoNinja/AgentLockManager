@@ -17,6 +17,7 @@ import { LIMITS } from "../core/limits";
 import { REFUSAL_LIMITS } from "../core/refusals";
 import { REFUSAL_REASONS } from "../core/types";
 import { containsQuoted, DATA_RULE, quoteUntrusted } from "../core/untrusted";
+import { WAIT_LIMITS } from "../core/waiting";
 
 export { DATA_RULE, quoteUntrusted, type QuotedText } from "../core/untrusted";
 
@@ -86,6 +87,27 @@ const ORDER_RULE =
 /** Most keys in one batch claim or sort. The engine enforces it; the schema only tells the model. */
 const MAX_BATCH = MAX_BATCH_KEYS;
 
+/** What a model must do about a wait (docs/design.md "Waiting agents"). The `claim` description carries it. */
+const WAIT_RULE =
+  "If you will keep trying after a `conflict`, pass `wait`: others then see that you wait, and a person may be told. The `conflict` carries `wait.id`. " +
+  "While you wait, claim the same key and mode again, with `wait` and no `nonce`, about once a minute. `heartbeat` does not keep a wait alive: " +
+  `it lapses ${WAIT_LIMITS.lapseMs / 60_000} minutes after your last such claim. If you stop before \`granted\`, call \`withdraw_wait\`. ` +
+  "A wait gives no priority. `wait.notifiedAt`: a person has been told. `wait.notRecorded`: nobody will be told.";
+
+/** `wait` in a claim. Strict, so that a time or a misspelt field is refused and not dropped. */
+const waitAsk = z
+  .strictObject({
+    pingAfterSeconds: z
+      .number()
+      .int()
+      .min(WAIT_LIMITS.minPingAfterMs / 1000)
+      .max(WAIT_LIMITS.maxPingAfterMs / 1000)
+      .optional()
+      .describe("How long you may be kept waiting before a person is told. Defaults to the workspace setting. Give it on every ask."),
+  })
+  .optional()
+  .describe("Pass `{}` to say that you are waiting. Only a `conflict` result records it.");
+
 function tool<S extends z.ZodObject>(def: ToolDef<S>): ToolDef<S> {
   return def;
 }
@@ -142,7 +164,7 @@ export const TOOLS = [
       "Shared to exclusive is granted only if nobody else holds it right now; otherwise the result is `upgrade_conflict`: you keep your shared lease, " +
       "and must not retry the upgrade while holding it. Release your shared lease, then claim exclusive (in rank order, waiting on `conflict` as usual). " +
       "To claim several resources, use `claim_batch`, which orders them for you; `rank_violation` carries a `message` naming the key that should have come first. " +
-      `${DATA_RULE}`,
+      `${WAIT_RULE} ${DATA_RULE}`,
     inputSchema: z.object({
       key: resourceKey,
       mode: z.enum(["exclusive", "shared"]).optional().describe("Defaults to exclusive. Shared leases coexist with other shared leases."),
@@ -158,14 +180,33 @@ export const TOOLS = [
         .max(LIMITS.purpose)
         .optional()
         .describe("What you are doing, shown to other agents as data. One line of plain text; no control or invisible characters."),
+      wait: waitAsk,
       nonce,
     }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    toCall: ({ key, mode, ttlSeconds, purpose, nonce: given }, ctx) => ({
+    toCall: ({ key, mode, ttlSeconds, purpose, wait, nonce: given }, ctx) => ({
       method: "POST",
       path: "claim",
-      body: { key, mode, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, purpose, nonce: given ?? ctx.newNonce() },
+      body: {
+        key,
+        mode,
+        ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000,
+        purpose,
+        wait: wait && { pingAfterMs: wait.pingAfterSeconds === undefined ? undefined : wait.pingAfterSeconds * 1000 },
+        nonce: given ?? ctx.newNonce(),
+      },
     }),
+  }),
+
+  tool({
+    name: "withdraw_wait",
+    title: "Stop waiting",
+    description:
+      "Says that you no longer wait for a resource. Call it as soon as you give up on one you claimed with `wait`; a grant ends the wait by itself. " +
+      "`waitId` is `wait.id` from the `conflict` result. `withdrawn: false`: you have no such wait any more. It releases no lease.",
+    inputSchema: z.object({ waitId: z.string().min(1).max(LIMITS.id).describe("`wait.id` from a `conflict` result.") }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    toCall: ({ waitId }) => ({ method: "POST", path: "wait/withdraw", body: { waitId } }),
   }),
 
   tool({
@@ -179,6 +220,7 @@ export const TOOLS = [
       "for the first key that failed (`conflict` with `holders`, `rank_violation`, `upgrade_conflict`, `unknown_resource`, `invalid_key`, `mode_not_allowed`, `escalated`), " +
       "plus `failedKey` and `order` (the keys in acquisition order). On a refusal nothing new is held and leases you already held are unchanged: wait and retry the whole batch. " +
       "Keys you already hold are refreshed, as a single claim would. Everything you already hold must sort before every key in the batch (`rank_violation` otherwise). " +
+      "A batch declares no wait. To be seen waiting, `claim` the `failedKey` alone with `wait`; once granted, release it and claim the batch again. " +
       `${DATA_RULE}`,
     inputSchema: z.object({
       keys: z.array(resourceKey).min(1).max(MAX_BATCH).describe(`1 to ${MAX_BATCH} resource keys, in any order.`),
@@ -221,7 +263,8 @@ export const TOOLS = [
     title: "Heartbeat",
     description:
       "Refreshes every live lease you hold. Call it about once a minute while you work: a lease without heartbeats expires after its TTL, " +
-      "and a lease whose heartbeat is stale can be taken over. Any call you make also tells other agents you are reachable (see `reachability`).",
+      "and a lease whose heartbeat is stale can be taken over. Any call you make also tells other agents you are reachable (see `reachability`). " +
+      "It does not keep a wait alive (see `claim`).",
     inputSchema: z.object({}),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     toCall: () => ({ method: "POST", path: "heartbeat", body: {} }),
@@ -294,7 +337,10 @@ export const TOOLS = [
   tool({
     name: "state",
     title: "Workspace state",
-    description: `Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose), and \`escalation\` when a workspace escalation is live. ${DATA_RULE}`,
+    description:
+      "Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose), and `escalation` when a workspace escalation is live. " +
+      "`waits`: agents that said they are waiting. `blockedBy` names the leases in each one's way: if one is yours, others need what you hold. " +
+      `${DATA_RULE}`,
     inputSchema: z.object({}),
     annotations: { readOnlyHint: true, openWorldHint: false },
     toCall: () => ({ method: "GET", path: "state" }),
@@ -415,6 +461,7 @@ export const SERVER_INSTRUCTIONS =
   "Workflow: `state` or `who_holds` to look, `claim` before touching a resource (`claim_batch` for several at once: the service orders them and grants all or none), " +
   "`heartbeat` about once a minute while you hold leases, " +
   "`reachability` to see whether a holder has gone dark (information only: it never frees a lease), " +
+  "`claim` with `wait` if you will keep trying after a `conflict` (ask again about once a minute; `withdraw_wait` when you stop), " +
   `\`release\` when done. ${RANK_RULE} The lock is the only safety guarantee; check the claim result before you act. ` +
   "For an operation that needs everyone else to stop (a force-push to main, a destructive migration, a production deploy), use `escalate` while holding nothing. " +
   `Your identity is your bearer token; tools never take an agent id. ${DATA_RULE}`;
