@@ -474,12 +474,13 @@ export class Waits {
   /**
    * What is due, now or later, and when. The one rule for the alarm and for `take`, so they cannot disagree. A ping is
    * due only while something is in the way: what was just released is not reported, though its waiter has not asked again.
-   * One that would open a notice when its wait is no longer fresh is left out, so it wakes nobody. The next ask puts it back.
+   * One for which no wait past its limit is still fresh is left out, so it wakes nobody. The next ask puts it back.
    */
   private agenda(board: Board, now: number): Due[] {
     const address = this.store.getNoticeAddress();
     if (!address) return []; // nobody to tell
     const pause = address.notBefore ?? 0;
+    const policy = this.host.policy();
     const out: Due[] = [];
     for (const n of board.notices) {
       if (n.done) continue;
@@ -487,8 +488,12 @@ export class Waits {
         if (isPending(n.resolved)) out.push({ at: Math.max(n.resolved.nextAt, pause), act: "send", notice: n });
       } else if (n.closedAt !== undefined) {
         out.push({ at: n.ping.nextAt, act: "settle", notice: n });
-      } else if (isPending(n.ping) && board.members(n).some((w) => board.blockers(w).length > 0)) {
-        out.push({ at: Math.max(n.ping.nextAt, pause), act: "send", notice: n });
+      } else if (isPending(n.ping)) {
+        // Tried again only while it is still true of someone: the wait that opened it may be over, or its agent gone.
+        for (const w of board.members(n)) {
+          const at = Math.max(n.ping.nextAt, pause, this.pingAt(w, policy));
+          if (Math.max(at, now) < freshUntil(w) && board.blockers(w).length > 0) out.push({ at, act: "send", notice: n });
+        }
       }
     }
 
@@ -497,7 +502,6 @@ export class Waits {
       board.notices.reduce((until, n) => (n.closedAt !== undefined && n.leases.includes(leaseId) ? Math.max(until, n.closedAt + WAIT_LIMITS.cooldownMs) : until), 0);
     const lastHour = board.notices.map((n) => n.openedAt).filter((at) => at > now - HOUR);
     const roomAt = lastHour.length < WAIT_LIMITS.noticesPerHour ? 0 : lastHour[lastHour.length - WAIT_LIMITS.noticesPerHour] + HOUR;
-    const policy = this.host.policy();
     for (const w of board.waits) {
       if (w.noticeId !== undefined) continue;
       const at = this.pingAt(w, policy);
