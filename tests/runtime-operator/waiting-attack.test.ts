@@ -261,6 +261,7 @@ describe("a merge check that is due in the same alarm as a message", () => {
     const name = "example-org.example-repo"; // the default mapping for the fixtures' repository
     const stub = env.COORDINATOR.get(env.COORDINATOR.idFromName(name));
     const clock = await clocked(stub);
+    clock.now += 10_000; // ahead of the real clock, so the runtime does not fire a due alarm before the test does
     const post = async (path: string, token: string, body: unknown) => (await call("POST", `/v1/workspaces/${name}/${path}`, token, body)).body;
     await post("resources", OPERATOR, { key: "db", rank: -1 });
     const author = await post("agents", OPERATOR, { name: "author", meta: { github: "agent-a-bot[bot]" } });
