@@ -671,7 +671,12 @@ Not built: issue 144 writes this part (the routes for the address, and the Slack
 
 ### Clients
 
-Not built: issue 145 writes this part (the client, the CLI and MCP).
+Issue 145. The client, the CLI and MCP only carry these calls: which claim records a wait, and when it ends, is decided as above.
+
+- **Client and CLI.** `claimAndWait` and `withLease` with `waitMs`, and `alm claim <key> --wait`, send `wait` on every attempt, with `pingAfterMs` when the caller gave one (`--ping-after`). Otherwise no wait is declared. The wait is withdrawn on every way out but a grant: time up, another refusal, an error, or an abort (Ctrl-C or SIGTERM). A withdrawal has 3 seconds and its failure is ignored: the wait then lapses by itself, and the result and the exit code stay what they were. After an abort, an attempt already sent has 2 seconds to answer, so that its wait can be withdrawn, and a lease it grants is released.
+- **Being told.** When a `conflict` carries `notifiedAt`, `alm` says so once on stderr (`onNotified` in the library). stdout and exit codes are as without a wait.
+- **MCP.** `claim` takes `wait` (`{}` or `{pingAfterSeconds}`), and `withdraw_wait` withdraws it. The tool text tells an agent to ask again about once a minute, to withdraw when it stops, and that a heartbeat does not keep a wait alive. `claim_batch` takes no `wait`.
+- **An older service** ignores `wait`: its `conflict` carries none, so the client waits as before and has nothing to withdraw.
 
 ### Dashboard
 
