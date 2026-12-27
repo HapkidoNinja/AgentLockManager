@@ -100,31 +100,50 @@ async function mcp(t: Tenant, token: string) {
 const READS = ["state", "ledger?since=0", "metrics", "holders?key=x", "verify", "settings", "reachability", "tokens", "probes", "grant-targets", "write-refused", "notice-address"];
 
 describe("the address", () => {
-  it("is in no reply to anyone, over HTTP or MCP, nor in a header, the ledger, the tenant's events or a log line", async () => {
+  /** A workspace that has recorded a failure and a delivery, so there is something to leak. */
+  async function used() {
     const t = await tenant("500,200");
-    await t.alarm(); // a failure, which is recorded
+    await t.alarm();
     await t.idle();
     t.clock.now += WAIT_LIMITS.retryDelaysMs[0];
-    await t.alarm(); // and a delivery
+    await t.alarm();
     await t.arrived(2);
     await t.idle();
-    // Every way to get it wrong, too: an error must not quote what it was given.
-    for (const body of [{ kind: "slack", url: `${t.url}\n` }, { kind: t.url, url: t.url }, { kind: "slack", url: [t.url] }, { kind: "slack", url: t.url.replace("http:", "ftp:") }, { kind: "slack", url: t.url.replace("127.0.0.1", "u:p@127.0.0.1") }, { kind: "slack", url: t.url, dashboardUrl: `javascript:${t.channel}` }, t.url, [t.url]]) {
-      expect((await t.post("notice-address", t.admin, body)).status, JSON.stringify(body)).toBe(400);
-    }
-    for (const token of [OPERATOR, t.cred, t.admin, t.holder.token, t.waiter.token]) {
-      for (const path of READS) for (const wrap of ["", path.includes("?") ? "&untrusted=wrap" : "?untrusted=wrap"]) await call("GET", `${t.base}/${path}${wrap}`, token);
-      for (const path of ["", "/events?since=0", "/workspaces", "/webhook"]) await call("GET", `/v1/tenants/${t.id}${path}`, token);
-    }
-    const agent = await mcp(t, t.waiter.token);
-    for (const name of ["state", "ledger", "reachability"]) await agent.tool(name);
-    await agent.close();
-    expect((await call("GET", `${t.base}/notice-address`, t.admin)).body.address).toMatchObject({ kind: "slack", host: new URL(SLACK).host, lastFailure: { status: 500 } });
-    expect(replies.length).toBeGreaterThan(100);
+    return t;
+  }
+  function expectNoLeak(t: Tenant) {
     for (const text of [...replies, ...captured()]) {
       expect(text).not.toContain(t.channel);
       expect(text).not.toContain(btoa(t.url).slice(8, 40));
     }
+  }
+
+  // One test for each credential: together they are too many requests for one test on a busy machine.
+  it.each(["operator", "tenant", "admin", "holder", "waiter"] as const)("is in no reply, header, ledger row, tenant event or log line that the %s can read", async (who) => {
+    const t = await used();
+    const token = { operator: OPERATOR, tenant: t.cred, admin: t.admin, holder: t.holder.token, waiter: t.waiter.token }[who];
+    const at = replies.length;
+    for (const path of READS) for (const wrap of ["", path.includes("?") ? "&untrusted=wrap" : "?untrusted=wrap"]) await call("GET", `${t.base}/${path}${wrap}`, token);
+    for (const path of ["", "/events?since=0", "/workspaces", "/webhook"]) await call("GET", `/v1/tenants/${t.id}${path}`, token);
+    expect(replies.length - at).toBe(2 * (2 * READS.length + 4)); // a body and headers each
+    expectNoLeak(t);
+  });
+
+  it("is in no error, however it is got wrong, and no log line", async () => {
+    const t = await used();
+    for (const body of [{ kind: "slack", url: `${t.url}\n` }, { kind: t.url, url: t.url }, { kind: "slack", url: [t.url] }, { kind: "slack", url: t.url.replace("http:", "ftp:") }, { kind: "slack", url: t.url.replace("127.0.0.1", "u:p@127.0.0.1") }, { kind: "slack", url: t.url, dashboardUrl: `javascript:${t.channel}` }, t.url, [t.url]]) {
+      expect((await t.post("notice-address", t.admin, body)).status, JSON.stringify(body)).toBe(400);
+    }
+    expect((await call("GET", `${t.base}/notice-address`, t.admin)).body.address).toMatchObject({ kind: "slack", host: new URL(SLACK).host, lastFailure: { status: 500 } });
+    expectNoLeak(t);
+  });
+
+  it("is in no answer over MCP", async () => {
+    const t = await used();
+    const agent = await mcp(t, t.waiter.token);
+    for (const name of ["state", "ledger", "reachability"]) await agent.tool(name);
+    await agent.close();
+    expectNoLeak(t);
   });
 
   it("that is changed while a retry is queued gets nothing more, and the new one no old message", async () => {
@@ -146,15 +165,24 @@ describe("the address", () => {
 });
 
 describe("another tenant", () => {
-  it("sees and ends no wait, whichever door it tries, and its own messages name nothing of this one", async () => {
-    const [mine, theirs] = [await tenant("200"), await tenant("200")];
+  const leaks = (t: Tenant) => [t.id, t.waiter.id, t.holder.id, t.channel];
+
+  it.each(["tenant", "admin", "agent", "missing", "made-up"] as const)("sees and ends no wait with its %s credential, whichever door it tries", async (which) => {
+    const [mine, theirs] = await Promise.all([tenant("200"), tenant("200")]);
+    const token = { tenant: theirs.cred, admin: theirs.admin, agent: theirs.waiter.token, missing: undefined, "made-up": "alm_made_up_token_that_is_long_enough_to_look_real" }[which];
     const at = replies.length;
-    for (const token of [theirs.cred, theirs.admin, theirs.waiter.token, undefined, "alm_made_up_token_that_is_long_enough_to_look_real"]) {
-      for (const path of READS) expect((await call("GET", `${mine.base}/${path}`, token)).status, path).toBeGreaterThanOrEqual(400);
-      for (const [path, body] of [["wait/withdraw", { waitId: mine.wait.id }], ["notice-address", { kind: "slack", url: theirs.url }], ["notice-address/remove", {}], ["claim", { key: mine.secretKey, nonce: "x", wait: {} }]] as const) {
-        expect((await call("POST", `${mine.base}/${path}`, token, body)).status, path).toBeGreaterThanOrEqual(400);
-      }
+    for (const path of READS) expect((await call("GET", `${mine.base}/${path}`, token)).status, path).toBeGreaterThanOrEqual(400);
+    for (const [path, body] of [["wait/withdraw", { waitId: mine.wait.id }], ["notice-address", { kind: "slack", url: theirs.url }], ["notice-address/remove", {}], ["claim", { key: mine.secretKey, nonce: "x", wait: {} }]] as const) {
+      expect((await call("POST", `${mine.base}/${path}`, token, body)).status, path).toBeGreaterThanOrEqual(400);
     }
+    for (const text of replies.slice(at)) for (const leak of leaks(mine)) expect(text).not.toContain(leak);
+    expect((await call("GET", `${mine.base}/state`, mine.waiter.token)).body.waits.map((w: any) => w.id)).toEqual([mine.wait.id]);
+    expect((await call("GET", `${mine.base}/notice-address`, mine.admin)).body.address).not.toBeNull();
+  });
+
+  it("is told only of its own waits, in its state and in its messages", async () => {
+    const [mine, theirs] = await Promise.all([tenant("200"), tenant("200")]);
+    const at = replies.length;
     // Their own agent, in their own workspace, with this tenant's wait id: it looks like one that never was.
     expect((await theirs.post("wait/withdraw", theirs.waiter.token, { waitId: mine.wait.id })).body).toEqual({ withdrawn: false });
     await Promise.all([mine.alarm(), theirs.alarm()]);
@@ -162,9 +190,7 @@ describe("another tenant", () => {
     await Promise.all([mine.idle(), theirs.idle()]);
     const state = (await call("GET", `${theirs.base}/state`, theirs.waiter.token)).body;
     expect(state.waits.map((w: any) => w.agentId)).toEqual([theirs.waiter.id]);
-    for (const text of [...replies.slice(at), JSON.stringify(await theirs.seen())]) {
-      for (const leak of [mine.id, mine.waiter.id, mine.holder.id, mine.channel]) expect(text).not.toContain(leak);
-    }
+    for (const text of [...replies.slice(at), JSON.stringify(await theirs.seen())]) for (const leak of leaks(mine)) expect(text).not.toContain(leak);
     expect(JSON.stringify(await mine.seen())).not.toContain(theirs.id);
     expect((await call("GET", `${mine.base}/state`, mine.waiter.token)).body.waits.map((w: any) => w.id)).toEqual([mine.wait.id]);
   });
