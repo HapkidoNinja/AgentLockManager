@@ -675,7 +675,15 @@ Not built: issue 145 writes this part (the client, the CLI and MCP).
 
 ### Dashboard
 
-Not built: issue 114 writes this part.
+Issue 114. The page shows the waiting agents under each held lease, in the resources table. It only shows them: it is read-only and decides nothing.
+
+- **Frames.** `snapshot` and `events` frames carry `waits`, the list `GET state` returns, with agent text wrapped ([Untrusted text](#untrusted-text-and-limits)).
+- **Where a wait is shown.** Under every lease in its `blockedBy`, so one wait can appear several times. Each line has the agent, the key and mode it asked for (which can differ from the holder's key), its purpose, how long it has waited since `since`, and whether a person was notified (`notifiedAt`). Oldest first. A wait with nothing in its way is under no lease.
+- **Rows for leases.** A path key can be leased without being defined, so a frame's `resources` also has one entry, with only `key` and `rank`, for each such leased key, in acquisition order. The escalation is not one: it has its banner.
+- **Live updates.** A frame follows each commit that writes a ledger row: a claim that declares or repeats a wait, a withdrawal, a grant, a release, and the alarm that lapses a wait. Delivering a notice must also be followed by one, or `notifiedAt` reaches an open page only with the next change.
+- **Between frames** the page hides a wait past `lapsesAt`, and shows no waiters under a lapsed lease, both on the service clock.
+- **Text only.** Names, keys and purposes are inserted as text nodes.
+- **Narrow screens** (up to 700 px) stack each resource's cells, so that holders and waiters get the full width.
 
 ## Monitoring
 
