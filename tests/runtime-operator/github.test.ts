@@ -498,6 +498,7 @@ describe("GitHub merge check, end to end", () => {
 
   it("keeps the history a watched pull request needs, also while it is being fetched again (docs/issues/129)", async () => {
     const { a, b, stub } = await setup();
+    await useFutureClock(stub); // issue 48: see useFutureClock
     const own = (await rest("claim", a.token, { key: "path:src/api/", nonce: "a-1" })).lease;
     await send("pull_request.opened", a.id, declaring(own));
     await settle(stub);
