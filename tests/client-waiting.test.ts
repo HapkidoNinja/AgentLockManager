@@ -1,0 +1,306 @@
+import { describe, expect, it, vi } from "vitest";
+import { runCli, type CliIo } from "../src/client/cli";
+import { AlmClient, LeaseDeniedError } from "../src/client/client";
+import type { Lease, WaitReply } from "../src/core/types";
+
+// Waiting from the client and the CLI (docs/issues/145), against a stand-in for the service: what is sent, when a wait
+// is withdrawn, and what a failed withdrawal may not change. tests/runtime/client-waiting.test.ts runs the same client
+// against the real Worker.
+
+const lease: Lease = { id: "L1", key: "migrations", agentId: "a1", mode: "exclusive", rank: 10, fencingToken: 42, grantedAt: 0, heartbeatAt: 0, ttlMs: 600_000 };
+const holders = [{ agentId: "a2", key: "migrations", mode: "exclusive", heartbeatAt: 1 }];
+const WAIT: WaitReply = { id: "W1", since: 1, lapsesAt: 420_001 };
+
+const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+interface Seen {
+  path: string;
+  body: any;
+}
+
+interface Service {
+  /** The answer to the n-th claim, from 1. Default: a conflict that carries the wait. */
+  claim?: (n: number, init: RequestInit) => Response | Promise<Response>;
+  withdraw?: (init: RequestInit) => Response | Promise<Response>;
+}
+
+/** `null`: the reply of a service without waits, or to a claim that declared none. */
+const conflict = (wait: WaitReply | null = WAIT) => reply({ status: "conflict", holders, ...(wait ? { wait } : {}) });
+const granted = () => reply({ status: "granted", lease });
+/** A request that is never answered. As with fetch, it ends only when its signal aborts. */
+const hang = (init: RequestInit) => new Promise<Response>((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true }));
+
+function service(s: Service = {}) {
+  const requests: Seen[] = [];
+  let claims = 0;
+  const fetch = async (input: string, init: RequestInit = {}) => {
+    const path = new URL(input).pathname.replace("/v1/workspaces/ws/", "");
+    requests.push({ path, body: init.body ? JSON.parse(init.body as string) : undefined });
+    if (path === "claim") return s.claim ? s.claim(++claims, init) : conflict();
+    if (path === "wait/withdraw") return s.withdraw ? s.withdraw(init) : reply({ withdrawn: true });
+    if (path === "release") return reply({ released: true });
+    return reply([lease]);
+  };
+  const paths = () => requests.map((r) => r.path);
+  const sent = (path: string) => requests.filter((r) => r.path === path).map((r) => r.body);
+  return { fetch, requests, paths, sent };
+}
+
+function client(svc: ReturnType<typeof service>, sleep: (ms: number, signal?: AbortSignal) => Promise<void> = async () => {}) {
+  let n = 0;
+  return new AlmClient({ baseUrl: "https://alm.test", workspace: "ws", token: "alm_tok", fetch: svc.fetch, sleep, retries: 0, newNonce: () => `nonce-${++n}` });
+}
+
+function cli(svc: ReturnType<typeof service>, sleep: CliIo["sleep"] = async () => {}) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const ran: string[] = [];
+  const io: CliIo = {
+    env: { ALM_URL: "https://alm.test", ALM_WORKSPACE: "ws", ALM_TOKEN: "alm_tok" },
+    stdout: (t) => void out.push(t),
+    stderr: (t) => void err.push(t),
+    sleep,
+    fetch: svc.fetch,
+    runCommand: async (command) => (ran.push(command), 0),
+  };
+  return { io, ran, stdout: () => out.join(""), stderr: () => err.join("") };
+}
+
+/** Time passes only as the client sleeps, so that "time up" is exact. */
+async function onAClock<T>(run: (sleep: (ms: number) => Promise<void>) => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    return await run(async (ms) => void vi.setSystemTime(Date.now() + ms));
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+describe("declaring a wait", () => {
+  it("is on every attempt, with the ping limit and a new nonce, and is not withdrawn once granted", async () => {
+    const svc = service({ claim: (n) => (n < 3 ? conflict() : granted()) });
+    const result = await client(svc).claimAndWait("migrations", { waitMs: 60_000, pingAfterMs: 120_000, purpose: "p" });
+    expect(result).toEqual({ status: "granted", lease });
+    expect(svc.sent("claim")).toEqual([1, 2, 3].map((n) => ({ key: "migrations", purpose: "p", wait: { pingAfterMs: 120_000 }, nonce: `nonce-${n}` })));
+    expect(svc.paths()).not.toContain("wait/withdraw");
+  });
+
+  it("sends an empty wait without a ping limit, and uses a caller's nonce only for the first attempt", async () => {
+    const svc = service({ claim: (n) => (n < 2 ? conflict() : granted()) });
+    await client(svc).claimAndWait("migrations", { waitMs: 60_000, nonce: "mine" });
+    expect(svc.sent("claim").map((b) => [b.wait, b.nonce])).toEqual([[{}, "mine"], [{}, "nonce-1"]]);
+  });
+
+  it("is left out without waitMs, which is one claim", async () => {
+    const svc = service({ claim: () => conflict(null) });
+    expect(await client(svc).claimAndWait("migrations", { pingAfterMs: 120_000 })).toEqual({ status: "conflict", holders });
+    expect(svc.requests).toEqual([{ path: "claim", body: { key: "migrations", nonce: "nonce-1" } }]);
+    await expect(client(svc).withLease("migrations", () => 1)).rejects.toBeInstanceOf(LeaseDeniedError);
+    expect(svc.sent("claim")[1]).not.toHaveProperty("wait");
+  });
+
+  it("is declared by withLease with waitMs", async () => {
+    const svc = service({ claim: (n) => (n < 2 ? conflict() : granted()) });
+    expect(await client(svc).withLease("migrations", ({ fencingToken }) => fencingToken, { waitMs: 60_000, pingAfterMs: 90_000 })).toBe(42);
+    expect(svc.sent("claim").map((b) => b.wait)).toEqual([{ pingAfterMs: 90_000 }, { pingAfterMs: 90_000 }]);
+    expect(svc.paths()).toEqual(["claim", "claim", "release"]);
+  });
+});
+
+describe("withdrawing it", () => {
+  it("happens once when the time is up", async () => {
+    const svc = service();
+    const err = await onAClock((sleep) => client(svc, sleep).withLease("migrations", () => 1, { waitMs: 5000 })).catch((e) => e);
+    expect(err).toBeInstanceOf(LeaseDeniedError);
+    expect(err.result).toEqual({ status: "conflict", holders, wait: WAIT });
+    expect(svc.paths()).toEqual(["claim", "claim", "claim", "wait/withdraw"]);
+    expect(svc.sent("wait/withdraw")).toEqual([{ waitId: "W1" }]);
+  });
+
+  it("names the latest wait, if the first one lapsed meanwhile", async () => {
+    const svc = service({ claim: (n) => (n < 2 ? conflict() : conflict({ ...WAIT, id: "W2" })) });
+    await onAClock((sleep) => client(svc, sleep).claimAndWait("migrations", { waitMs: 3000 }));
+    expect(svc.sent("wait/withdraw")).toEqual([{ waitId: "W2" }]);
+  });
+
+  it.each(["escalated", "rank_violation", "upgrade_conflict"])("happens when a later attempt is refused as %s", async (status) => {
+    const svc = service({ claim: (n) => (n < 2 ? conflict() : reply({ status })) });
+    expect(await client(svc).claimAndWait("migrations", { waitMs: 60_000 })).toEqual({ status });
+    expect(svc.paths()).toEqual(["claim", "claim", "wait/withdraw"]);
+  });
+
+  it("happens when a later attempt fails, and the failure is what comes back", async () => {
+    const svc = service({ claim: (n) => (n < 2 ? conflict() : reply({ error: "forbidden", message: "No." }, 403)) });
+    await expect(client(svc).claimAndWait("migrations", { waitMs: 60_000 })).rejects.toMatchObject({ code: "forbidden" });
+    expect(svc.paths()).toEqual(["claim", "claim", "wait/withdraw"]);
+  });
+
+  it("happens when the caller's own code fails between attempts", async () => {
+    const svc = service({ claim: () => conflict({ ...WAIT, notifiedAt: 2 }) });
+    const onNotified = () => {
+      throw new Error("callback broke");
+    };
+    await expect(client(svc).claimAndWait("migrations", { waitMs: 60_000, onNotified })).rejects.toThrow("callback broke");
+    expect(svc.paths()).toEqual(["claim", "wait/withdraw"]);
+  });
+
+  it("happens when interrupted during the pause", async () => {
+    const stop = new AbortController();
+    const svc = service();
+    const sleep = async () => stop.abort(new Error("stop"));
+    await expect(client(svc, sleep).claimAndWait("migrations", { waitMs: 60_000, signal: stop.signal })).rejects.toThrow("stop");
+    expect(svc.paths()).toEqual(["claim", "wait/withdraw"]);
+  });
+
+  it("happens when interrupted while the first attempt is on its way: the answer names the wait", async () => {
+    const stop = new AbortController();
+    const svc = service({
+      claim: async (_n, init) => {
+        stop.abort(new Error("stop"));
+        expect(init.signal!.aborted).toBe(false);
+        return conflict();
+      },
+    });
+    await expect(client(svc).claimAndWait("migrations", { waitMs: 60_000, signal: stop.signal })).rejects.toThrow("stop");
+    expect(svc.paths()).toEqual(["claim", "wait/withdraw"]);
+  });
+
+  it("releases a grant that arrives after the interruption, and runs nothing", async () => {
+    const stop = new AbortController();
+    const svc = service({ claim: (n) => (n < 2 ? conflict() : (stop.abort(new Error("stop")), granted())) });
+    const fn = vi.fn();
+    await expect(client(svc).withLease("migrations", fn, { waitMs: 60_000, signal: stop.signal })).rejects.toThrow("stop");
+    expect(fn).not.toHaveBeenCalled();
+    expect(svc.paths()).toEqual(["claim", "claim", "release"]);
+    expect(svc.sent("release")).toEqual([{ leaseId: "L1" }]);
+  });
+
+  it("does not wait for an attempt that is never answered", async () => {
+    const stop = new AbortController();
+    const svc = service({
+      claim: (n, init) => {
+        if (n < 2) return conflict();
+        setTimeout(() => stop.abort(new Error("stop")), 0);
+        return hang(init);
+      },
+    });
+    await expect(client(svc).claimAndWait("migrations", { waitMs: 60_000, signal: stop.signal })).rejects.toThrow("stop");
+    expect(svc.paths()).toEqual(["claim", "claim", "wait/withdraw"]);
+  }, 10_000);
+
+  it.each<[string, Service["withdraw"]]>([
+    ["refused", () => reply({ error: "internal", message: "boom" }, 500)],
+    ["unreachable", () => Promise.reject(new Error("offline"))],
+    ["too old to know it", () => reply({ error: "not_found" }, 404)],
+    ["rate limiting", () => reply({ error: "rate_limited", retryAfterMs: 1 }, 429)],
+    ["not answering", hang],
+  ])(
+    "may fail, the service being %s: the result and the exit code are the same",
+    async (_name, withdraw) => {
+      const svc = service({ withdraw });
+      const h = cli(svc);
+      expect(await onAClock((sleep) => runCli(["claim", "migrations", "--wait", "3s", "--", "npm", "test"], { ...h.io, sleep }))).toBe(3);
+      expect(h.stderr()).toBe("alm: lease not granted: held by a2 on migrations\n");
+      expect(h.stdout()).toBe("");
+      expect(h.ran).toEqual([]);
+      expect(svc.paths()).toContain("wait/withdraw");
+
+      const failing = service({ withdraw, claim: (n) => (n < 2 ? conflict() : reply({ error: "forbidden", message: "No." }, 403)) });
+      await expect(client(failing).claimAndWait("migrations", { waitMs: 60_000 })).rejects.toMatchObject({ code: "forbidden", message: "No." });
+    },
+    15_000,
+  );
+});
+
+describe("alm claim --wait", () => {
+  it("waits without a command too, and prints the last answer as it would without a wait", async () => {
+    const svc = service();
+    const h = cli(svc);
+    expect(await onAClock((sleep) => runCli(["claim", "migrations", "--wait", "3s", "--ping-after", "2m"], { ...h.io, sleep }))).toBe(3);
+    expect(svc.sent("claim").map((b) => b.wait)).toEqual([{ pingAfterMs: 120_000 }, { pingAfterMs: 120_000 }]);
+    expect(svc.paths().at(-1)).toBe("wait/withdraw");
+    expect(h.stdout()).toBe(`${JSON.stringify({ status: "conflict", holders }, null, 2)}\n`);
+    expect(h.stderr()).toBe("");
+  });
+
+  it("prints the lease and exits 0 when it is granted while waiting", async () => {
+    const svc = service({ claim: (n) => (n < 2 ? conflict() : granted()) });
+    const h = cli(svc);
+    expect(await runCli(["claim", "migrations", "--wait", "1h"], h.io)).toBe(0);
+    expect(h.stdout()).toBe(`${JSON.stringify({ status: "granted", lease }, null, 2)}\n`);
+  });
+
+  it.each([[[]], [["--", "npm", "test"]]])("says once, on stderr, that a person was notified (%j)", async (command) => {
+    const notified = { ...WAIT, notifiedAt: 5 };
+    const svc = service({ claim: (n) => (n === 1 ? conflict() : n < 4 ? conflict(notified) : granted()) });
+    const h = cli(svc);
+    expect(await runCli(["claim", "migrations", "--wait", "1h", ...command], h.io)).toBe(0);
+    const lines = h.stderr().split("\n").filter((l) => l.includes("notified"));
+    expect(lines).toEqual(["alm: a person was notified about what is blocking migrations"]);
+    expect(h.stdout()).not.toContain("notified");
+  });
+
+  it("is interrupted with the exit code it had before waits were declared", async () => {
+    const stop = new AbortController();
+    const svc = service();
+    const h = cli(svc, async () => stop.abort());
+    h.io.signal = stop.signal;
+    expect(await runCli(["claim", "migrations", "--wait", "1h", "--", "npm", "test"], h.io)).toBe(1);
+    expect(h.stderr()).toContain("aborted");
+    expect(h.ran).toEqual([]);
+    expect(svc.paths()).toEqual(["claim", "wait/withdraw"]);
+  });
+
+  it("declares nothing without --wait, and takes --ping-after only with it", async () => {
+    const svc = service({ claim: () => conflict(null) });
+    expect(await runCli(["claim", "migrations"], cli(svc).io)).toBe(3);
+    expect(svc.sent("claim")[0]).not.toHaveProperty("wait");
+    for (const args of [
+      ["claim", "migrations", "--ping-after", "2m"],
+      ["claim", "migrations", "--wait", "0", "--ping-after", "2m"],
+      ["claim", "a", "b", "--wait", "1m"],
+      ["claim", "a", "b", "--ping-after", "2m"],
+    ]) {
+      const h = cli(svc);
+      expect(await runCli(args, h.io), args.join(" ")).toBe(2);
+    }
+    expect(svc.requests).toHaveLength(1);
+  });
+
+  it("passes the service's refusal of a ping limit on", async () => {
+    const svc = service({ claim: () => reply({ error: "invalid_input", field: "wait.pingAfterMs", message: "too short" }, 400) });
+    const h = cli(svc);
+    expect(await runCli(["claim", "migrations", "--wait", "1m", "--ping-after", "1s"], h.io)).toBe(1);
+    expect(h.stderr()).toContain("invalid input in wait.pingAfterMs");
+  });
+});
+
+// A service from before docs/issues/143 ignores `wait`: its conflict has none, and it has no withdraw route.
+describe("against a service without waits", () => {
+  const old: Service = { withdraw: () => reply({ error: "not_found" }, 404) };
+
+  it("waits as before, until granted", async () => {
+    const svc = service({ ...old, claim: (n) => (n < 3 ? conflict(null) : granted()) });
+    const h = cli(svc);
+    expect(await runCli(["claim", "migrations", "--wait", "1h", "--ping-after", "2m", "--", "npm", "test"], h.io)).toBe(0);
+    expect(h.ran).toEqual(["npm"]);
+    expect(svc.paths()).toEqual(["claim", "claim", "claim", "release"]);
+    expect(h.stderr()).not.toContain("notified");
+  });
+
+  it("gives up as before, with nothing to withdraw", async () => {
+    const svc = service({ ...old, claim: () => conflict(null) });
+    const h = cli(svc);
+    expect(await onAClock((sleep) => runCli(["claim", "migrations", "--wait", "3s", "--", "npm", "test"], { ...h.io, sleep }))).toBe(3);
+    expect(h.stderr()).toBe("alm: lease not granted: held by a2 on migrations\n");
+    expect(svc.paths()).toEqual(["claim", "claim"]);
+  });
+});
+
+describe("a wait that was not recorded", () => {
+  it("changes nothing: the client goes on asking and has nothing to withdraw", async () => {
+    const svc = service({ claim: (n) => (n < 2 ? conflict({ notRecorded: "agent_limit" }) : conflict({ notRecorded: "workspace_limit" })) });
+    await onAClock((sleep) => client(svc, sleep).claimAndWait("migrations", { waitMs: 3000 }));
+    expect(svc.paths()).toEqual(["claim", "claim"]);
+  });
+});
