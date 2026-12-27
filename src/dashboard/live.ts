@@ -55,11 +55,13 @@ export type LiveFrame =
 interface View {
   /** The service clock at send time, so the page can show ages without trusting its own clock. */
   serverTime: number;
-  /** In acquisition order: (rank, key). */
+  /** In acquisition order: (rank, key). The defined resources, and each leased key that has no definition. */
   resources: ReturnType<CoordinationEngine["state"]>["resources"];
   leases: ReturnType<CoordinationEngine["state"]>["leases"];
   /** Which agents are active, quiet, dark or unseen, with the thresholds (docs/issues/019). Information only. */
   reachability: ReachabilityView;
+  /** Open waits, oldest first, each with the leases in its way (docs/design.md "Waiting agents"). Information only. */
+  waits: ReturnType<CoordinationEngine["state"]>["waits"];
 }
 
 /**
@@ -169,12 +171,16 @@ function send(ws: WebSocket, frame: LiveFrame): void {
 }
 
 function currentView(engine: CoordinationEngine): View {
-  const { resources, leases } = engine.state();
+  const { resources, leases, waits } = engine.state();
+  // A path key can be leased without ever being defined. The page draws holders, and who waits for them, by row.
+  const defined = new Set(resources.map((r) => r.key));
+  const undefinedKeys = new Map(leases.filter((l) => !l.escalation && !defined.has(l.key)).map((l) => [l.key, { key: l.key, rank: l.rank }]));
   return {
     serverTime: Date.now(),
-    resources: [...resources].sort((a, b) => compareOrder(a, b, engine.pathOptions())),
+    resources: [...resources, ...undefinedKeys.values()].sort((a, b) => compareOrder(a, b, engine.pathOptions())),
     leases: [...leases].sort((a, b) => compareOrder(a, b, engine.pathOptions()) || a.fencingToken - b.fencingToken),
     reachability: engine.reachability(),
+    waits,
   };
 }
 
