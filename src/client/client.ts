@@ -8,14 +8,15 @@
 // - A nonce is made per claim or takeover, and reused when the same request is retried after
 //   a network error, so a retry returns the original answer instead of acting twice.
 // - `withLease` claims, heartbeats in the background, and always releases.
+// - While it waits for a held key it says so (`wait`), and withdraws that on the way out.
 //
 // Only fetch and timers are used, so it runs in Node, Workers, Deno, Bun and browsers.
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult, WaitAsk, WaitReply, WaitView };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -141,6 +142,30 @@ export interface ClaimOptions {
   nonce?: string;
 }
 
+/** One claim of one key. A batch claim cannot declare a wait. */
+export interface SingleClaimOptions extends ClaimOptions {
+  /**
+   * Say that you will ask again until you get the key (docs/design.md "Waiting agents"). A `conflict` then
+   * carries `wait`. Ask again about once a minute, and call `withdrawWait` if you stop. A service without the
+   * feature ignores it.
+   */
+  wait?: WaitAsk;
+}
+
+/** How `claimAndWait` and `withLease` wait for a held key. */
+export interface WaitOptions extends ClaimOptions {
+  /** When the resource is held: keep trying for this long before giving up. Default 0 (one attempt, no wait declared). */
+  waitMs?: number;
+  /** Pause between attempts while waiting. Default 2000. */
+  pollMs?: number;
+  /** How long to be kept waiting before a person may be told. The workspace's setting applies when omitted. Needs `waitMs`. */
+  pingAfterMs?: number;
+  /** Aborts waiting, and withdraws the wait. */
+  signal?: AbortSignal;
+  /** Called once, when the service says a person was notified about what blocks this wait. */
+  onNotified?: () => void;
+}
+
 export interface TakeoverOptions {
   leaseId: string;
   /**
@@ -195,14 +220,10 @@ export interface WithEscalationOptions extends EscalateOptions, HoldOptions {
   pollMs?: number;
 }
 
-export interface WithLeaseOptions extends ClaimOptions {
+export interface WithLeaseOptions extends WaitOptions {
   /** Heartbeat period. Default: a third of the lease TTL, at most 60 s. */
   heartbeatIntervalMs?: number;
-  /** When the resource is held: keep trying for this long before giving up. Default 0 (fail at once). */
-  waitMs?: number;
-  /** Pause between attempts while waiting. Default 2000. */
-  pollMs?: number;
-  /** Aborts waiting, and aborts the `signal` that `fn` receives. */
+  /** Aborts waiting (withdrawing the wait), and aborts the `signal` that `fn` receives. */
   signal?: AbortSignal;
   /** Called when a background heartbeat fails. The lease is only declared lost once its TTL could have run out. */
   onHeartbeatError?: (error: unknown) => void;
@@ -220,6 +241,10 @@ export interface LeaseHandle {
 }
 
 const MAX_HEARTBEAT_MS = 60_000;
+/** After the caller aborts a wait: how long an attempt already sent may still answer, so that its wait can be withdrawn. */
+const ABORTED_ATTEMPT_GRACE_MS = 2000;
+/** Longest a withdrawal may take. Past it, the wait lapses by itself. */
+const WITHDRAW_TIMEOUT_MS = 3000;
 const RETRYABLE_STATUS = new Set([502, 503, 504]);
 
 /** Keys under `path:` name files and directories (docs/design.md, "Path resources"). The service validates them. */
@@ -261,9 +286,65 @@ export class AlmClient {
   // ----- Agent operations (agent token) -----
 
   /** One claim attempt. Conflicts and rank violations come back as results, not exceptions. */
-  claim(key: string, options: ClaimOptions = {}, signal?: AbortSignal): Promise<ClaimResult> {
+  claim(key: string, options: SingleClaimOptions = {}, signal?: AbortSignal): Promise<ClaimResult> {
     const { nonce, ...rest } = options;
     return this.request<ClaimResult>("POST", "claim", { key, ...rest, nonce: nonce ?? this.nonce() }, signal);
+  }
+
+  /**
+   * Claims `key`, asking again while it is held until it is granted or `waitMs` is up, and returns the last
+   * answer. With `waitMs` every attempt declares a wait, so that others can see it and a person may be told.
+   * The wait is withdrawn on every way out but a grant, which ends it by itself: time up, another refusal,
+   * an error, or an abort. A withdrawal that fails is ignored, because the wait then lapses by itself. A grant
+   * that arrives after an abort is released. Without `waitMs` this is one `claim`.
+   */
+  async claimAndWait(key: string, options: WaitOptions = {}): Promise<ClaimResult> {
+    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, nonce, mode, ttlMs, purpose, etaAt } = options;
+    const claimOptions = { mode, ttlMs, purpose, etaAt };
+    if (waitMs <= 0) return this.claim(key, { ...claimOptions, nonce }, signal);
+
+    // Every attempt carries the limit: one that leaves it out goes back to the workspace's setting.
+    const wait: WaitAsk = pingAfterMs === undefined ? {} : { pingAfterMs };
+    const deadline = Date.now() + waitMs;
+    let waitId: string | undefined;
+    let notified = false;
+    const attemptSignal = abortedLater(signal, ABORTED_ATTEMPT_GRACE_MS);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        signal?.throwIfAborted();
+        // The first attempt may use a caller-supplied nonce. A conflict is remembered under its nonce,
+        // so each later attempt needs a new one.
+        const result = await this.claim(key, { ...claimOptions, wait, nonce: attempt === 0 ? nonce : undefined }, attemptSignal.signal);
+        if (result.status === "granted") {
+          waitId = undefined;
+          if (signal?.aborted) await this.release(result.lease.id, AbortSignal.timeout(WITHDRAW_TIMEOUT_MS)).catch(() => false);
+          signal?.throwIfAborted();
+          return result;
+        }
+        if (result.status === "conflict" && result.wait && "id" in result.wait) {
+          waitId = result.wait.id;
+          if (result.wait.notifiedAt !== undefined && !notified) {
+            notified = true;
+            onNotified?.();
+          }
+        }
+        signal?.throwIfAborted();
+        if (result.status !== "conflict" || Date.now() + pollMs > deadline) return result;
+        await this.sleepFn(pollMs, signal);
+      }
+    } finally {
+      attemptSignal.done();
+      // Its own time limit, not the caller's signal, which may be why we are leaving.
+      if (waitId !== undefined) await this.withdrawWait(waitId, AbortSignal.timeout(WITHDRAW_TIMEOUT_MS)).catch(() => false);
+    }
+  }
+
+  /**
+   * Says that you no longer wait (`POST wait/withdraw`). `waitId` comes from a `conflict`'s `wait`. False if you
+   * have no such wait, or no longer. It releases no lease.
+   */
+  async withdrawWait(waitId: string, signal?: AbortSignal): Promise<boolean> {
+    return (await this.request<{ withdrawn: boolean }>("POST", "wait/withdraw", { waitId }, signal)).withdrawn;
   }
 
   /**
@@ -331,9 +412,10 @@ export class AlmClient {
 
   /**
    * `nextExpiryAt`: when the earliest live lease lapses, on the service clock (absent if none).
-   * `escalation`: the live workspace escalation, if any (also among `leases`).
+   * `escalation`: the live workspace escalation, if any (also among `leases`). `waits`: who said they are
+   * waiting, oldest first, each with the leases in its way (`blockedBy`). Absent from a service without the feature.
    */
-  state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease }> {
+  state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[]; waits?: WaitView[]; nextExpiryAt?: number; escalation?: Lease }> {
     return this.request("GET", "state", undefined, signal);
   }
 
@@ -464,7 +546,7 @@ export class AlmClient {
    * Claims `key`, runs `fn` while heartbeating in the background, then releases in `finally`.
    *
    * - If the resource is held and `waitMs` is 0, rejects with `LeaseDeniedError` at once. With
-   *   `waitMs`, retries (a fresh nonce each time) until it is granted or the time is up.
+   *   `waitMs`, waits as `claimAndWait` does, and rejects with it if the time is up.
    * - `fn` gets the fencing token and a signal that aborts if the lease is lost. If the lease is
    *   lost, `withLease` rejects with `LeaseLostError` even when `fn` returned normally, because
    *   what `fn` did may no longer be protected.
@@ -604,16 +686,9 @@ export class AlmClient {
   }
 
   private async acquire(key: string, options: WithLeaseOptions): Promise<Lease> {
-    const { heartbeatIntervalMs: _h, waitMs = 0, pollMs = 2000, signal, onHeartbeatError: _o, nonce, ...claimOptions } = options;
-    const deadline = Date.now() + waitMs;
-    for (let attempt = 0; ; attempt++) {
-      // The first attempt may use a caller-supplied nonce. A conflict is remembered under its nonce,
-      // so each later attempt needs a new one.
-      const result = await this.claim(key, attempt === 0 && nonce ? { ...claimOptions, nonce } : claimOptions, signal);
-      if (result.status === "granted") return result.lease;
-      if (result.status !== "conflict" || Date.now() + pollMs > deadline) throw new LeaseDeniedError(result);
-      await this.sleepFn(pollMs, signal);
-    }
+    const result = await this.claimAndWait(key, options);
+    if (result.status === "granted") return result.lease;
+    throw new LeaseDeniedError(result);
   }
 
   // ----- HTTP -----
@@ -688,6 +763,24 @@ function safeJson(text: string): unknown {
   } catch {
     return undefined;
   }
+}
+
+/** A signal that aborts `ms` after `signal` does, for the same reason. Call `done` when nothing uses it any more. */
+function abortedLater(signal: AbortSignal | undefined, ms: number): { signal: AbortSignal; done(): void } {
+  const later = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const start = () => {
+    timer = setTimeout(() => later.abort(signal!.reason), ms);
+  };
+  if (signal?.aborted) start();
+  else signal?.addEventListener("abort", start, { once: true });
+  return {
+    signal: later.signal,
+    done() {
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener("abort", start);
+    },
+  };
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

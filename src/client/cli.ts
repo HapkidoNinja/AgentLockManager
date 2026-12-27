@@ -3,6 +3,7 @@
 //
 //   alm claim migrations --ttl 10m -- npm run migrate    hold a lease while a command runs
 //   alm claim path:src/api/ --purpose "refactor"          one claim, no command (prints the lease)
+//   alm claim migrations --wait 20m --ping-after 2m       keeps asking while it is held, and says it is waiting
 //   alm claim path:README.md path:docs/design.md          several keys: one batch claim, all or none
 //   alm sort path:README.md path:docs/design.md           the keys in the service's acquisition order
 //   alm heartbeat | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
@@ -47,7 +48,7 @@ export const USAGE = `alm: client for Agent Lock Manager
 
 Usage:
   alm --version
-  alm claim <key> [--ttl 10m] [--mode exclusive|shared] [--purpose text] [--wait 30s] [--heartbeat 30s] [-- command args...]
+  alm claim <key> [--ttl 10m] [--mode exclusive|shared] [--purpose text] [--wait 30s [--ping-after 2m]] [--heartbeat 30s] [-- command args...]
   alm claim <key> <key>... [--ttl 10m] [--mode exclusive|shared] [--purpose text]
   alm sort <key>...
   alm heartbeat
@@ -66,6 +67,9 @@ Usage:
 
 With "-- command", claim holds the lease while the command runs, heartbeats in the background,
 and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
+--wait keeps asking while the key is held, and tells the service that you are waiting: others see it
+in state, and a person may be told. It is withdrawn when the time is up or on Ctrl-C. --ping-after
+is how long you may be kept waiting before that (the workspace's setting when left out).
 claim with several keys (and no command) is one batch claim: the service sorts the keys into its
 acquisition order and grants all or none. sort prints keys in that order, one per line.
 fence asks the service whether a write to <key> may go ahead under <token>. Inside such a
@@ -118,7 +122,7 @@ interface Parsed {
   rest: string[] | undefined;
 }
 
-const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "heartbeat", "since", "reason", "days", "fencing-token", "attempted-by", "nonce", "limit", "before"]);
+const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "ping-after", "heartbeat", "since", "reason", "days", "fencing-token", "attempted-by", "nonce", "limit", "before"]);
 const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "no-token", "help", "version", "json"]);
 
 function parseArgs(argv: string[]): Parsed {
@@ -186,21 +190,32 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         const options = claimOptions(p.flags);
         if (p.positional.length > 1) {
           if (p.rest !== undefined) throw new UsageError("With -- command, claim one key. To hold several keys, claim them without a command (all or none) and release each lease when done.");
-          if (p.flags.has("wait") || p.flags.has("heartbeat")) throw new UsageError("--wait and --heartbeat need -- command; a batch claim is one attempt.");
+          if (p.flags.has("wait") || p.flags.has("ping-after") || p.flags.has("heartbeat")) throw new UsageError("--wait, --ping-after and --heartbeat are for one key; a batch claim is one attempt.");
           const result = await client.claimBatch(p.positional, options, io.signal);
           out(result);
           if (result.status === "granted") return 0;
           if (result.status !== "unknown_agent") io.stderr(`alm: nothing claimed: ${result.failedKey}: ${describeRefusal(result)}\n`);
           return 3;
         }
+        const wait = str(p.flags.get("wait"));
+        const waitMs = wait ? parseDuration(wait) : undefined;
+        const pingAfter = str(p.flags.get("ping-after"));
+        if (pingAfter !== undefined && !waitMs) throw new UsageError("--ping-after needs --wait: without it no wait is declared.");
+        // The service checks the bounds of the ping limit.
+        const waiting = {
+          waitMs,
+          pingAfterMs: pingAfter === undefined ? undefined : parseDuration(pingAfter),
+          signal: io.signal,
+          onNotified: () => io.stderr(`alm: a person was notified about what is blocking ${key}\n`),
+        };
         if (p.rest === undefined) {
-          const result = await client.claim(key, options, io.signal);
-          out(result);
+          const result = await client.claimAndWait(key, { ...options, ...waiting });
+          // The wait is over by now, so it is not part of what is printed.
+          out(result.status === "conflict" ? { ...result, wait: undefined } : result);
           return result.status === "granted" ? 0 : 3;
         }
         if (p.rest.length === 0) throw new UsageError("Give a command after --.");
         const [command, ...args] = p.rest;
-        const wait = str(p.flags.get("wait"));
         const beat = str(p.flags.get("heartbeat"));
         let exit = 0;
         await client.withLease(
@@ -216,9 +231,8 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
           },
           {
             ...options,
-            waitMs: wait ? parseDuration(wait) : undefined,
+            ...waiting,
             heartbeatIntervalMs: beat ? parseDuration(beat) : undefined,
-            signal: io.signal,
             onHeartbeatError: (e) => io.stderr(`alm: heartbeat failed: ${message(e)}\n`),
           },
         );

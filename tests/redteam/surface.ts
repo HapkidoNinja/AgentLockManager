@@ -140,6 +140,7 @@ export const MCP_TOOLS: Record<string, { who: WorkspaceAccess; args: (t: Target)
   validate_fence: { who: "any", args: (t) => ({ key: t.key, fencingToken: t.fencingToken }) },
   record_gate: { who: "agent", args: () => ({ sha: "a".repeat(40), status: "passed" }) },
   report_refused_write: { who: "agent", args: (t) => ({ key: t.key, fencingToken: t.fencingToken, reason: "stale_token" }) },
+  withdraw_wait: { who: "agent", args: () => ({ waitId: "red-team" }) },
   ledger: { who: "any", args: () => ({}) },
 };
 
