@@ -45,6 +45,8 @@ async function everyAdminRoute(w: ReturnType<typeof workspace>, token: string, t
   ok(await w.post("probes", token, { prefix: `res:${tag}`, url: "https://probe.example.com/free" }));
   ok(await w.post("probes/secret", token, {}));
   ok(await w.post("probes/remove", token, { prefix: `res:${tag}` }));
+  ok(await w.post("notice-address", token, { kind: "slack", url: `https://hooks.slack.com/services/T0/B0/${tag}` }));
+  ok(await w.post("notice-address/remove", token));
   ok(await w.post("grant-targets", token, { resource: `db-${tag}`, keys: [`res:${tag}`] }));
   const { kid } = ok(await w.post("grant-targets/key", token, { resource: `db-${tag}` }));
   ok(await w.post("grant-targets/key/activate", token, { resource: `db-${tag}`, kid }));
@@ -57,6 +59,7 @@ const ADMIN_EVENTS = [
   "resource_defined", "agent_registered", "token_issued", "token_revoked", "settings_changed",
   "probe_defined", "probe_secret_issued", "probe_removed", "agent_revoked",
   "grant_target_defined", "grant_key_issued", "grant_key_activated", "grant_target_removed",
+  "notice_address_set", "notice_address_removed",
 ];
 
 describe("ledger actor through the Worker", () => {

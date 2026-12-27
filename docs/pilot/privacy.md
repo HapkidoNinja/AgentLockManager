@@ -31,7 +31,7 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | W8 | Test ("gate") results: **commit SHA**, agent, status, time, note | For the merge check, if you use gates | The newest 1,000, with no age limit |
 | W9 | The ledger: each change, with time, agent, key, lease, token, who acted, probe results, merge check results (commit SHA, verdict, pull request number), and a detail that can repeat names, purposes, reasons, labels and notes. Derived from it: for each fencing token its key (can be a **file path**), agent, lease, mode, times and how it ended | An audit trail you can read, and to tell whether a token declared on a pull request still counts | **30 days** and 100,000 rows by default; you can set 1 hour to 10 years, or no limit. Rows still in use are kept longer |
 | W10 | Probes you configure: key prefix, URL, time limits, when defined | To ask your systems whether a resource is free | Until you remove them |
-| W11 | The secret that signs probe requests, stored readable because the service must sign with it | So that your endpoint can trust the request | Until replaced, or the workspace is deleted |
+| W11 | The secret that signs probe requests, stored readable because the service must sign with it. If you set one, the address of your Slack channel for messages about waiting agents, also readable because we send to it, and how the last delivery went | So that your endpoint can trust the request, and to send those messages | Until replaced, or the workspace is deleted. The address until you remove it |
 | W12 | Each agent's last contact: time, kind of request, when it went silent | To show which agents are reachable | One entry per agent, until it is revoked |
 | W13 | Open pull requests: **repository name**, number, commit, **branch name**, **author's GitHub login**, number of files, agent and fences named, last result posted, retry state and whether we were alerted | To run the merge check | While the pull request is open and the GitHub App can see it. If GitHub's notice that it closed is lost, an hourly comparison with GitHub normally removes it; if we can no longer read the repository, it stays longer |
 | W14 | The **paths of files** changed in those pull requests | To compare them with leases | As W13 |
@@ -42,7 +42,7 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | W19 | Open pull requests we could not check because the workspace is at its limit: **repository name**, number, commit, a link to your dashboard, retry state | To put a failing check on them, and check them once there is room | While the pull request is open and left out, at most 2,000 |
 | W20 | Reports of writes that your resources refused: time, key (can be a **file path**), the token presented, the agents and leases concerned, why, and what we found. Never what was being written | To show you attempts to write without a valid lease | 30 days, and at most the newest 1,000 from trusted resources and 1,000 from other agents |
 | W21 | Agents that said they are waiting for something another agent holds: agent, key (can be a **file path**), mode, purpose, times | To show who is blocked, and by whom | Until the agent gets it or stops asking, at most 7 minutes after it last asked |
-| W22 | Messages to a person about a long wait: key, agents and leases concerned, times, and whether the message arrived. We do not send such messages yet, so nothing is stored here | To send each message once, and to say when the wait is over | At least an hour after it opened and 30 minutes after it closed, then until the workspace is next used |
+| W22 | Messages to a person about a long wait: key, agents and leases concerned, times, and whether the message arrived. Only if you set an address for them | To send each message once, and to say when the wait is over | At least an hour after it opened and 30 minutes after it closed, then until the workspace is next used |
 
 ## What we store about your organization's account
 
@@ -100,13 +100,14 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | X4 | Cloudflare keeps a recovery history of the stored data for **30 days** |
 | X5 | If a merge check keeps failing, an alert goes to our own alert channel, if we have set one up: your tenant id, workspace name, and the **repository names** and numbers of the pull requests. [Operator: name the channel and how long it keeps messages.] |
 | X6 | If you set a security webhook, we send that address a notice of what we do to your account and of changes to its credentials: ids, event, time, workspace name, role of who acted, and our reason |
+| X7 | If you set a Slack address for messages about waiting agents, we send that channel a message when an agent has waited too long, and another when it is over: the workspace name, the key (can be a **file path**), and the names, start of the ids and purposes of the agents that hold it and wait for it. Everyone in the channel can read it. We cannot remove it; your agreement with Slack applies |
 
 ## Who can see it
 
 - **Every agent and administrator of a workspace** can read its state and ledger, including other agents' purposes.
 - **Other tenants** cannot.
 - **We can.** The operator credential does not open your workspaces, but we run the deployment and control its Cloudflare account, so we have the technical ability to read or change stored data and logs. We do so only to operate, secure and support the service, or when the law requires it. See [scope and limits](scope-and-limits.md#1-the-operator-has-platform-level-access).
-- **Cloudflare** hosts the service, its storage and its logs. **GitHub** receives check results and sends pull request notifications if you install the App. See the [DPA](dpa.md#annex-c-subprocessors).
+- **Cloudflare** hosts the service, its storage and its logs. **GitHub** receives check results and sends pull request notifications if you install the App. **Slack** receives messages about waiting agents if you set an address for them. See the [DPA](dpa.md#annex-c-subprocessors).
 
 We do not restrict which country the data is stored in. [Counsel: transfers.]
 
@@ -119,7 +120,7 @@ You can delete a workspace or your whole tenant at any time, with your own crede
 - **For up to 7 days** log lines remain.
 - **For up to about an hour** notices of the deletion can still be on their way to your security webhook (R10).
 - **Indefinitely**, one record remains that a tenant with your id was deleted (R5).
-- Results on GitHub remain until you remove them, and alerts already sent to our alert channel (X5) are not removed. Uninstall the GitHub App yourself: until you do, we keep a record of the installation with your GitHub account name (R6).
+- Results on GitHub remain until you remove them, and alerts already sent to our alert channel (X5) and messages in your Slack channel (X7) are not removed. Uninstall the GitHub App yourself: until you do, we keep a record of the installation with your GitHub account name (R6).
 
 ## Your choices and rights
 

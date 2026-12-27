@@ -7,7 +7,7 @@ import worker from "../../src/index";
 // route's place in the credential matrices is in tests/redteam/surface.ts and tenancy.test.ts.
 
 const OPERATOR = env.API_TOKEN as string;
-const URL_SECRET = "https://hooks.example.com/services/T0/B0/not-a-real-one";
+const URL_SECRET = "https://hooks.slack.com/services/T0/B0/not-a-real-one";
 let counter = 0;
 
 async function call(method: string, path: string, token?: string, body?: unknown) {

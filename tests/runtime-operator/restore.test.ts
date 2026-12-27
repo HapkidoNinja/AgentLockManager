@@ -156,7 +156,7 @@ afterEach(() => {
 });
 
 describe("waiting agents across a restore (docs/issues/143)", () => {
-  const url = "https://hooks.example.com/services/T0/B0/not-a-real-one";
+  const url = "https://hooks.slack.com/services/T0/B0/not-a-real-one";
   const engineOf = <T>(ws: Ws, fn: (engine: CoordinationEngine) => T) => runInDurableObject(ws.history.stub(), (instance) => fn((instance as any).engine));
 
   it.each([

@@ -19,7 +19,7 @@ export interface OutboundPost {
 
 export type PostResult =
   | { ok: true; status: number; headers: Headers; text: string }
-  | { ok: false; error: "timeout" | "network" | "redirect" | "http_status" | "too_large"; status?: number };
+  | { ok: false; error: "timeout" | "network" | "redirect" | "http_status" | "too_large"; status?: number; /** The Retry-After header of an HTTP error, as sent. */ retryAfter?: string };
 
 /** Sends it once. Redirects are never followed, and anything but a 2xx is a failure. Never throws. */
 export async function postOnce(fetchFn: FetchLike, url: string, post: OutboundPost): Promise<PostResult> {
@@ -45,7 +45,10 @@ export async function postOnce(fetchFn: FetchLike, url: string, post: OutboundPo
     const fine = status >= 200 && status < 300;
     if (!fine || post.answerBytes === undefined) {
       void res.body?.cancel().catch(() => {});
-      return fine ? { ok: true, status, headers: res.headers, text: "" } : { ok: false, error: status >= 300 && status < 400 ? "redirect" : "http_status", status };
+      if (fine) return { ok: true, status, headers: res.headers, text: "" };
+      if (status >= 300 && status < 400) return { ok: false, error: "redirect", status };
+      const retryAfter = res.headers.get("retry-after");
+      return { ok: false, error: "http_status", status, ...(retryAfter !== null ? { retryAfter } : {}) };
     }
     try {
       const read = readBoundedBytes(res, post.answerBytes);

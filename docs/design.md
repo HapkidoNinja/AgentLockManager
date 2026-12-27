@@ -36,7 +36,7 @@
 |---|---|---|
 | operator | the deployment secret `API_TOKEN` | **tenant lifecycle**: create, list, suspend, resume and delete tenants, set their limits, bind a GitHub installation to a tenant, each change with a reason (issue 074). It never receives, rotates or resets a tenant's credential (issue 070). In the `default` tenant's workspaces (those that existed before tenants) it is also everything an admin may. In any other tenant's workspace it may do nothing (refused). |
 | tenant administrator | a tenant's credential (`almt_...`), issued when the tenant redeems its enrollment code | in its own tenant only: create and delete workspaces, delete the tenant, mint a workspace's admin token, and do everything an admin may in each of the tenant's workspaces. It cannot act as an agent or open a dashboard socket. See [Tenants](#tenants). |
-| admin | a workspace admin token | define resources, register agents, issue, list and revoke tokens, change workspace settings (path case, merge gate, retention, reachability, [waiting](#waiting-agents)), configure probes and [grant targets](#signed-grants), read state and ledger, read the pilot metrics |
+| admin | a workspace admin token | define resources, register agents, issue, list and revoke tokens, change workspace settings (path case, merge gate, retention, reachability, [waiting](#waiting-agents)), configure probes, [grant targets](#signed-grants) and the [address for notices](#delivery), read state and ledger, read the pilot metrics |
 | agent | an agent token | claim, heartbeat, get signed grants for its own leases, release, take over, escalate, record gate results (as its own agent only), report writes it refused ([Refused writes](#refused-writes)), withdraw its own [waits](#waiting-agents), read state and ledger |
 | open | none, `API_TOKEN` is unset and `ALLOW_OPEN_MODE=true` | everything; agent routes trust the body's `agentId`. Local development only. |
 
@@ -429,6 +429,7 @@ The rules live in the engine (`leaseDueAt`, `expireStale`, `planAlarm`). The Dur
 - **Exactly once.** `expireStale` deletes each lapsed lease and writes its `expire` row in one transaction. A throw rolls back every deletion with its row, and a retry finds only what is still there. `claim` sweeps first too, so re-claiming after a lapse logs the old lease's `expire` and grants a new lease id. Each lease ends with at most one `expire`, `release` or takeover. Once that transaction has committed, `expireStale` sweeps the [waits](#waiting-agents) in one of their own, which cannot undo or fail it.
 - **Planning.** `planAlarm(current)` runs synchronously after the adapter's last await, so it sees every commit, including one made while an alarm ran. It wakes for the earliest due time of any stored lease, or now if one has lapsed but not yet been swept (time moves on between a sweep and the plan), or when the next agent goes dark if that is sooner (`nextDarkAt`, see [Reachability](#reachability)), or when a [wait](#waiting-agents) next lapses or a message about one falls due (`nextWaitAt`). An alarm already set at or before that time is kept, so heartbeats and later claims never rewrite it: waking early costs one empty sweep and a re-plan. With no leases, and nothing else due, the alarm is deleted. The alarm never sleeps longer than `MAX_ALARM_DELAY_MS` (one day).
 - **Merge checks.** The adapter brings the plan forward to the next due merge check, the next retry of a [token history](#token-history) that is not complete, or the deletion of old reports of [refused writes](#refused-writes), if that is sooner, and otherwise leaves it as the engine planned it. The sweep, re-arm and dashboard frames come first; due checks are posted after them, and the plan is written again from the state as it is then. Posting handles GitHub errors itself, with backoff. Should it throw anyway, the due checks wait `EXPIRY_RETRY_MS` so a persistent fault cannot spin the alarm.
+- **Notices.** Messages about [waiting agents](#delivery) that are due begin to be sent once the alarm is planned, before the merge checks, and the handler does not wait for them. The run plans the alarm again after each message.
 - **Failure.** Inside `alarm()` the plan is always written, because the alarm that fired is cleared when the handler returns. If the sweep throws, the handler still sets a backstop alarm `EXPIRY_RETRY_MS` (30 s) ahead, logs the error and rethrows so that the platform retries. Outside the handler a failure never postpones an alarm that is already set sooner. Each socket receives only events past its cursor, so retries never repeat a dashboard frame. After a request, a failed sweep or re-arm is logged and not returned: the request's own change has already committed.
 - **Fencing.** Tokens come from a stored counter that expiry never touches, so they keep increasing across expiry, takeover and eviction, whatever the clocks do.
 - `GET state` returns `nextExpiryAt`: when the earliest live lease lapses, or nothing if no lease can lapse.
@@ -524,7 +525,7 @@ Issue 019: telling "the agent is slow" from "the agent cannot reach us". The rul
 
 ## Waiting agents
 
-Issue 143: who is waiting for what, and when a person should be told. The rules are in `src/core/waiting.ts`, and every type named here is in `src/core/types.ts`. The engine calls the rules, both stores hold the records, and the Durable Object only passes requests on and plans its alarm. **Nothing is sent yet, and no route sets an address:** see [Delivery](#delivery).
+Issue 143: who is waiting for what, and when a person should be told. The rules are in `src/core/waiting.ts`, and every type named here is in `src/core/types.ts`. The engine calls the rules, both stores hold the records, and the Durable Object only passes requests on and plans its alarm. How a message reaches a person is in [Delivery](#delivery).
 
 - **Information only (invariant 1).** No wait or notice grants, orders, delays, refuses or ends a lease, and no rule that decides about one reads them. A wait is not a place in a queue: when the lease ends, whoever claims first gets it.
 - **A fault stays inside.** The waiting code runs in a transaction of its own inside the engine's. If it throws, only its own work is undone, the fault is logged without its text, and the claim, release, expiry, revocation or restore goes on. The alarm leaves waits alone for 5 minutes then (`WAIT_RETRY_MS`). Only `POST wait/withdraw` and changes to the address, which are about nothing else, can fail because of it.
@@ -599,7 +600,7 @@ A notice is one blockage that a person is told about. It has at most two message
 
 ### Sending a notice
 
-For the sender, which runs in the workspace's alarm and never in a request. The engine decides what to send and when; the sender only makes the attempt.
+For the sender, which the workspace's alarm starts, never a request ([Delivery](#delivery)). The engine decides what to send and when; the sender only makes the attempt.
 
 ```ts
 for (let m = engine.takeNotice(); m; m = engine.takeNotice()) {   // NoticeMessage: { notice, address: { kind, url }, attempt }
@@ -630,7 +631,7 @@ One per workspace, off until it is set. A record in the `secrets` table (`notice
 
 - **The URL is a secret.** Whoever has it can write to that channel. Only `takeNotice` returns it, for the sender. Everything else, the ledger included, has the host.
 - **Another kind or URL, or removing it, drops every notice,** also one waiting for a retry. The old address gets nothing more, not even a `resolved` message. A new one hears about waits that are still open as if for the first time, without a cooldown. Setting the same URL again changes nothing, and changing only `dashboardUrl` keeps the notices.
-- **Which hosts a kind accepts** is not checked yet. That rule belongs in `checkNoticeAddress`.
+- **Which hosts a kind accepts** is checked too (`checkNoticeAddress`): for `slack`, only Slack's own ([Delivery](#delivery)).
 
 ### Waiting limits
 
@@ -667,7 +668,57 @@ Each is written in the transaction of the change it records (invariant 7). `wait
 
 ### Delivery
 
-Not built: issue 144 writes this part (the routes for the address, and the Slack sender).
+Issue 144: an admin gives the workspace the address of a Slack channel, and the workspace's alarm sends the [notices](#notices) there. The run is in `src/do/notices.ts`, one attempt in `src/do/slack.ts`, and what Slack is sent in `src/core/slack.ts`.
+
+**The routes** (a workspace admin, the tenant's administrator, and the operator in the `default` tenant). Off until an admin sets an address.
+
+```
+GET  notice-address                               {"address": null | {"kind", "host", "dashboardUrl"?, "setAt", "undelivered", "lastDeliveredAt"?, "lastFailure"?}}
+POST notice-address {"kind", "url", "dashboardUrl"?}   {"address": {...}}, as above, or 400 invalid_input
+POST notice-address/remove                        {"removed": true | false}
+```
+
+- **The URL is never shown again,** in any reply, error, ledger row or log line. A body that is not JSON gets a fixed message for the same reason: the parser's own quotes the body.
+- **Only Slack's webhook host:** `https://hooks.slack.com`, on its own port. Loopback, any port, with `ALLOW_LOCAL_PROBES` (local development). The rule is applied when the address is set and again before each attempt.
+
+**A run**
+
+- **The alarm starts it and does not wait for it.** A second alarm cannot run before the first has returned, so waiting for an address that hangs would hold up the next expiry and merge check. A request never sends anything.
+- **One at a time.** A workspace has one run, which takes, sends and settles one message after another until none is due. An alarm that fires meanwhile starts no second one.
+- **Nothing is awaited between taking a message and starting its request.** So the address cannot be changed or removed, nor the tenant suspended, in between. Taking and settling are each a transaction of their own, and the request is in neither.
+- **An attempt has 5 seconds.** Redirects are not followed, and Slack's answer is not read, only its status.
+
+| Slack answers | Then |
+|---|---|
+| 2xx | delivered |
+| nothing in 5 seconds, or the connection fails | tried again. It may have arrived |
+| 429 or 5xx | tried again. `Retry-After`, in seconds, holds back every message, for at most 30 minutes. A date is ignored (invariant 6) |
+| another 4xx, or a redirect | given up. The webhook is gone or refuses the message |
+
+- **A suspended tenant** is sent nothing. The attempt counts as failed (`suspended`) and is tried again, so a message that is still true goes out if the tenant is resumed in time.
+- **A deleted workspace** sends nothing more. A request already on its way is not called back, and its answer is ignored. The same goes for an address that is changed or removed.
+
+**If the object restarts,** the alarm that is already set starts another run:
+
+| Restart | What happens |
+|---|---|
+| after a message is taken, before it is sent | It is sent at its next retry time, after 10 seconds at first. ALM cannot tell this from the next case, so it counts as one that may have arrived: if the wait ends first, only the `resolved` message comes. |
+| after Slack has it, before that is recorded | It is sent again at that time, so **it arrives twice**. |
+| after that is recorded | Nothing is lost or repeated. |
+
+**What the message shows**
+
+- **A ping:** how long the longest wait is, the exact key, the workspace, who holds what is in the way (until when, and whether the holder has gone silent), who is waiting, and a link to the dashboard if the address was set with one. **A resolved message:** the key, and how each wait ended. There are no buttons.
+- At most 5 holders and 5 waiters are listed and the rest counted. The key in the heading is never cut. Other keys and purposes are cut at 200 characters and names at 64, and it says so.
+- **Text from agents is data (invariant 9).** Names, keys and purposes go only into `text` elements of a rich text block, in code style. There a mention or a link is an element of its own, not something written in the text, so `<!channel>` or a URL stays text. Purposes are labelled as the agent's words.
+- **The notification** (the top-level `text`, the only field that Slack parses, and all that a phone's lock screen shows) holds our own words and a duration, and no key or name.
+
+**Another kind of address,** such as Discord or email, is a sender (`NoticeSender`, a new file), its rule for the address, and an entry in `NOTICE_ADDRESS_KINDS`. The compiler asks for the first two once the entry is there. The rules for waits and notices do not change.
+
+**Limits**
+
+- A Slack webhook cannot edit an earlier message, and does not say which one it posted, so the `resolved` message is a new one and not a reply in a thread.
+- Slack's own rules for what it shows were read in its documentation, not tried: no test sends anything to Slack.
 
 ### Clients
 
@@ -720,6 +771,7 @@ GitHub webhook ──────▶ Worker (signature check, installation → t
                                                    ├─ CoordinationEngine (rules, authn/authz)
                                                    ├─ SqlStore (SQLite, transactionSync)
                                                    ├─ alarm → expireStale() (leases, then waits) → markDarkAgents() → token history retry → pruneRetention() → planAlarm() → re-arm
+                                                   │        → start sending due notices (not awaited) ──▶ Slack
                                                    │        → post due merge checks → re-arm
                                                    ├─ dashboard sockets (hibernation API)
                                                    ├─ takeover probes (signed) ──▶ probe endpoints
@@ -744,6 +796,7 @@ The engine is runtime-agnostic and tested with an in-memory store. The Durable O
 - Text validation is not Unicode normalization: visually similar characters from different scripts (homoglyphs) are accepted.
 - Conflicts are reported, not queued: callers retry. An agent can say that it is waiting ([Waiting agents](#waiting-agents)), which gives it no priority. A fair queue is issue 013.
 - Waits are what agents say. One that crashed is still listed, can be named in a message that another agent's wait opened, and keeps an open notice open, for up to 7 minutes after it last asked. It can open one itself for up to 2 minutes. An agent that asks less often than every 7 minutes is never reported, however long it is blocked. An agent that claims without `wait` is not seen waiting at all. A wait can also be held up by a rule rather than a holder (an escalation, the ranked order), and that opens no notice.
+- A message about waiting agents can arrive twice, and a `resolved` message can follow a ping that nobody saw ([Delivery](#delivery)). If every attempt fails, nobody is told: `GET notice-address` counts those and shows the last failure, and the ledger has `notice_failed`.
 - Waits add to the cost of each commit while there are any. At the limits (200 waits, 500 path leases), measured in memory on one development machine, a commit took 5 to 11 ms while none was overdue and 15 to 25 ms when all were, against 2 to 7 ms without waits. With 500 patterns that all have a wildcard near the root (`src/**/x*`) it took 70 to 120 ms. It was not measured on Cloudflare. A pending escalation becomes active only when its agent calls `escalate` again after the drain; the client's `withEscalation` and `alm escalate` poll for it.
 - Any agent may escalate, as any agent may claim `path:**` exclusively. A drain lasts as long as the holders take: agents that hold leases may keep claiming in order while it is pending. An escalation's reason is shown to every agent and is data, never an instruction.
 - Retention (issue 020) bounds the ledger and the nonce table, but the ledger is not archived: pruned rows are gone. Archiving old pages to R2 and paginated ledger reads (a `next` cursor) are not built; `GET ledger` still returns at most 500 events a read.

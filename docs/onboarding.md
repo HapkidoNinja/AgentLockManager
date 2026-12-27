@@ -192,11 +192,29 @@ curl -X POST $W/settings -H "authorization: Bearer $ACME_CRED" -d '{"reachabilit
 |---|---|---|
 | `pathCase` | `"sensitive"` | `"insensitive"` makes `src/A.ts` and `src/a.ts` one file. Set it before agents start claiming: switching to `insensitive` is refused (`"status":"refused"`) while two agents' leases would then collide. |
 | `reachability` | `{"quietAfterMs":90000,"darkAfterMs":180000}` | When an agent is shown as quiet or dark. Information only: it never ends a lease, and does not change the 3-minute takeover rule above. |
-| `waiting` | `{"pingAfterMs":300000}` | How long an agent may wait for another's lease before a message to a person falls due ([design.md](design.md#waiting-agents)). No message is sent yet. |
+| `waiting` | `{"pingAfterMs":300000}` | How long an agent may wait for another's lease before a message to a person falls due ([design.md](design.md#waiting-agents)). A message is sent only once you [set an address](#messages-about-waiting-agents). |
 | `requireGithubBinding` | `false` | When `true`, a pull request counts as an agent's only if that agent has `meta.github` and the pull request's author is that login. |
 | `mergeGate` | `"off"` | `"required"` also fails the merge check until a passed gate result is recorded for the head commit ([github-app.md](github-app.md)). Leave it off for onboarding. |
 
 `POST settings` takes any combination and applies all of it or none.
+
+### Messages about waiting agents
+
+Optional. A Slack channel can be told when an agent has waited too long for something another agent holds, and again when that is over. Only claims that say they are waiting count ([design.md](design.md#waiting-agents)).
+
+1. In Slack, create an app for your workspace, turn on **Incoming Webhooks**, and add one for the channel. **Its URL works like a password:** whoever has it can post there.
+2. Give it to the workspace. `dashboardUrl` is optional and becomes a link in each message:
+   ```bash
+   read -rs SLACK_URL    # paste the webhook URL, so that it stays out of your shell history
+   curl -X POST $W/notice-address -H "authorization: Bearer $ACME_CRED" -d @- <<< "{\"kind\":\"slack\",\"url\":\"$SLACK_URL\",\"dashboardUrl\":\"$ALM_URL/dashboard/acme/$WORKSPACE\"}"
+   # -> {"address":{"kind":"slack","host":"hooks.slack.com",...,"undelivered":0}}
+   ```
+3. Check on it with `GET $W/notice-address`: when a message last arrived, the last failure, and how many were given up. It never shows the URL, so keep that where you keep other secrets.
+
+- **What leaves the service:** the workspace's name, the key (which can be a file path), and the agents' names, the start of their ids and their purposes. Everyone in the channel can read it, and it stays in Slack after you delete the workspace.
+- **No test message is sent.** The first one comes with the first long wait. The limit is the `waiting` setting above.
+- **A message can arrive twice,** if Slack took it but its answer was lost.
+- **Stop it:** `POST $W/notice-address/remove`.
 
 ### Register an agent
 
@@ -414,6 +432,7 @@ Start with `alm doctor` (step 8).
 | `400 invalid_input`, `field: "reason"` | An operator call that changes a tenant needs a `reason` in its JSON body, `DELETE` too. |
 | `403 tenant_suspended` | The reason is in `GET $T/events`, which still works. Then ask the operator. |
 | Security webhook: nothing arrives | `GET $T/webhook` shows `lastFailure`. `redirect`: give the final URL. `http_status` 401 or 403: your endpoint refuses the signature, so check the secret and that it verifies the raw body. |
+| No Slack message about a waiting agent | `GET $W/notice-address` shows `lastFailure`. `http_status` 403, 404 or 410: the webhook or its channel is gone, so make a new one and set it. `address` is `null`: none is set. No failure at all: the agent's claim did not say that it is waiting, or its limit has not passed (`waits` in `GET $W/state`). |
 | `404 not_found` on a workspace | Hosted mode with no tenant (set `ALM_TENANT`); or, with the tenant credential, the workspace was not created (step 4). |
 | `429 rate_limited` | Wait for `retryAfterMs`, then retry. `scope` says whose limit it is: `token`, `workspace`, or `client` (your network address, shared with everyone behind it). |
 | `429 tenant_limit` | The tenant is at one of its [limits](#limits); `limit` names it. For `requestsPerMinute`, wait and retry. For the others, revoke or delete something, or ask the operator to raise it. |
@@ -445,6 +464,7 @@ See GitHub delivery responses in the App's **Advanced → Recent Deliveries** (o
 | Credential **and** recovery code lost | The operator cannot reset them. The tenant is deleted and onboarded again: the operator sends `DELETE $T {"reason":"..."}` with the operator secret, which removes every workspace, the installation bindings and the credentials ([deletion](design.md#deletion)). This cannot be undone through the API. Then onboard the tenant again from step 1, including its installation; the same tenant id is free. |
 | Agent token leaked | Revoke it (step 5), then issue another. |
 | Security webhook secret leaked | `POST $T/webhook/secret` with the current credential. Deliveries are also signed with the old one for 24 hours. |
+| Slack webhook URL leaked | Remove the webhook in Slack, which is what stops it. Then make another and `POST $W/notice-address` with it. |
 | Operator secret leaked | The operator sets a new one with `npx wrangler secret put API_TOKEN`. It does not open an enrolled tenant's workspaces, but its holder can suspend tenants and bind installations. |
 
 ## Windows PowerShell
