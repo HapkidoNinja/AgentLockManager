@@ -76,6 +76,7 @@ ALM is right in both runs: Agent B is the owner, and holds the newer grant. In t
 - **Other resources.** This is PostgreSQL 16 and its ordinary tables. A file, a cloud API or another database is as open as in the first run, unless it checks grants itself.
 - **Something to put in production.** The enforcement is a prototype. It still needs a security, recovery and operational review.
 - **Calling a grant back.** ALM cannot. Agent A is stopped because Agent B has entered the database. Until a new owner enters, an old grant works until it expires.
+- **A known failure with expired grants.** If the database's clock steps back while the operator process hangs for longer than 2 seconds, **an expired grant can be accepted**. This is unresolved, and CI has a test that shows it happening ([open issue 1](guarantees.md#open-issues)). It concerns expiry only. The refusal in this demo compares generations, not times.
 - **Agent A's mistakes while it was the owner.** Whatever it wrote before the takeover stays.
 - **A deployed service.** ALM runs locally here.
 
