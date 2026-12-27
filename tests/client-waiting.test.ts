@@ -28,12 +28,13 @@ interface Service {
 const conflict = (wait: WaitReply | null = WAIT) => reply({ status: "conflict", holders, ...(wait ? { wait } : {}) });
 const granted = () => reply({ status: "granted", lease });
 /** A request that is never answered. As with fetch, it ends only when its signal aborts. */
-const hang = (init: RequestInit) => new Promise<Response>((_, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true }));
+const hang = (init: RequestInit) => new Promise<Response>((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true }));
 
 function service(s: Service = {}) {
   const requests: Seen[] = [];
   let claims = 0;
   const fetch = async (input: string, init: RequestInit = {}) => {
+    init.signal?.throwIfAborted(); // as fetch does: nothing is sent
     const path = new URL(input).pathname.replace("/v1/workspaces/ws/", "");
     requests.push({ path, body: init.body ? JSON.parse(init.body as string) : undefined });
     if (path === "claim") return s.claim ? s.claim(++claims, init) : conflict();
