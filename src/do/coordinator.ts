@@ -13,6 +13,7 @@ import { GitHubWatcher, type TrackRequest } from "../github/watcher";
 import { checkAgentQuota, DEFAULT_TENANT, limitsFor, TENANT_ADMIN_HEADER, TENANT_AGENT_LIMIT_HEADER, TENANT_HEADER, TenantError, tenantOfDoName } from "../core/tenancy";
 import { RESOLVE_CACHE_MS } from "../tenancy/limits";
 import { errorFields, opsEvent, securityEvent } from "../ops/events";
+import { deliverNotices } from "./notices";
 import { runProbes } from "./prober";
 import type { TenantRegistry } from "./registry";
 import { WorkspaceRestore, type PrepareReply } from "./restore";
@@ -77,6 +78,10 @@ export const ROUTES: Record<string, Operation> = {
   "POST takeover": "takeover",
   "POST escalate": "escalate", // workspace escalation for a destructive operation (docs/issues/017): agent token
   "POST wait/withdraw": "withdraw_wait", // the agent no longer waits (docs/design.md "Waiting agents"): agent token
+  // Where messages about waiting agents go (docs/issues/144): admin only. The URL is a secret, so no reply has it.
+  "GET notice-address": "manage_notice_address",
+  "POST notice-address": "manage_notice_address",
+  "POST notice-address/remove": "manage_notice_address",
   // Server-side probes (docs/issues/016): admin only. A probe's secret is returned once, when issued.
   "GET probes": "manage_probes",
   "POST probes": "manage_probes",
@@ -121,6 +126,8 @@ export class Coordinator extends DurableObject<Env> {
   private historyRetryAt = 0;
   /** After a fault in deleting old reports of refused writes: not again before this. In memory, so that it cannot spin the alarm. */
   private refusalRetryAt = 0;
+  /** The run that is sending messages about waiting agents, if one is (docs/issues/144). In memory: after a restart the alarm starts another. */
+  private noticeRun?: object;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -149,6 +156,7 @@ export class Coordinator extends DurableObject<Env> {
     this.buildTokenHistory();
     this.limiter = new RateLimiter();
     this.liveTickets = new LiveTickets();
+    this.noticeRun = undefined; // a run over the storage that was emptied stops
   }
 
   /**
@@ -363,6 +371,14 @@ export class Coordinator extends DurableObject<Env> {
           requireFields({ ...body, agentId }, ["agentId", "waitId"]);
           result = this.engine.withdrawWait(agentId!, body.waitId);
           break;
+        case "GET notice-address":
+          return read({ address: this.engine.noticeAddress() ?? null });
+        case "POST notice-address":
+          result = { address: this.engine.setNoticeAddress(body, principal) };
+          break;
+        case "POST notice-address/remove":
+          result = { removed: this.engine.removeNoticeAddress(principal) };
+          break;
         case "GET probes":
           return read(this.engine.listProbes());
         case "POST probes":
@@ -432,7 +448,8 @@ export class Coordinator extends DurableObject<Env> {
    * Safe to retry: expiry is one idempotent transaction, and each socket is only sent events
    * past its cursor. The alarm is re-armed even when expiry throws; then the error is logged
    * and rethrown so the platform retries, with the re-armed alarm as a backstop.
-   * The sweep also lapses the waits of agents that stopped asking (docs/issues/143).
+   * The sweep also lapses the waits of agents that stopped asking (docs/issues/143). Messages about waiting agents
+   * that are due begin to be sent, and nothing here waits for them (docs/issues/144).
    * It also records agents that have gone dark (docs/issues/019), which never touches a lease,
    * tries again to complete the token history if it is not (docs/issues/129), and posts the merge
    * checks that are due (docs/issues/007). Posting never throws: GitHub failures are kept and
@@ -465,6 +482,7 @@ export class Coordinator extends DurableObject<Env> {
     await this.armAlarm(undefined, failure !== undefined);
     // Sockets are re-checked against the operator secret as it is now (docs/issues/011).
     broadcastLedger(this.ctx, this.engine, await this.operatorHash());
+    this.sendNotices();
     if (this.github.nextDueAt() !== undefined) {
       let postFailed = false;
       try {
@@ -480,6 +498,32 @@ export class Coordinator extends DurableObject<Env> {
     }
     // Not `failure` itself: the platform logs an uncaught error's message, which can quote stored text (docs/issues/079).
     if (failure !== undefined) throw new Error("The alarm failed and will be retried; the cause is logged above.");
+  }
+
+  /**
+   * Starts sending the messages about waiting agents that are due (docs/issues/144), unless a run is under way: that one
+   * takes them. From the alarm only, never a request. Not awaited: a second alarm cannot run before the first has
+   * returned, so an address that hangs would hold up the next expiry and merge check. The object stays in memory while a
+   * request is open, and if it restarts all the same, the alarm already set starts another run.
+   */
+  private sendNotices(): void {
+    if (this.noticeRun) return;
+    const run = (this.noticeRun = {});
+    const name = this.ctx.id.name;
+    const done = deliverNotices(this.engine, {
+      allowLocal: allowLocalProbes(this.env),
+      ...(name !== undefined ? { workspace: name.slice(name.indexOf(":") + 1) } : {}), // the reader knows their tenant
+      current: () => this.noticeRun === run && !this.store.frozen,
+      suspended: () => this.tenant?.suspended === true,
+      committed: async () => this.afterCommit(await this.operatorHash()),
+    })
+      .catch((err) => {
+        console.error("waiting agents: a delivery run failed", errorFields(err));
+      })
+      .finally(() => {
+        if (this.noticeRun === run) this.noticeRun = undefined;
+      });
+    this.ctx.waitUntil(done);
   }
 
   // GitHub merge check (docs/issues/007). RPC only: the Worker calls these after verifying a
@@ -884,7 +928,12 @@ function rateLimited(d: Extract<RateDecision, { ok: false }>): Response {
 /** A JSON object body, or {} when there is none. */
 function parseBody(text: string): Record<string, any> {
   if (!text) return {};
-  const body = JSON.parse(text) as unknown;
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new Error("The body is not valid JSON."); // the parser's own message quotes the body, which can hold a secret
+  }
   if (body === null || typeof body !== "object" || Array.isArray(body)) throw new InputError("body", "The body must be a JSON object.");
   return body as Record<string, any>;
 }

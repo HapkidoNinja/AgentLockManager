@@ -111,6 +111,14 @@ if (!(globalThis as any).__almLogGuardInstalled) {
     return spy;
   };
 
+  // No test may reach the real Slack (docs/issues/144). One that uses its host stubs fetch, which goes before this.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const { host } = new URL(input instanceof Request ? input.url : String(input));
+    if (host === "slack.com" || host.endsWith(".slack.com")) throw new Error("A test tried to reach the real Slack.");
+    return realFetch(input, init);
+  }) as typeof fetch;
+
   const real = worker.fetch;
   worker.fetch = async (request, e) => {
     state.lines.push(invocationLog(request));

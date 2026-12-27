@@ -1,5 +1,5 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CoordinationEngine, EXPIRY_RETRY_MS, WAIT_RETRY_MS } from "../../src/core/engine";
 import type { NoticeMessage } from "../../src/core/types";
 import { DEFAULT_WAITING, WAIT_LIMITS } from "../../src/core/waiting";
@@ -17,7 +17,12 @@ const DAY = 24 * 60 * MIN;
 const URL_SECRET = "https://hooks.slack.com/services/T0/B0/not-a-real-one";
 let counter = 0;
 
+// What the alarm sends goes nowhere: sending is tests/runtime/notices.test.ts.
+beforeEach(() => {
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 500 }));
+});
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -164,7 +169,7 @@ describe("the one alarm", () => {
     expect(await w.alarmAt()).toBeGreaterThan(clock.now + 60 * MIN);
   });
 
-  it("wakes when a ping is due, and does not spin while nothing sends it", async () => {
+  it("wakes when a ping is due, and does not spin while a run that is under way has not taken it", async () => {
     const w = await workspace();
     const clock = await w.useClock();
     await w.engine((e) => void e.setNoticeAddress({ kind: "slack", url: URL_SECRET }));
@@ -172,8 +177,15 @@ describe("the one alarm", () => {
     const { wait } = await w.claim(w.b, "db", { wait: { pingAfterMs: 30_000 } });
     expect(await w.alarmAt()).toBe(wait.pingAt);
     clock.now = wait.pingAt;
+    await w.inObject((i) => void (i.noticeRun = {}));
     expect(await runDurableObjectAlarm(w.stub)).toBe(true);
     expect(await w.alarmAt()).toBe(clock.now + EXPIRY_RETRY_MS);
+    await w.inObject((i) => void (i.noticeRun = undefined));
+    clock.now += EXPIRY_RETRY_MS;
+    expect(await runDurableObjectAlarm(w.stub)).toBe(true);
+    // Sent, and refused with a 500: planned for the next attempt.
+    await vi.waitFor(async () => expect((await w.engine((e) => e.noticeAddress()))?.lastFailure).toMatchObject({ status: 500 }));
+    await vi.waitFor(async () => expect(await w.alarmAt()).toBe(clock.now + WAIT_LIMITS.retryDelaysMs[0]));
   });
 
   it("does not wake for an overdue ping while the agent is quiet, and is planned again when it asks", async () => {
