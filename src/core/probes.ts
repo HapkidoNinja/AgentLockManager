@@ -97,7 +97,8 @@ export function probeUrlProblem(url: string, allowLocal = false): string | undef
   return undefined;
 }
 
-function isLoopbackHost(host: string): boolean {
+/** `host` as URL.hostname gives it. */
+export function isLoopbackHost(host: string): boolean {
   return host === "localhost" || host.endsWith(".localhost") || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "[::1]";
 }
 

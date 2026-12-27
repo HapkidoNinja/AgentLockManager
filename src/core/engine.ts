@@ -302,6 +302,8 @@ export type Operation =
   | "report_refusal"
   /** Say that the agent no longer waits (docs/design.md "Waiting agents"). */
   | "withdraw_wait"
+  /** Where messages about waiting agents go. */
+  | "manage_notice_address"
   /** The pilot metrics (docs/issues/087): admins only, not agents. */
   | "read_metrics";
 

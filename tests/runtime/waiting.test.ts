@@ -14,7 +14,7 @@ import worker from "../../src/index";
 const ORIGIN = "https://example.test";
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
-const URL_SECRET = "https://hooks.example.com/services/T0/B0/not-a-real-one";
+const URL_SECRET = "https://hooks.slack.com/services/T0/B0/not-a-real-one";
 let counter = 0;
 
 afterEach(() => {
@@ -117,7 +117,7 @@ describe("a restart", () => {
     expect(await w.engine((e) => e.settleNotice(first.notice.id, "ping", { ok: true }))).toBe("delivered");
     await evictDurableObject(w.stub);
     expect((await w.claim(w.b, "db", { wait: {} })).wait).toMatchObject({ id: wait.id, notifiedAt: expect.any(Number) });
-    expect(await w.engine((e) => e.noticeAddress())).toMatchObject({ host: "hooks.example.com", undelivered: 0 });
+    expect(await w.engine((e) => e.noticeAddress())).toMatchObject({ host: "hooks.slack.com", undelivered: 0 });
   });
 });
 

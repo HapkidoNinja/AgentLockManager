@@ -17,8 +17,8 @@ export function waitingSuite(
   const MIN = 60 * SEC;
   const HOUR = 60 * MIN;
   const T0 = 1_700_000_000_000;
-  const URL_A = "https://hooks.example.com/services/T000/B000/first-secret-path";
-  const URL_B = "https://hooks.example.com/services/T000/B000/second-secret-path";
+  const URL_A = "https://hooks.slack.com/services/T000/B000/first-secret-path";
+  const URL_B = "https://hooks.slack.com/services/T000/B000/second-secret-path";
   const LAPSE = WAIT_LIMITS.lapseMs;
   const PING = DEFAULT_WAITING.pingAfterMs;
 
@@ -918,7 +918,7 @@ export function waitingSuite(
     itClean("is shown and logged without its URL", () => {
       expect(engine.noticeAddress()).toBeUndefined();
       const info = engine.setNoticeAddress({ kind: "slack", url: URL_A, dashboardUrl: "https://alm.example.com/dashboard/x" }, { role: "operator" });
-      expect(info).toEqual({ kind: "slack", host: "hooks.example.com", dashboardUrl: "https://alm.example.com/dashboard/x", setAt: clock, undelivered: 0 });
+      expect(info).toEqual({ kind: "slack", host: "hooks.slack.com", dashboardUrl: "https://alm.example.com/dashboard/x", setAt: clock, undelivered: 0 });
       expect(engine.noticeAddress()).toEqual(info);
       hold(a, "db");
       wait(b, "db");
@@ -926,8 +926,8 @@ export function waitingSuite(
       settle(take(), fail("http_status", { status: 500 }));
       engine.removeNoticeAddress({ role: "operator" });
       expect(events("notice_address_set", "notice_address_removed").map((e) => [e.event, e.detail, e.actor])).toEqual([
-        ["notice_address_set", "kind=slack host=hooks.example.com", { role: "operator" }],
-        ["notice_address_removed", "kind=slack host=hooks.example.com", { role: "operator" }],
+        ["notice_address_set", "kind=slack host=hooks.slack.com", { role: "operator" }],
+        ["notice_address_removed", "kind=slack host=hooks.slack.com", { role: "operator" }],
       ]);
       const shown = JSON.stringify([events(), engine.state(), engine.settings(), info]);
       expect(shown).not.toContain("secret-path");
@@ -936,7 +936,7 @@ export function waitingSuite(
 
     itClean("must be a kind that exists and a public https URL", () => {
       const bad: [object, string][] = [
-        [{ url: URL_A }, "kind"], [{ kind: "email", url: URL_A }, "kind"], [{ kind: "slack" }, "url"], [{ kind: "slack", url: "http://hooks.example.com/x" }, "url"],
+        [{ url: URL_A }, "kind"], [{ kind: "email", url: URL_A }, "kind"], [{ kind: "slack" }, "url"], [{ kind: "slack", url: "http://hooks.slack.com/x" }, "url"], [{ kind: "slack", url: "https://hooks.example.com/services/x" }, "url"],
         [{ kind: "slack", url: "https://10.0.0.1/x" }, "url"], [{ kind: "slack", url: "https://localhost/x" }, "url"], [{ kind: "slack", url: URL_A, dashboardUrl: "javascript:alert(1)" }, "dashboardUrl"],
       ];
       for (const [input, field] of bad) expect(() => engine.setNoticeAddress(input), JSON.stringify(input)).toThrow(expect.objectContaining({ field }));

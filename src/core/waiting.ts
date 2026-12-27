@@ -11,7 +11,8 @@
 
 import { InputError } from "./limits";
 import { pathsOverlap, type PathPattern } from "./paths";
-import { checkProbeUrl, probeHost, probeUrlProblem } from "./probes";
+import { probeHost, probeUrlProblem } from "./probes";
+import { slackUrlProblem } from "./slack";
 import { WEBHOOK_LIMITS } from "./tenant-webhook";
 import {
   NOTICE_ADDRESS_KINDS,
@@ -711,18 +712,24 @@ function fate(m: MessageState): string {
   return m.maybe ? "may have been delivered" : "not delivered";
 }
 
+/** For each kind, why a URL cannot be its address, or undefined. The sender applies the same rule again before each attempt. */
+const URL_PROBLEMS: Record<NoticeAddressKind, (url: unknown, allowLocal: boolean) => string | undefined> = { slack: slackUrlProblem };
+
 /**
- * An address as an admin gives it. The URL follows the rules for a probe's (src/core/probes.ts): https, a public host.
- * Which hosts a kind accepts is for its sender's rules to add here.
+ * An address as an admin gives it. Both URLs follow the rules for a probe's (src/core/probes.ts): https, a public host.
+ * The address must also be on a host of its kind.
  */
 export function checkNoticeAddress(input: { kind?: unknown; url?: unknown; dashboardUrl?: unknown }, allowLocal = false): { kind: NoticeAddressKind; url: string; dashboardUrl?: string } {
   if (!(NOTICE_ADDRESS_KINDS as readonly unknown[]).includes(input.kind)) throw new InputError("kind", `kind must be one of: ${NOTICE_ADDRESS_KINDS.join(", ")}.`);
-  const url = checkProbeUrl(input.url, allowLocal);
+  const kind = input.kind as NoticeAddressKind;
+  const badUrl = URL_PROBLEMS[kind](input.url, allowLocal);
+  if (badUrl) throw new InputError("url", `${badUrl}.`);
+  const url = input.url as string;
   const link = input.dashboardUrl;
-  if (link === undefined || link === null) return { kind: input.kind as NoticeAddressKind, url };
-  const problem = probeUrlProblem(link as string, allowLocal);
-  if (problem) throw new InputError("dashboardUrl", `dashboardUrl: ${problem}.`);
-  return { kind: input.kind as NoticeAddressKind, url, dashboardUrl: link as string };
+  if (link === undefined || link === null) return { kind, url };
+  const badLink = probeUrlProblem(link as string, allowLocal);
+  if (badLink) throw new InputError("dashboardUrl", `dashboardUrl: ${badLink}.`);
+  return { kind, url, dashboardUrl: link as string };
 }
 
 /** In memory, for MemoryStore. Records are copied in and out, as a database would. */
