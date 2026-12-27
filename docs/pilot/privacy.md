@@ -41,6 +41,8 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | W18 | The last restore of the workspace: an id, whether it took effect, two counts | To finish a restore safely | Until the next restore |
 | W19 | Open pull requests we could not check because the workspace is at its limit: **repository name**, number, commit, a link to your dashboard, retry state | To put a failing check on them, and check them once there is room | While the pull request is open and left out, at most 2,000 |
 | W20 | Reports of writes that your resources refused: time, key (can be a **file path**), the token presented, the agents and leases concerned, why, and what we found. Never what was being written | To show you attempts to write without a valid lease | 30 days, and at most the newest 1,000 from trusted resources and 1,000 from other agents |
+| W21 | Agents that said they are waiting for something another agent holds: agent, key (can be a **file path**), mode, purpose, times | To show who is blocked, and by whom | Until the agent gets it or stops asking, at most 2 minutes after it last asked |
+| W22 | Messages to a person about a long wait: key, agents and leases concerned, times, and whether the message arrived. We do not send such messages yet, so nothing is stored here | To send each message once, and to say when the wait is over | At least an hour after it opened and 30 minutes after it closed, then until the workspace is next used |
 
 ## What we store about your organization's account
 
