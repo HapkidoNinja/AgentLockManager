@@ -4,8 +4,10 @@
 // inserted with textContent or as a Text node, never as HTML (docs/issues/011). Frames
 // carry agent text wrapped as { untrusted_text }, which the script unwraps on arrival. The
 // Content-Security-Policy allows only this page's own nonce-tagged script and style,
-// and connections back to this origin. The page is read-only: it never sends anything
-// but "resync" over the socket.
+// and connections back to this origin.
+//
+// The page changes one thing: it can revoke agents (docs/issues/149), with POST revoke and the
+// token in the Authorization header. The service decides who may. Everything else only reads.
 //
 // The HTML carries no workspace data, so serving it needs no credentials. All data comes
 // over the live WebSocket, which passes the Worker's auth check, except the pilot metrics
@@ -47,6 +49,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
             --ok:#5cc27f; --warn:#e3a246; --bad:#ff7b72; --accent:#7aa2ff; }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
   header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--line); }
   header h1 { font-size: 16px; margin: 0 8px 0 0; }
@@ -85,6 +88,31 @@ const PAGE = /* html */ `<!DOCTYPE html>
     .resources td:nth-child(2)::before { content: "rank "; color: var(--muted); }
     .resources td:nth-child(5)::before { content: "Recent contenders: "; color: var(--muted); font-size: 12px; }
     .holders { min-width: 0; }
+  }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 8px; }
+  .danger { color: var(--bad); border-color: var(--bad); }
+  button:disabled, button[aria-disabled="true"] { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .act { white-space: nowrap; }
+  .act label { display: inline-block; padding: 4px 8px 4px 0; }
+  dialog { width: min(600px, calc(100vw - 24px)); max-height: calc(100vh - 24px); overflow: auto; padding: 16px 20px; border: 1px solid var(--line);
+           border-radius: 8px; background: var(--bg); color: var(--fg); overflow-wrap: anywhere; }
+  dialog::backdrop { background: rgb(0 0 0 / .5); }
+  dialog h2 { font-size: 16px; margin: 0 0 8px; }
+  dialog h3 { font-size: 13px; margin: 12px 0 4px; }
+  dialog ul { margin: 0; padding-left: 20px; }
+  dialog p { margin: 8px 0; }
+  dialog .warning { padding: 8px 10px; border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+  dialog .warning.severe { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent); font-weight: 600; }
+  dialog #revoke-alert:not(:empty) { margin: 8px 0; padding: 8px 10px; border: 2px solid var(--bad); border-radius: 6px; }
+  dialog #revoke-check { display: block; margin: 12px 0; }
+  dialog #revoke-typed { display: block; width: 100%; margin-top: 4px; }
+  dialog .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  @media (max-width: 700px) {
+    .agents thead { display: none; }
+    .agents, .agents tbody, .agents tr, .agents td { display: block; }
+    .agents tr { border-bottom: 1px solid var(--line); padding: 6px 0; }
+    .agents td { border: 0; padding: 2px 0; }
   }
   .order { display: inline-block; min-width: 2em; padding: 0 6px; border-radius: 10px; background: var(--accent); color: var(--bg); text-align: center; font-weight: 600; }
   .grid td, .grid th { text-align: center; }
@@ -147,11 +175,16 @@ const PAGE = /* html */ `<!DOCTYPE html>
     </table></div>
   </section>
   <section>
-    <h2>Agents</h2>
+    <h2 id="agents-title" tabindex="-1">Agents</h2>
     <p class="hint">Reachability, from each agent's last authenticated request: <span id="reach-thresholds">quiet and dark thresholds</span>. Information only: a dark agent keeps its leases until it releases them, they expire, or another agent takes them over (stale heartbeat and probe).</p>
-    <div class="scroll"><table>
-      <thead><tr><th>Agent</th><th>State</th><th>Last contact</th><th>Leases held</th></tr></thead>
-      <tbody id="agents"><tr><td colspan="4" class="empty">No data yet.</td></tr></tbody>
+    <div id="revoke-bar" class="bar" hidden>
+      <button type="button" id="select-dark"></button>
+      <button type="button" id="revoke-selected" class="danger"></button>
+    </div>
+    <p id="revoke-note" class="hint data" role="status"></p>
+    <div class="scroll"><table class="agents">
+      <thead><tr><th>Agent</th><th>State</th><th>Last contact</th><th>Leases held</th><th id="agents-act" hidden>Remove for good</th></tr></thead>
+      <tbody id="agents"><tr><td colspan="5" class="empty">No data yet.</td></tr></tbody>
     </table></div>
   </section>
   <section>
@@ -188,6 +221,14 @@ const PAGE = /* html */ `<!DOCTYPE html>
     </table></div>
   </section>
 </main>
+<dialog id="revoke" aria-labelledby="revoke-title">
+  <h2 id="revoke-title" class="data" tabindex="-1"></h2>
+  <div id="revoke-alert" role="alert"></div>
+  <div id="revoke-body"></div>
+  <label id="revoke-check"><span id="revoke-prompt"></span><input id="revoke-typed" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+  <div id="revoke-status" role="status"></div>
+  <div class="actions"><button type="button" id="revoke-cancel">Cancel</button><button type="button" id="revoke-go" class="danger">Revoke</button></div>
+</dialog>
 <script nonce="__NONCE__">
 "use strict";
 (function () {
@@ -201,6 +242,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   var socket = null, retryTimer = null, retries = 0, everOpened = false;
   var target = null, metricsAsked = 0;
   var view = null, events = [], refusals = [], names = new Map(), skew = 0;
+  var mayRevoke = false, agentRows = new Map(), selected = new Set(), asking = null;
 
   function $(id) { return document.getElementById(id); }
 
@@ -361,7 +403,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
         renderRefusals();
         return;
       }
-      if (frame.type === "snapshot") { events = []; refusals = Array.isArray(frame.refusals) ? frame.refusals : []; }
+      if (frame.type === "snapshot") { events = []; refusals = Array.isArray(frame.refusals) ? frame.refusals : []; mayRevoke = frame.mayRevoke === true; }
       events = events.concat(Array.isArray(frame.events) ? frame.events : []).slice(-MAX_EVENTS);
       events.forEach(function (e) { if (e.event === "agent_registered" && e.agentId) names.set(e.agentId, String(e.detail || "")); });
       var reach = frame.reachability && typeof frame.reachability === "object" ? frame.reachability : null;
@@ -369,6 +411,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       view = { resources: frame.resources || [], leases: frame.leases || [], reachability: reach, waits: Array.isArray(frame.waits) ? frame.waits : [] };
       if (typeof frame.serverTime === "number") skew = frame.serverTime - Date.now();
       render();
+      revokeFrame(frame.serverTime);
     };
     ws.onclose = function () {
       if (socket !== ws) return;
@@ -430,25 +473,338 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (r && Array.isArray(r.agents)) r.agents.forEach(function (a) { map.set(a.agentId, reachState(a, r)); });
     return map;
   }
+  function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+  // Rows are kept and updated in place: this runs every second, and must not take the focus or a tick from the reader.
+  function agentRow(id) {
+    var row = agentRows.get(id);
+    if (row) return row;
+    row = { name: el("td", "data", [], id), reach: el("span"), contact: el("td"), held: el("td", "data mono"), box: el("input"), button: el("button", "danger", ["Revoke"]) };
+    row.box.type = "checkbox";
+    row.button.type = "button";
+    row.box.addEventListener("change", function () { if (row.box.checked) selected.add(id); else selected.delete(id); renderRevokeBar(); });
+    row.button.addEventListener("click", function () { askRevoke([id], false); });
+    row.pick = el("label", null, [row.box, " select"]);
+    row.act = el("td", "act", [row.pick, row.button]);
+    row.tr = el("tr", null, [row.name, el("td", null, [row.reach]), row.contact, row.held, row.act]);
+    agentRows.set(id, row);
+    return row;
+  }
   function renderAgents() {
     var body = $("agents"), r = view.reachability;
+    $("agents-act").hidden = !mayRevoke;
     if (!r || !Array.isArray(r.agents) || !r.agents.length) {
-      var td = el("td", "empty", ["No agents registered."]); td.colSpan = 4; replace(body, [el("tr", null, [td])]); return;
+      agentRows = new Map(); selected = new Set(); renderRevokeBar();
+      var td = el("td", "empty", ["No agents registered."]); td.colSpan = 5; replace(body, [el("tr", null, [td])]); return;
     }
     $("reach-thresholds").textContent = "quiet after " + dur(Math.round(r.quietAfterMs / 1000)) + " without contact, dark after " + dur(Math.round(r.darkAfterMs / 1000));
-    replace(body, r.agents.map(function (a) {
-      var state = reachState(a, r);
+    var now = factsOf(r, view.leases, view.waits);
+    selected.forEach(function (id) { if (!removable(now.agents.get(id))) selected.delete(id); });
+    agentRows.forEach(function (_row, id) { if (!now.agents.has(id)) agentRows.delete(id); });
+    var rows = r.agents.map(function (a) {
+      var state = reachState(a, r), row = agentRow(a.agentId);
       var contact = typeof a.lastContactAt === "number" ? [ago(a.lastContactAt), a.via ? " via " + String(a.via) : ""].join("") : "never";
       var title = typeof a.darkSince === "number" ? "recorded dark at " + new Date(a.darkSince).toISOString() : "";
       var held = Array.isArray(a.leases) ? a.leases : [];
-      return el("tr", null, [
-        el("td", "data", [agentLabel(a.agentId)], a.agentId),
-        el("td", null, [el("span", "reach " + state, [state], title)]),
-        el("td", null, [contact]),
-        el("td", "data mono", [held.length ? held.map(function (l) { return String(l.key); }).join(", ") : ""]),
-      ]);
-    }));
+      setText(row.name, agentLabel(a.agentId));
+      row.reach.className = "reach " + state;
+      row.reach.title = title;
+      setText(row.reach, state);
+      setText(row.contact, contact);
+      setText(row.held, held.map(function (l) { return String(l.key); }).join(", "));
+      row.act.hidden = !mayRevoke;
+      row.pick.hidden = !removable(now.agents.get(a.agentId));
+      row.box.checked = selected.has(a.agentId);
+      row.box.ariaLabel = "Select " + agentLabel(a.agentId);
+      row.button.ariaLabel = "Revoke " + agentLabel(a.agentId);
+      return row.tr;
+    });
+    if (body.children.length !== rows.length || rows.some(function (tr, i) { return body.children[i] !== tr; })) {
+      var focused = document.activeElement;
+      replace(body, rows);
+      if (focused && focused !== document.activeElement && body.contains(focused)) focused.focus({ preventScroll: true });
+    }
+    renderRevokeBar();
   }
+
+  // ----- Revoking agents (docs/issues/149) -----
+  //
+  // The only change this page makes. The service decides who may revoke; mayRevoke only decides what is offered. It is for
+  // good, so the dialog says what goes with it, and the page asks the service again just before it sends. Between that
+  // answer and the revocation the agent can still act: POST revoke takes no condition. What ended is then named in the result.
+  var REQUEST_MS = 15000, RATE_WAITS = 6;
+  function pause(ms) { return new Promise(function (done) { setTimeout(done, ms); }); }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+
+  // One request to the service. status 0: no answer came, so whether it was carried out is not known. A 429 was not.
+  async function call(at, method, path, body) {
+    for (var waits = 0; ; waits++) {
+      var limit = new AbortController(), timer = setTimeout(function () { limit.abort(); }, REQUEST_MS), headers = {}, status = 0, data = null;
+      if (at.token) headers.authorization = "Bearer " + at.token;
+      if (body) headers["content-type"] = "application/json";
+      try {
+        var res = await fetch(apiBase(at.workspace) + "/" + path, { method: method, headers: headers, body: body && JSON.stringify(body), cache: "no-store", signal: limit.signal });
+        status = res.status;
+        data = await res.json();
+      } catch (e) { /* no answer, or one cut short */ }
+      clearTimeout(timer);
+      if (status !== 429 || waits >= RATE_WAITS) return { status: status, data: data };
+      await pause(Math.min(10000, Math.max(250, Number(data && data.retryAfterMs) || 1000)));
+    }
+  }
+  function whyNot(r) {
+    var said = r.data && (r.data.message || r.data.error);
+    if (r.status === 0) return "The service did not answer.";
+    if (r.status === 401) return "The service no longer accepts this token (401).";
+    if (r.status === 403) return "This token may not do that (403)" + (said ? ": " + said : ".");
+    if (r.status === 429) return "The service is limiting requests (429). Try again in a while.";
+    return "The service refused it (" + r.status + ")" + (said ? ": " + said : ".");
+  }
+
+  // What revoking each agent would end, from a frame or from a fresh answer.
+  function factsOf(reach, leases, waits) {
+    var agents = new Map(), same = new Map(), now = serverNow();
+    reach.agents.forEach(function (a) {
+      var name = tidy(a.name);
+      same.set(name.toLowerCase(), (same.get(name.toLowerCase()) || 0) + 1);
+      agents.set(a.agentId, { id: a.agentId, name: name, state: reachState(a, reach), contact: a.lastContactAt, leases: [], waits: [], escalation: "" });
+    });
+    leases.forEach(function (l) {
+      var f = agents.get(l.agentId);
+      if (!f || l.heartbeatAt + l.ttlMs <= now) return;
+      if (l.escalation) f.escalation = l.escalation.state;
+      f.leases.push({ id: l.id, text: l.escalation ? "the workspace escalation (" + l.escalation.state + ")" : l.key + " (" + l.mode + ")" });
+    });
+    waits.forEach(function (w) {
+      var f = agents.get(w.agentId);
+      if (f && w.lapsesAt > now) f.waits.push({ id: w.id, text: w.key + " (" + w.mode + ")" });
+    });
+    // Two agents can have one name. Then only the id says which is meant.
+    agents.forEach(function (f) { f.shared = !f.name || same.get(f.name.toLowerCase()) > 1; });
+    return { agents: agents, asOf: reach.serverTime };
+  }
+  function tidy(text) { return String(text === undefined || text === null ? "" : text).normalize("NFC").replace(/\\s+/g, " ").trim(); }
+  function recent(f) { return f.state === "active" || f.state === "quiet"; }
+  function risky(f) { return recent(f) || f.leases.length > 0; }
+  /** May be cleared with others in one step: gone dark, and nothing ends with it. */
+  function removable(f) { return !!f && f.state === "dark" && !f.leases.length && !f.waits.length; }
+  function full(f) { return (f.name || "(no name)") + " (" + f.id + ")"; }
+
+  async function freshFacts(at) {
+    var got = await Promise.all([call(at, "GET", "reachability"), call(at, "GET", "state")]);
+    var bad = got.filter(function (r) { return r.status !== 200 || !r.data; })[0];
+    return bad ? { failed: bad.status === 200 ? { status: 0 } : bad } : factsOf(got[0].data, got[1].data.leases || [], got[1].data.waits || []);
+  }
+
+  function renderRevokeBar() {
+    var all = [], r = view && view.reachability;
+    if (mayRevoke && r && Array.isArray(r.agents)) factsOf(r, view.leases, view.waits).agents.forEach(function (f) { if (removable(f)) all.push(f.id); });
+    $("revoke-bar").hidden = !all.length;
+    setText($("select-dark"), "Select all dark agents that hold nothing (" + all.length + ")");
+    setText($("revoke-selected"), "Revoke selected (" + selected.size + ")");
+    $("revoke-selected").disabled = selected.size === 0;
+    return all;
+  }
+
+  // phase: confirm, then checking (nothing sent yet), then sending, then done. A failure goes back to confirm.
+  function askRevoke(ids, bulk) {
+    if (!view || !view.reachability || asking || !ids.length) return;
+    var now = factsOf(view.reachability, view.leases, view.waits), shown = new Map();
+    ids.forEach(function (id) { if (now.agents.has(id)) shown.set(id, now.agents.get(id)); });
+    if (!shown.size) return;
+    asking = { at: target, bulk: bulk, shown: shown, asOf: now.asOf, phase: "confirm", alert: [], result: [], stop: "" };
+    $("revoke-typed").value = "";
+    renderRevoke();
+    $("revoke").showModal();
+    $(expected(asking) ? "revoke-typed" : "revoke-cancel").focus();
+  }
+  function only(a) { return a.shown.values().next().value; }
+  /** What has to be typed first. Empty: nothing. */
+  function expected(a) {
+    if (a.bulk) return String(a.shown.size);
+    var f = only(a);
+    return !risky(f) ? "" : f.shared ? short(f.id) : f.name;
+  }
+  function typedRight(a) { var want = expected(a); return !want || tidy($("revoke-typed").value) === want; }
+
+  // Takes in newer facts. True if the reader has not yet seen something that matters: then it is not sent.
+  function takeIn(a, now) {
+    var news = [];
+    a.asOf = now.asOf;
+    Array.from(a.shown.values()).forEach(function (was) {
+      var f = now.agents.get(was.id);
+      if (a.bulk) {
+        if (removable(f)) { a.shown.set(was.id, f); return; }
+        a.shown.delete(was.id);
+        news.push(full(was) + (!f ? " is already revoked." : f.leases.length ? " now holds a lease." : f.waits.length ? " is now waiting for a lease." : " was heard from again.") + " It was taken off the list.");
+        return;
+      }
+      if (!f) { a.gone = true; return; }
+      function added(list, before) { return list.filter(function (x) { return !before.some(function (y) { return y.id === x.id; }); }).map(function (x) { return x.text; }); }
+      var leases = added(f.leases, was.leases), waits = added(f.waits, was.waits);
+      if (leases.length) news.push("Since you opened this, it was granted: " + leases.join(", ") + ".");
+      if (waits.length) news.push("Since you opened this, it began to wait for: " + waits.join(", ") + ".");
+      if (recent(f) && !recent(was)) news.push("Since you opened this, the agent was heard from again.");
+      if (f.escalation === "active" && was.escalation === "pending") news.push("Its workspace escalation is active now.");
+      a.shown.set(was.id, f);
+    });
+    if (news.length) a.alert = news;
+    return news.length > 0;
+  }
+  // A frame may be older than what the page has just asked for.
+  function revokeFrame(serverTime) {
+    var a = asking;
+    if (!a || a.phase !== "confirm" || !view.reachability || !(serverTime > a.asOf)) return;
+    takeIn(a, factsOf(view.reachability, view.leases, view.waits));
+    settle(a);
+  }
+  // Nothing may be left to do: the agents were revoked, or came back, meanwhile.
+  function settle(a) {
+    if (a.gone) finish(a, [full(only(a)) + " is already revoked. Nothing was sent."]);
+    else if (!a.shown.size) finish(a, ["None of these agents can be cleared any more. Nothing was sent."]);
+    else { renderRevoke(); return false; }
+    return true;
+  }
+
+  function finish(a, lines) {
+    a.phase = "done";
+    a.result = lines;
+    setText($("revoke-note"), lines.join(" "));
+    if (asking === a) { renderRevoke(); $("revoke-cancel").focus(); }
+  }
+  function backTo(a, lines) {
+    a.phase = "confirm";
+    a.alert = lines;
+    if (asking !== a) { setText($("revoke-note"), lines.join(" ")); return; }
+    renderRevoke();
+    $(typedRight(a) ? "revoke-go" : "revoke-typed").focus();
+  }
+
+  function paragraphs(lines) { return lines.map(function (t) { return el("p", "data", [t]); }); }
+  function listed(title, items) { return items.length ? [el("h3", null, [title]), el("ul", null, items.map(function (t) { return el("li", "data", [t]); }))] : []; }
+  function renderRevoke() {
+    var a = asking;
+    if (!a) return;
+    var busy = a.phase === "checking" || a.phase === "sending", done = a.phase === "done", want = done ? "" : expected(a), body = [];
+    var prText = " may have an open pull request. ALM cannot tell from here. If so, its merge check will fail: the agent's ALM-Fence lines stop passing, and it cannot claim again. Merge it or hand it over first.";
+    if (!done && a.bulk) {
+      setText($("revoke-title"), "Revoke " + plural(a.shown.size, "agent", "agents") + "?");
+      body = [el("p", null, ["This is permanent. Each one's tokens stop working, and it can never claim again. All of them are dark, and none holds a lease or waits for one."])]
+        .concat(listed("Will be revoked", Array.from(a.shown.values()).map(full)), [el("p", "warning", ["Any of them" + prText])]);
+    } else if (!done) {
+      var f = only(a);
+      setText($("revoke-title"), "Revoke " + (f.name || "this agent") + "?");
+      body = [
+        el("p", "data", ["Agent id: ", el("span", "mono", [f.id])]),
+        el("p", null, ["This is permanent. Its tokens stop working, and it can never claim again. To bring it back, register a new agent."]),
+      ].concat(
+        f.escalation === "active" ? [el("p", "warning severe", ["It holds the active workspace escalation. Revoking it lets every other agent start again at once, perhaps in the middle of a destructive operation."])] : [],
+        listed("Leases that end", f.leases.map(function (l) { return l.text; })),
+        listed("Waits that end", f.waits.map(function (w) { return w.text; })),
+        f.leases.length || f.waits.length ? [] : [el("p", null, ["It holds no lease and waits for none."])],
+        risky(f) ? [el("p", "warning", [
+          (recent(f) ? "It was last heard from " + ago(f.contact) + ". " : "") +
+          "Revoking frees what it holds at once, but does not stop its process: it can still write to anything that does not check with ALM. Stop the process first if you can."])] : [],
+        [el("p", "warning", ["It" + prText])]);
+    }
+    replace($("revoke-body"), body);
+    replace($("revoke-alert"), done ? [] : paragraphs(a.alert));
+    replace($("revoke-status"), paragraphs(done ? a.result : a.phase === "checking" ? ["Checking again before anything is sent."] : a.phase === "sending" ? [a.progress] : []));
+    if (done) setText($("revoke-title"), a.bulk ? "Revoking agents" : "Revoking an agent");
+    $("revoke-check").hidden = !want;
+    setText($("revoke-prompt"), a.bulk ? "Type how many agents will be revoked (" + want + ") to go on:"
+      : !done && only(a).shared ? "Another agent has this name. Type the first 8 characters of this one's id (" + want + ") to go on:" : "Type the agent's name (" + want + ") to go on:");
+    $("revoke-typed").readOnly = busy;
+    var go = $("revoke-go"), cancel = $("revoke-cancel");
+    go.hidden = done;
+    go.disabled = !busy && !done && !typedRight(a);
+    go.ariaDisabled = String(busy);
+    setText(go, a.bulk ? "Revoke " + plural(a.shown.size, "agent", "agents") : "Revoke");
+    setText(cancel, done ? "Close" : a.phase === "sending" && a.bulk ? "Stop" : "Cancel");
+    cancel.ariaDisabled = String(a.phase === "sending" && !a.bulk);
+  }
+
+  async function goRevoke() {
+    var a = asking;
+    if (!a || a.phase !== "confirm" || !typedRight(a)) return;
+    a.phase = "checking";
+    a.alert = [];
+    renderRevoke();
+    var now = await freshFacts(a.at);
+    if (asking !== a) return; // cancelled: nothing was sent
+    if (now.failed) return backTo(a, ["Nothing was sent. " + whyNot(now.failed)]);
+    var news = takeIn(a, now);
+    if (a.gone || !a.shown.size) return void settle(a);
+    if (news || !typedRight(a)) return backTo(a, (news ? a.alert : ["What has to be typed has changed."]).concat("Nothing was sent. Look again, then confirm."));
+    a.phase = "sending";
+    if (a.bulk) return sendAll(a);
+    a.progress = "Revoking.";
+    renderRevoke();
+    var r = await revokeOne(a.at, only(a));
+    if (r.ok) finish(a, [r.text]);
+    else backTo(a, [r.text]);
+  }
+
+  // Revokes one agent and says what came of it. Trying again is always safe: a revoked agent stays revoked, and a repeat changes nothing.
+  async function revokeOne(at, f) {
+    var r = await call(at, "POST", "revoke", { agentId: f.id });
+    if (r.status === 200) {
+      var ended = ((r.data && r.data.released) || []).filter(function (l) { return !f.leases.some(function (x) { return x.id === l.id; }); }).map(function (l) { return String(l.key); });
+      return { ok: true, text: full(f) + " is revoked." + (f.leases.length ? " Leases ended: " + f.leases.map(function (l) { return l.text; }).join(", ") + "." : "") +
+        (ended.length ? " It had been granted more at the last moment, which ended too: " + ended.join(", ") + "." : "") };
+    }
+    if (r.status === 404) return { ok: true, text: full(f) + " is not known to the service. There was nothing to revoke." };
+    if (r.status !== 0 && r.status < 500) return { ok: false, stop: r.status === 401 || r.status === 403 || r.status === 429, text: full(f) + " was not revoked. " + whyNot(r) };
+    // The answer was lost, or the service failed after it may have committed. Look whether the agent is still there.
+    for (var i = 0; i < 3; i++) {
+      if (i) await pause(1000 * i);
+      var look = await call(at, "GET", "reachability?agentId=" + encodeURIComponent(f.id));
+      if (look.status !== 200 || !look.data) continue;
+      if (!look.data.agents.length) return { ok: true, text: "The answer was lost, but " + full(f) + " is revoked." };
+      return { ok: false, stop: true, text: "The answer was lost, and " + full(f) + " is still listed, so it was probably not revoked. Trying again is safe." };
+    }
+    return { ok: false, stop: true, text: "The service cannot be reached, so it is not known whether " + full(f) + " was revoked. Trying again is safe." };
+  }
+
+  // One after another, and each looked at again just before its turn. Stops at the first answer that would be the same for the rest.
+  async function sendAll(a) {
+    var list = Array.from(a.shown.values()), lines = [], revoked = 0, sent = 0;
+    for (; sent < list.length && !a.stop; sent++) {
+      var f = list[sent];
+      a.progress = "Revoking " + (sent + 1) + " of " + list.length + ": " + full(f);
+      if (asking === a) renderRevoke();
+      var look = await call(a.at, "GET", "reachability?agentId=" + encodeURIComponent(f.id));
+      if (a.stop) break;
+      if (look.status !== 200 || !look.data) { a.stop = whyNot(look.status === 200 ? { status: 0 } : look); break; }
+      var now = look.data.agents[0];
+      if (!now) { lines.push(full(f) + " was already revoked."); continue; }
+      if (now.state !== "dark" || now.leases.length) { lines.push(full(f) + " was left alone: it " + (now.leases.length ? "holds a lease now." : "was heard from again.")); continue; }
+      var r = await revokeOne(a.at, f);
+      lines.push(r.text);
+      if (r.ok) { revoked++; selected.delete(f.id); }
+      if (r.stop) a.stop = "It stopped there.";
+    }
+    if (sent < list.length) lines.push(a.stop + " Not tried: " + list.slice(sent).map(full).join(", ") + ".");
+    finish(a, ["Revoked " + revoked + " of " + list.length + "."].concat(lines));
+  }
+
+  $("revoke-go").addEventListener("click", goRevoke);
+  $("revoke-typed").addEventListener("input", renderRevoke);
+  $("revoke-cancel").addEventListener("click", function () {
+    var a = asking;
+    if (a && a.phase === "sending") { if (a.bulk) a.stop = "You stopped it."; return; }
+    $("revoke").close();
+  });
+  $("revoke").addEventListener("cancel", function (ev) { if (asking && asking.phase === "sending") ev.preventDefault(); });
+  $("revoke").addEventListener("close", function () {
+    var a = asking;
+    asking = null;
+    if (a && a.phase === "sending" && a.bulk) a.stop = "The dialog was closed.";
+    // The browser gives the focus back to the button that opened it, which may be gone with its agent.
+    var at = document.activeElement;
+    if (!at || at === document.body || $("revoke").contains(at)) $("agents-title").focus();
+  });
+  $("select-dark").addEventListener("click", function () { renderRevokeBar().forEach(function (id) { selected.add(id); }); renderAgents(); });
+  $("revoke-selected").addEventListener("click", function () { askRevoke(Array.from(selected), true); });
 
   // Refused writes (docs/issues/130). Every word comes from these lists; a value not in them is shown as it is, as text.
   function reasonText(r) {
@@ -673,6 +1029,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     try { sessionStorage.setItem("alm.token." + workspace, token); } catch (e) {}
     if (workspaceFromPath() !== workspace) history.replaceState(null, "", "/dashboard/" + pathOf(workspace));
     retries = 0; everOpened = false; view = null; events = []; refusals = []; names = new Map();
+    mayRevoke = false; agentRows = new Map(); selected = new Set(); $("revoke-note").textContent = ""; $("revoke-bar").hidden = true;
     clearMetrics("Loading.");
     connect(workspace, token);
   });
