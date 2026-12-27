@@ -56,7 +56,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .status { margin-left: auto; color: var(--muted); }
   .status.live { color: var(--ok); }
   .status.down { color: var(--bad); }
-  main { padding: 16px 20px; display: grid; gap: 24px; }
+  main { padding: 16px 20px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
   section h2 { font-size: 14px; margin: 0 0 4px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
   section p.hint { margin: 0 0 8px; color: var(--muted); font-size: 12px; }
   table { border-collapse: collapse; width: 100%; }
@@ -69,6 +69,23 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .chip { display: inline-block; margin: 0 6px 4px 0; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); max-width: 42em; }
   .chip .purpose { display: block; color: var(--muted); max-height: 3em; overflow: hidden; }
   .chip.lapsed { opacity: .55; border-style: dashed; }
+  .holders { min-width: 18em; }
+  .holder { display: inline-block; vertical-align: top; max-width: 42em; }
+  .waiters { list-style: none; margin: 0 6px 8px 10px; padding: 0 0 0 8px; border-left: 2px solid var(--warn); font-size: 12px; }
+  .waiters li { margin-top: 4px; }
+  .waiters .purpose { display: block; color: var(--muted); max-height: 3em; overflow: hidden; }
+  .notified { color: var(--warn); font-weight: 600; }
+  /* Narrow screens: each resource is a block, so holders and their waiters get the full width. */
+  @media (max-width: 700px) {
+    .resources thead { display: none; }
+    .resources, .resources tbody, .resources tr, .resources td { display: block; }
+    .resources tr { border-bottom: 1px solid var(--line); padding: 6px 0; }
+    .resources td { border: 0; padding: 2px 0; }
+    .resources td:nth-child(-n+3):not(.empty) { display: inline-block; margin-right: 8px; max-width: 100%; }
+    .resources td:nth-child(2)::before { content: "rank "; color: var(--muted); }
+    .resources td:nth-child(5)::before { content: "Recent contenders: "; color: var(--muted); font-size: 12px; }
+    .holders { min-width: 0; }
+  }
   .order { display: inline-block; min-width: 2em; padding: 0 6px; border-radius: 10px; background: var(--accent); color: var(--bg); text-align: center; font-weight: 600; }
   .grid td, .grid th { text-align: center; }
   .grid td.agent, .grid th.agent { text-align: left; }
@@ -123,8 +140,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
   </section>
   <section>
     <h2>Resources in acquisition order</h2>
-    <p class="hint">Agents must claim top to bottom: a claim is refused unless the resource comes after everything the agent already holds. Waiting is not queued yet, so "recent contenders" are agents refused for a conflict who have not since got the lease.</p>
-    <div class="scroll"><table>
+    <p class="hint">Agents must claim top to bottom: a claim is refused unless the resource comes after everything the agent already holds. Under a holder are the agents that said they are waiting for it, oldest first. Waiting gives no place in a queue. "Recent contenders" are agents refused for a conflict who have not since got the lease, waiting or not.</p>
+    <div class="scroll"><table class="resources">
       <thead><tr><th class="num">Order</th><th class="num">Rank</th><th>Resource</th><th>Holders</th><th>Recent contenders</th></tr></thead>
       <tbody id="resources"><tr><td colspan="5" class="empty">No data yet.</td></tr></tbody>
     </table></div>
@@ -349,7 +366,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       events.forEach(function (e) { if (e.event === "agent_registered" && e.agentId) names.set(e.agentId, String(e.detail || "")); });
       var reach = frame.reachability && typeof frame.reachability === "object" ? frame.reachability : null;
       if (reach && Array.isArray(reach.agents)) reach.agents.forEach(function (a) { if (a && a.agentId) names.set(a.agentId, String(a.name || "")); });
-      view = { resources: frame.resources || [], leases: frame.leases || [], reachability: reach };
+      view = { resources: frame.resources || [], leases: frame.leases || [], reachability: reach, waits: Array.isArray(frame.waits) ? frame.waits : [] };
       if (typeof frame.serverTime === "number") skew = frame.serverTime - Date.now();
       render();
     };
@@ -496,8 +513,32 @@ const PAGE = /* html */ `<!DOCTYPE html>
     return Array.from(latest.values());
   }
 
+  // Waiting agents (docs/design.md "Waiting agents"), by the lease in their way, in the service's order: oldest first.
+  // One wait can be behind several leases. Between frames, a wait past lapsesAt is over.
+  function waitsByLease() {
+    var map = new Map(), now = serverNow();
+    view.waits.forEach(function (w) {
+      if (w.lapsesAt <= now) return;
+      (w.blockedBy || []).forEach(function (b) {
+        if (!map.has(b.leaseId)) map.set(b.leaseId, []);
+        map.get(b.leaseId).push(w);
+      });
+    });
+    return map;
+  }
+  // The key is the one the waiter asked for, which can differ from the holder's. Every value becomes a Text node.
+  function waiterItem(w) {
+    var told = typeof w.notifiedAt === "number";
+    return el("li", null, [
+      el("strong", "data", [agentLabel(w.agentId)], w.agentId), " waits for ", el("span", "data mono", [w.key]),
+      " (" + w.mode + ") · waiting " + dur(Math.max(0, Math.round((serverNow() - w.since) / 1000))) + " · ",
+      el("span", told ? "notified" : "muted", [told ? "person notified " + ago(w.notifiedAt) : "no person notified"]),
+      w.purpose ? el("span", "purpose data", [w.purpose], w.purpose) : null,
+    ]);
+  }
+
   function renderResources() {
-    var body = $("resources"), byKey = leasesByKey(), grants = lastGrants(), states = agentStates();
+    var body = $("resources"), byKey = leasesByKey(), grants = lastGrants(), states = agentStates(), waiting = waitsByLease();
     if (!view.resources.length) { replace(body, [el("tr", null, [el("td", "empty", ["No resources defined."])])]); body.firstChild.firstChild.colSpan = 5; return; }
     replace(body, view.resources.map(function (r, i) {
       var holders = byKey.get(r.key) || [];
@@ -508,9 +549,14 @@ const PAGE = /* html */ `<!DOCTYPE html>
         if (lapsed) bits.push("lapsed");
         var holderState = states.get(l.agentId);
         if (holderState === "dark" || holderState === "quiet") bits.push("holder " + holderState);
-        return el("span", "chip" + (lapsed ? " lapsed" : ""), [
-          el("strong", "data", [agentLabel(l.agentId)]), " · ", bits.join(" · "),
-          l.purpose ? el("span", "purpose data", [l.purpose], l.purpose) : null,
+        // A lapsed lease blocks nobody, so nobody is shown waiting for it.
+        var waiters = lapsed ? [] : waiting.get(l.id) || [];
+        return el("div", "holder", [
+          el("span", "chip" + (lapsed ? " lapsed" : ""), [
+            el("strong", "data", [agentLabel(l.agentId)]), " · ", bits.join(" · "),
+            l.purpose ? el("span", "purpose data", [l.purpose], l.purpose) : null,
+          ]),
+          waiters.length ? el("ul", "waiters", waiters.map(waiterItem)) : null,
         ]);
       }) : [el("span", "muted", ["free"])];
       var cont = contenders(r.key, holders, grants);
@@ -521,7 +567,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
         el("td", "num", [el("span", "order", [String(i + 1)])]),
         el("td", "num", [String(r.rank)]),
         el("td", "data mono", [r.key], r.description || ""),
-        el("td", null, holderCell),
+        el("td", "holders", holderCell),
         el("td", null, contCell),
       ]);
     }));

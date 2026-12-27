@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { NOT_VALID } from "../src/core/refusals";
 import { REFUSAL_REASONS } from "../src/core/types";
 import { routeDashboard } from "../src/dashboard/route";
@@ -30,6 +30,9 @@ function runPage(html: string) {
     append(...nodes: FakeNode[]) { this.children.push(...nodes); }
     replaceChildren(...nodes: FakeNode[]) { this.children = nodes; this.text = ""; }
     addEventListener() {}
+    set innerHTML(_: string) { throw new Error("the page must not parse HTML"); }
+    set outerHTML(_: string) { throw new Error("the page must not parse HTML"); }
+    insertAdjacentHTML() { throw new Error("the page must not parse HTML"); }
     get firstChild() { return this.children[0]; }
     get textContent(): string { return this.text + this.children.map((c) => c.textContent).join(""); }
     set textContent(t: string) { this.children = []; this.text = t; }
@@ -44,14 +47,22 @@ function runPage(html: string) {
   };
   const sockets: { onmessage?: (m: { data: string }) => void }[] = [];
   class FakeSocket { constructor() { sockets.push(this); } }
+  const timers: (() => void)[] = [];
   const scope = {
     document, Node: FakeNode, WebSocket: FakeSocket, location: { pathname: "/dashboard/demo", protocol: "https:", host: "alm.example.com" },
-    history: {}, sessionStorage: { getItem: () => null }, setInterval: () => 0, setTimeout: () => 0, clearTimeout: () => {}, fetch: () => new Promise(() => {}),
+    history: {}, sessionStorage: { getItem: () => null }, setInterval: (fn: () => void) => timers.push(fn), setTimeout: () => 0, clearTimeout: () => {}, fetch: () => new Promise(() => {}),
   };
   new Function(...Object.keys(scope), inlineScripts(html).map((s) => s.body).join("\n"))(...Object.values(scope));
   return {
     frame: (f: unknown) => sockets[0].onmessage!({ data: JSON.stringify(f) }),
     rows: (id: string) => byId.get(id)!.children.map((tr) => tr.children.map((td) => td.textContent)),
+    /** What the page's one-second and one-minute timers do. */
+    tick: () => timers.forEach((fn) => fn()),
+    /** By resource key, then by holder: the lines under that holder's chip. */
+    waiters: () => Object.fromEntries(byId.get("resources")!.children.map((tr) => [
+      tr.children[2].textContent,
+      tr.children[3].children.map((holder) => holder.children[1]?.children.map((li) => li.textContent) ?? []),
+    ])),
   };
 }
 
@@ -210,5 +221,90 @@ describe("dashboard page script", () => {
 
   it("catches a broken string literal (the check itself works)", () => {
     expect(() => new Function('var s = ["a", "b"].join("\n");')).toThrow(SyntaxError);
+  });
+});
+
+describe("dashboard page: waiting agents (issue 114)", () => {
+  const SEC = 1_000;
+  const wrap = (text: string) => ({ untrusted_text: text });
+  const agents = [["h1", "east"], ["h2", "north"], ["w1", "<img src=x onerror=alert(1)>"], ["w2", "south"]];
+  const reachability = { quietAfterMs: 3_600 * SEC, darkAfterMs: 7_200 * SEC, agents: agents.map(([agentId, name]) => ({ agentId, name: wrap(name), state: "unseen", leases: [] })) };
+
+  async function page() {
+    const p = runPage((await servedPage()).html);
+    const now = Date.now();
+    const lease = (id: string, agentId: string, key: string, more: object = {}) => ({ id, agentId, key, mode: "exclusive", rank: 0, fencingToken: 1, grantedAt: now, heartbeatAt: now, ttlMs: 900 * SEC, ...more });
+    const wait = (agentId: string, key: string, leases: string[], more: object = {}) => ({
+      id: `wait-${agentId}-${key}`, agentId, key, mode: "exclusive", since: now - 90 * SEC, askedAt: now, lapsesAt: now + 420 * SEC,
+      blockedBy: leases.map((leaseId) => ({ leaseId })), ...more,
+    });
+    const send = (leases: { key: string }[], waits: unknown[]) =>
+      p.frame({ type: "snapshot", serverTime: Date.now(), events: [], refusals: [], reachability, resources: [...new Set(leases.map((l) => l.key))].map((key) => ({ key, rank: 0 })), leases, waits });
+    return { ...p, now, lease, wait, send };
+  }
+
+  it("lists each waiter under the holder's lease, oldest first, with the key, purpose, age and notice", async () => {
+    const p = await page();
+    p.send([p.lease("l1", "h1", "db")], [
+      p.wait("w1", "db", ["l1"], { since: p.now - 200 * SEC, purpose: wrap("<b>add</b> a column"), notifiedAt: p.now - 30 * SEC }),
+      p.wait("w2", "db", ["l1"], { mode: "shared" }),
+    ]);
+    const [[first, second]] = p.waiters().db;
+    // Names and purposes are agent text: they appear as written, as text (the fake DOM refuses HTML).
+    expect(first).toContain("<img src=x onerror=alert(1)> (w1) waits for db (exclusive)");
+    expect(first).toContain("<b>add</b> a column");
+    expect(first).toContain("waiting 3m 20s · person notified 30s ago");
+    expect(second).toContain("south (w2) waits for db (shared) · waiting 1m 30s · no person notified");
+    expect(p.waiters().db[0]).toHaveLength(2);
+  });
+
+  it("shows one wait under every lease that blocks it, with the key that was asked for", async () => {
+    const p = await page();
+    const leases = [p.lease("l1", "h1", "path:src/a.ts"), p.lease("l2", "h2", "path:src/b.ts"), p.lease("l3", "h2", "path:docs/x.md")];
+    p.send(leases, [p.wait("w1", "path:src/", ["l1", "l2"])]);
+    const shown = p.waiters();
+    expect(shown["path:src/a.ts"][0][0]).toContain("waits for path:src/ (exclusive)");
+    expect(shown["path:src/b.ts"][0][0]).toContain("waits for path:src/ (exclusive)");
+    expect(shown["path:docs/x.md"]).toEqual([[]]);
+  });
+
+  it("puts a waiter under the lease in its way only, when two agents share a resource", async () => {
+    const p = await page();
+    p.send([p.lease("l1", "h1", "db", { mode: "shared" }), p.lease("l2", "h2", "db", { mode: "shared" })], [p.wait("w1", "db", ["l2"])]);
+    const [one, two] = p.waiters().db;
+    expect(one).toEqual([]);
+    expect(two).toHaveLength(1);
+  });
+
+  it("adds and removes rows as frames arrive, and drops a lapsed wait or holder between them", async () => {
+    const p = await page();
+    const leases = [p.lease("l1", "h1", "db")];
+    p.send(leases, []);
+    expect(p.waiters().db).toEqual([[]]);
+    p.send(leases, [p.wait("w1", "db", ["l1"])]);
+    expect(p.waiters().db[0]).toHaveLength(1);
+    p.send(leases, []);
+    expect(p.waiters().db).toEqual([[]]);
+
+    // Nothing arrives, but the wait's time passes. So does a lease's: it blocks nobody then.
+    // w2's own time is far off, so only the lease's lapse can hide it.
+    p.send(leases, [p.wait("w1", "db", ["l1"], { lapsesAt: p.now + 60 * SEC }), p.wait("w2", "db", ["l1"], { lapsesAt: p.now + 2_000 * SEC })]);
+    vi.useFakeTimers({ now: p.now + 61 * SEC, toFake: ["Date"] });
+    try {
+      p.tick();
+      expect(p.waiters().db[0]).toHaveLength(1);
+      expect(p.waiters().db[0][0]).toContain("south (w2)");
+      vi.setSystemTime(p.now + 901 * SEC);
+      p.tick();
+      expect(p.waiters().db).toEqual([[]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows a wait with nothing in its way under no lease", async () => {
+    const p = await page();
+    p.send([p.lease("l1", "h1", "db")], [p.wait("w1", "docs", [])]);
+    expect(p.waiters().db).toEqual([[]]);
   });
 });
