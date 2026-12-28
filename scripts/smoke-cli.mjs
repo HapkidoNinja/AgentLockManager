@@ -66,6 +66,7 @@ const server = createServer((req, res) => {
       answer = { released: held.some((l) => l.id === input.leaseId) };
       held = [];
     } else if (route === "heartbeat") answer = held;
+    else if (route === "sign-off") answer = { status: "signed_off", signedOffAt: Date.now(), released: [] };
     else if (route === "state") answer = { resources: [], leases: held };
     else res.statusCode = 404;
     res.setHeader("content-type", "application/json");
@@ -100,9 +101,11 @@ try {
     env = { ...process.env, ALM_URL: `http://127.0.0.1:${server.address().port}`, ALM_WORKSPACE: "smoke", ALM_TOKEN: "smoke", ALM_TENANT: "" };
   }
   const shim = process.platform === "win32" ? "node_modules\\.bin\\alm.cmd" : "node_modules/.bin/alm";
-  const alm = (args) =>
+  const alm = (args, input) =>
     new Promise((resolve, reject) => {
-      const child = spawn(`${shim} ${args}`, { cwd: dir, env, shell: true, stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(`${shim} ${args}`, { cwd: dir, env, shell: true, stdio: ["pipe", "pipe", "pipe"] });
+      child.stdin.on("error", () => {}); // a command that ends without reading it
+      child.stdin.end(input && JSON.stringify(input));
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (c) => (stdout += c));
@@ -131,7 +134,24 @@ try {
   const state = await alm("state");
   assert.equal(state.code, 0, state.stderr);
   assert.ok(!JSON.parse(state.stdout).leases.some((l) => l.key === key), "the lease was released");
-  if (!live) assert.deepEqual(calls, ["claim", "release", "state"]);
+  if (!live) {
+    assert.deepEqual(calls, ["claim", "release", "state"]);
+
+    // Both Claude Code hooks, against the stand-in: an edit passes only under a lease, and the end of a session signs off.
+    const edit = (file) => alm("hook pretooluse", { hook_event_name: "PreToolUse", tool_name: "Edit", tool_input: { file_path: join(dir, file) }, cwd: dir });
+    env.CLAUDE_PROJECT_DIR = dir;
+    held = [{ id: "lease-2", key: "path:src/", mode: "exclusive" }];
+    const covered = await edit("src/a.ts");
+    assert.equal(covered.code, 0, covered.stderr);
+    const blocked = await edit("README.md");
+    assert.equal(blocked.code, 2, "an edit without a lease is blocked");
+    assert.match(blocked.stderr, /path:README\.md/);
+    const end = await alm("hook sessionend", { hook_event_name: "SessionEnd", reason: "other" });
+    assert.deepEqual([end.code, end.stderr], [0, ""]);
+    for (let i = 0; i < 100 && !calls.includes("sign-off"); i++) await new Promise((r) => setTimeout(r, 100)); // a second process sends it
+    assert.deepEqual(calls.slice(3), ["heartbeat", "heartbeat", "sign-off"]);
+    console.log("ok: both Claude Code hooks");
+  }
 
   console.log(`ok: alm ${pkg.version}, ${files.length} files, on ${process.platform} with Node ${process.version}`);
   console.log(`ok: claimed and released ${key} (fencing token ${token}) on ${live ? new URL(env.ALM_URL).origin : "the local stand-in"}`);
