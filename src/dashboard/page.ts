@@ -67,7 +67,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-weight: 600; font-size: 12px; color: var(--muted); }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .data { unicode-bidi: isolate; overflow-wrap: anywhere; }
+  .data { unicode-bidi: isolate; overflow-wrap: anywhere; white-space: pre-wrap; } /* two spaces in a key show as two */
   .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
   .muted { color: var(--muted); }
   .chip { display: inline-block; margin: 0 6px 4px 0; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); max-width: 42em; }
@@ -301,13 +301,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
   catch (e) { REFUSED = /([\\p{Default_Ignorable_Code_Point}\\p{Cf}\\p{Cc}\\p{Cs}\\u2028\\u2029])|(<)(?=U\\+[0-9A-F])/gu; } // an old browser: emoji show codes too
   function keyText(key) {
     if (!key) return "";
-    var hidden = false;
     var text = String(key).replace(REFUSED, function (all, refused, bracket) {
-      if (!refused && !bracket) return all;
-      if (refused) hidden = true;
-      return "<U+" + all.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + ">";
+      return refused || bracket ? "<U+" + all.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + ">" : all;
     });
-    return hidden ? text + " (hidden characters shown as codes)" : text;
+    return text === String(key) ? text : text + " (hidden characters shown as codes)";
   }
   function replace(node, children) { node.replaceChildren.apply(node, children); }
 

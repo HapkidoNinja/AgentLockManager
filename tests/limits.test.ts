@@ -427,6 +427,8 @@ describe("free text stored before issue 156", () => {
       description: null,
     });
     expect(stored.agent.name).toBe("ea\u3164st"); // a copy
+    // A tenant's event has the operator's reason. Elsewhere `reason` is the service's own code: never wrapped.
+    expect(cleanUntrusted([{ reason: "a\u00ADb" }])).toEqual([{ reason: "a b" }]);
   });
 
   it("a lease on a key that is refused now goes on by its id, and the key itself is refused", () => {

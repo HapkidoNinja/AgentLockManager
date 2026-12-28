@@ -563,6 +563,23 @@ describe("suspension", () => {
     expect(events.map((e) => e.event).filter((e) => e.startsWith("tenant_s") || e.startsWith("tenant_r"))).toEqual(["tenant_suspended", "tenant_resumed"]);
   });
 
+  it("cleans a label and reasons that were stored before issue 156", async () => {
+    const t = await makeTenant();
+    await post(`/v1/tenants/${t.id}/suspend`, OPERATOR, { reason: "test" });
+    await runInDurableObject(env.TENANTS.get(env.TENANTS.idFromName("registry")), (_, ctx) => {
+      ctx.storage.sql.exec("UPDATE tenants SET record = json_set(record, '$.label', ?) WHERE id = ?", "la\u00ADbel", t.id);
+      ctx.storage.sql.exec("UPDATE events SET body = json_set(body, '$.reason', ?, '$.detail', ?) WHERE tenant_id = ?", "ok\u{E0061}\u{E0062}", "x\u3164y", t.id);
+    });
+    expect((await get(`/v1/tenants/${t.id}`, OPERATOR)).body.label).toBe("la bel");
+    expect((await get("/v1/tenants", OPERATOR)).body.find((x: any) => x.id === t.id).label).toBe("la bel");
+    for (const token of [OPERATOR, t.cred]) {
+      const events = (await get(`/v1/tenants/${t.id}/events`, token)).body as any[];
+      expect(events.length).toBeGreaterThan(1);
+      for (const e of events) expect(e).toMatchObject({ reason: "ok  ", detail: "x<hidden>y" });
+    }
+    expect((await post(`/v1/tenants/${t.id}/resume`, OPERATOR, { reason: "test" })).body.tenant.label).toBe("la bel");
+  });
+
   it("refuses a tenant that does not exist", async () => {
     expect((await post("/v1/tenants/never-created/suspend", OPERATOR, { reason: "test" })).status).toBe(404);
     expect((await post("/v1/tenants/never-created/rotate", OPERATOR)).status).toBe(403); // the operator may never rotate

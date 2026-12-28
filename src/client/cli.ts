@@ -201,7 +201,7 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
       if (p.positional.length > 0) throw new UsageError("doctor takes no arguments.");
       const checks = await runDoctor({ baseUrl, workspace, tenant: str(p.flags.get("tenant")) ?? io.env.ALM_TENANT, token: io.env.ALM_TOKEN }, { fetch: io.fetch });
       if (p.flags.get("json") === true) out({ checks, failed: checks.filter((c) => c.status === "fail").map((c) => c.name), order: DOCTOR_CHECKS });
-      else io.stdout(formatDoctor(checks));
+      else io.stdout(readable(formatDoctor(checks))); // a check can name a key that the agent holds
       return checks.some((c) => c.status === "fail") ? 1 : 0;
     }
     if (!baseUrl) throw new UsageError("Set ALM_URL or pass --url.");

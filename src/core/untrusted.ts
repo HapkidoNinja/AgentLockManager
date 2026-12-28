@@ -37,8 +37,12 @@ function clean(field: string, value: unknown): unknown {
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clean(field, v)]));
 }
 
+// An operator's `reason` is text too, in a tenant's events. In every other reply it is one of the service's own codes, which
+// have nothing to clean but must stay unwrapped, so it is not in the list above.
+const CLEANED: ReadonlySet<string> = new Set([...UNTRUSTED_FIELDS, "reason"]);
+
 /** Returns a copy of a value with every free-text field cleaned, for replies that are not wrapped. */
-export const cleanUntrusted = (value: unknown): unknown => mapFields(value, clean);
+export const cleanUntrusted = (value: unknown): unknown => mapFields(value, clean, CLEANED);
 
 /**
  * Returns a copy of a value in which every free-text field is cleaned and wrapped as `{ "untrusted_text": ... }`,
@@ -46,12 +50,12 @@ export const cleanUntrusted = (value: unknown): unknown => mapFields(value, clea
  */
 export const quoteUntrusted = (value: unknown): unknown => mapFields(value, (field, v) => ({ untrusted_text: clean(field, v) }) satisfies QuotedText);
 
-function mapFields(value: unknown, change: (field: string, v: unknown) => unknown): unknown {
-  if (Array.isArray(value)) return value.map((v) => mapFields(v, change));
+function mapFields(value: unknown, change: (field: string, v: unknown) => unknown, fields = FIELDS): unknown {
+  if (Array.isArray(value)) return value.map((v) => mapFields(v, change, fields));
   if (value === null || typeof value !== "object") return value;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
-    out[k] = FIELDS.has(k) && v !== undefined && v !== null ? change(k, v) : mapFields(v, change);
+    out[k] = fields.has(k) && v !== undefined && v !== null ? change(k, v) : mapFields(v, change, fields);
   }
   return out;
 }

@@ -215,6 +215,16 @@ describe("alm doctor", () => {
     out.length = 0;
     expect(await runCli(["doctor", "--json"], io("alm_admin"))).toBe(1);
     expect(JSON.parse(out.join("")).failed).toEqual(["token"]);
+    out.length = 0;
+    // The agent holds a key with a hidden character, from before issue 156: it shows as in every other message of alm.
+    const holding = (input: string, init?: RequestInit) =>
+      input.endsWith("/claim") ? Promise.resolve(Response.json({ status: "rank_violation", highestHeld: { key: "db\u00ADx", rank: 1 } })) : fakeService().fetch(input, init);
+    expect(await runCli(["doctor"], { ...io("alm_agent"), fetch: holding })).toBe(0);
+    expect(out.join("")).toContain("not claimed: you hold db<U+00AD>x, which");
+    expect(out.join("")).toMatch(/\nalm: characters that people cannot see are shown as codes, such as <U\+00AD>\n$/);
+    out.length = 0;
+    await runCli(["doctor", "--json"], { ...io("alm_agent"), fetch: holding });
+    expect(out.join("")).toContain("you hold db\\u00adx, which");
     // doctor needs no URL to run: it reports the missing one itself.
     expect(await runCli(["doctor"], { ...io("alm_agent"), env: {} })).toBe(1);
   });

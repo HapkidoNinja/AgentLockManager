@@ -255,7 +255,12 @@ describe("dashboard page: keys with characters that people cannot see (issue 156
   it("leaves other keys as they are, and lets none pass for one with a code", async () => {
     expect((await shownAs("path:src/❤️ 1️⃣/שלום.ts")).resource).toBe("path:src/❤️ 1️⃣/שלום.ts");
     expect((await shownAs("a<b>U+1")).resource).toBe("a<b>U+1");
-    expect((await shownAs("db<U+00AD>x")).resource).toBe("db<U+003C>U+00AD>x");
+    expect((await shownAs("db<U+00AD>x")).resource).toBe(`db<U+003C>U+00AD>x${NOTE}`);
+  });
+
+  it("keeps two spaces in a key apart from one, wherever keys are shown", async () => {
+    expect((await shownAs("a  b")).resource).toBe("a  b");
+    expect((await servedPage()).html).toContain(".data { unicode-bidi: isolate; overflow-wrap: anywhere; white-space: pre-wrap; }");
   });
 
   it("still marks them in a browser without the newer kind of expression", async () => {
