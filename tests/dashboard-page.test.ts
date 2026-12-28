@@ -251,13 +251,13 @@ describe("dashboard page: revoking agents (issue 149)", () => {
     page.frame(snapshot({ mayRevoke: true }));
     const [dark, unseen] = page.node("agents").children;
     page.tick();
-    page.frame({ ...snapshot(), type: "events", reachability: { ...reachability, agents: [...reachability.agents].reverse() } });
+    page.frame({ ...snapshot(), type: "events", reachability: { ...reachability, agents: [agent("d1", "dark", { lastContactAt: 1 }), agent("u1", "active", { lastContactAt: Date.now() })] } });
     expect(page.node("agents").children[0]).toBe(unseen);
     expect(page.node("agents").children[1]).toBe(dark);
     expect(action(page).map((td) => td.hidden)).toEqual([false, false]);
   });
 
-  it("shows agents that signed off in the same table, in the service's order, and keeps the row when one returns (issue 148)", async () => {
+  it("shows agents that signed off in the same table, after the others, and keeps the row when one returns (issue 148)", async () => {
     const { html } = await servedPage();
     expect(html).not.toContain("<details id=\"signed-off\"");
     const page = runPage(html);
@@ -272,6 +272,28 @@ describe("dashboard page: revoking agents (issue 149)", () => {
     show(agent("s1", "active", { lastContactAt: now }), agent("d1", "dark", { lastContactAt: 1 }));
     expect(page.node("agents").children[0]).toBe(row);
     expect(page.rows("agents")[0][2]).toBe("active");
+  });
+
+  it("sorts active, quiet, inactive, unseen, signed off, then by name, also when a state changes between frames", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    try {
+      const page = runPage((await servedPage()).html);
+      const now = Date.now();
+      const heard = (id: string, ago: number) => agent(id, ago >= 2_000 ? "dark" : ago >= 1_000 ? "quiet" : "active", { lastContactAt: now - ago });
+      const off = { lastContactAt: 1, via: "sign_off", signedOffAt: 1 };
+      // As the service sends them: inactive first.
+      const agents = [heard("d1", 5_000), heard("d2", 5_000), heard("q1", 1_500), heard("a1", 900), heard("z1", 0), agent("u1", "unseen"), agent("s1", "signed_off", off), agent("s2", "signed_off", off)];
+      page.frame(snapshot({ serverTime: now, reachability: { ...reachability, serverTime: now, agents } }));
+      const order = () => page.rows("agents").map((r) => `${r[1].match(/\((.*)\)/)![1]} ${r[2]}`);
+      expect(order()).toEqual(["a1 active", "z1 active", "q1 quiet", "d1 inactive", "d2 inactive", "u1 unseen", "s1 signed off", "s2 signed off"]);
+      const z1 = page.node("agents").children[1];
+      vi.setSystemTime(now + 600); // a1 turns quiet, q1 inactive: no frame says so
+      page.tick();
+      expect(order()).toEqual(["z1 active", "a1 quiet", "d1 inactive", "d2 inactive", "q1 inactive", "u1 unseen", "s1 signed off", "s2 signed off"]);
+      expect(page.node("agents").children[0]).toBe(z1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("puts its token in the Authorization header only", async () => {

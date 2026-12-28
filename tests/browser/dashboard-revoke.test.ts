@@ -164,6 +164,7 @@ describe.concurrent("revoking agents from the dashboard", () => {
     const d = await open(s);
     const badge = d.row(idle).locator(".reach");
     expect(await badge.innerText()).toBe("inactive");
+    expect(await d.page.locator("#agents .reach").allInnerTexts()).toEqual(["active", "inactive", "inactive", "unseen"]);
     const look = (scheme: "light" | "dark") => d.page.emulateMedia({ colorScheme: scheme }).then(() => badge.evaluate((e: any) => { const c = e.ownerDocument.defaultView.getComputedStyle(e); return [c.color, c.backgroundColor, c.borderRadius].join(" "); }));
     expect([await look("light"), await look("dark")]).toEqual(Array(2).fill("rgb(255, 255, 255) rgb(90, 96, 106) 8px"));
     // Nowhere does a reader find the API's word, also not in the ledger's events.
@@ -175,8 +176,8 @@ describe.concurrent("revoking agents from the dashboard", () => {
     expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 4 agents?");
     const lines = (await d.lines()).map((l) => l.replace(/\s+/g, " "));
     const id = (a: Agent) => a.id.slice(0, 8);
-    expect(lines.slice(0, 2).sort()).toEqual([`awake ${id(awake)} active holds path:src/b.ts`, `holds ${id(holds)} inactive holds path:src/a.ts`]);
-    expect(lines.slice(2).sort()).toEqual([`idle ${id(idle)} inactive`, `unseen ${id(unseen)} unseen`]);
+    expect(lines).toEqual([`awake ${id(awake)} active holds path:src/b.ts`, `holds ${id(holds)} inactive holds path:src/a.ts`,
+      `idle ${id(idle)} inactive`, `unseen ${id(unseen)} unseen`]);
     await d.says("1 of these is still active, and 1 more still holds files. Revoking frees their files, but doesn't stop their windows.");
     await d.says("If any has an open pull request, its merge check will fail.");
     expect(await d.dialog.innerText()).not.toMatch(/dark/i);
@@ -546,6 +547,42 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.go.click();
     await d.says("Revoked 4 of 4.");
     expect(await s.listed()).toEqual([]);
+    await d.done();
+  });
+
+  it("sorts active, quiet, inactive, unseen, signed off, and keeps ticks as an agent moves from state to state", async () => {
+    const s = await Space.create();
+    // Named against the order, so that sorting by name alone would fail.
+    const [off, unseen, idle, moves, awake] = [await s.agent("a-off"), await s.agent("b-unseen"), await s.agent("c-idle"), await s.agent("d-moves"), await s.agent("e-awake")];
+    await s.signOff(off);
+    await s.heard(idle);
+    await new Promise((r) => setTimeout(r, 11_000));
+    await s.heard(moves); // quiet from 10 to 20 seconds from now
+    await s.dark(idle);
+    const d = await open(s);
+    const table = async () => (await d.page.locator("#agents tr").allInnerTexts()).map((t) => t.match(/([a-e]-\w+) \(.*?\)\s+(active|quiet|inactive|unseen|signed off)/)!.slice(1).join(": "));
+    const becomes = async (...rows: string[]) => {
+      await until(async () => (await table()).join() === rows.join(), 15_000).catch(async () => expect(await table()).toEqual(rows));
+    };
+    await s.claim(awake, "path:src/a.ts"); // a heartbeat alone sends the page nothing
+    await becomes("e-awake: active", "d-moves: quiet", "c-idle: inactive", "b-unseen: unseen", "a-off: signed off");
+    const ticked = [moves.id, off.id].sort();
+    await d.tick(true, moves, off);
+    const kept = async () => expect([await d.ticks(), await d.button.innerText()]).toEqual([ticked, "Revoke (2)"]);
+
+    // By the page's own clock, or from the alarm. e-awake may turn quiet meanwhile.
+    await until(async () => (await table()).includes("d-moves: inactive"), 15_000);
+    await kept();
+    const { lease } = await s.claim(moves, "path:src/b.ts");
+    await until(async () => (await table()).includes("d-moves: active"));
+    await kept();
+    await s.post("release", { leaseId: lease.id }, moves.token);
+    await s.signOff(moves);
+    await until(async () => (await table()).slice(-2).join() === "a-off: signed off,d-moves: signed off");
+    await kept();
+    await s.claim(off, "path:src/c.ts");
+    await until(async () => (await table()).includes("a-off: active"));
+    await kept();
     await d.done();
   });
 

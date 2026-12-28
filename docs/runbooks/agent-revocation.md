@@ -32,7 +32,7 @@ Issue the new token **first**. When an agent's last token is revoked, its leases
 
 Open `/dashboard/<workspace>` with an administrator's token. It needs an admin token or the operator's: with an agent's token there is nothing to tick, and the service refuses the request. A tenant's credential cannot open the dashboard; use the command below.
 
-1. Tick the agents in the list and press **Revoke**. Nothing is ticked for you. The page says *inactive* for the state that the API calls `dark`.
+1. Tick the agents in the list and press **Revoke**. Nothing is ticked for you. The page says *inactive* for the state that the API calls `dark`. From top to bottom the list has the agents that are active, quiet, inactive, unseen (registered, but no request yet) and signed off.
 2. The dialog lists each agent with its short id, its state, and what it holds or waits for. Those that are active or hold something come first.
    Agents that signed off are at the end of the list, and **Select all** ticks them too. They have finished and hold nothing, so the dialog puts them last and does not warn about them.
 3. **Stop the process of an active agent first if you can.** Revoking frees its files at once, but the process can still write to anything that does not check with ALM.

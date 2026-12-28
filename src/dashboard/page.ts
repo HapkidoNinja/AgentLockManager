@@ -499,6 +499,11 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (r && Array.isArray(r.agents)) r.agents.forEach(function (a) { map.set(a.agentId, reachState(a, r)); });
     return map;
   }
+  /** Top to bottom, for a person. The service lists inactive agents first, for an agent that waits for one. */
+  var STATE_ORDER = { active: 0, quiet: 1, dark: 2, unseen: 3, signed_off: 4 };
+  function placeOf(state) { return STATE_ORDER[state] === undefined ? STATE_ORDER.unseen : STATE_ORDER[state]; }
+  /** Sorts facts (see factsOf) by state, then by name. */
+  function byState(x, y) { return placeOf(x.state) - placeOf(y.state) || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0) || (x.id < y.id ? -1 : 1); }
   function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
   // Puts these children in place. Does nothing if they are there already, and keeps the focus if they moved.
   function place(parent, nodes) {
@@ -544,8 +549,9 @@ const PAGE = /* html */ `<!DOCTYPE html>
     $("reach-thresholds").textContent = "quiet after " + dur(Math.round(r.quietAfterMs / 1000)) + " without contact, inactive after " + dur(Math.round(r.darkAfterMs / 1000));
     var now = factsOf(r, view.leases, view.waits);
     agentRows.forEach(function (_row, id) { if (!now.agents.has(id)) { agentRows.delete(id); selected.delete(id); } });
-    // In the service's order: agents that signed off come after all the others.
-    var rows = r.agents.map(function (a) {
+    // Sorted here and not only by the service, because an agent also turns quiet or inactive between two frames.
+    var sorted = r.agents.slice().sort(function (x, y) { return byState(now.agents.get(x.agentId), now.agents.get(y.agentId)); });
+    var rows = sorted.map(function (a) {
       var state = reachState(a, r), row = agentRow(a.agentId);
       var contact = typeof a.lastContactAt === "number" ? [ago(a.lastContactAt), a.via ? " via " + String(a.via) : ""].join("") : "never";
       var title = typeof a.darkSince === "number" ? "recorded inactive at " + new Date(a.darkSince).toISOString() : typeof a.signedOffAt === "number" ? "signed off at " + new Date(a.signedOffAt).toISOString() : "";
@@ -696,9 +702,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
     $("revoke-cancel").focus();
   }
 
-  // Active first, then those that hold something: what is worth a look is at the top. Those that signed off are last.
+  // Active agents and those that hold something come first: what is worth a look is at the top. Those that signed off are last.
+  // Within each part, in the order of the table.
   function inOrder(a) {
-    var list = Array.from(a.shown.values());
+    var list = Array.from(a.shown.values()).sort(byState);
     return list.filter(risky).concat(list.filter(function (f) { return !risky(f) && !signedOff(f); }), list.filter(signedOff));
   }
   function line(f) {
