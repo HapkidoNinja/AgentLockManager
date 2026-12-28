@@ -10,7 +10,8 @@ import { quoteUntrusted } from "../core/untrusted";
 // a wake-up the next broadcast resumes exactly where that socket left off.
 //
 // The stream is read-only. Clients can ask for a fresh snapshot and nothing else, and no
-// message from a client reaches the engine's mutating methods. Like every dashboard, it
+// message from a client reaches the engine's mutating methods. The page revokes agents through
+// POST revoke, like any other client (docs/issues/149), never over the socket. Like every dashboard, it
 // is a hint: correctness never depends on a frame being delivered (design invariant 1).
 //
 // Access: the Coordinator authorizes the upgrade as the "read" operation, like GET state.
@@ -46,8 +47,11 @@ export const CLOSE_REVOKED = 1008;
 
 /** A frame as built, before agent text is wrapped for sending (see `send`). */
 export type LiveFrame =
-  /** `refusals`: the newest reports of refused writes, newest first (docs/issues/130). */
-  | ({ type: "snapshot"; events: LedgerEvent[]; refusals: RefusedWrite[] } & View)
+  /**
+   * `refusals`: the newest reports of refused writes, newest first (docs/issues/130). `mayRevoke`: whether the service would
+   * let this credential revoke an agent (docs/issues/149). It only tells the page what to offer; POST revoke decides.
+   */
+  | ({ type: "snapshot"; events: LedgerEvent[]; refusals: RefusedWrite[]; mayRevoke: boolean } & View)
   | ({ type: "events"; events: LedgerEvent[] } & View)
   /** One new report. It writes no ledger row, so it has a frame of its own. */
   | { type: "refusal"; serverTime: number; refusal: RefusedWrite };
@@ -162,7 +166,17 @@ export function onLiveClose(ws: WebSocket, code: number, reason: string): void {
 function sendSnapshot(ws: WebSocket, engine: CoordinationEngine, credential: Credential): void {
   const { events, maxSeq } = ledgerTail(engine, SNAPSHOT_TAIL);
   ws.serializeAttachment({ cursor: maxSeq, credential } satisfies Attachment);
-  send(ws, { type: "snapshot", events, refusals: engine.refusedWrites({ limit: SNAPSHOT_REFUSALS }).reports, ...currentView(engine) });
+  send(ws, { type: "snapshot", events, refusals: engine.refusedWrites({ limit: SNAPSHOT_REFUSALS }).reports, mayRevoke: mayRevoke(engine, credential), ...currentView(engine) });
+}
+
+/** The engine's own rule for POST revoke. The caller has just checked the credential. */
+function mayRevoke(engine: CoordinationEngine, credential: Credential): boolean {
+  try {
+    engine.authorize(engine.authenticate(credential), "manage_tokens");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Sends a frame with agent-written text wrapped as untrusted data. */

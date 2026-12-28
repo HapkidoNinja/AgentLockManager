@@ -25,6 +25,22 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: "false"
 
+  # The dashboard in a real browser, against the service run locally. It uses the runner's own Chrome, and fails without it.
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: google-chrome --version
+      - run: npm run test:browser
+        env:
+          WRANGLER_SEND_METRICS: "false"
+
   # The PostgreSQL enforcement prototype (docs/guarantees.md), against real servers that the tests start and stop.
   postgres:
     runs-on: ubuntu-24.04 # comes with PostgreSQL 16
