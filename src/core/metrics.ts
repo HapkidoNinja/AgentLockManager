@@ -92,7 +92,7 @@ function emptyBucket(day: number): DayBucket {
 /** Rows an agent's own request causes. Admin and service rows about an agent are not activity. */
 const AGENT_ACTIVITY: ReadonlySet<string> = new Set([
   "claim_granted", "claim_denied", "upgrade", "heartbeat", "release", "takeover", "takeover_denied", "gate_result",
-  "escalation_requested", "escalation_granted", "escalation_denied", "agent_back",
+  "escalation_requested", "escalation_granted", "escalation_denied", "agent_back", "agent_signed_off",
 ]);
 
 /** `alm doctor` claims and releases a key under this to check a setup (issue 082). Not agent work: its rows are not counted. */

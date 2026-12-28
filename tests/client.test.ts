@@ -273,6 +273,16 @@ describe("reachability (docs/issues/019)", () => {
   });
 });
 
+describe("signing off (docs/issues/148)", () => {
+  it("posts the leases to release, or none, and returns the outcome as it is", async () => {
+    const holding = { status: "holding", leases: [lease()] };
+    const m = mock((_c, n) => (n === 1 ? reply(holding) : reply({ status: "signed_off", signedOffAt: 5, released: [lease()] })));
+    await expect(client(m).signOff()).resolves.toEqual(holding);
+    await expect(client(m).signOff({ releaseLeaseIds: ["L1"] })).resolves.toMatchObject({ status: "signed_off", signedOffAt: 5 });
+    expect(m.calls.map((c) => [c.method, c.path, c.body])).toEqual([["POST", "sign-off", {}], ["POST", "sign-off", { releaseLeaseIds: ["L1"] }]]);
+  });
+});
+
 describe("refused writes (docs/issues/130)", () => {
   const receipt = { id: "r1", reportedAt: 5, finding: "superseded", confidence: "verified" };
 

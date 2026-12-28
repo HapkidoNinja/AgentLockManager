@@ -14,9 +14,9 @@
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, TakeoverResult, WaitAsk, WaitReply, WaitView };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -376,6 +376,15 @@ export class AlmClient {
     return (await this.request<{ released: boolean }>("POST", "release", { leaseId }, signal)).released;
   }
 
+  /**
+   * Says that this agent is done for now (`POST sign-off`, docs/issues/148): it stops waiting, and is not shown as gone
+   * dark. Its next call brings it back. `holding` if it holds a lease that `releaseLeaseIds` does not name: then nothing
+   * changed, and `leases` lists what it holds. Repeating the call is safe.
+   */
+  signOff(options: { releaseLeaseIds?: string[] } = {}, signal?: AbortSignal): Promise<SignOffResult> {
+    return this.request<SignOffResult>("POST", "sign-off", options, signal);
+  }
+
   takeover(options: TakeoverOptions, signal?: AbortSignal): Promise<TakeoverResult> {
     const { nonce, ...rest } = options;
     return this.request<TakeoverResult>("POST", "takeover", { ...rest, nonce: nonce ?? this.nonce() }, signal);
@@ -420,7 +429,7 @@ export class AlmClient {
   }
 
   /**
-   * Which agents are active, quiet, dark or unseen (`GET reachability`, docs/design.md
+   * Which agents are active, quiet, dark, unseen or signed off (`GET reachability`, docs/design.md
    * "Reachability"), with each one's last contact and live leases. `agentId` narrows it to one
    * agent. Information only: a dark agent keeps its leases until release, expiry or takeover.
    */

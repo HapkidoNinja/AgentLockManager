@@ -183,6 +183,35 @@ describe("reachability: driven from the alarm", () => {
     expect(await w.agentOf(a)).toMatchObject({ state: "dark", darkSince: contact + 30 * SEC });
   });
 
+  it("a sign-off leaves nothing to wake for, streams the new state, and the next request brings the alarm back (docs/issues/148)", async () => {
+    const w = workspace();
+    const clock = await w.useClock();
+    const { a } = await w.setup();
+    const { lease } = await w.post("claim", { agentId: a, key: "migrations", nonce: "n1" });
+    expect(await w.post("sign-off", { agentId: a })).toMatchObject({ status: "holding", leases: [{ id: lease.id }] });
+    expect(await w.alarmAt()).toBe(clock.now + DARK);
+    const live = frames(await w.open());
+    await live.next();
+
+    const at = clock.now;
+    expect(await w.post("sign-off", { agentId: a, releaseLeaseIds: [lease.id] })).toMatchObject({ status: "signed_off", signedOffAt: at, released: [{ id: lease.id }] });
+    const frame = await live.until((f) => f.events?.some((e: any) => e.event === "agent_signed_off"));
+    expect(frame.reachability.agents.find((x: any) => x.agentId === a)).toMatchObject({ state: "signed_off", signedOffAt: at, leases: [] });
+    clock.now += DARK; // an alarm that is set already is left to ring once, as after a release
+    await runDurableObjectAlarm(w.stub);
+    expect(await w.alarmAt()).toBe(await w.inObject((i) => i.engine.nextPruneAt() ?? null)); // then only retention, hours or days away
+    clock.now += 48 * HOUR;
+    await runDurableObjectAlarm(w.stub);
+    expect(await w.agentOf(a)).toMatchObject({ state: "signed_off" });
+    expect(await w.events("agent_dark")).toEqual([]);
+
+    await w.post("heartbeat", { agentId: a });
+    expect(await w.agentOf(a)).toMatchObject({ state: "active" });
+    expect(await w.events("agent_back")).toHaveLength(1);
+    expect(await w.alarmAt()).toBe(clock.now + DARK);
+    live.ws.close();
+  });
+
   it("streams reachability to the dashboard, names quoted, and pushes the agent_dark row from the alarm", async () => {
     const w = workspace();
     const clock = await w.useClock();

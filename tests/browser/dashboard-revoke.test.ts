@@ -45,6 +45,7 @@ class Space {
     const { id, token } = await this.post("agents", { name });
     return { id, token, name };
   }
+  signOff = (a: Agent) => this.post("sign-off", {}, a.token);
   heard = (a: Agent) => this.post("heartbeat", {}, a.token);
   claim = (a: Agent, key: string, more: object = {}) => this.post("claim", { key, nonce: randomBytes(8).toString("hex"), ...more }, a.token);
   async listed(): Promise<string[]> {
@@ -66,11 +67,21 @@ async function until(ok: () => Promise<boolean> | boolean, ms = 10_000) {
   }
 }
 
+/** The WCAG contrast of two computed colours, "rgb(r, g, b)". */
+function contrast(a: string, b: string) {
+  const light = (c: string) => {
+    const [r, g, bl] = c.match(/[\d.]+/g)!.map((v) => (Number(v) / 255 <= 0.04045 ? Number(v) / 255 / 12.92 : ((Number(v) / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [x, y] = [light(a), light(b)].sort((p, q) => q - p);
+  return (x + 0.05) / (y + 0.05);
+}
+
 const isRevoke = (r: Request) => r.method() === "POST" && new URL(r.url()).pathname.endsWith("/revoke");
 
 /** The dashboard of a workspace, connected as a person would. Fails the test if the page errs or its security policy is hit. */
-async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; touch?: boolean; before?: (page: Page) => Promise<void> } = {}) {
-  const context = await browser.newContext({ viewport: opts.viewport ?? WIDE, hasTouch: opts.touch, isMobile: opts.touch });
+async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; touch?: boolean; scheme?: "light" | "dark"; before?: (page: Page) => Promise<void> } = {}) {
+  const context = await browser.newContext({ viewport: opts.viewport ?? WIDE, hasTouch: opts.touch, isMobile: opts.touch, colorScheme: opts.scheme });
   const page = await context.newPage();
   const token = opts.token ?? s.admin.token;
   const problems: string[] = [];
@@ -144,7 +155,7 @@ describe.concurrent("revoking agents from the dashboard", () => {
 
   it("shows inactive agents without alarm, and in the dialog puts first what is active or holds something", async () => {
     const s = await Space.create();
-    const [idle, holds, awake, unseen] = [await s.agent("idle"), await s.agent("holds"), await s.agent("awake"), await s.agent("unseen")];
+    const [idle, holds, awake, unseen] = [await s.agent("done"), await s.agent("holds"), await s.agent("awake"), await s.agent("unseen")];
     await s.heard(idle);
     await s.claim(holds, "path:src/a.ts");
     await s.dark(idle, holds);
@@ -153,6 +164,7 @@ describe.concurrent("revoking agents from the dashboard", () => {
     const d = await open(s);
     const badge = d.row(idle).locator(".reach");
     expect(await badge.innerText()).toBe("inactive");
+    expect(await d.page.locator("#agents .reach").allInnerTexts()).toEqual(["active", "inactive", "inactive", "unseen"]);
     const look = (scheme: "light" | "dark") => d.page.emulateMedia({ colorScheme: scheme }).then(() => badge.evaluate((e: any) => { const c = e.ownerDocument.defaultView.getComputedStyle(e); return [c.color, c.backgroundColor, c.borderRadius].join(" "); }));
     expect([await look("light"), await look("dark")]).toEqual(Array(2).fill("rgb(255, 255, 255) rgb(90, 96, 106) 8px"));
     // Nowhere does a reader find the API's word, also not in the ledger's events.
@@ -164,8 +176,9 @@ describe.concurrent("revoking agents from the dashboard", () => {
     expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 4 agents?");
     const lines = (await d.lines()).map((l) => l.replace(/\s+/g, " "));
     const id = (a: Agent) => a.id.slice(0, 8);
-    expect(lines.slice(0, 2).sort()).toEqual([`awake ${id(awake)} active holds path:src/b.ts`, `holds ${id(holds)} inactive holds path:src/a.ts`]);
-    expect(lines.slice(2).sort()).toEqual([`idle ${id(idle)} inactive`, `unseen ${id(unseen)} unseen`]);
+    // In the table "done" comes before "holds". Here the one that holds a file does.
+    expect(lines).toEqual([`awake ${id(awake)} active holds path:src/b.ts`, `holds ${id(holds)} inactive holds path:src/a.ts`,
+      `done ${id(idle)} inactive`, `unseen ${id(unseen)} unseen`]);
     await d.says("1 of these is still active, and 1 more still holds files. Revoking frees their files, but doesn't stop their windows.");
     await d.says("If any has an open pull request, its merge check will fail.");
     expect(await d.dialog.innerText()).not.toMatch(/dark/i);
@@ -256,7 +269,8 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.cancel.click();
     expect(await d.ticks()).toEqual([]);
     expect([await d.button.innerText(), await d.button.isDisabled()]).toEqual(["Revoke (0)", true]);
-    expect(await d.focused()).toBe("agents-title"); // the button is disabled now
+    // The button is disabled now. The browser says that the dialog closed a moment after it did, and only then does the page move the focus.
+    await until(async () => (await d.focused()) === "agents-title");
     expect(await s.listed()).toEqual([c.id]);
     await d.done();
   });
@@ -468,7 +482,7 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.says("Nothing more was sent. The service did not answer.");
     // The first request arrives after all.
     await s.post("revoke", { agentId: a.id });
-    await d.says(/east \(.*is revoked\. A request sent from here got no answer, and may have done it\./);
+    await d.says(/east \(.*is revoked\. A request sent from here may have done it\./);
     expect(await d.dialog.innerText()).not.toContain("Nothing was sent");
     await d.cancel.click();
     // Another agent, revoked by someone else while the dialog is open: here nothing was sent.
@@ -476,6 +490,151 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await s.post("revoke", { agentId: b.id });
     await d.says(/west \(.*is already revoked\./);
     await d.says("Nothing was sent.");
+    await d.done();
+  });
+
+  it("does not say so either while the request is still on its way", async () => {
+    const s = await Space.create();
+    const a = await s.agent("east");
+    const d = await open(s);
+    let letGo = () => {};
+    const held = new Promise<void>((r) => (letGo = r));
+    await onRevoke(d.page, async (route) => (await held, route.continue()));
+    await d.ask(a);
+    await d.go.click();
+    await until(() => d.revokes() === 1);
+    for (let i = 0; i < 6 && (await d.dialog.isVisible()); i++) await d.page.keyboard.press("Escape");
+    await d.dialog.waitFor({ state: "hidden" });
+    await d.button.click();
+    await d.dialog.waitFor({ state: "visible" });
+    letGo();
+    await d.says(/east \(.*is revoked\. A request sent from here may have done it\./);
+    expect(await d.dialog.innerText()).not.toContain("Nothing was sent");
+    expect(await s.listed()).toEqual([]);
+    await d.done();
+  });
+
+  // ----- Agents that signed off (docs/issues/148) -----
+
+  it("lists signed-off agents last in the one table, ticks them with all the others, and revokes them without a warning for them", async () => {
+    const s = await Space.create();
+    const [off1, off2, unseen, awake] = [await s.agent("a-off-one"), await s.agent("b-off-two"), await s.agent("unseen"), await s.agent("z-awake")];
+    await s.signOff(off1);
+    await s.signOff(off2);
+    await s.heard(awake);
+    const d = await open(s);
+    expect(await d.page.locator("#agents .reach").allInnerTexts()).toEqual(["active", "unseen", "signed off", "signed off"]);
+    await d.page.locator("#tick-all").check();
+    expect(await d.ticks()).toEqual([off1.id, off2.id, unseen.id, awake.id].sort());
+    expect(await d.button.innerText()).toBe("Revoke (4)");
+
+    // Only signed-off agents: nothing to warn of.
+    await d.tick(false, awake, unseen);
+    await d.button.click();
+    await d.says("All of these have signed off and hold nothing.");
+    expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 2 agents?");
+    expect(await d.page.locator("#revoke-active").innerText()).toBe("");
+    await d.cancel.click();
+
+    // Together with an active one: the warning counts that one only, and it is named first.
+    await d.ask(awake, unseen);
+    await d.says("1 of these is still active. Revoking frees their files, but doesn't stop their windows.");
+    await d.says("2 of these have signed off and hold nothing.");
+    expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 4 agents?");
+    const lines = await d.lines();
+    expect(lines[0]).toContain("z-awake");
+    expect(lines[1]).toContain("unseen");
+    expect(lines.slice(2).join()).toMatch(/a-off-one.*signed off.*b-off-two.*signed off/s);
+    await d.go.click();
+    await d.says("Revoked 4 of 4.");
+    expect(await s.listed()).toEqual([]);
+    await d.done();
+  });
+
+  it("sorts active, quiet, inactive, unseen, signed off, and keeps ticks as an agent moves from state to state", async () => {
+    const s = await Space.create();
+    // Named against the order, so that sorting by name alone would fail.
+    const [off, unseen, idle, moves, awake] = [await s.agent("a-off"), await s.agent("b-unseen"), await s.agent("c-idle"), await s.agent("d-moves"), await s.agent("e-awake")];
+    await s.signOff(off);
+    await s.heard(idle);
+    await new Promise((r) => setTimeout(r, 11_000));
+    await s.heard(moves); // quiet from 10 to 20 seconds from now
+    await s.dark(idle);
+    const d = await open(s);
+    const table = async () => (await d.page.locator("#agents tr").allInnerTexts()).map((t) => t.match(/([a-e]-\w+) \(.*?\)\s+(active|quiet|inactive|unseen|signed off)/)!.slice(1).join(": "));
+    const becomes = async (...rows: string[]) => {
+      await until(async () => (await table()).join() === rows.join(), 15_000).catch(async () => expect(await table()).toEqual(rows));
+    };
+    await s.claim(awake, "path:src/a.ts"); // a heartbeat alone sends the page nothing
+    await becomes("e-awake: active", "d-moves: quiet", "c-idle: inactive", "b-unseen: unseen", "a-off: signed off");
+    const ticked = [moves.id, off.id].sort();
+    await d.tick(true, moves, off);
+    const kept = async () => expect([await d.ticks(), await d.button.innerText()]).toEqual([ticked, "Revoke (2)"]);
+
+    // By the page's own clock, or from the alarm. e-awake may turn quiet meanwhile.
+    await until(async () => (await table()).includes("d-moves: inactive"), 15_000);
+    await kept();
+    const { lease } = await s.claim(moves, "path:src/b.ts");
+    await until(async () => (await table()).includes("d-moves: active"));
+    await kept();
+    await s.post("release", { leaseId: lease.id }, moves.token);
+    await s.signOff(moves);
+    await until(async () => (await table()).slice(-2).join() === "a-off: signed off,d-moves: signed off");
+    await kept();
+    await s.claim(off, "path:src/c.ts");
+    await until(async () => (await table()).includes("a-off: active"));
+    await kept();
+    await d.done();
+  });
+
+  it("shows signed off as a quiet badge of the same shape, readable in light and dark", async () => {
+    const s = await Space.create();
+    const [awake, off] = [await s.agent("awake"), await s.agent("off")];
+    await s.heard(awake);
+    await s.signOff(off);
+    for (const scheme of ["light", "dark"] as const) {
+      const d = await open(s, { scheme });
+      const look = (a: Agent) => d.row(a).locator(".reach").evaluate((e: any) => {
+        const win = e.ownerDocument.defaultView, c = win.getComputedStyle(e);
+        const probe = e.ownerDocument.createElement("i");
+        probe.style.color = "var(--warn)";
+        e.append(probe);
+        const warn = win.getComputedStyle(probe).color;
+        probe.remove();
+        return { shape: [c.borderRadius, c.borderWidth, c.borderStyle, c.padding, c.fontSize].join(), text: c.color, fill: c.backgroundColor, edge: c.borderTopColor, warn };
+      });
+      const [quiet, other] = [await look(off), await look(awake)];
+      expect(quiet.shape).toBe(other.shape);
+      expect([quiet.text, quiet.fill, quiet.edge]).not.toContain(quiet.warn);
+      expect(contrast(quiet.text, quiet.fill)).toBeGreaterThanOrEqual(4.5);
+      await d.done();
+    }
+  });
+
+  it("stops when a signed-off agent comes back while the dialog is open, and keeps tick and focus as its row moves", async () => {
+    const s = await Space.create();
+    const [a, b] = [await s.agent("east"), await s.agent("west")];
+    await s.heard(b);
+    await s.signOff(a);
+    const d = await open(s);
+    await d.ask(a);
+    await d.says("It has signed off and holds nothing.");
+    await s.claim(a, "path:src/back.ts");
+    await d.says(/Since you opened this, east \(/);
+    await d.says(/still active/);
+    expect(await d.dialog.innerText()).not.toContain("signed off");
+    expect(d.revokes()).toBe(0);
+    await d.cancel.click();
+    expect(await d.ticks()).toEqual([a.id]);
+
+    const last = d.page.locator("#agents tr").last();
+    await d.row(a).getByRole("checkbox").focus();
+    await s.post("release", { leaseId: (await s.get("state")).leases[0].id }, a.token);
+    await s.signOff(a);
+    await last.getByText("signed off").waitFor();
+    expect(await last.innerText()).toContain("east");
+    expect(await d.focused()).toContain("Select east");
+    expect(await d.ticks()).toEqual([a.id]);
     await d.done();
   });
 

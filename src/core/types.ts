@@ -134,6 +134,7 @@ export const LEDGER_EVENTS = [
   // Reachability (docs/issues/019): one row per transition, never per tick. Information only.
   "agent_dark",
   "agent_back",
+  "agent_signed_off", // the agent said that it is done for now (docs/issues/148); its return is an `agent_back`
   // Point-in-time restore (docs/issues/078): the first row after the restored ones.
   "workspace_restored",
   // Signed grants (docs/design.md "Signed grants"). Neither a grant nor a signing secret is ever written to the ledger.
@@ -668,6 +669,8 @@ export interface AgentContact {
   via: string;
   /** Set when the alarm recorded the agent as dark: the time its silence reached darkAfterMs. Cleared by its next contact. */
   darkSince?: number;
+  /** Set when the agent signed off (docs/issues/148). Cleared by its next contact. Never set together with `darkSince`. */
+  signedOffAt?: number;
 }
 
 /**
@@ -676,8 +679,17 @@ export interface AgentContact {
  *  - quiet:  no contact for quietAfterMs.
  *  - dark:   no contact for darkAfterMs, or recorded dark and not heard from since.
  *  - unseen: registered, but no contact yet (or none since this feature was deployed).
+ *  - signed_off: the agent said that it is done for now, and was not heard from since (docs/issues/148). It never turns dark.
  */
-export type ReachabilityState = "active" | "quiet" | "dark" | "unseen";
+export type ReachabilityState = "active" | "quiet" | "dark" | "unseen" | "signed_off";
+
+/** The answer to a sign-off (docs/issues/148). */
+export type SignOffResult =
+  /** `signedOffAt`: when it signed off, the first time if it had already. `released`: the leases that this call ended. */
+  | { status: "signed_off"; signedOffAt: number; released: Lease[] }
+  /** It holds a lease that the call did not name. Nothing changed. `leases`: every live lease it holds. */
+  | { status: "holding"; leases: Lease[] }
+  | { status: "unknown_agent"; agentId: string };
 
 /** One agent in the reachability view (GET reachability). */
 export interface AgentReachability {
@@ -689,11 +701,13 @@ export interface AgentReachability {
   via?: string;
   /** Service time minus lastContactAt. */
   silentMs?: number;
-  /** When the agent turns, or turned, quiet and dark if it stays silent. */
+  /** When the agent turns, or turned, quiet and dark if it stays silent. Absent once it has signed off. */
   quietAt?: number;
   darkAt?: number;
   /** When the agent was recorded dark (the `agent_dark` row), if it was. */
   darkSince?: number;
+  /** When the agent signed off, if that is its state. */
+  signedOffAt?: number;
   /** Its live leases. Still held: being dark changes nothing about them. */
   leases: Pick<Lease, "id" | "key" | "mode" | "heartbeatAt" | "ttlMs">[];
 }
@@ -703,7 +717,7 @@ export interface ReachabilityView {
   serverTime: number;
   quietAfterMs: number;
   darkAfterMs: number;
-  /** Active agents only (revoked agents are left out): dark first, then quiet, active, unseen; by name within each. */
+  /** Active agents only (revoked agents are left out): dark first, then quiet, active, unseen, signed off; by name within each. */
   agents: AgentReachability[];
 }
 

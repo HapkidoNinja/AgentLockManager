@@ -60,6 +60,7 @@ export const WORKSPACE_ROUTES: Record<string, WorkspaceRoute> = {
   "POST takeover": { who: "agent", body: (t) => ({ leaseId: t.leaseId, nonce: crypto.randomUUID(), probeConfirmedFree: true }) },
   "POST escalate": { who: "agent", body: () => ({ reason: "red team", nonce: crypto.randomUUID() }) },
   "POST wait/withdraw": { who: "agent", body: () => ({ waitId: "red-team" }) },
+  "POST sign-off": { who: "agent", body: (t) => ({ releaseLeaseIds: [t.leaseId] }) },
   "GET notice-address": { who: "admin" },
   "POST notice-address": { who: "admin", body: () => ({ kind: "slack", url: "https://hooks.slack.com/services/T0/B0/planted" }) },
   "POST notice-address/remove": { who: "admin", body: () => ({}) },
@@ -144,6 +145,7 @@ export const MCP_TOOLS: Record<string, { who: WorkspaceAccess; args: (t: Target)
   record_gate: { who: "agent", args: () => ({ sha: "a".repeat(40), status: "passed" }) },
   report_refused_write: { who: "agent", args: (t) => ({ key: t.key, fencingToken: t.fencingToken, reason: "stale_token" }) },
   withdraw_wait: { who: "agent", args: () => ({ waitId: "red-team" }) },
+  sign_off: { who: "agent", args: (t) => ({ releaseLeaseIds: [t.leaseId] }) },
   ledger: { who: "any", args: () => ({}) },
 };
 

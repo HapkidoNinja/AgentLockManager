@@ -118,6 +118,7 @@ const OPS: [string, string, unknown?][] = [
   ["GET", "write-refused"],
   ["POST", "escalate", { reason: "cross-tenant attempt", nonce: "cross-3" }],
   ["POST", "wait/withdraw", { waitId: "x" }],
+  ["POST", "sign-off", {}],
   ["GET", "reachability"],
   ["GET", "reachability?agentId=someone"],
 ];

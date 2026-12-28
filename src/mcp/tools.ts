@@ -12,7 +12,7 @@
 
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { MAX_BATCH_KEYS } from "../core/engine";
+import { MAX_BATCH_KEYS, MAX_SIGN_OFF_RELEASES } from "../core/engine";
 import { LIMITS } from "../core/limits";
 import { REFUSAL_LIMITS } from "../core/refusals";
 import { REFUSAL_REASONS } from "../core/types";
@@ -210,6 +210,26 @@ export const TOOLS = [
   }),
 
   tool({
+    name: "sign_off",
+    title: "Sign off",
+    description:
+      "Says that you are done for now. Call it as your last call, when your work is finished and pushed and you have released your leases. " +
+      "Without it you are soon shown as `dark`, like an agent that crashed. It ends your waits. " +
+      "Results: `signed_off`, or `holding` with `leases` if you still hold any: then nothing changed. Release what is finished with `release`, " +
+      "or name every one of those leases in `releaseLeaseIds` if they are all done with; never name one whose work is unfinished. " +
+      "It is not final: your token stays valid, and your next call of any kind brings you back.",
+    inputSchema: z.object({
+      releaseLeaseIds: z
+        .array(z.string().min(1).max(LIMITS.id))
+        .max(MAX_SIGN_OFF_RELEASES)
+        .optional()
+        .describe("Optional. The ids of leases to release first. If you hold any other lease, none is released and you are not signed off."),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    toCall: ({ releaseLeaseIds }) => ({ method: "POST", path: "sign-off", body: { releaseLeaseIds } }),
+  }),
+
+  tool({
     name: "claim_batch",
     title: "Claim several resources at once",
     description:
@@ -364,7 +384,7 @@ export const TOOLS = [
     title: "Agent reachability",
     description:
       "Shows which agents are `active`, `quiet` (no request for a while, probably a missed heartbeat), `dark` (silent past the workspace's dark threshold, " +
-      "3 minutes by default) or `unseen` (no request yet), with each one's last contact and live leases. Pass `agentId` (for example a holder from a `conflict` result) to see one agent. " +
+      "3 minutes by default), `unseen` (no request yet) or `signed_off` (it said that it is done for now, and holds nothing), with each one's last contact and live leases. Pass `agentId` (for example a holder from a `conflict` result) to see one agent. " +
       "Use it to decide whether to wait for a holder, ask whether its resource is free, or attempt a takeover. It is information only: a dark agent keeps its leases " +
       "until it releases them, they expire, or a takeover succeeds, and a takeover still needs a stale heartbeat and a probe. " +
       `${DATA_RULE}`,
@@ -462,7 +482,7 @@ export const SERVER_INSTRUCTIONS =
   "`heartbeat` about once a minute while you hold leases, " +
   "`reachability` to see whether a holder has gone dark (information only: it never frees a lease), " +
   "`claim` with `wait` if you will keep trying after a `conflict` (ask again about once a minute; `withdraw_wait` when you stop), " +
-  `\`release\` when done. ${RANK_RULE} The lock is the only safety guarantee; check the claim result before you act. ` +
+  `\`release\` when done, and \`sign_off\` as your last call when all your work is finished. ${RANK_RULE} The lock is the only safety guarantee; check the claim result before you act. ` +
   "For an operation that needs everyone else to stop (a force-push to main, a destructive migration, a production deploy), use `escalate` while holding nothing. " +
   `Your identity is your bearer token; tools never take an agent id. ${DATA_RULE}`;
 

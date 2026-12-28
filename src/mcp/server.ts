@@ -83,12 +83,15 @@ function preflight(request: Request): Promise<Response> {
   return createMcpHandler(() => buildMcpServer(nothing), { route: new URL(request.url).pathname }).fetch(request);
 }
 
-/** Whether a JSON-RPC body, one message or a batch, calls `report_refused_write`. Any other tool called with it is contact by itself. */
-function reportsRefusedWrite(text: string | undefined): boolean {
+/** A report is not contact (docs/issues/130), and signing off again is not a return (docs/issues/148). */
+const NOT_CONTACT: ReadonlySet<unknown> = new Set(["report_refused_write", "sign_off"]);
+
+/** Whether a JSON-RPC body, one message or a batch, calls a tool whose token check must not be contact. Any other tool called with it is contact by itself. */
+function checkIsNotContact(text: string | undefined): boolean {
   if (!text?.includes("tools/call")) return false;
   try {
     const parsed: unknown = JSON.parse(text);
-    return (Array.isArray(parsed) ? parsed : [parsed]).some((m) => m?.method === "tools/call" && m.params?.name === "report_refused_write");
+    return (Array.isArray(parsed) ? parsed : [parsed]).some((m) => m?.method === "tools/call" && NOT_CONTACT.has(m.params?.name));
   } catch {
     return false; // not JSON: the MCP handler says so
   }
@@ -127,10 +130,10 @@ export async function serveMcp(request: Request, env: Env, workspace: string, te
   if (authorization) {
     // Any valid principal may read the ledger. Reading past its end changes nothing and
     // returns nothing, so it checks the token in the Coordinator at the cost of one lookup.
-    // That read is contact, which a report of a refused write must not be (docs/issues/130). So a report's token is
-    // checked by its own route, with a body that is refused once the token has passed, and stores nothing.
+    // That read is contact, which the check for a report of a refused write or a sign-off must not be. So their token is
+    // checked by the report's route, with a body that is refused once the token has passed, and stores nothing.
     const probe = await send(
-      reportsRefusedWrite(text) ? { method: "POST", path: "write-refused", body: {} } : { method: "GET", path: `ledger?since=${Number.MAX_SAFE_INTEGER}` },
+      checkIsNotContact(text) ? { method: "POST", path: "write-refused", body: {} } : { method: "GET", path: `ledger?since=${Number.MAX_SAFE_INTEGER}` },
     );
     if (probe.status === 401) return unauthorized("Invalid or revoked token.");
     // Rate limits (docs/issues/011) are the Coordinator's; an exhausted caller gets HTTP 429 here.

@@ -318,4 +318,225 @@ export function reachabilitySuite(
       expect(all().filter((e) => e.event === "agent_dark")).toEqual([]);
     });
   });
+
+  describe("signing off (docs/issues/148)", () => {
+    /** Any request an agent makes, as the adapter reports it: the contact first, then the operation. */
+    const signOff = (id: string, leaseIds?: unknown) => {
+      engine.recordContact(id, "sign_off");
+      return engine.signOff(id, leaseIds);
+    };
+    const wait = (agentId: string, key: string) => {
+      const r = engine.claim({ agentId, key, nonce: `n${++n}`, wait: {} });
+      if (r.status !== "conflict" || !r.wait || !("id" in r.wait)) throw new Error(`expected a wait, got ${JSON.stringify(r)}`);
+      return r.wait.id;
+    };
+
+    it("with nothing held: a state of its own, one row, never dark, and nothing left to wake for", () => {
+      const a = agent("alpha");
+      engine.recordContact(a, "claim");
+      clock += 2 * SEC; // within CONTACT_RESOLUTION_MS of the last contact
+      const at = clock;
+      expect(signOff(a)).toEqual({ status: "signed_off", signedOffAt: at, released: [] });
+      expect(view(a)).toEqual({ agentId: a, name: "alpha", state: "signed_off", lastContactAt: at, via: "sign_off", silentMs: 0, signedOffAt: at, leases: [] });
+      expect(events("agent_signed_off")).toEqual([expect.objectContaining({ agentId: a, ts: at, detail: "released 0 lease(s), withdrew 0 wait(s)" })]);
+      expect(engine.nextDarkAt()).toBeUndefined();
+      expect(engine.planAlarm(at + DARK)).toEqual({ action: "delete" });
+
+      clock += 1_000 * HOUR;
+      expect(engine.markDarkAgents()).toEqual({ dark: [] });
+      expect(stateOf(a)).toBe("signed_off");
+      expect(events("agent_dark")).toEqual([]);
+    });
+
+    it("does not hide an agent that can still go dark, and is not swept along with it", () => {
+      const [a, b] = [agent(), agent()];
+      signOff(a);
+      clock += 10 * SEC;
+      engine.recordContact(b, "heartbeat");
+      expect(engine.nextDarkAt()).toBe(clock + DARK);
+      clock += DARK;
+      expect(engine.markDarkAgents()).toEqual({ dark: [b] });
+      expect(engine.reachability().agents.map((x) => x.state)).toEqual(["dark", "signed_off"]);
+    });
+
+    it("with a lease it did not name: refused, with every lease listed, and nothing changed, its waits included", () => {
+      const [a, b] = [agent(), agent()];
+      const taken = claim(b, "db:schema");
+      const [first, second] = [claim(a, "path:src/"), claim(a, "migrations")];
+      wait(a, "db:schema");
+      const before = { rows: all().length, waits: engine.state().waits };
+      for (const named of [undefined, [], [first.id], [second.id, taken.id], ["no-such-lease"]]) {
+        const r = engine.signOff(a, named);
+        expect(r).toMatchObject({ status: "holding" });
+        expect((r as { leases: { id: string }[] }).leases.map((l) => l.id)).toEqual([first.id, second.id]); // in acquisition order
+      }
+      expect({ rows: all().length, waits: engine.state().waits }).toEqual(before);
+      expect(engine.state().leases).toHaveLength(3);
+      expect(signOff(a)).toMatchObject({ status: "holding" });
+      expect(stateOf(a)).toBe("active"); // asking was contact, as any request is
+    });
+
+    it("releases the leases named, each with its row, and never another agent's", () => {
+      const [a, b] = [agent(), agent()];
+      const theirs = claim(b, "path:docs/");
+      const mine = [claim(a, "path:src/"), claim(a, "migrations")];
+      expect(signOff(a, [theirs.id, mine[1].id, mine[0].id, "no-such-lease"])).toMatchObject({ status: "signed_off", released: [{ id: mine[0].id }, { id: mine[1].id }] });
+      expect(events("release").map((e) => [e.leaseId, e.fencingToken])).toEqual(mine.map((l) => [l.id, l.fencingToken]));
+      expect(events("agent_signed_off").map((e) => e.detail)).toEqual(["released 2 lease(s), withdrew 0 wait(s)"]);
+      expect(engine.state().leases.map((l) => l.id)).toEqual([theirs.id]);
+      claim(b, "path:src/"); // free at once
+    });
+
+    it("counts an escalation as a lease, pending or active, and ends it only when it is named", () => {
+      const [a, b] = [agent(), agent()];
+      const held = claim(b, "migrations");
+      const asked = engine.escalate({ agentId: a, reason: "drop tables", nonce: "e1" });
+      if (asked.status !== "pending") throw new Error(asked.status);
+      expect(engine.signOff(a)).toMatchObject({ status: "holding", leases: [{ id: asked.lease.id }] });
+      engine.release(b, held.id);
+      expect(engine.escalate({ agentId: a, reason: "drop tables", nonce: "e2" })).toMatchObject({ status: "granted" });
+      expect(engine.signOff(a)).toMatchObject({ status: "holding" });
+      expect(signOff(a, [asked.lease.id])).toMatchObject({ status: "signed_off" });
+      expect(events("escalation_ended")).toHaveLength(1);
+      claim(b, "migrations");
+    });
+
+    it("is not held up by a lease that has lapsed but is not swept yet", () => {
+      const a = agent();
+      claim(a, "migrations", 60 * SEC);
+      clock += 60 * SEC;
+      expect(signOff(a)).toMatchObject({ status: "signed_off", released: [] });
+      expect(engine.expireStale().expired).toHaveLength(1); // it ends as any lapsed lease does
+      expect(events("release")).toEqual([]);
+    });
+
+    it("withdraws its own waits, and nobody else's", () => {
+      const [a, b, c] = [agent(), agent(), agent()];
+      claim(a, "migrations");
+      claim(a, "db:schema");
+      wait(b, "migrations");
+      wait(b, "db:schema");
+      const other = wait(c, "migrations");
+      clock += 7 * SEC;
+      expect(signOff(b)).toMatchObject({ status: "signed_off" });
+      expect(engine.state().waits.map((w) => w.id)).toEqual([other]);
+      expect(events("wait_ended").map((e) => [e.agentId, e.detail])).toEqual(Array(2).fill([b, "withdrawn after 7s; signed off"]));
+      expect(events("agent_signed_off")[0].detail).toBe("released 0 lease(s), withdrew 2 wait(s)");
+    });
+
+    it("twice, or as a retry after a lost answer: the same state, no second row, and no return in between", () => {
+      const a = agent();
+      const lease = claim(a, "migrations");
+      const at = clock;
+      expect(signOff(a, [lease.id])).toMatchObject({ status: "signed_off", released: [{ id: lease.id }] });
+      const rows = all().length;
+      for (const pause of [1, HOUR]) {
+        clock += pause;
+        expect(signOff(a, [lease.id])).toEqual({ status: "signed_off", signedOffAt: at, released: [] });
+      }
+      expect(all()).toHaveLength(rows);
+      expect(view(a)).toMatchObject({ state: "signed_off", lastContactAt: at });
+    });
+
+    it("comes back with its next request, however soon: one row, and it can go dark again", () => {
+      const a = agent();
+      signOff(a);
+      clock += 1; // far within CONTACT_RESOLUTION_MS
+      expect(engine.recordContact(a, "read")).toEqual({ recorded: true, reachable: true, back: true });
+      expect(view(a)).toMatchObject({ state: "active", lastContactAt: clock });
+      expect(view(a).signedOffAt).toBeUndefined();
+      clock += 1;
+      expect(engine.recordContact(a, "read")).toEqual({ recorded: false, reachable: false, back: false });
+      expect(events("agent_back").map((e) => e.detail)).toEqual(["contact via read after 0s signed off"]);
+      clock += DARK;
+      expect(engine.markDarkAgents()).toEqual({ dark: [a] });
+      signOff(a); // from dark: it was heard from, and then signed off
+      expect(all().slice(-3).map((e) => e.event)).toEqual(["agent_dark", "agent_back", "agent_signed_off"]);
+      expect(view(a).darkSince).toBeUndefined();
+    });
+
+    it("a report of a refused write does not bring an agent back (docs/issues/130)", () => {
+      const a = agent();
+      signOff(a);
+      engine.recordContact(a, "report_refusal");
+      expect(stateOf(a)).toBe("signed_off");
+    });
+
+    it("refuses an unknown or revoked agent, and a bad list of leases, and changes nothing", () => {
+      const [a, b] = [agent(), agent()];
+      signOff(a);
+      engine.revokeAgent(a);
+      expect(engine.reachability(a).agents).toEqual([]);
+      const rows = all().length;
+      for (const id of [a, "nobody"]) expect(engine.signOff(id)).toEqual({ status: "unknown_agent", agentId: id });
+      for (const bad of ["all", { 0: "x" }, true, [1], [""], Array(501).fill("x")]) expect(() => engine.signOff(b, bad)).toThrow(InputError);
+      expect(all()).toHaveLength(rows);
+      expect(stateOf(b)).toBe("unseen");
+    });
+
+    it("is one step: if its row cannot be written, no lease is released and no wait ends", () => {
+      const [a, b] = [agent(), agent()];
+      claim(b, "db:schema");
+      const lease = claim(a, "migrations");
+      wait(a, "db:schema");
+      engine.recordContact(a, "read");
+      const append = store.appendLedger.bind(store);
+      const before = JSON.stringify([engine.state(), engine.reachability()]);
+      store.appendLedger = (e) => {
+        if (e.event === "agent_signed_off") throw new Error("storage failed");
+        return append(e);
+      };
+      expect(() => engine.signOff(a, [lease.id])).toThrow("storage failed");
+      store.appendLedger = append;
+      expect(JSON.stringify([engine.state(), engine.reachability()])).toBe(before);
+    });
+
+    it("goes ahead when the waiting code fails: the wait then lapses by itself", () => {
+      const [a, b] = [agent(), agent()];
+      claim(b, "migrations");
+      wait(a, "migrations");
+      const remove = store.deleteWait.bind(store);
+      store.deleteWait = () => { throw new Error("storage failed"); };
+      expect(engine.signOff(a)).toMatchObject({ status: "signed_off" });
+      store.deleteWait = remove;
+      expect(stateOf(a)).toBe("signed_off");
+      clock += 10 * MIN;
+      engine.expireStale();
+      expect(engine.state().waits).toEqual([]);
+    });
+
+    // No lock rule reads the state: the same requests get the same answers whether or not agents sign off in between.
+    vitestIt("changes no grant, refusal, takeover or fencing token", async () => {
+      const outcomes: { decided: unknown[]; signedOff: number }[] = [];
+      for (const signing of [false, true]) {
+        await run(async () => {
+          await setup();
+          let x = 7;
+          const random = (max: number) => ((x = (Math.imul(x, 48_271) >>> 0) % 2_147_483_647) >>> 3) % max;
+          const agents = [agent(), agent(), agent()];
+          const keys = ["migrations", "db:schema", "path:src/", "path:src/a.ts", "path:docs/"];
+          const decided: unknown[] = [];
+          let signedOff = 0;
+          for (let i = 0; i < 400; i++) {
+            clock += random(60) * SEC;
+            const [agentId, key, op, nth] = [agents[random(3)], keys[random(keys.length)], random(10), random(100)];
+            const mine = store.leasesForAgent(agentId).sort((p, q) => p.fencingToken - q.fencingToken);
+            const held = store.allLeases().sort((p, q) => p.fencingToken - q.fencingToken);
+            engine.recordContact(agentId, "claim");
+            if (op < 5) decided.push(engine.claim({ agentId, key, mode: nth % 3 ? "exclusive" : "shared", ttlMs: nth % 2 ? 5 * MIN : 40 * MIN, nonce: `r${i}` }));
+            else if (op < 7 && mine.length) decided.push(engine.release(agentId, mine[nth % mine.length].id));
+            else if (op === 7) decided.push(engine.heartbeat(agentId));
+            else if (op === 8 && held.length) decided.push(engine.takeover({ agentId, leaseId: held[nth % held.length].id, probeConfirmedFree: true, nonce: `r${i}` }));
+            decided.push(engine.expireStale().expired);
+            if (signing) for (const id of agents) if (signOff(id).status === "signed_off") signedOff++;
+          }
+          decided.push(all().filter((e) => !e.event.startsWith("agent_")).map(({ seq: _seq, ...e }) => e));
+          outcomes.push({ decided, signedOff });
+        });
+      }
+      expect(outcomes[1].signedOff).toBeGreaterThan(100); // it did exercise it
+      expect(outcomes[1].decided).toEqual(outcomes[0].decided);
+      expect(JSON.stringify(outcomes[0].decided)).toMatch(/"heartbeat_fresh".*"status":"granted"|"status":"granted".*"heartbeat_fresh"/);
+    });
+  });
 }

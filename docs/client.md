@@ -72,7 +72,8 @@ const result = await alm.withLease(
   await alm.withEscalation("drop the legacy tables", ({ fencingToken }) => dropLegacyTables({ fence: fencingToken }), { waitMs: 5 * 60_000 });
   ```
 - **Signed grants.** `grant({ leaseId, resource, epoch })` returns a grant that a resource can check by itself, or `denied` with a `reason`. `epoch` is what the resource says its current one is. Ask again after a heartbeat to renew it. `not_owner` means the lease is over: stop working. See [design.md](design.md#signed-grants).
-- **Reachability.** `reachability(agentId?)` calls `GET reachability` and returns `{ serverTime, quietAfterMs, darkAfterMs, agents }`, each agent with its `state` (`active`, `quiet`, `dark` or `unseen`), `lastContactAt`, `via` and live `leases` ([design.md](design.md#reachability)). Every call the client makes with an agent token counts as that agent's contact, so `withLease`'s heartbeats keep it active. Use the view to decide whether to wait for a holder or try a takeover. It is information only: a dark agent's leases end only by release, expiry or takeover.
+- **Reachability.** `reachability(agentId?)` calls `GET reachability` and returns `{ serverTime, quietAfterMs, darkAfterMs, agents }`, each agent with its `state` (`active`, `quiet`, `dark`, `unseen` or `signed_off`), `lastContactAt`, `via` and live `leases` ([design.md](design.md#reachability)). Every call the client makes with an agent token counts as that agent's contact, so `withLease`'s heartbeats keep it active. Use the view to decide whether to wait for a holder or try a takeover. It is information only: a dark agent's leases end only by release, expiry or takeover.
+- **Signing off (issue 148).** `signOff({ releaseLeaseIds? })` calls `POST sign-off`: this agent is done for now. Make it the last call. It ends the agent's waits, and the agent is no longer shown as gone dark. If the agent holds a lease that is not named, the result is `holding` with `leases` and nothing changed; otherwise `signed_off` with `released`. Any later call with the same token, a read included, brings the agent back, so nothing is lost by signing off too early ([design.md](design.md#reachability)).
 - **Token expiry.** Agent tokens expire 90 days after they are issued (admins may ask for another lifetime with `expiresInSeconds` on `POST agents` or `POST tokens`). Past that, every call gets `401`, the same as for a revoked token, and `withLease` treats it as a definite refusal. Ask an admin for a new token before the old one lapses; `GET tokens` shows each token's `expiresAt`. Tokens issued before expiry existed never expire.
 - **Pilot metrics (issue 087).** `metrics(days?)` calls `GET metrics` and returns totals and calendar weeks for the last `days` UTC days (default 7, at most 90). It needs a workspace admin's, tenant administrator's or (default tenant) operator token: an agent token gets `403`. What each number means: [pilot/metrics.md](pilot/metrics.md).
 - Admin helpers: `defineResource`, `registerAgent`, `revoke`, and for probes `defineProbe` (the first returns the workspace's probe `secret`, once), `listProbes`, `removeProbe`, `rotateProbeSecret`, and for signed grants `defineGrantTarget` (a new one returns its signing `secret`, once), `listGrantTargets`, `removeGrantTarget`, `issueGrantKey`, `activateGrantKey`. Reads: `state`, `ledger`.
@@ -170,7 +171,8 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm release <leaseId>` | Releases one lease. |
 | `alm takeover <leaseId> [--probe-confirmed-free]` | Asks for a takeover. Prints the result, and on stderr how the resource was confirmed free: by the service's probe (with its latency) or client-asserted. Where the workspace has a probe for the resource, the service asks it and ignores the flag. Elsewhere, only pass the flag if you checked that the resource is free. |
 | `alm state`, `alm ledger [--since N]` | Print JSON. |
-| `alm agents [<agentId>]` | Prints JSON: which agents are active, quiet, dark or unseen, their last contact and live leases. |
+| `alm agents [<agentId>]` | Prints JSON: which agents are active, quiet, dark, unseen or signed off, their last contact and live leases. |
+| `alm sign-off [<leaseId>...]` | This agent is done for now: ends its waits, and it is not shown as gone dark. Releases the leases named. While it holds any other, nothing changes: it prints them and exits `1`. |
 | `alm metrics [--days N]` | Prints the [pilot metrics](pilot/metrics.md) as JSON: per calendar week and in total, for the last `N` UTC days (default 7, at most 90). Needs an admin token in `ALM_TOKEN`; an agent token is refused (exit `1`). |
 | `alm fence [<key> [<token>]]` | Asks whether a write to `<key>` may go ahead under `<token>`. Prints the result as JSON. Exits `0` when valid, `6` when refused, with the reason on stderr. |
 | `alm report-refused <key> --reason <code> (--fencing-token N \| --no-token) [--attempted-by agentId] [--nonce id]` | For a resource that refused a write: reports it, with the token the writer presented. Prints what the service found as JSON. `ALM_FENCING_TOKEN` is not used, because it is this process's own token. |
@@ -179,6 +181,7 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm escalate --reason text [--ttl 5m]` | One attempt, no command. Prints the result (`granted` or `pending`, exit `0`; a refusal, exit `3`). Release the escalation's lease when done. |
 | `alm doctor [--json]` | Checks the whole setup and claims and releases a canary key. One line per check; exits `1` if any check fails. See [alm doctor](#alm-doctor). |
 | `alm hook pretooluse` | The Claude Code `PreToolUse` hook. Reads the tool call on stdin; exits `0` only under a held lease, `2` otherwise. See [Claude Code hook](#claude-code-hook-fail-closed). |
+| `alm hook sessionend` | The Claude Code `SessionEnd` hook: signs off if no lease is held. Always exits `0`. See [Signing off when a session ends](#signing-off-when-a-session-ends). |
 
 The wrapped command runs without a shell and sees `ALM_RESOURCE_KEY`, `ALM_LEASE_ID` and `ALM_FENCING_TOKEN`. If the lease is lost, the command gets SIGTERM. Ctrl-C and SIGTERM stop the command and release the lease.
 
@@ -264,6 +267,31 @@ Then, in Claude Code, claim before editing (MCP `claim` with `path:src/api/`, or
 
 - Only the matched tools. `Bash` and other tools that change files (`sed -i`, `git checkout`, a script) are not checked: the hook cannot tell which files a command touches. Restrict them with Claude Code's permission rules. The merge check ([github-app.md](github-app.md)) looks at what reaches a pull request; it is advisory.
 - It guards one editor for one agent. The service decides who holds what; the hook only asks.
+
+### Signing off when a session ends
+
+An agent whose window is closed goes quiet and then dark, exactly like one that crashed. `alm hook sessionend` tells them apart: Claude Code runs it when a session ends, and it signs the agent off. Add it next to the hook above:
+
+```json
+{
+  "hooks": {
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "alm hook sessionend", "timeout": 5 }] }
+    ]
+  }
+}
+```
+
+Give it no `matcher`. The hook reads the reason itself: after `clear` and `resume` the same window works on, so it does nothing. On every other reason it signs off, `other` included, which is what closing the window gives. Keep the `timeout`: without one, Claude Code allows 1.5 seconds, which starting the program can use up on a busy machine.
+
+- **It never holds up or fails the end of a session.** The hook starts a second process that sends the sign-off, and exits `0` at once, whatever the network does. If it cannot start it, for example because a setting is missing, it says why in one line on stderr.
+- **The second process** makes one request, without a retry, and is gone after 5 seconds at most. It opens no window and prints nothing, so a refused token or an unreachable service shows only as an agent that is not signed off. To see the reason, run `alm sign-off` yourself. The token is passed in the environment, not on the command line.
+- **Opening the session again at once is safe.** The sign-off may then arrive late, up to 5 seconds after the window closed. It never frees a lease. If the agent holds none, it shows as signed off and its waits end, until its next call.
+- **It releases nothing.** An agent that still holds a lease is not signed off. Its work may be unfinished, and the window may be opened again to go on. The lease ends as it always does, by release, expiry or takeover.
+- **It is the second line, not the first.** Tell your agents to sign off themselves as their last call (MCP `sign_off`, or `alm sign-off`). A window that stays open for days after the work is done runs no hook.
+- **What cannot sign off:** a killed process, a lost connection, a machine that was switched off. Such an agent still goes dark. Whether to remove it is for the workspace's administrator to decide ([runbook](runbooks/agent-revocation.md)).
+- **One agent for each window.** Two windows that share a token are one agent to the service. Closing one signs both off and ends the waits of the other, until its next call.
+- **Any later call brings the agent back**, a read with its token included. To look at the state without doing that, use the dashboard with an administrator's token.
 
 ### Cursor: advisory only
 

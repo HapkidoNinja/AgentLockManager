@@ -118,6 +118,26 @@ describe("token history over SqlStore", () =>
   ));
 
 describe("SqlStore", () => {
+  it("adds sign-offs to a workspace stored before them, and keeps every contact (docs/issues/148)", () => inFreshStorage((storage) => {
+    storage.sql.exec("DROP TABLE IF EXISTS contacts"); // back to how it was before
+    storage.sql.exec("CREATE TABLE contacts (agent_id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, via TEXT NOT NULL, dark_since INTEGER)");
+    storage.sql.exec("CREATE INDEX contacts_reachable ON contacts(last_at) WHERE dark_since IS NULL");
+    storage.sql.exec("INSERT INTO contacts (agent_id, last_at, via, dark_since) VALUES ('a', 100, 'claim', NULL), ('b', 50, 'read', 90), ('c', 200, 'read', NULL)");
+    new SqlStore(storage);
+    const store = new SqlStore(storage); // a second start finds it done
+    expect(store.listContacts()).toEqual([
+      { agentId: "a", lastContactAt: 100, via: "claim" }, { agentId: "b", lastContactAt: 50, via: "read", darkSince: 90 }, { agentId: "c", lastContactAt: 200, via: "read" },
+    ]);
+    expect(store.earliestReachableContact()).toBe(100);
+    store.putContact({ agentId: "a", lastContactAt: 100, via: "sign_off", signedOffAt: 100 });
+    expect(store.getContact("a")).toEqual({ agentId: "a", lastContactAt: 100, via: "sign_off", signedOffAt: 100 });
+    expect(store.earliestReachableContact()).toBe(200);
+    // The read that plans every alarm still needs no scan of the table.
+    const plan = storage.sql.exec("EXPLAIN QUERY PLAN SELECT MIN(last_at) AS t FROM contacts WHERE dark_since IS NULL AND signed_off_at IS NULL").toArray();
+    expect(JSON.stringify(plan)).toContain("contacts_awake");
+    expect(storage.sql.exec("SELECT name FROM sqlite_master WHERE name = 'contacts_reachable'").toArray()).toEqual([]);
+  }));
+
   it("rolls back lease and ledger rows when transactionSync throws", () => inFreshStorage((storage) => {
     const store = new SqlStore(storage);
     expect(() =>

@@ -8,7 +8,8 @@
 //   alm sort path:README.md path:docs/design.md           the keys in the service's acquisition order
 //   alm heartbeat | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
-//   alm agents [<agentId>]                                who is active, quiet, dark or unseen
+//   alm agents [<agentId>]                                who is active, quiet, dark, unseen or signed off
+//   alm sign-off [<leaseId>...]                           done for now; releases the leases named, and no other
 //   alm metrics [--days N]                                pilot metrics per week (admin token)
 //   alm fence [<key> [<token>]]                           may a write go ahead under this token?
 //   alm report-refused <key> --reason stale_token --fencing-token 41   a resource reports a write it refused
@@ -16,6 +17,7 @@
 //   alm escalate --reason "drop legacy tables" --wait 5m -- npm run migrate:destructive
 //   alm doctor [--json]                                   check settings, service, token, MCP, GitHub; claim a canary
 //   alm hook pretooluse                                   Claude Code PreToolUse hook: blocks edits outside a lease
+//   alm hook sessionend                                   Claude Code SessionEnd hook: signs off if nothing is held
 //
 // Settings: ALM_URL, ALM_WORKSPACE, ALM_TENANT (optional; the default tenant when unset), ALM_TOKEN (or --url, --workspace, --tenant). The token is read only from
 // the environment, so it never shows up in a process list.
@@ -25,7 +27,7 @@
 // 130 interrupted.
 
 import { DOCTOR_CHECKS, formatDoctor, runDoctor } from "./doctor.ts";
-import { runPreToolUseHook } from "./hook.ts";
+import { runPreToolUseHook, runSessionEndHook } from "./hook.ts";
 import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseMode, type RefusalReason, type TakeoverResult } from "./client.ts";
 
 export interface CliIo {
@@ -40,8 +42,10 @@ export interface CliIo {
   signal?: AbortSignal;
   /** The release version, printed by `alm --version`. The entry point reads it from package.json. */
   version?: string;
-  /** Reads stdin whole. `alm hook pretooluse` reads Claude Code's tool call from it. */
+  /** Reads stdin whole. `alm hook` reads Claude Code's input from it. */
   stdin?: () => Promise<string>;
+  /** Starts the process that signs off after `alm hook sessionend` has answered (sendSignOff in hook.ts). */
+  startSender?: () => Promise<void>;
 }
 
 export const USAGE = `alm: client for Agent Lock Manager
@@ -57,13 +61,14 @@ Usage:
   alm state
   alm ledger [--since N]
   alm agents [<agentId>]
+  alm sign-off [<leaseId>...]
   alm metrics [--days N]
   alm fence [<key> [<token>]]
   alm report-refused <key> --reason code (--fencing-token N | --no-token) [--attempted-by agentId] [--nonce id]
   alm refused-writes [--limit N] [--before SEQ]
   alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] [-- command args...]
   alm doctor [--json]
-  alm hook pretooluse
+  alm hook pretooluse | sessionend
 
 With "-- command", claim holds the lease while the command runs, heartbeats in the background,
 and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
@@ -85,13 +90,19 @@ production deploy). Hold no other lease. It waits up to --wait for other agents'
 with "-- command" it runs the command once active, heartbeats, and releases afterwards. The command
 gets ALM_LEASE_ID and ALM_FENCING_TOKEN (valid for writes to every key) and ALM_ESCALATION=1.
 Without a command, it prints one attempt's result (granted or pending); release the lease when done.
-agents shows which agents are active, quiet, dark or unseen, from their last request. Information
-only: a dark agent keeps its leases until they are released, expire or are taken over.
+agents shows which agents are active, quiet, dark, unseen or signed off, from their last request.
+Information only: a dark agent keeps its leases until they are released, expire or are taken over.
+sign-off says that this agent is done for now, so that nobody takes it for a crashed one. It ends its
+waits. While it holds a lease you did not name, nothing changes, the leases are printed, and it exits
+1. Any later call with the same token brings the agent back.
 doctor checks the URL, TLS, token kind and role, workspace, MCP endpoint and GitHub App, then
 claims and releases a canary key. Each failure is one line with its fix; any failure exits 1.
 hook pretooluse is a Claude Code PreToolUse hook (docs/client.md): it reads the tool call on stdin
 and exits 0 only if this agent holds a live exclusive lease covering the file; otherwise, and on any
 error or timeout, it exits 2 with the reason on stderr (fail closed).
+hook sessionend is a Claude Code SessionEnd hook: it signs off, unless a lease is held or the session
+was only cleared or switched. It exits 0 at once; a second process sends the request, tries it once,
+and is gone after 5 seconds.
 
 metrics prints claims, refused conflicts, takeovers, escalations, merge checks and active agents for
 the last N UTC days (default 7, at most 90), by week. It needs an admin token in ALM_TOKEN.
@@ -151,10 +162,15 @@ function parseArgs(argv: string[]): Parsed {
 export async function runCli(argv: string[], io: CliIo): Promise<number> {
   const out = (value: unknown) => io.stdout(`${JSON.stringify(value, null, 2)}\n`);
   // The hook answers Claude Code, never the terminal: it decides from the environment, and every
-  // failure, a usage mistake included, exits 2 (block) with the reason on stderr.
+  // failure, a usage mistake included, exits 2 (block) with the reason on stderr. The exception is the
+  // hook for the end of a session: there is nothing to block, so it always exits 0.
   if (argv[0] === "hook") {
+    if (argv[1] === "sessionend") {
+      const startSender = io.startSender ?? (() => Promise.reject(new Error("no second process can be started here")));
+      return runSessionEndHook({ env: io.env, stdin: io.stdin ?? (async () => ""), stderr: io.stderr, startSender });
+    }
     if (argv[1] !== "pretooluse" || argv.length !== 2) {
-      io.stderr(`alm: hook takes one argument, pretooluse. Blocking (exit 2).\n`);
+      io.stderr(`alm: hook takes one argument, pretooluse or sessionend. Blocking (exit 2).\n`);
       return 2;
     }
     return runPreToolUseHook({ env: io.env, stdin: io.stdin ?? (async () => ""), stderr: io.stderr, fetch: io.fetch });
@@ -273,6 +289,13 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
         if (p.positional.length > 1) throw new UsageError("agents takes at most one agent id.");
         out(await client.reachability(p.positional[0], io.signal));
         return 0;
+      case "sign-off": {
+        const result = await client.signOff({ releaseLeaseIds: p.positional }, io.signal);
+        out(result);
+        if (result.status === "signed_off") return 0;
+        if (result.status === "holding") io.stderr(`alm: not signed off: you hold ${result.leases.map((l) => `${l.key} (${l.id})`).join(", ")}. Release what is finished, or name every lease id to release: alm sign-off <leaseId>...\n`);
+        return 1;
+      }
       case "metrics": {
         if (p.positional.length > 0) throw new UsageError("metrics takes no positional arguments.");
         const days = str(p.flags.get("days"));

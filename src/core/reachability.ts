@@ -85,10 +85,12 @@ export function readReachability(stored: string | undefined): ReachabilityPolicy
  * An agent's state at service time `t`. Dark is sticky: once the alarm has recorded an agent as
  * dark (`darkSince`), it stays dark until its next contact, even if the thresholds are raised.
  * Before the alarm records it, an agent past darkAfterMs already reads as dark, as a lapsed lease
- * already blocks nobody before the sweep.
+ * already blocks nobody before the sweep. An agent that signed off (docs/issues/148) stays signed off
+ * until its next contact, however long that takes.
  */
 export function reachabilityState(contact: AgentContact | undefined, policy: ReachabilityPolicy, t: number): ReachabilityState {
   if (!contact) return "unseen";
+  if (contact.signedOffAt !== undefined) return "signed_off";
   if (contact.darkSince !== undefined) return "dark";
   const silent = t - contact.lastContactAt;
   if (silent >= policy.darkAfterMs) return "dark";
