@@ -53,6 +53,12 @@ describe("reachability policy (docs/issues/019)", () => {
     expect(readReachability(JSON.stringify({ other: 1 }))).toEqual(DEFAULT_REACHABILITY);
   });
 
+  it("an agent that signed off stays so, whatever else its record says (docs/issues/148)", () => {
+    const contact = { agentId: "a", lastContactAt: 0, via: "sign_off", signedOffAt: 0 };
+    for (const t of [0, 1e12]) expect(reachabilityState(contact, DEFAULT_REACHABILITY, t)).toBe("signed_off");
+    expect(reachabilityState({ ...contact, darkSince: 1 }, DEFAULT_REACHABILITY, 5)).toBe("signed_off");
+  });
+
   it("names what changed, for the ledger", () => {
     expect(reachabilityChanges(DEFAULT_REACHABILITY, { quietAfterMs: 90_000, darkAfterMs: 300_000 })).toEqual(["darkAfterMs 180000 -> 300000"]);
     expect(reachabilityChanges(DEFAULT_REACHABILITY, DEFAULT_REACHABILITY)).toEqual([]);

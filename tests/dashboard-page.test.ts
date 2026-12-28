@@ -257,6 +257,32 @@ describe("dashboard page: revoking agents (issue 149)", () => {
     expect(action(page).map((td) => td.hidden)).toEqual([false, false]);
   });
 
+  it("lists agents that signed off apart, collapsed, with no warning, and moves the same row back when one returns (issue 148)", async () => {
+    const { html } = await servedPage();
+    expect(html).toMatch(/<details id="signed-off" hidden>/); // not open
+    const page = runPage(html);
+    const now = Date.now();
+    const show = (...agents: object[]) => page.frame(snapshot({ mayRevoke: true, reachability: { ...reachability, serverTime: now, agents } }));
+    show(agent("d1", "dark", { lastContactAt: 1 }));
+    expect(page.node("signed-off").hidden).toBe(true);
+    const off = { lastContactAt: now - 60_000, signedOffAt: now - 60_000 };
+    show(agent("d1", "dark", { lastContactAt: 1 }), agent("s1", "signed_off", off));
+    expect(page.rows("agents").map((r) => r[1])).toEqual(["<b>d1</b> (d1)"]);
+    expect(page.rows("agents-off").map((r) => r.slice(1, 3))).toEqual([["<b>s1</b> (s1)", "signed off"]]);
+    expect(page.rows("agents-off")[0][3]).toMatch(/^(1m|60s|1 min|59s)/);
+    expect([page.node("signed-off").hidden, page.node("signed-off-count").textContent]).toEqual([false, "Signed off (1)"]);
+    const row = page.node("agents-off").children[0];
+    show(agent("s1", "active", { lastContactAt: now }));
+    expect(page.node("agents").children).toEqual([row]);
+    expect([page.node("signed-off").hidden, page.rows("agents-off")]).toEqual([true, []]);
+    show(agent("s1", "signed_off", off));
+    expect(page.rows("agents")).toEqual([["Every agent has signed off."]]);
+    // One that somehow holds something is never tucked away.
+    show(agent("s1", "signed_off", { ...off, leases: [{ key: "migrations", mode: "exclusive", fencingToken: 1 }] }));
+    expect(page.rows("agents")).toHaveLength(1);
+    expect(page.node("signed-off").hidden).toBe(true);
+  });
+
   it("puts its token in the Authorization header only", async () => {
     const script = inlineScripts((await servedPage()).html).map((s) => s.body).join("\n");
     expect(script).toContain('if (at.token) headers.authorization = "Bearer " + at.token;');

@@ -315,6 +315,13 @@ export class Waits {
     return this.end(wait, "withdrawn") === "withdrawn";
   }
 
+  /** The agent signed off (docs/issues/148): it waits for nothing. Returns how many waits that ended. */
+  signedOff(agentId: string): number {
+    const waits = this.store.waitsForAgent(agentId);
+    for (const w of waits) this.end(w, "withdrawn", { note: "signed off" });
+    return waits.length;
+  }
+
   /** The agent, or its last token, was revoked. */
   revoked(agentId: string, actor?: Actor): void {
     for (const w of this.store.waitsForAgent(agentId)) this.end(w, "revoked", { actor });

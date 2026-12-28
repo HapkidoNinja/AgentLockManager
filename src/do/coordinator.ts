@@ -67,7 +67,7 @@ export const ROUTES: Record<string, Operation> = {
   "POST revoke": "manage_tokens",
   "GET settings": "read",
   "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018), retention (docs/issues/020), reachability (docs/issues/019), waiting (docs/issues/143): admin or operator
-  "GET reachability": "read", // which agents have gone quiet or dark (docs/issues/019): information only
+  "GET reachability": "read", // which agents have gone quiet or dark, or signed off (docs/issues/019, docs/issues/148): information only
   "POST resources": "define_resource",
   "POST agents": "register_agent",
   "POST claim": "claim",
@@ -78,6 +78,7 @@ export const ROUTES: Record<string, Operation> = {
   "POST takeover": "takeover",
   "POST escalate": "escalate", // workspace escalation for a destructive operation (docs/issues/017): agent token
   "POST wait/withdraw": "withdraw_wait", // the agent no longer waits (docs/design.md "Waiting agents"): agent token
+  "POST sign-off": "sign_off", // the agent is done for now (docs/issues/148): agent token
   // Where messages about waiting agents go (docs/issues/144): admin only. The URL is a secret, so no reply has it.
   "GET notice-address": "manage_notice_address",
   "POST notice-address": "manage_notice_address",
@@ -235,7 +236,7 @@ export class Coordinator extends DurableObject<Env> {
     // Agent text is marked in every reply's headers, and wrapped in the body on request (docs/issues/011).
     const wrap = url.searchParams.get("untrusted") === "wrap";
     const reply = (data: unknown) => json(wrap ? quoteUntrusted(data) : data, 200, UNTRUSTED_HEADER);
-    /** Set when this request's contact made an unseen or dark agent reachable: the alarm must be re-planned. */
+    /** Set when this request's contact made an unseen, dark or signed-off agent reachable: the alarm must be re-planned. */
     let replan = false;
 
     try {
@@ -262,7 +263,7 @@ export class Coordinator extends DurableObject<Env> {
       const body = parseBody(text);
       const { agentId } = this.engine.authorize(principal, op, body.agentId);
       if (principal.role === "open" && agentId) replan = this.noteContact(agentId, op); // open mode: the body names the agent
-      // A read normally writes nothing. When contact makes an unseen or dark agent reachable (rare),
+      // A read normally writes nothing. When contact makes an unseen, dark or signed-off agent reachable (rare),
       // the alarm is re-planned and the dashboard told, as after any commit.
       const read = async (data: unknown) => {
         if (replan) await this.afterCommit(operatorHash);
@@ -370,6 +371,10 @@ export class Coordinator extends DurableObject<Env> {
         case "POST wait/withdraw":
           requireFields({ ...body, agentId }, ["agentId", "waitId"]);
           result = this.engine.withdrawWait(agentId!, body.waitId);
+          break;
+        case "POST sign-off":
+          requireFields({ agentId }, ["agentId"]);
+          result = this.engine.signOff(agentId!, body.releaseLeaseIds);
           break;
         case "GET notice-address":
           return read({ address: this.engine.noticeAddress() ?? null });
@@ -820,7 +825,7 @@ export class Coordinator extends DurableObject<Env> {
 
   /**
    * Records an authenticated agent request as contact (docs/issues/019). Synchronous, so it runs in
-   * the same step as authentication. True when the agent was unseen or dark until now, so the alarm
+   * the same step as authentication. True when the agent was unseen, dark or signed off until now, so the alarm
    * must be re-planned. A fault here is logged and never fails the request: contact is information only.
    */
   private noteContact(agentId: string, op: Operation): boolean {

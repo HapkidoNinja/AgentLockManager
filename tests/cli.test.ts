@@ -156,6 +156,15 @@ describe("other commands", () => {
     expect(await runCli(["agents", "a1", "a2"], h.io)).toBe(2);
   });
 
+  it("sign-off exits 0 when signed off, and 1 with the leases and their ids when it is not (docs/issues/148)", async () => {
+    const h = harness((_p, body) => reply(body.releaseLeaseIds.length ? { status: "signed_off", signedOffAt: 1, released: [lease] } : { status: "holding", leases: [lease] }));
+    expect(await runCli(["sign-off"], h.io)).toBe(1);
+    expect(h.err.join("")).toContain("not signed off: you hold migrations (L1)");
+    expect(await runCli(["sign-off", "L1", "L2"], h.io)).toBe(0);
+    expect(h.requests.map((r) => [r.path, r.body])).toEqual([["sign-off", { releaseLeaseIds: [] }], ["sign-off", { releaseLeaseIds: ["L1", "L2"] }]]);
+    expect(JSON.parse(h.out[1])).toMatchObject({ status: "signed_off" });
+  });
+
   it("release exits 1 when nothing was released", async () => {
     const h = harness(() => reply({ released: false }));
     expect(await runCli(["release", "L9"], h.io)).toBe(1);

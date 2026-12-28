@@ -91,6 +91,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
   /* Revoking agents (docs/issues/149): a tick box in each row, one button above the list, and one dialog. */
   .bar { margin: 0 0 8px; }
   #revoke-note:empty { margin: 0; }
+  #signed-off { margin-top: 12px; }
+  #signed-off summary { cursor: pointer; color: var(--muted); }
   .tick { width: 1%; white-space: nowrap; }
   .tick label { display: block; }
   .tick input { display: inline-block; margin: 0; vertical-align: middle; }
@@ -110,6 +112,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .warning { margin-top: 12px; padding: 8px 10px; border: 1px solid transparent; border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
   .warning:empty { display: none; }
   .warning.severe { border: 2px solid var(--warn); background: color-mix(in srgb, var(--warn) 18%, transparent); font-weight: 600; }
+  dialog .small:empty { display: none; }
   dialog .small { margin-top: 12px; color: var(--muted); font-size: 12px; }
   #revoke-status:not(:empty) { margin-top: 12px; }
   .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }
@@ -118,6 +121,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     .tick label { min-width: 44px; min-height: 44px; padding: 10px 0; }
     .tick input { width: 20px; height: 20px; }
     .bar button, .actions button { min-height: 44px; }
+    #signed-off summary { padding: 12px 0; min-height: 44px; }
   }
   /* Narrow screens: each agent is a block, so nothing of it is off to the side. */
   @media (max-width: 700px) {
@@ -161,8 +165,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .reach.active { color: var(--ok); border-color: var(--ok); }
   .reach.quiet { color: var(--warn); border-color: var(--warn); }
   .reach.dark { color: #fff; border-color: var(--idle); background: var(--idle); }
-  .reach.unseen { color: var(--muted); }
-  tr.ev-agent_dark td.ev { color: var(--muted); }
+  .reach.unseen, .reach.signed_off { color: var(--muted); }
+  tr.ev-agent_dark td.ev, tr.ev-agent_signed_off td.ev { color: var(--muted); }
   tr.ev-agent_back td.ev { color: var(--ok); }
   .conf { display: inline-block; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line); font-size: 11px; }
   .conf.verified { color: var(--ok); border-color: var(--ok); }
@@ -202,6 +206,14 @@ const PAGE = /* html */ `<!DOCTYPE html>
       <thead><tr><th id="agents-tick" class="tick" hidden><label><input type="checkbox" id="tick-all" aria-label="Select all agents"><span class="words"> Select all</span></label></th><th>Agent</th><th>State</th><th>Last contact</th><th>Leases held</th></tr></thead>
       <tbody id="agents"><tr><td colspan="5" class="empty">No data yet.</td></tr></tbody>
     </table></div>
+    <details id="signed-off" hidden>
+      <summary id="signed-off-count"></summary>
+      <p class="hint">These agents said that they are done for now, and hold nothing. The next request brings an agent back to the list above.</p>
+      <div class="scroll"><table class="agents">
+        <thead><tr><th id="off-tick" class="tick" hidden><label><input type="checkbox" id="tick-all-off" aria-label="Select all signed-off agents"><span class="words"> Select all</span></label></th><th>Agent</th><th>State</th><th>Signed off</th><th>Leases held</th></tr></thead>
+        <tbody id="agents-off"></tbody>
+      </table></div>
+    </details>
   </section>
   <section>
     <h2>Holds by agent</h2>
@@ -244,6 +256,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   <ul id="revoke-list"></ul>
   <div id="revoke-escalation" class="warning severe"></div>
   <div id="revoke-active" class="warning"></div>
+  <p id="revoke-signed-off" class="small"></p>
   <p id="revoke-pulls" class="small"></p>
   <div id="revoke-status" role="status"></div>
   <div class="actions"><button type="button" id="revoke-cancel">Cancel</button><button type="button" id="revoke-go">Revoke</button></div>
@@ -261,7 +274,9 @@ const PAGE = /* html */ `<!DOCTYPE html>
   var socket = null, retryTimer = null, retries = 0, everOpened = false;
   var target = null, metricsAsked = 0;
   var view = null, events = [], refusals = [], names = new Map(), skew = 0;
-  var mayRevoke = false, agentRows = new Map(), selected = new Set(), asking = null, unanswered = new Set();
+  var mayRevoke = false, agentRows = new Map(), selected = new Set(), asking = null;
+  // Agents whose revocation was sent from here, unless the service refused it. A request can still be on its way, or its answer lost.
+  var requested = new Set();
 
   function $(id) { return document.getElementById(id); }
 
@@ -481,9 +496,9 @@ const PAGE = /* html */ `<!DOCTYPE html>
   // Reachability (docs/issues/019). The service sends each agent's state; between frames, an agent
   // not yet recorded dark is re-derived from its last contact on the service clock, as lapsed leases are.
   /** The word a reader sees. The API and the ledger call this state "dark". */
-  function stateText(state) { return state === "dark" ? "inactive" : String(state); }
+  function stateText(state) { return state === "dark" ? "inactive" : state === "signed_off" ? "signed off" : String(state); }
   function reachState(a, r) {
-    if (a.state === "dark" || a.state === "unseen" || typeof a.lastContactAt !== "number") return a.state;
+    if (a.state === "dark" || a.state === "unseen" || a.state === "signed_off" || typeof a.lastContactAt !== "number") return a.state;
     var silent = serverNow() - a.lastContactAt;
     if (silent >= r.darkAfterMs) return "dark";
     if (silent >= r.quietAfterMs) return "quiet";
@@ -519,30 +534,42 @@ const PAGE = /* html */ `<!DOCTYPE html>
     agentRows.set(id, row);
     return row;
   }
-  // Only the reader ticks. The number on the button is the number of agents the dialog will name.
+  // The agents in one of the two lists: those that signed off, or the others.
+  function listed(off) { return Array.from(agentRows.keys()).filter(function (id) { return agentRows.get(id).off === off; }); }
+  function ticked(ids) { return ids.filter(function (id) { return selected.has(id); }).length; }
+  function renderTickAll(all, ids) {
+    var n = ticked(ids);
+    all.checked = n > 0 && n === ids.length;
+    all.indeterminate = n > 0 && n < ids.length;
+    all.disabled = ids.length === 0;
+  }
+  // Only the reader ticks. The number on the button is the number of agents the dialog will name, from both lists.
   function renderTicks() {
     agentRows.forEach(function (row, id) { row.box.checked = selected.has(id); });
-    var all = $("tick-all"), n = selected.size;
-    all.checked = n > 0 && n === agentRows.size;
-    all.indeterminate = n > 0 && n < agentRows.size;
-    all.disabled = agentRows.size === 0;
-    $("agents-tick").hidden = $("revoke-bar").hidden = !mayRevoke;
+    var off = listed(true), n = selected.size, offTicked = ticked(off);
+    renderTickAll($("tick-all"), listed(false));
+    renderTickAll($("tick-all-off"), off);
+    $("signed-off").hidden = off.length === 0;
+    // The list is collapsed, so its line says if something in it is ticked.
+    setText($("signed-off-count"), "Signed off (" + off.length + ")" + (offTicked ? ", " + offTicked + " ticked" : ""));
+    $("agents-tick").hidden = $("off-tick").hidden = $("revoke-bar").hidden = !mayRevoke;
     setText($("revoke-ticked"), "Revoke (" + n + ")");
     $("revoke-ticked").disabled = n === 0;
   }
   function renderAgents() {
     var body = $("agents"), r = view.reachability;
     if (!r || !Array.isArray(r.agents) || !r.agents.length) {
-      agentRows = new Map(); selected = new Set(); renderTicks();
+      agentRows = new Map(); selected = new Set(); renderTicks(); replace($("agents-off"), []);
       var td = el("td", "empty", ["No agents registered."]); td.colSpan = 5; replace(body, [el("tr", null, [td])]); return;
     }
     $("reach-thresholds").textContent = "quiet after " + dur(Math.round(r.quietAfterMs / 1000)) + " without contact, inactive after " + dur(Math.round(r.darkAfterMs / 1000));
     var now = factsOf(r, view.leases, view.waits);
     agentRows.forEach(function (_row, id) { if (!now.agents.has(id)) { agentRows.delete(id); selected.delete(id); } });
-    var rows = r.agents.map(function (a) {
-      var state = reachState(a, r), row = agentRow(a.agentId);
-      var contact = typeof a.lastContactAt === "number" ? [ago(a.lastContactAt), a.via ? " via " + String(a.via) : ""].join("") : "never";
-      var title = typeof a.darkSince === "number" ? "recorded inactive at " + new Date(a.darkSince).toISOString() : "";
+    var shown = [], off = [];
+    r.agents.forEach(function (a) {
+      var state = reachState(a, r), row = agentRow(a.agentId), signedOff = state === "signed_off";
+      var contact = signedOff ? ago(a.signedOffAt) : typeof a.lastContactAt === "number" ? [ago(a.lastContactAt), a.via ? " via " + String(a.via) : ""].join("") : "never";
+      var title = typeof a.darkSince === "number" ? "recorded inactive at " + new Date(a.darkSince).toISOString() : signedOff ? "signed off at " + new Date(a.signedOffAt).toISOString() : "";
       var held = Array.isArray(a.leases) ? a.leases : [];
       setText(row.name, agentLabel(a.agentId));
       row.reach.className = "reach " + state;
@@ -552,10 +579,19 @@ const PAGE = /* html */ `<!DOCTYPE html>
       setText(row.held, held.map(function (l) { return String(l.key); }).join(", "));
       row.tick.hidden = !mayRevoke;
       row.box.ariaLabel = "Select " + agentLabel(a.agentId);
-      return row.tr;
+      row.off = signedOff && !held.length; // one that holds something is never out of sight
+      (row.off ? off : shown).push(row.tr);
     });
-    place(body, rows);
+    if (!shown.length) { var none = el("td", "empty", ["Every agent has signed off."]); none.colSpan = 5; shown.push(el("tr", null, [none])); }
+    var focused = document.activeElement;
+    place(body, shown);
+    place($("agents-off"), off);
     renderTicks();
+    // A row that moved to the other list takes the focus with it, or leaves it on that list's line while it is collapsed.
+    if (focused && focused !== document.activeElement && $("agents-off").contains(focused)) {
+      focused.focus({ preventScroll: true });
+      if (focused !== document.activeElement) $("signed-off-count").focus({ preventScroll: true });
+    }
   }
 
   // ----- Revoking agents (docs/issues/149) -----
@@ -615,6 +651,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   }
   function tidy(text) { return String(text === undefined || text === null ? "" : text).normalize("NFC").replace(/\\s+/g, " ").trim(); }
   function recent(f) { return f.state === "active" || f.state === "quiet"; }
+  function signedOff(f) { return f.state === "signed_off" && !f.leases.length; }
   function risky(f) { return recent(f) || f.leases.length > 0; }
   function label(f) { return (f.name || "no name") + " (" + short(f.id) + ")"; }
 
@@ -646,7 +683,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       var f = now.agents.get(was.id), who = "Since you opened this, " + label(was);
       if (!f) {
         a.shown.delete(was.id);
-        a.gone.push(label(was) + (unanswered.has(was.id) ? " is revoked. A request sent from here got no answer, and may have done it." : " is already revoked."));
+        a.gone.push(label(was) + (requested.has(was.id) ? " is revoked. A request sent from here may have done it." : " is already revoked."));
         news.push(a.gone[a.gone.length - 1]);
         return;
       }
@@ -672,8 +709,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (!a.shown.size) finish(a, a.gone.concat(unsent(a)));
     else renderRevoke();
   }
-  // Never "nothing was sent" after a request whose answer was lost: it may have been carried out, or still be on its way.
-  function unsent(a) { return a.ids.some(function (id) { return unanswered.has(id); }) ? "Nothing more was sent." : "Nothing was sent."; }
+  // Never "nothing was sent" after a request that was not refused: it may have been carried out, or still be on its way.
+  function unsent(a) { return a.ids.some(function (id) { return requested.has(id); }) ? "Nothing more was sent." : "Nothing was sent."; }
 
   function finish(a, lines) {
     a.phase = "done";
@@ -689,10 +726,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
     $("revoke-cancel").focus();
   }
 
-  // Active first, then those that hold something: what is worth a look is at the top.
+  // Active first, then those that hold something: what is worth a look is at the top. Those that signed off are last.
   function inOrder(a) {
     var list = Array.from(a.shown.values());
-    return list.filter(risky).concat(list.filter(function (f) { return !risky(f); }));
+    return list.filter(risky).concat(list.filter(function (f) { return !risky(f) && !signedOff(f); }), list.filter(signedOff));
   }
   function line(f) {
     var ends = f.leases.map(function (l) { return l.text; }).join(", "), waits = f.waits.map(function (w) { return w.text; }).join(", ");
@@ -707,6 +744,12 @@ const PAGE = /* html */ `<!DOCTYPE html>
     return [(one ? "It " + (active ? "is still active" : "still holds files") : active ? of(active, "are still active", "is still active") + (holding ? ", and " + holding + " more still " + (holding === 1 ? "holds" : "hold") + " files" : "") : of(holding, "still hold files", "still holds files")) +
       ". Revoking frees " + (one ? "its" : "their") + " files, but doesn't stop " + (one ? "its window." : "their windows.")];
   }
+  // Not a warning: these hold nothing, and nothing of theirs is running.
+  function signedOffText(list) {
+    var n = list.filter(signedOff).length;
+    if (!n) return "";
+    return (list.length === 1 ? "It has" : n === list.length ? "All of these have" : n + " of these " + (n === 1 ? "has" : "have")) + " signed off and " + (n === 1 ? "holds" : "hold") + " nothing.";
+  }
   function renderRevoke() {
     var a = asking;
     if (!a) return;
@@ -720,6 +763,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     say($("revoke-alert"), done ? [] : a.alert);
     say($("revoke-escalation"), escalation.map(function (f) { return label(f) + " holds the active workspace escalation. Every other agent starts again at once, perhaps in the middle of a destructive operation."; }));
     say($("revoke-active"), warningOf(list));
+    setText($("revoke-signed-off"), signedOffText(list));
     setText($("revoke-pulls"), one ? "If it has an open pull request, its merge check will fail." : "If any has an open pull request, its merge check will fail.");
     say($("revoke-status"), done ? a.result : a.phase === "checking" ? ["Checking again before anything is sent."] : a.phase === "sending" ? [a.progress] : []);
     var go = $("revoke-go"), cancel = $("revoke-cancel");
@@ -747,7 +791,11 @@ const PAGE = /* html */ `<!DOCTYPE html>
 
   // Revokes one agent and says what came of it. Trying again is always safe: a revoked agent stays revoked, and a repeat changes nothing.
   async function revokeOne(at, f) {
+    // Noted before it is sent: the dialog can be closed, and opened again, while it is on its way.
+    var before = requested.has(f.id);
+    requested.add(f.id);
     var r = await call(at, "POST", "revoke", { agentId: f.id });
+    if (r.status >= 400 && r.status < 500 && !before) requested.delete(f.id);
     if (r.status === 200) {
       // What ended is what the service says it ended. The agent can have released a lease, or been granted one, since the page looked.
       var ended = (r.data && r.data.released) || [], late = ended.filter(function (l) { return !f.leases.some(function (x) { return x.id === l.id; }); });
@@ -757,7 +805,6 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (r.status === 404) return { ok: true, text: label(f) + " is not known to the service. There was nothing to revoke." };
     if (r.status !== 0 && r.status < 500) return { ok: false, stop: r.status === 401 || r.status === 403 || r.status === 429, text: label(f) + " was not revoked. " + whyNot(r) };
     // The answer was lost, or the service failed after it may have committed. Look whether the agent is still there.
-    unanswered.add(f.id);
     for (var i = 0; i < 3; i++) {
       if (i) await pause(1000 * i);
       var look = await call(at, "GET", "reachability?agentId=" + encodeURIComponent(f.id));
@@ -799,10 +846,13 @@ const PAGE = /* html */ `<!DOCTYPE html>
   }
 
   $("revoke-ticked").addEventListener("click", askRevoke);
-  $("tick-all").addEventListener("change", function () {
-    var all = selected.size < agentRows.size;
-    selected = new Set(all ? agentRows.keys() : []);
-    renderTicks();
+  // Each box is for its own list: ticking what is in sight ticks nothing in the collapsed one.
+  [["tick-all", false], ["tick-all-off", true]].forEach(function (box) {
+    $(box[0]).addEventListener("change", function () {
+      var ids = listed(box[1]), all = ticked(ids) < ids.length;
+      ids.forEach(function (id) { if (all) selected.add(id); else selected.delete(id); });
+      renderTicks();
+    });
   });
   $("revoke-go").addEventListener("click", goRevoke);
   $("revoke-cancel").addEventListener("click", function () {
@@ -1043,7 +1093,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     try { sessionStorage.setItem("alm.token." + workspace, token); } catch (e) {}
     if (workspaceFromPath() !== workspace) history.replaceState(null, "", "/dashboard/" + pathOf(workspace));
     retries = 0; everOpened = false; view = null; events = []; refusals = []; names = new Map();
-    mayRevoke = false; agentRows = new Map(); selected = new Set(); unanswered = new Set(); $("revoke-note").textContent = ""; $("revoke-bar").hidden = true;
+    mayRevoke = false; agentRows = new Map(); selected = new Set(); requested = new Set(); $("revoke-note").textContent = ""; $("revoke-bar").hidden = true;
     clearMetrics("Loading.");
     connect(workspace, token);
   });

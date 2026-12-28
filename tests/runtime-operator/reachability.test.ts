@@ -110,6 +110,43 @@ describe("reachability with tokens", () => {
     expect((await w.get("reachability", undefined)).status).toBe(401);
   });
 
+  it("signs off only the agent whose token asks, whatever the body says (docs/issues/148)", async () => {
+    const w = await setup();
+    const { lease } = (await w.post("claim", w.b.token, { key: "migrations", nonce: "n1" })).body;
+    const stateOf = async (id: string) => (await w.get(`reachability?agentId=${id}`, w.admin)).body.agents[0].state;
+    for (const token of [w.admin, OPERATOR]) expect((await w.post("sign-off", token, { agentId: w.b.id, releaseLeaseIds: [lease.id] })).status).toBe(403);
+    expect((await w.post("sign-off", undefined, { agentId: w.b.id })).status).toBe(401);
+    const byOther = await w.post("sign-off", w.a.token, { agentId: w.b.id, releaseLeaseIds: [lease.id] });
+    expect(JSON.stringify(byOther.body)).not.toContain(lease.id);
+    expect(await stateOf(w.b.id)).toBe("active");
+    expect((await w.get("state", w.admin)).body.leases.map((l: any) => l.id)).toEqual([lease.id]);
+
+    expect((await w.post("sign-off", w.a.token)).body).toMatchObject({ status: "signed_off", released: [] });
+    expect(await stateOf(w.a.id)).toBe("signed_off"); // an admin's read is not a's contact
+    expect((await w.events("agent_signed_off")).map((e) => e.agentId)).toEqual([w.a.id]);
+    // A read with the agent's own token is a request too.
+    await w.get("state", w.a.token);
+    expect(await stateOf(w.a.id)).toBe("active");
+    expect((await w.post("sign-off", w.a.token, { releaseLeaseIds: "all" })).status).toBe(400);
+  });
+
+  it("signs off over MCP, once and again, with one row each way (docs/issues/148)", async () => {
+    const w = await setup();
+    const { lease } = (await w.post("claim", w.a.token, { key: "migrations", nonce: "n1" })).body;
+    const transport = new StreamableHTTPClientTransport(new URL(`${ORIGIN}/mcp/${w.ws}`), {
+      fetch: workerFetch,
+      requestInit: { headers: { authorization: `Bearer ${w.a.token}` } },
+    });
+    const client = new Client({ name: "runtime-test", version: "0" });
+    await client.connect(transport);
+    const call = async (args: object) => (await client.callTool({ name: "sign_off", arguments: { ...args } })).structuredContent as any;
+    expect(await call({})).toMatchObject({ status: "holding", leases: [{ id: lease.id }] });
+    expect(await call({ releaseLeaseIds: [lease.id] })).toMatchObject({ status: "signed_off", released: [{ id: lease.id }] });
+    expect((await w.get(`reachability?agentId=${w.a.id}`, w.admin)).body.agents[0]).toMatchObject({ state: "signed_off", leases: [] });
+    await client.close();
+    expect((await w.get(`reachability?agentId=${w.a.id}`, w.admin)).body.agents[0].state).toBe("signed_off"); // closing is no request that counts
+  });
+
   it("answers the MCP reachability tool for an agent, with names quoted", async () => {
     const w = await setup();
     await w.get("state", w.b.token);

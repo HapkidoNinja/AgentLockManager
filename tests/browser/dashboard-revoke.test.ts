@@ -45,6 +45,7 @@ class Space {
     const { id, token } = await this.post("agents", { name });
     return { id, token, name };
   }
+  signOff = (a: Agent) => this.post("sign-off", {}, a.token);
   heard = (a: Agent) => this.post("heartbeat", {}, a.token);
   claim = (a: Agent, key: string, more: object = {}) => this.post("claim", { key, nonce: randomBytes(8).toString("hex"), ...more }, a.token);
   async listed(): Promise<string[]> {
@@ -69,7 +70,7 @@ async function until(ok: () => Promise<boolean> | boolean, ms = 10_000) {
 const isRevoke = (r: Request) => r.method() === "POST" && new URL(r.url()).pathname.endsWith("/revoke");
 
 /** The dashboard of a workspace, connected as a person would. Fails the test if the page errs or its security policy is hit. */
-async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; touch?: boolean; before?: (page: Page) => Promise<void> } = {}) {
+async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; touch?: boolean; empty?: boolean; before?: (page: Page) => Promise<void> } = {}) {
   const context = await browser.newContext({ viewport: opts.viewport ?? WIDE, hasTouch: opts.touch, isMobile: opts.touch });
   const page = await context.newPage();
   const token = opts.token ?? s.admin.token;
@@ -87,9 +88,9 @@ async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; to
   await page.fill("#token", token);
   await page.click("#connect button");
   await page.waitForSelector("#status.live");
-  await page.waitForSelector("#agents .reach");
+  await page.waitForSelector(opts.empty ? "#signed-off:not([hidden])" : "#agents .reach");
   const dialog = page.locator("dialog#revoke");
-  const row = (a: Agent) => page.locator("#agents tr", { has: page.locator(`td[title="${a.id}"]`) });
+  const row = (a: Agent) => page.locator("#agents tr, #agents-off tr", { has: page.locator(`td[title="${a.id}"]`) });
   const button = page.locator("#revoke-ticked");
   const tick = async (on: boolean, ...agents: Agent[]) => {
     for (const a of agents) await row(a).getByRole("checkbox").setChecked(on);
@@ -106,7 +107,7 @@ async function open(s: Space, opts: { token?: string; viewport?: typeof WIDE; to
       await dialog.waitFor({ state: "visible" });
     },
     /** The ids of the ticked agents. */
-    ticks: async () => (await page.locator("#agents tr:has(input:checked) td[title]").evaluateAll((cells: any[]) => cells.map((c) => String(c.title)))).sort(),
+    ticks: async () => (await page.locator(":is(#agents, #agents-off) tr:has(input:checked) td[title]").evaluateAll((cells: any[]) => cells.map((c) => String(c.title)))).sort(),
     lines: () => page.locator("#revoke-list li").allInnerTexts(),
     focused: () => page.evaluate("document.activeElement.ariaLabel || document.activeElement.id") as Promise<string>,
     says: (text: string | RegExp) =>
@@ -468,7 +469,7 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.says("Nothing more was sent. The service did not answer.");
     // The first request arrives after all.
     await s.post("revoke", { agentId: a.id });
-    await d.says(/east \(.*is revoked\. A request sent from here got no answer, and may have done it\./);
+    await d.says(/east \(.*is revoked\. A request sent from here may have done it\./);
     expect(await d.dialog.innerText()).not.toContain("Nothing was sent");
     await d.cancel.click();
     // Another agent, revoked by someone else while the dialog is open: here nothing was sent.
@@ -476,6 +477,132 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await s.post("revoke", { agentId: b.id });
     await d.says(/west \(.*is already revoked\./);
     await d.says("Nothing was sent.");
+    await d.done();
+  });
+
+  it("does not say so either while the request is still on its way", async () => {
+    const s = await Space.create();
+    const a = await s.agent("east");
+    const d = await open(s);
+    let letGo = () => {};
+    const held = new Promise<void>((r) => (letGo = r));
+    await onRevoke(d.page, async (route) => (await held, route.continue()));
+    await d.ask(a);
+    await d.go.click();
+    await until(() => d.revokes() === 1);
+    for (let i = 0; i < 6 && (await d.dialog.isVisible()); i++) await d.page.keyboard.press("Escape");
+    await d.dialog.waitFor({ state: "hidden" });
+    await d.button.click();
+    await d.dialog.waitFor({ state: "visible" });
+    letGo();
+    await d.says(/east \(.*is revoked\. A request sent from here may have done it\./);
+    expect(await d.dialog.innerText()).not.toContain("Nothing was sent");
+    expect(await s.listed()).toEqual([]);
+    await d.done();
+  });
+
+  // ----- Agents that signed off (docs/issues/148) -----
+
+  it("lists signed-off agents apart and collapsed, ticks each list by itself, and revokes from both without a warning for them", async () => {
+    const s = await Space.create();
+    const [awake, off1, off2] = [await s.agent("awake"), await s.agent("off-one"), await s.agent("off-two")];
+    await s.heard(awake);
+    await s.signOff(off1);
+    await s.signOff(off2);
+    const d = await open(s);
+    const [all, allOff, line] = [d.page.locator("#tick-all"), d.page.locator("#tick-all-off"), d.page.locator("#signed-off-count")];
+    expect(await line.innerText()).toBe("Signed off (2)");
+    expect(await d.row(off1).isVisible()).toBe(false);
+    expect(await d.page.locator("#agents tr").count()).toBe(1);
+
+    // What is out of sight is not ticked by the box above the list in sight.
+    await all.check();
+    expect(await d.ticks()).toEqual([awake.id]);
+    await line.click();
+    expect(await d.row(off1).innerText()).toMatch(/signed off/);
+    const colour = (what: Locator) => what.evaluate((e: any) => e.ownerDocument.defaultView.getComputedStyle(e).color);
+    expect(await colour(d.row(off1).locator(".reach"))).toBe(await colour(line)); // the page's muted grey
+    await allOff.check();
+    expect(await all.isChecked()).toBe(true);
+    expect(await d.button.innerText()).toBe("Revoke (3)");
+    expect(await line.innerText()).toBe("Signed off (2), 2 ticked");
+    await all.uncheck();
+    expect(await d.ticks()).toEqual([off1.id, off2.id].sort());
+
+    // Only signed-off agents: nothing to warn of.
+    await d.button.click();
+    await d.says("All of these have signed off and hold nothing.");
+    expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 2 agents?");
+    expect(await d.page.locator("#revoke-active").innerText()).toBe("");
+    await d.cancel.click();
+
+    // Together with an active one: the warning counts that one only, and it is named first.
+    await d.ask(awake);
+    await d.says("1 of these is still active. Revoking frees their files, but doesn't stop their windows.");
+    await d.says("2 of these have signed off and hold nothing.");
+    expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 3 agents?");
+    expect((await d.lines())[0]).toContain("awake");
+    expect((await d.lines())[2]).toMatch(/signed off/);
+    await d.go.click();
+    await d.says("Revoked 3 of 3.");
+    expect(await s.listed()).toEqual([]);
+    await d.page.locator("#signed-off").waitFor({ state: "hidden" });
+    await d.done();
+  });
+
+  it("stops when a signed-off agent comes back while the dialog is open, and keeps ticks and focus as rows change lists", async () => {
+    const s = await Space.create();
+    const [a, b] = [await s.agent("east"), await s.agent("west")];
+    await s.heard(b);
+    await s.signOff(a);
+    const d = await open(s);
+    await d.page.locator("#signed-off-count").click();
+    await d.ask(a);
+    await d.says("It has signed off and holds nothing.");
+    await s.claim(a, "path:src/back.ts");
+    await d.says(/Since you opened this, east \(/);
+    await d.says(/still active/);
+    expect(await d.dialog.innerText()).not.toContain("signed off");
+    expect(d.revokes()).toBe(0);
+    await d.cancel.click();
+    expect(await d.ticks()).toEqual([a.id]); // the same tick, in the other list
+    expect(await d.page.locator("#agents tr").count()).toBe(2);
+
+    await d.row(b).getByRole("checkbox").focus();
+    await s.signOff(b);
+    await d.page.locator("#agents-off tr").waitFor();
+    expect(await d.focused()).toContain("Select west");
+    await s.heard(b);
+    await s.claim(b, "path:src/b.ts"); // a heartbeat alone sends the page nothing
+    await d.page.locator("#agents tr", { hasText: "west" }).waitFor();
+    expect(await d.focused()).toContain("Select west");
+    // Into the collapsed list, where a box cannot have the focus: its line has it.
+    await d.page.locator("#signed-off").evaluate((e: any) => (e.open = false));
+    await s.post("release", { leaseId: (await s.get("state")).leases.find((l: any) => l.agentId === b.id).id }, b.token);
+    await s.signOff(b);
+    await d.page.locator("#agents tr", { hasText: "west" }).waitFor({ state: "detached" });
+    expect(await d.focused()).toBe("signed-off-count");
+    await d.done();
+  });
+
+  it("fits the signed-off list on a narrow screen, and works by touch", async () => {
+    const s = await Space.create();
+    const [a, b] = [await s.agent("Release agent with a deliberately long display name to test wrapping"), await s.agent("east")];
+    for (const x of [a, b]) await s.signOff(x);
+    const d = await open(s, { viewport: { width: 390, height: 700 }, touch: true, empty: true });
+    expect(await d.page.locator("#agents").innerText()).toContain("Every agent has signed off.");
+    await d.page.locator("#signed-off-count").tap();
+    for (const label of [d.page.locator("#off-tick label"), d.row(a).locator("label"), d.row(b).locator("label")]) {
+      const box = (await label.boundingBox())!;
+      expect([box.x >= 0, box.x + box.width <= 390, box.width >= 44, box.height >= 44]).toEqual([true, true, true, true]);
+    }
+    expect((await d.page.locator("#signed-off-count").boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await d.page.locator("#off-tick label").tap();
+    expect(await d.page.evaluate("document.documentElement.scrollWidth")).toBeLessThanOrEqual(390);
+    await d.button.tap();
+    await d.says("All of these have signed off and hold nothing.");
+    await d.go.tap();
+    await d.says("Revoked 2 of 2.");
     await d.done();
   });
 
@@ -579,7 +706,7 @@ describe.concurrent("revoking agents from the dashboard", () => {
       const box = await inside(tick);
       expect([box.width >= 44, box.height >= 44]).toEqual([true, true]);
     }
-    await d.page.getByText("Select all").tap();
+    await d.page.locator("#agents-tick label").tap();
     expect(await d.ticks()).toEqual([a.id, b.id].sort());
     await d.row(b).locator("label").tap();
     expect(await d.button.innerText()).toBe("Revoke (1)");

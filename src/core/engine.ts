@@ -149,6 +149,7 @@ import {
   type NoticeOutcome,
   type ReachabilityState,
   type ReachabilityView,
+  type SignOffResult,
   type RefusalConfidence,
   type RefusedWrite,
   type RefusedWritePage,
@@ -302,12 +303,14 @@ export type Operation =
   | "report_refusal"
   /** Say that the agent no longer waits (docs/design.md "Waiting agents"). */
   | "withdraw_wait"
+  /** Say that the agent is done for now (docs/issues/148). */
+  | "sign_off"
   /** Where messages about waiting agents go. */
   | "manage_notice_address"
   /** The pilot metrics (docs/issues/087): admins only, not agents. */
   | "read_metrics";
 
-const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "grant", "release", "takeover", "record_gate", "escalate", "report_refusal", "withdraw_wait"]);
+const AGENT_OPERATIONS: ReadonlySet<Operation> = new Set(["claim", "heartbeat", "grant", "release", "takeover", "record_gate", "escalate", "report_refusal", "withdraw_wait", "sign_off"]);
 
 /** A bearer credential, reduced to what can be checked synchronously inside a transaction. */
 export type Credential =
@@ -496,7 +499,17 @@ function checkRequireGithubBinding(v: unknown): boolean {
   return v;
 }
 /** Order of states in the reachability view: the ones a waiting agent cares about first. */
-const STATE_ORDER: Record<ReachabilityState, number> = { dark: 0, quiet: 1, active: 2, unseen: 3 };
+const STATE_ORDER: Record<ReachabilityState, number> = { dark: 0, quiet: 1, active: 2, unseen: 3, signed_off: 4 };
+/** Most lease ids that one sign-off may name. An agent that holds more releases some first. */
+export const MAX_SIGN_OFF_RELEASES = 500;
+
+function checkReleaseIds(ids: unknown): string[] {
+  if (ids === undefined || ids === null) return [];
+  if (!Array.isArray(ids) || ids.length > MAX_SIGN_OFF_RELEASES) {
+    throw new InputError("releaseLeaseIds", `releaseLeaseIds must be a list of at most ${MAX_SIGN_OFF_RELEASES} lease ids.`);
+  }
+  return ids.map((id) => checkId("releaseLeaseIds", id));
+}
 /** Meta key: the earliest time the next prune run may start. */
 const PRUNE_NOT_BEFORE = "prune_not_before";
 
@@ -2696,9 +2709,9 @@ export class CoordinationEngine {
   /**
    * Records an authenticated request from an agent: `via` is the operation it asked for. Writes at
    * most once per CONTACT_RESOLUTION_MS per agent, so most reads write nothing. An agent recorded
-   * dark comes back here, with one `agent_back` row in the same transaction. Unknown or revoked
-   * agents are ignored. Returns `reachable: true` when the agent was unseen or dark until now,
-   * which is when the adapter must re-plan its alarm (any other contact only moves a due time later).
+   * dark, or signed off, comes back here, with one `agent_back` row in the same transaction. Unknown or
+   * revoked agents are ignored. Returns `reachable: true` when the agent was unseen, dark or signed off until
+   * now, which is when the adapter must re-plan its alarm (any other contact only moves a due time later).
    */
   recordContact(agentId: unknown, via: Operation): { recorded: boolean; reachable: boolean; back: boolean } {
     const none = { recorded: false, reachable: false, back: false };
@@ -2707,16 +2720,44 @@ export class CoordinationEngine {
     if (typeof agentId !== "string" || agentId === "") return none;
     const t = this.now();
     const seen = this.store.getContact(agentId);
-    if (seen && seen.darkSince === undefined && seen.lastContactAt <= t && t - seen.lastContactAt < CONTACT_RESOLUTION_MS) return none;
+    if (seen?.signedOffAt !== undefined && via === "sign_off") return none; // signing off again is not a return
+    if (seen && seen.darkSince === undefined && seen.signedOffAt === undefined && seen.lastContactAt <= t && t - seen.lastContactAt < CONTACT_RESOLUTION_MS) return none;
     return this.store.transaction(() => {
       if (!this.isActiveAgent(agentId)) return none;
       const prior = this.store.getContact(agentId);
       this.store.putContact({ agentId, lastContactAt: t, via });
-      const back = prior?.darkSince !== undefined;
+      const back = prior?.darkSince !== undefined || prior?.signedOffAt !== undefined;
       if (back) {
-        this.log({ event: "agent_back", agentId, detail: `contact via ${via} after ${seconds(t - prior!.lastContactAt)}s without contact` });
+        const away = seconds(t - (prior!.signedOffAt ?? prior!.lastContactAt));
+        this.log({ event: "agent_back", agentId, detail: `contact via ${via} after ${away}s ${prior!.signedOffAt !== undefined ? "signed off" : "without contact"}` });
       }
       return { recorded: true, reachable: prior === undefined || back, back };
+    });
+  }
+
+  /**
+   * An agent says that it is done for now (docs/issues/148). It withdraws its waits, and it is never marked dark until it is
+   * heard from again. It is not a revocation: its token stays valid, and its next request brings it back (recordContact).
+   *
+   * No lease is dropped by surprise: if the agent holds a live lease that `releaseLeaseIds` does not name, nothing changes
+   * and the answer lists them all. Ids of leases that it does not hold, or no longer, are ignored, so a call can be repeated:
+   * the repeat finds nothing to do and writes no row. No lock rule reads the state.
+   */
+  signOff(agentId: string, releaseLeaseIds?: unknown): SignOffResult {
+    agentId = checkId("agentId", agentId);
+    const named = new Set(checkReleaseIds(releaseLeaseIds));
+    return this.store.transaction((): SignOffResult => {
+      if (!this.isActiveAgent(agentId)) return { status: "unknown_agent", agentId };
+      const held = this.liveLeases(this.store.leasesForAgent(agentId)).sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken);
+      if (held.some((l) => !named.has(l.id))) return { status: "holding", leases: held };
+      for (const l of held) this.release(agentId, l.id);
+      const waits = this.waiting(0, (w) => w.signedOff(agentId));
+      const before = this.store.getContact(agentId)?.signedOffAt;
+      if (before !== undefined) return { status: "signed_off", signedOffAt: before, released: held };
+      const t = this.now();
+      this.store.putContact({ agentId, lastContactAt: t, via: "sign_off", signedOffAt: t });
+      this.log({ event: "agent_signed_off", agentId, detail: `released ${held.length} lease(s), withdrew ${waits} wait(s)` });
+      return { status: "signed_off", signedOffAt: t, released: held };
     });
   }
 
@@ -2734,7 +2775,7 @@ export class CoordinationEngine {
       const policy = this.reachabilityPolicy();
       const dark: string[] = [];
       for (const c of this.store.listContacts()) {
-        if (c.darkSince !== undefined) continue;
+        if (c.darkSince !== undefined || c.signedOffAt !== undefined) continue;
         const darkAt = c.lastContactAt + policy.darkAfterMs;
         if (darkAt > t) continue;
         if (!this.isActiveAgent(c.agentId)) {
@@ -2785,8 +2826,9 @@ export class CoordinationEngine {
               lastContactAt: c.lastContactAt,
               via: c.via,
               silentMs: Math.max(0, t - c.lastContactAt),
-              quietAt: c.lastContactAt + policy.quietAfterMs,
-              darkAt: c.darkSince ?? c.lastContactAt + policy.darkAfterMs,
+              ...(c.signedOffAt !== undefined
+                ? { signedOffAt: c.signedOffAt }
+                : { quietAt: c.lastContactAt + policy.quietAfterMs, darkAt: c.darkSince ?? c.lastContactAt + policy.darkAfterMs }),
               ...(c.darkSince !== undefined ? { darkSince: c.darkSince } : {}),
             }
           : {}),

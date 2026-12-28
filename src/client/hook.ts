@@ -15,6 +15,9 @@
 //
 // The hook holds no coordination rules beyond "is this path covered by a lease I hold"; the service
 // decides who holds what. It is a local guard for one editor, and the lock stays the safety property.
+//
+// `alm hook sessionend` is a second, very different hook (docs/issues/148): it signs the agent off when its session
+// ends, and must never hold that up or fail it. See runSessionEndHook.
 
 import { isDotName } from "../core/names.ts";
 import { coversPath, parseFilePath, parsePathKey, type PathOptions } from "../core/paths.ts";
@@ -150,6 +153,71 @@ export async function runPreToolUseHook(io: HookIo): Promise<number> {
     const held = leases.filter((l) => l.key.startsWith("path:")).map((l) => l.key);
     const dir = rel.includes("/") ? ` or a directory key such as "path:${rel.slice(0, rel.lastIndexOf("/") + 1)}"` : "";
     return block(`you hold no live lease covering "${key}"${held.length ? ` (your path leases: ${held.slice(0, 5).join(", ")}${held.length > 5 ? ", ..." : ""})` : ""}. Claim it first (claim with key "${key}"${dir}), mode exclusive, then retry the edit.`);
+  }
+}
+
+/** The session-end hook answers within this, stdin included. Claude Code gives such hooks 1.5 seconds unless told otherwise. */
+export const SESSION_END_LIMIT_MS = 1000;
+/** Reasons for a SessionEnd after which the same window works on, so the agent has not finished. */
+const CARRIES_ON: ReadonlySet<unknown> = new Set(["clear", "resume"]);
+
+/**
+ * `alm hook sessionend`: a Claude Code SessionEnd hook that signs the agent off (docs/issues/148, docs/client.md).
+ *
+ * One request, POST sign-off, without a retry. It names no lease to release, so the service refuses it while the agent
+ * holds any: a closed window may be opened again to carry on, and its leases are left to the normal expiry rules.
+ *
+ * It always resolves to 0, within SESSION_END_LIMIT_MS, with at most one line on stderr. If it cannot sign off, the agent
+ * goes quiet and then dark, as it would without the hook.
+ */
+export async function runSessionEndHook(io: HookIo): Promise<number> {
+  const limit = new AbortController();
+  // Not AbortSignal.timeout: its timer does not keep the process alive, which must live to answer.
+  const timer = setTimeout(() => limit.abort(), SESSION_END_LIMIT_MS);
+  try {
+    const why = await Promise.race([
+      signOff(),
+      new Promise<string>((resolve) => limit.signal.addEventListener("abort", () => resolve(`no answer within ${SESSION_END_LIMIT_MS} ms`), { once: true })),
+    ]);
+    if (why) io.stderr(`Agent Lock Manager did not sign this agent off: ${why}.\n`);
+  } catch (error) {
+    io.stderr(`Agent Lock Manager did not sign this agent off: ${error instanceof Error ? error.message : String(error)}.\n`);
+  } finally {
+    clearTimeout(timer);
+  }
+  return 0;
+
+  /** Why the agent is not signed off, or undefined if it is, or is not meant to be. */
+  async function signOff(): Promise<string | undefined> {
+    let input: any;
+    try {
+      input = JSON.parse(await io.stdin());
+    } catch {
+      return "the hook could not read Claude Code's input from stdin";
+    }
+    // On another event, such as Stop, it would sign off an agent that is still at work.
+    if (input?.hook_event_name !== "SessionEnd") return "this hook is only for the SessionEnd event";
+    if (CARRIES_ON.has(input.reason)) return undefined;
+    const { ALM_URL: baseUrl, ALM_WORKSPACE: workspace, ALM_TOKEN: token, ALM_TENANT: tenant } = io.env;
+    if (!baseUrl || !workspace || !token) return "ALM_URL, ALM_WORKSPACE and ALM_TOKEN are not all set";
+    const base = workspaceBase(baseUrl, workspace, tenant || undefined);
+    if (!base.ok) return base.reason.replace(/\.$/, "");
+    let res: Response;
+    try {
+      res = await (io.fetch ?? fetch)(`${base.url}/sign-off`, {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: "{}",
+        signal: limit.signal,
+      });
+    } catch {
+      return "the lock service could not be reached";
+    }
+    if (!res.ok) return `the lock service answered HTTP ${res.status}${res.status === 404 ? " (it may be too old to know sign-off)" : ""}`;
+    const result = (await res.json().catch(() => undefined)) as { status?: unknown; leases?: unknown } | undefined;
+    if (result?.status === "signed_off") return undefined;
+    if (result?.status === "holding" && Array.isArray(result.leases)) return `it still holds ${result.leases.length} lease(s), which end by release or expiry`;
+    return "the lock service gave an unexpected answer";
   }
 }
 

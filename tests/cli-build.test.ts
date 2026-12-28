@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -95,6 +95,70 @@ describe("built alm CLI", () => {
       server.close();
     }
   }, 20_000); // starts three real node processes in turn, each slow to start on a busy machine
+
+  // docs/issues/148: real processes, because this hook must end by itself, with exit 0, in every one of these cases.
+  it("runs the SessionEnd hook from the built JavaScript: signs off, and always ends soon with exit 0", async () => {
+    let answer: (res: ServerResponse) => void = () => undefined;
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c)).on("end", () => {
+        requests.push(`${req.method} ${req.url} ${body}`);
+        answer(res);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const json = (status: number, body: unknown) => (res: ServerResponse) => void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    const run = (opts: { answer?: typeof answer; url?: string; keepStdinOpen?: boolean; preload?: string; hook?: string } = {}) => {
+      answer = opts.answer ?? json(200, { status: "signed_off", signedOffAt: 1, released: [] });
+      return new Promise<{ code: number | null; signal: string | null; stderr: string; ms: number }>((resolve, reject) => {
+        const started = Date.now();
+        const child = spawn(process.execPath, ["--no-experimental-strip-types", ...(opts.preload ? ["--import", `data:text/javascript,${encodeURIComponent(opts.preload)}`] : []), bin, "hook", opts.hook ?? "sessionend"], {
+          env: { PATH: process.env.PATH ?? "", ALM_URL: opts.url ?? url, ALM_WORKSPACE: "ws", ALM_TOKEN: "alm_agent" },
+        });
+        hangUp = () => child.kill("SIGHUP");
+        let stderr = "";
+        child.stderr.on("data", (c) => (stderr += c));
+        child.on("error", reject);
+        child.on("close", (code, signal) => resolve({ code, signal, stderr, ms: Date.now() - started }));
+        if (!opts.keepStdinOpen) child.stdin.end(JSON.stringify({ hook_event_name: "SessionEnd", reason: "other" }));
+      });
+    };
+    let hangUp: () => void = () => undefined;
+    const crash = 'setTimeout(() => { throw new Error("boom"); }, 300)';
+    try {
+      expect(await run()).toMatchObject({ code: 0, stderr: "" });
+      expect(requests).toEqual(["POST /v1/workspaces/ws/sign-off {}"]);
+
+      const failures: [Parameters<typeof run>[0], RegExp][] = [
+        [{ url: "http://127.0.0.1:9" }, /could not be reached/],
+        [{ answer: json(401, { error: "unauthorized" }) }, /HTTP 401/],
+        [{ answer: json(404, { error: "not_found" }) }, /HTTP 404/],
+        [{ answer: json(200, { status: "holding", leases: [{}] }) }, /still holds 1 lease/],
+        [{ answer: () => undefined }, /no answer within 1000 ms/],
+        [{ keepStdinOpen: true }, /no answer within 1000 ms/],
+        [{ answer: () => undefined, preload: crash }, /the hook crashed \(boom\)/],
+      ];
+      for (const [opts, says] of failures) {
+        const r = await run(opts);
+        expect(r).toMatchObject({ code: 0, stderr: expect.stringMatching(says) });
+        expect(r.stderr.trimEnd().split("\n")).toHaveLength(1);
+        expect(r.ms).toBeLessThan(5_000); // the time the documented setup gives it
+      }
+      // The same crash still blocks an edit.
+      expect(await run({ keepStdinOpen: true, preload: crash, hook: "pretooluse" })).toMatchObject({ code: 2 });
+
+      // A closed terminal window: the sign-off that is on its way is still finished. Windows cannot send this signal to one process.
+      if (process.platform !== "win32") {
+        const closed = await run({ answer: (res) => (hangUp(), void setTimeout(() => json(200, { status: "signed_off", signedOffAt: 1, released: [] })(res), 200)) });
+        expect(closed).toMatchObject({ code: 0, signal: null, stderr: "" });
+      }
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
+  }, 60_000); // about ten real node processes in turn, three of which wait for the hook's own limit
 
   it("runCli prints the version it is given, without a URL or workspace", async () => {
     const out: string[] = [];

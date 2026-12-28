@@ -8,9 +8,15 @@ import { runCli } from "./cli.ts";
 
 // `alm hook pretooluse` must fail closed: Claude Code lets a tool call through when a hook exits
 // with anything but 0 or 2, so any crash in this process becomes exit 2 with the reason on stderr.
+// `alm hook sessionend` must never fail the end of a session, so there a crash becomes exit 0.
 const hook = process.argv[2] === "hook";
+const sessionEnd = hook && process.argv[3] === "sessionend";
 if (hook) {
   const die = (error: unknown) => {
+    if (sessionEnd) {
+      process.stderr.write(`Agent Lock Manager did not sign this agent off: the hook crashed (${error instanceof Error ? error.message : String(error)}).\n`);
+      process.exit(0);
+    }
     process.stderr.write(`Agent Lock Manager blocked the tool call: the hook crashed (${error instanceof Error ? error.message : String(error)}). Fail closed.\n`);
     process.exit(2);
   };
@@ -28,6 +34,8 @@ try {
 
 const interrupt = new AbortController();
 for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => interrupt.abort());
+// Closing the terminal window sends this, and without a listener it ends the process at once: before the sign-off is sent.
+if (sessionEnd) process.on("SIGHUP", () => undefined);
 
 const readStdin = (): Promise<string> =>
   new Promise((resolve, reject) => {
