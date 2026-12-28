@@ -8,7 +8,7 @@
 
 import { visibleText } from "./limits";
 import { isLoopbackHost, probeUrlProblem } from "./probes";
-import type { NoticeHolder, NoticeWaiter, WaitEnd, WaitNotice } from "./types";
+import type { NoticeHolder, NoticeWaiter, WaitNotice } from "./types";
 
 export const SLACK_HOST = "hooks.slack.com";
 
@@ -24,7 +24,7 @@ export function slackUrlProblem(url: unknown, allowLocal = false): string | unde
 export const SLACK_LIMITS = {
   /** Holders, and waiters, shown. A person decides from the first few, and the dashboard has the rest. */
   listed: 5,
-  /** Characters shown of a name, and of a purpose or a key in a list. The key in the heading is never cut. */
+  /** Characters shown of a name, and of a purpose or a further key. The key in the first line is never cut. */
   name: 64,
   text: 200,
 } as const;
@@ -33,74 +33,98 @@ export type SlackText = { type: "text"; text: string; style?: { bold?: true; cod
 export type SlackLink = { type: "link"; url: string; text: string };
 type Inline = SlackText | SlackLink;
 type Section = { type: "rich_text_section"; elements: Inline[] };
-type List = { type: "rich_text_list"; style: "bullet"; elements: Section[] };
+/** Small print. Slack does not parse a `plain_text`. */
+type Context = { type: "context"; elements: { type: "plain_text"; text: string; emoji: false }[] };
 
 export interface SlackMessage {
-  /** For notifications, and all that a phone's shows. Never holds text from outside. */
+  /** All that a phone's notification shows; one on a desktop may use the blocks. Never holds text from outside. */
   text: string;
-  blocks: { type: "rich_text"; elements: (Section | List)[] }[];
+  blocks: ({ type: "rich_text"; elements: Section[] } | Context)[];
   unfurl_links: false;
   unfurl_media: false;
 }
 
 /** `workspace` is its name, when it is known. */
 export function slackMessage(notice: WaitNotice, workspace?: string): SlackMessage {
-  const place = workspace === undefined ? [] : [say(" in workspace "), ...quote(workspace)];
-  const { text, elements } = notice.kind === "ping" ? ping(notice, place) : resolved(notice, place);
-  if (notice.dashboardUrl) elements.push(section({ type: "link", url: notice.dashboardUrl, text: "Open the dashboard" }));
-  return { text, blocks: [{ type: "rich_text", elements }], unfurl_links: false, unfurl_media: false };
-}
-
-type Parts = { text: string; elements: (Section | List)[] };
-
-function ping(n: WaitNotice, place: Inline[]): Parts {
-  const longest = lasted(Math.max(0, ...n.waiters.map((w) => w.waitedMs)));
+  const lines = notice.kind === "ping" ? ping(notice) : resolved(notice);
+  if (notice.dashboardUrl) lines.push([{ type: "link", url: notice.dashboardUrl, text: "Open the dashboard" }]);
+  const elements = lines.flatMap((line, i) => (i > 0 ? [say("\n"), ...line] : line));
   return {
-    text: `Agent Lock Manager: an agent has waited ${longest} for something another agent holds.`,
-    elements: [
-      section(bold(`Waiting for ${longest}: `), ...quote(n.key), ...place),
-      ...list("Held by", n.holders, n.moreHolders, (h) => holder(h, n)),
-      ...list("Waiting", n.waiters, n.moreWaiters, (w) => [
-        ...agent(w), say(` for ${lasted(w.waitedMs)}, last asked ${lasted(n.at - w.askedAt)} ago`), ...wanted(w, n), say("."), ...purpose(w.purpose),
-      ]),
+    text: notice.kind === "ping" ? `An agent has been stuck for ${lasted(notice.waiters[0]?.waitedMs ?? 0)}. Open Slack to see which.` : "An agent is no longer waiting. Open Slack to see which.",
+    blocks: [
+      { type: "rich_text", elements: [{ type: "rich_text_section", elements }] },
+      ...(workspace === undefined ? [] : [{ type: "context" as const, elements: [{ type: "plain_text" as const, text: `Workspace ${visibleText(workspace)}`, emoji: false as const }] }]),
     ],
+    unfurl_links: false,
+    unfurl_media: false,
   };
 }
 
-function holder(h: NoticeHolder, n: WaitNotice): Inline[] {
-  const heard = h.lastContactAt === undefined ? "never" : `${lasted(n.at - h.lastContactAt)} ago`;
-  const contact = h.silent ? `It has gone silent (last heard from: ${heard}) and may be gone, but it keeps the lease until that ends.` : `Last heard from: ${heard}.`;
-  const ends = Number.isFinite(h.leaseEndsAt) ? `ends in ${lasted(h.leaseEndsAt - n.at)} unless the agent is heard from` : "has no end";
-  return [...agent(h), say(" holds "), ...quote(h.key, SLACK_LIMITS.text), say(`${h.mode === "shared" ? " (shared)" : ""}. The lease ${ends}. ${contact}`), ...purpose(h.purpose)];
+type Line = Inline[];
+type Agent = { agentId: string; name?: string };
+
+/** The first line is about the longest wait, which comes first in a ping. */
+function ping(n: WaitNotice): Line[] {
+  const [first, ...others] = n.waiters.slice(0, SLACK_LIMITS.listed);
+  if (!first) return [[bold("An agent is waiting for "), ...quote(short(n.key))]];
+  const holders = n.holders.slice(0, SLACK_LIMITS.listed);
+  const call = namer([first, ...others, ...holders]);
+  // An agent can have several waits, and whose the left out ones are is not known.
+  const besides = new Set(n.waiters.map((w) => w.agentId)).size - 1;
+  const waited = lasted(first.waitedMs);
+  const alone = n.holders.length + n.moreHolders === 1;
+  return [
+    [...call(first), bold(besides > 0 ? ` and ${n.moreWaiters > 0 ? "at least " : ""}${besides} ${besides > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quote(short(first.key))],
+    ...holders.flatMap((h): Line[] => {
+      const state = [...call(h), say(" has "), ...it(h.key, first.key), say(contact(h, n.at, alone))];
+      if (h.purpose === undefined) return [state];
+      const doing = quote(h.purpose, SLACK_LIMITS.text);
+      return alone ? [state, [...call(h), say(" is doing: "), ...doing]] : [[...state, say(" Doing: "), ...doing]];
+    }),
+    ...rest(n.holders.length + n.moreHolders, "lease"),
+    ...(first.purpose === undefined ? [] : [[...call(first), say(" needs it for: "), ...quote(first.purpose, SLACK_LIMITS.text)]]),
+    ...others.map((w): Line => [
+      ...call(w), say(` has waited ${lasted(w.waitedMs)}`), ...(w.key === first.key ? [] : [say(" for "), ...quote(short(w.key), SLACK_LIMITS.text)]),
+      ...(w.purpose === undefined ? [say(".")] : [say(" and needs it for: "), ...quote(w.purpose, SLACK_LIMITS.text)]),
+    ]),
+    ...rest(n.waiters.length + n.moreWaiters, "wait"),
+  ];
 }
 
-const ENDED: Record<WaitEnd, string> = {
-  granted: "got it",
-  withdrawn: "stopped waiting",
-  lapsed: "stopped asking",
-  revoked: "was cut off (revoked, or the workspace was restored)",
-};
-
-function resolved(n: WaitNotice, place: Inline[]): Parts {
-  return {
-    text: "Agent Lock Manager: a long wait is over.",
-    elements: [
-      section(bold("No longer waited for: "), ...quote(n.key), ...place, say(`. This was open for ${lasted(n.at - n.openedAt)}.`)),
-      ...list("Who waited", n.waiters, n.moreWaiters, (w) => [...agent(w), say(` ${w.ended ? ENDED[w.ended.how] : "stopped"} after ${lasted(w.waitedMs)}`), ...wanted(w, n), say(".")]),
-    ],
-  };
+/** `alone`: no other lease is in the way, so the end of this lease frees what is waited for. */
+function contact(h: NoticeHolder, now: number, alone: boolean): string {
+  const heard = h.lastContactAt === undefined ? undefined : lasted(now - h.lastContactAt);
+  if (!h.silent) return heard === undefined ? "." : ` and was active ${heard} ago.`;
+  const ends = Number.isFinite(h.leaseEndsAt) ? ` ${alone ? "It frees up" : "Its lease ends"} in ${lasted(h.leaseEndsAt - now)}.` : "";
+  return ` but has ${heard === undefined ? "gone silent" : `been silent for ${heard}`}.${ends}`;
 }
 
-/** A heading and its bullets, or nothing: Slack refuses an empty list. */
-function list<T>(title: string, items: T[], more: number, line: (item: T) => Inline[]): (Section | List)[] {
-  if (items.length === 0) return [];
-  const rest = more + Math.max(0, items.length - SLACK_LIMITS.listed);
-  const lines = items.slice(0, SLACK_LIMITS.listed).map((item) => section(...line(item)));
-  if (rest > 0) lines.push(section(say(`and ${rest} more`)));
-  return [section(bold(title)), { type: "rich_text_list", style: "bullet", elements: lines }];
+/** The first line is about the longest wait again. The notice has them in the order they ended. */
+function resolved(n: WaitNotice): Line[] {
+  const [first, ...others] = [...n.waiters].sort((a, b) => b.waitedMs - a.waitedMs).slice(0, SLACK_LIMITS.listed);
+  if (!first) return [[bold("No agent is waiting any more for "), ...quote(short(n.key))]];
+  const call = namer([first, ...others]);
+  const how = (w: NoticeWaiter) => (w.ended?.how === "granted" ? " got " : " stopped waiting for ");
+  const after = (w: NoticeWaiter) => say(` after ${lasted(w.waitedMs)}.`);
+  return [
+    [...call(first), bold(how(first)), ...quote(short(first.key)), after(first)],
+    ...others.map((w): Line => [...call(w), say(how(w)), ...it(w.key, first.key), after(w)]),
+    ...rest(n.waiters.length + n.moreWaiters, "wait"),
+  ];
 }
 
-const section = (...elements: Inline[]): Section => ({ type: "rich_text_section", elements });
+/** Counts the leases or waits that are not listed. Not agents: one can have several. */
+function rest(all: number, what: "lease" | "wait"): Line[] {
+  const more = all - SLACK_LIMITS.listed;
+  return more > 0 ? [[say(`${more} more ${what}${more > 1 ? "s" : ""}.`)]] : [];
+}
+
+/** "it" is what the first line names. Another key, such as a directory that holds the file, is written out. */
+const it = (key: string, first: string): Inline[] => (key === first ? [say("it")] : quote(short(key), SLACK_LIMITS.text));
+
+/** People know a file by its path. Other kinds of key keep their prefix. */
+const short = (key: string): string => key.replace(/^path:/, "");
+
 const say = (text: string): SlackText => ({ type: "text", text });
 const bold = (text: string): SlackText => ({ type: "text", text, style: { bold: true } });
 
@@ -111,16 +135,23 @@ function quote(text: string, max = Infinity): SlackText[] {
   return chars.length > max ? [shown, say(" (cut short)")] : [shown];
 }
 
-/** The name is the agent's own and need not be unique, so the start of its id goes with it. */
-function agent(a: { agentId: string; name?: string }): Inline[] {
-  const id = quote([...a.agentId].slice(0, 8).join(""));
-  return a.name === undefined ? [say("agent "), ...id] : [...quote(a.name, SLACK_LIMITS.name), say(" ("), ...id, say(")")];
+/** Characters that may be shown as nothing at all, such as a soft hyphen. Names can have some of them. */
+const UNSEEN = /\p{Default_Ignorable_Code_Point}/gu;
+
+/** What to call each of the agents in a message: by name, with the start of the id where two of them look the same. */
+function namer(agents: Agent[]): (a: Agent) => Inline[] {
+  const seen = (text: string) => text.replace(UNSEEN, "");
+  const shown = (name: string) => seen(quote(name, SLACK_LIMITS.name).map((e) => e.text).join(""));
+  // Whole as well: an unseen character moves the place where a long name is cut.
+  const alike = (a: string, b: string) => shown(a) === shown(b) || seen(a) === seen(b);
+  return (a) => {
+    const id = quote([...a.agentId].slice(0, 8).join(""));
+    const { name } = a;
+    if (name === undefined) return [say("Agent "), ...id];
+    const shared = agents.some((b) => b.agentId !== a.agentId && b.name !== undefined && alike(b.name, name));
+    return [...quote(name, SLACK_LIMITS.name), ...(shared ? [say(" ("), ...id, say(")")] : [])];
+  };
 }
-
-const purpose = (text: string | undefined): Inline[] => (text === undefined ? [] : [say(" Purpose, in the agent's words: "), ...quote(text, SLACK_LIMITS.text)]);
-
-/** What this agent asked for, where that is not what the heading says. */
-const wanted = (w: NoticeWaiter, n: WaitNotice): Inline[] => (w.key === n.key ? [] : [say(", for "), ...quote(w.key, SLACK_LIMITS.text)]);
 
 /** A duration to read at a glance: its two largest units. */
 export function lasted(ms: number): string {

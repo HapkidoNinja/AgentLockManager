@@ -68,12 +68,12 @@ describe("an attempt", () => {
     const s = scene("200");
     await s.run();
     await s.run();
-    expect(await s.seen()).toEqual([{ path: new URL(s.url).pathname, method: "POST", contentType: "application/json; charset=utf-8", body: expect.objectContaining({ text: expect.stringContaining("has waited 5 min") }) }]);
+    expect(await s.seen()).toEqual([{ path: new URL(s.url).pathname, method: "POST", contentType: "application/json; charset=utf-8", body: expect.objectContaining({ text: "An agent has been stuck for 5 min. Open Slack to see which." }) }]);
     s.engine.release(s.a, s.lease.id);
     expect(s.claim(s.b).status).toBe("granted");
     await s.run();
     await s.run();
-    expect((await s.seen()).map((r) => r.body.text)).toEqual([expect.stringContaining("has waited"), "Agent Lock Manager: a long wait is over."]);
+    expect((await s.seen()).map((r) => r.body.text)).toEqual([expect.stringContaining("stuck"), "An agent is no longer waiting. Open Slack to see which."]);
     expect(s.ledger("notice_delivered")).toEqual(["ping: attempt 1", "resolved: attempt 1"]);
     s.secret();
   });
@@ -242,6 +242,6 @@ describe("a restart", () => {
     s.claim(s.b);
     s.clock.now += WAIT_LIMITS.retryDelaysMs[0];
     await s.run();
-    expect((await s.seen()).map((r) => r.body.text)).toEqual(["Agent Lock Manager: a long wait is over."]);
+    expect((await s.seen()).map((r) => r.body.text)).toEqual(["An agent is no longer waiting. Open Slack to see which."]);
   });
 });

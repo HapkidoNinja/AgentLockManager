@@ -105,7 +105,7 @@ describe("the address routes", () => {
     await s.arrived(1);
     await s.idle();
     const text = JSON.stringify((await s.seen())[0].body);
-    expect(text).toContain('"main"');
+    expect(text).toContain('"Workspace main"');
     expect(text).not.toContain(s.tenant);
   });
 });

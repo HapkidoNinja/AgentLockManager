@@ -211,7 +211,7 @@ Optional. A Slack channel can be told when an agent has waited too long for some
    ```
 3. Check on it with `GET $W/notice-address`: when a message last arrived, the last failure, and how many were given up. It never shows the URL, so keep that where you keep other secrets.
 
-- **What leaves the service:** the workspace's name, the key (which can be a file path), and the agents' names, the start of their ids and their purposes. Everyone in the channel can read it, and it stays in Slack after you delete the workspace.
+- **What leaves the service:** the workspace's name, the key (which can be a file path), the agents' names and purposes, and how long they have waited or been silent. The start of an agent's id is sent only if its name does not tell it apart. Everyone in the channel can read it, and it stays in Slack after you delete the workspace.
 - **No test message is sent.** The first one comes with the first long wait. The limit is the `waiting` setting above.
 - **A message can arrive twice,** if Slack took it but its answer was lost.
 - **Stop it:** `POST $W/notice-address/remove`.
