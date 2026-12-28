@@ -10,6 +10,7 @@ on:
       - src/client/**
       - src/core/paths.ts
       - src/core/types.ts
+      - src/core/visible.ts
       - scripts/pack-cli.mjs
       - scripts/smoke-cli.mjs
       - tsconfig*.json

@@ -3,6 +3,7 @@ import { AccessError, CoordinationEngine, hashToken, mintToken, readCredential }
 import {
   clampDetail,
   cutText,
+  EMOJI_OR_REFUSED,
   InputError,
   LIMITS,
   RateLimiter,
@@ -14,6 +15,7 @@ import {
   visibleText,
 } from "../src/core/limits";
 import { MemoryStore } from "../src/core/store";
+import type { Lease } from "../src/core/types";
 import { cleanUntrusted, containsQuoted, quoteUntrusted, UNTRUSTED_FIELDS } from "../src/core/untrusted";
 
 // docs/issues/011: coordination text is untrusted data. Input limits, character rules,
@@ -381,6 +383,28 @@ describe("reauthenticate (kept credentials, such as a dashboard socket's)", () =
   });
 });
 
+describe("one rule, two forms", () => {
+  it("the expression the dashboard uses agrees with textProblem and markedKey", () => {
+    const rule = new RegExp(EMOJI_OR_REFUSED, "gv");
+    const mark = (text: string) => text.replace(rule, (all, refused) => (refused ? `<U+${all.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}>` : all));
+    const wrong: string[] = [];
+    for (let c = 0; c <= 0x10ffff; c++) {
+      const text = `a${String.fromCodePoint(c)}b`;
+      if (mark(text) !== markedKey(text)) wrong.push(c.toString(16));
+    }
+    expect(wrong).toEqual([]);
+    for (const text of [...ORDINARY, ...HIDDEN.map(([, t]) => t), `${ENGLAND}${ENGLAND}`, "1\uFE0F\u20E3\uFE0F", "🏴\uFE0F"]) expect(mark(text), JSON.stringify(text)).toBe(markedKey(text));
+  });
+
+  it("indented JSON keeps its line breaks and hides nothing", () => {
+    const value = { key: "a\u0085\u00ADb", list: ["❤️", "x\ny"] };
+    const text = visibleJson(value, 2);
+    expect(text).toBe('{\n  "key": "a\\u0085\\u00adb",\n  "list": [\n    "❤️",\n    "x\\ny"\n  ]\n}');
+    expect(JSON.parse(text)).toEqual(value);
+    expect(visibleJson(undefined)).toBe("");
+  });
+});
+
 describe("free text stored before issue 156", () => {
   const stored = {
     leases: [{ key: "db\u00ADx", purpose: "ok\u{E0061}\u{E0062}", agentId: "a1" }],
@@ -403,6 +427,20 @@ describe("free text stored before issue 156", () => {
       description: null,
     });
     expect(stored.agent.name).toBe("ea\u3164st"); // a copy
+  });
+
+  it("a lease on a key that is refused now goes on by its id, and the key itself is refused", () => {
+    const [a, b] = [engine.registerAgent("a").id, engine.registerAgent("b").id];
+    const { lease } = engine.claim({ agentId: a, key: "migrations", nonce: nonce() }) as { lease: Lease };
+    const key = "path:src/\u3164.ts";
+    store.putLease({ ...lease, key });
+    expect(engine.heartbeat(a)).toMatchObject([{ key }]);
+    for (const ask of [() => engine.fence(key, lease.fencingToken), () => engine.holders(key), () => engine.claim({ agentId: b, key, nonce: nonce() })]) expect(inputError(ask).field).toBe("key");
+    expect(engine.claim({ agentId: b, key: "path:src/", nonce: nonce() }).status).toBe("conflict"); // it still protects its file
+    clock += 10 * 60_000;
+    const taken = engine.takeover({ agentId: b, leaseId: lease.id, nonce: nonce(), probeConfirmedFree: true });
+    expect(taken).toMatchObject({ status: "granted", lease: { key, agentId: b } });
+    expect(engine.release(b, (taken as { lease: Lease }).lease.id)).toBe(true);
   });
 
   it("a key in JSON shows as an escape and stays the same", () => {

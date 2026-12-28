@@ -225,6 +225,53 @@ describe("dashboard page script", () => {
   });
 });
 
+describe("dashboard page: keys with characters that people cannot see (issue 156)", () => {
+  const NOTE = " (hidden characters shown as codes)";
+  const shownAs = async (key: string) => {
+    const page = runPage((await servedPage()).html);
+    const now = Date.now();
+    const lease = { id: "l1", agentId: "a1", key, mode: "exclusive", rank: 0, fencingToken: 1, grantedAt: now, heartbeatAt: now, ttlMs: 900_000 };
+    const wait = { id: "w1", agentId: "a2", key, mode: "exclusive", since: now, askedAt: now, lapsesAt: now + 400_000, blockedBy: [{ leaseId: "l1" }] };
+    page.frame({
+      type: "snapshot", serverTime: now, resources: [{ key, rank: 0 }], leases: [lease], waits: [wait],
+      events: [{ seq: 1, ts: now, event: "claim_granted", agentId: "a1", key }],
+      refusals: [{ id: "r1", reportedAt: now, key, fencingToken: 1, reason: "stale_token", finding: "superseded", enforcementPoint: "a1", confidence: "unverified" }],
+      reachability: { quietAfterMs: 1_000_000, darkAfterMs: 2_000_000, serverTime: now, agents: [{ agentId: "a1", name: { untrusted_text: "east" }, state: "unseen", leases: [{ id: "l1", key }] }] },
+    });
+    return {
+      resource: page.rows("resources")[0][2], waits: page.node("resources").textContent, held: page.rows("agents")[0][4],
+      ledger: page.rows("ledger")[0][5], refusal: page.rows("refusals")[0][2], order: page.node("grid-head").textContent,
+    };
+  };
+
+  it("shows them as codes everywhere, and says so", async () => {
+    const text = `db<U+00AD>x<U+E0061>${NOTE}`;
+    const at = await shownAs("db\u00ADx\u{E0061}");
+    expect(at).toMatchObject({ resource: text, held: text, ledger: text, refusal: text });
+    expect(at.waits).toContain(` waits for ${text} (exclusive)`);
+    expect(at.order).toContain(`1. ${text}`);
+  });
+
+  it("leaves other keys as they are, and lets none pass for one with a code", async () => {
+    expect((await shownAs("path:src/❤️ 1️⃣/שלום.ts")).resource).toBe("path:src/❤️ 1️⃣/שלום.ts");
+    expect((await shownAs("a<b>U+1")).resource).toBe("a<b>U+1");
+    expect((await shownAs("db<U+00AD>x")).resource).toBe("db<U+003C>U+00AD>x");
+  });
+
+  it("still marks them in a browser without the newer kind of expression", async () => {
+    const html = (await servedPage()).html;
+    const RealRegExp = RegExp;
+    vi.stubGlobal("RegExp", class extends RealRegExp { constructor(p: string | RegExp, f?: string) { if (f?.includes("v")) throw new SyntaxError("no v flag"); super(p, f); } });
+    try {
+      const page = runPage(html);
+      page.frame({ type: "snapshot", serverTime: Date.now(), events: [{ seq: 1, ts: 1, event: "release", key: "db\u00ADx\u{E0061}<U+1" }], refusals: [], resources: [], leases: [], waits: [], reachability: null });
+      expect(page.rows("ledger")[0][5]).toBe(`db<U+00AD>x<U+E0061><U+003C>U+1${NOTE}`);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("dashboard page: revoking agents (issue 149)", () => {
   const agent = (agentId: string, state: string, more: object = {}) => ({ agentId, name: { untrusted_text: `<b>${agentId}</b>` }, state, leases: [], ...more });
   const reachability = { quietAfterMs: 1_000, darkAfterMs: 2_000, serverTime: Date.now(), agents: [agent("d1", "dark", { lastContactAt: 1 }), agent("u1", "unseen")] };

@@ -80,6 +80,27 @@ describe("input limits over REST", () => {
     for (const name of ["❤️ 1️⃣ 🚀", england, "שָׁלוֹם", "مُحَمَّد", "हिन्दी", "علی رضا"]) expect((await w.post("agents", { name })).body).toMatchObject({ name });
   });
 
+  it("cleans free text that was stored before issue 156, and returns a stored key with its exact value, shown as an escape", async () => {
+    const { w, agent } = await setup();
+    const { lease } = (await w.post("claim", { agentId: agent, key: "migrations", nonce: "n1", purpose: "ok" })).body;
+    await runInDurableObject(w.stub(), (instance) => {
+      const { store } = instance as any;
+      store.putLease({ ...lease, key: "db\u00ADx", purpose: "ok\u{E0061}\u{E0062}" });
+      store.putAgent({ ...store.getAgent(agent), name: "ea\u3164st" });
+    });
+    const raw = await (await worker.fetch(new Request(w.url("state")), env)).text();
+    expect(raw).toContain('"db\\u00adx"');
+    expect(raw).not.toMatch(/[\u00AD\u3164\u{E0000}-\u{E0FFF}]/u);
+    const { leases } = JSON.parse(raw);
+    expect(leases).toMatchObject([{ key: "db\u00ADx", purpose: "ok  " }]);
+    expect((await w.get("state?untrusted=wrap")).body.leases).toMatchObject([{ key: "db\u00ADx", purpose: { untrusted_text: "ok  " } }]);
+    expect((await w.get("reachability")).body.agents[0].name).toBe("ea st");
+    // The holder can keep it and end it, by its id. Nobody can claim the key again.
+    expect((await w.post("heartbeat", { agentId: agent })).body).toMatchObject([{ key: "db\u00ADx" }]);
+    expect((await w.post("claim", { agentId: agent, key: "db\u00ADx", nonce: "n2" })).body).toMatchObject({ error: "invalid_input", field: "key" });
+    expect((await w.post("release", { agentId: agent, leaseId: lease.id })).body).toEqual({ released: true });
+  });
+
   it("refuses a body that is not a JSON object", async () => {
     const { w } = await setup();
     for (const body of ["[1,2]", "null", "\"text\""]) {

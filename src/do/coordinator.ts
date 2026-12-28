@@ -1,9 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Credential, type Operation, type Principal } from "../core/engine";
 import { signDecision } from "../core/grants";
-import { InputError, RateLimiter, readBoundedText, type RateDecision } from "../core/limits";
+import { InputError, RateLimiter, readBoundedText, visibleJson, type RateDecision } from "../core/limits";
 import type { RefusedWrite } from "../core/types";
-import { quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
+import { cleanUntrusted, quoteUntrusted, UNTRUSTED_FIELDS } from "../core/untrusted";
 import { verifyStore } from "../core/invariants";
 import { historyComplete, replayLedger } from "../core/token-history";
 import { acceptLiveSocket, broadcastLedger, broadcastRefusal, onLiveClose, onLiveMessage } from "../dashboard/live";
@@ -233,9 +233,9 @@ export class Coordinator extends DurableObject<Env> {
     // stamped with another is refused before anything is read. The Worker stamps it; a client cannot (it is stripped).
     const refusal = this.checkTenant(request.headers.get(TENANT_HEADER), "http");
     if (refusal) return refusal;
-    // Agent text is marked in every reply's headers, and wrapped in the body on request (docs/issues/011).
+    // Agent text is marked in every reply's headers, cleaned, and wrapped in the body on request (docs/issues/011, issue 156).
     const wrap = url.searchParams.get("untrusted") === "wrap";
-    const reply = (data: unknown) => json(wrap ? quoteUntrusted(data) : data, 200, UNTRUSTED_HEADER);
+    const reply = (data: unknown) => json(wrap ? quoteUntrusted(data) : cleanUntrusted(data), 200, UNTRUSTED_HEADER);
     /** Set when this request's contact made an unseen, dark or signed-off agent reachable: the alarm must be re-planned. */
     let replan = false;
 
@@ -951,6 +951,7 @@ function requireFields(body: Record<string, unknown>, fields: string[]) {
   if (missing.length) throw new Error(`Missing field(s): ${missing.join(", ")}`);
 }
 
+/** Keys keep their exact value. A hidden character in one, stored before issue 156, is written as its JSON escape. */
 export function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", ...headers } });
+  return new Response(visibleJson(data), { status, headers: { "content-type": "application/json", ...headers } });
 }

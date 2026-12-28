@@ -30,6 +30,21 @@ function fakeService(fake: Fake) {
   return { fetch, calls };
 }
 
+describe("a file whose path has characters that people cannot see (issue 156)", () => {
+  const edit = (file: string) => ({ tool_name: "Edit", tool_input: { file_path: `${ROOT}/${file}` }, cwd: ROOT });
+
+  it("is let through under a folder lease, and never sends the agent to a key that the service refuses", async () => {
+    expect((await hook(edit("src/a\u00ADb.ts"), { leases: [lease("path:src/")] })).code).toBe(0);
+    for (const leases of [[], [lease("path:src/", "shared")]]) {
+      const r = await hook(edit("src/x\u3164/a\u00ADb.ts"), { leases });
+      expect(r.code).toBe(2);
+      expect(r.stderr).toContain('no key can name it: its path has characters that people cannot see. Claim the folder instead (claim with key "path:src/"), mode exclusive');
+    }
+    expect((await hook(edit("a\u00ADb.ts"), {})).stderr).toContain("Rename the file, or claim a pattern that covers it.");
+    expect((await hook(edit("src/❤️.ts"), {})).stderr).toContain('claim with key "path:src/❤️.ts"');
+  });
+});
+
 async function hook(input: unknown, fake: Fake, env: Record<string, string | undefined> = ENV) {
   const service = fakeService(fake);
   const err: string[] = [];

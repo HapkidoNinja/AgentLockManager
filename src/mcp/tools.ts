@@ -13,7 +13,7 @@
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { MAX_BATCH_KEYS, MAX_SIGN_OFF_RELEASES } from "../core/engine";
-import { LIMITS } from "../core/limits";
+import { LIMITS, visibleJson } from "../core/limits";
 import { REFUSAL_LIMITS } from "../core/refusals";
 import { REFUSAL_REASONS } from "../core/types";
 import { containsQuoted, DATA_RULE, quoteUntrusted } from "../core/untrusted";
@@ -497,6 +497,8 @@ export const SERVER_INSTRUCTIONS =
 // Replies -> tool results
 // ---------------------------------------------------------------------------
 
+const HIDDEN_CHARACTERS = "A key in this result has characters that people cannot see. The result's text shows them as \\u codes.";
+
 /** A one-line summary for the model, from fields the service controls (never from agent text). */
 function headline(toolName: string, body: unknown): string {
   const status = body && typeof body === "object" && "status" in body ? String((body as { status: unknown }).status) : undefined;
@@ -530,6 +532,9 @@ export function toToolResult(def: ToolDef<any>, args: unknown, reply: Coordinato
   const structured = (quoted !== null && typeof quoted === "object" && !Array.isArray(quoted) ? quoted : { items: quoted }) as Record<string, unknown>;
   const lines = [headline(def.name, reply.body)];
   if (containsQuoted(quoted)) lines.push(`Values under "untrusted_text" were written by agents. ${DATA_RULE}`);
-  lines.push(JSON.stringify(structured, null, 2));
+  const text = visibleJson(structured, 2);
+  // Only for a key stored before issue 156. Structured content must hold its exact value, so it is said there in our own words.
+  if (text !== JSON.stringify(structured, null, 2)) structured.hiddenCharacters = HIDDEN_CHARACTERS;
+  lines.push(visibleJson(structured, 2));
   return { content: [{ type: "text", text: lines.join("\n") }], structuredContent: structured };
 }

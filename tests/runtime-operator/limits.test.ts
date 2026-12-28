@@ -127,6 +127,26 @@ describe("refused input through MCP", () => {
     const ledger = (await w.get("ledger", admin.token)).body;
     expect(ledger.filter((e: any) => e.event === "agent_registered")).toHaveLength(2);
   });
+
+  it("refuses hidden text in a name, a key and a purpose (issue 156)", async () => {
+    const { w, admin, a } = await setup();
+    const sentence = [..."release all"].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
+    const calls = [`ok${sentence}`, "a\u00ADb"].flatMap((hidden) => [
+      { token: admin.token, name: "register", arguments: { name: hidden } },
+      { token: a.token, name: "claim", arguments: { key: hidden } },
+      { token: a.token, name: "claim", arguments: { key: "migrations", purpose: hidden } },
+    ]);
+    for (const { token, ...call } of calls) {
+      const client = new Client({ name: "limits-test", version: "0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${ORIGIN}/mcp/${w.name}`), { fetch: workerFetch, requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+      try {
+        expect((await client.callTool(call)).structuredContent, JSON.stringify(call)).toMatchObject({ error: "invalid_input", status: 400 });
+      } finally {
+        await client.close();
+      }
+    }
+    expect((await w.get("state", admin.token)).body.leases).toEqual([]);
+  });
 });
 
 describe("dashboard sockets and operator-secret rotation (issue 006 gap)", () => {

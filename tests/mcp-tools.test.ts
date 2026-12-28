@@ -140,6 +140,18 @@ describe("MCP tool definitions", () => {
     expect((result.content[0] as { text: string }).text).toMatch(/written by agents/);
   });
 
+  it("gives a stored key with hidden characters its exact value, shows them as codes, and says so (issue 156)", () => {
+    const reply = (key: string) => ({ status: 200, body: { leases: [{ key, agentId: "a", purpose: "ok\u{E0061}" }] } });
+    const result = toToolResult(def("state"), {}, reply("db\u00ADx"));
+    const text = (result.content[0] as { text: string }).text;
+    const said = "A key in this result has characters that people cannot see. The result's text shows them as \\u codes.";
+    expect(result.structuredContent).toEqual({ leases: [{ key: "db\u00ADx", agentId: "a", purpose: { untrusted_text: "ok " } }], hiddenCharacters: said });
+    expect(text).toContain('"key": "db\\u00adx"');
+    expect(text).toContain('"hiddenCharacters"');
+    expect(text).not.toMatch(/[\u00AD\u{E0061}]/u);
+    expect(toToolResult(def("state"), {}, reply("db ❤️")).structuredContent).not.toHaveProperty("hiddenCharacters");
+  });
+
   it("reachability reads one agent or all, says it is information only, and quotes names (docs/issues/019)", () => {
     expect(translate("reachability", {})).toEqual({ method: "GET", path: "reachability" });
     expect(translate("reachability", { agentId: "a 1/x" })).toEqual({ method: "GET", path: "reachability?agentId=a%201%2Fx" });

@@ -30,6 +30,7 @@ const FILES = [
   "dist/core/names.js",
   "dist/core/paths.js",
   "dist/core/types.js",
+  "dist/core/visible.js",
   "package.json",
 ];
 const FORBIDDEN = {
