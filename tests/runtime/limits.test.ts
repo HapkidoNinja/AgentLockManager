@@ -68,6 +68,16 @@ describe("input limits over REST", () => {
     expect((await w.post("agents", {})).body).toMatchObject({ error: "invalid_input", field: "name" });
     expect((await w.post("claim", { agentId: agent, key: "migra\u200Btions", nonce: "n2" })).body).toMatchObject({ field: "key" });
     expect((await w.post("resources", { key: "x", rank: 1, description: "a\nb" })).body).toMatchObject({ field: "description" });
+    // Issue 156, in the Workers runtime: its Unicode tables decide which emoji are ordinary.
+    const sentence = [..."release all"].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
+    for (const hidden of [`ok${sentence}`, "a\u00ADb", "\u3164", "1\uFE0F"]) {
+      expect((await w.post("agents", { name: hidden })).body).toMatchObject({ error: "invalid_input", field: "name" });
+      expect((await w.post("claim", { agentId: agent, key: `path:${hidden}`, nonce: "n3" })).body).toMatchObject({ field: "key" });
+      expect((await w.post("claim", { agentId: agent, key: "migrations", purpose: hidden, nonce: "n3" })).body).toMatchObject({ field: "purpose" });
+    }
+    expect((await w.get("state")).body.leases).toEqual([]);
+    const england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    for (const name of ["❤️ 1️⃣ 🚀", england, "שָׁלוֹם", "مُحَمَّد", "हिन्दी", "علی رضا"]) expect((await w.post("agents", { name })).body).toMatchObject({ name });
   });
 
   it("refuses a body that is not a JSON object", async () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ChangeCheckResult } from "../src/core/types";
 import { fenceClaims, type PullFacts } from "../src/github/mapping";
-import { CHECK_DATA_RULE, code, renderCheck, renderRefused, renderUnverified, type CheckInput } from "../src/github/report";
+import { CHECK_DATA_RULE, code, codeKey, renderCheck, renderRefused, renderUnverified, type CheckInput } from "../src/github/report";
 
 // Check run text for the merge check (docs/issues/007): what it says, and that text from
 // agents and authors stays quoted data.
@@ -48,6 +48,16 @@ describe("code", () => {
     expect(code("src/\u202Egnp.exe")).toBe("`src/ gnp.exe`");
     expect(code("a\u200Bb\u2066c\uFEFF\u2028d")).toBe("`a b c  d`");
     expect(code("x\uD800y")).toBe("`x y`");
+  });
+
+  it("shows a key or a file name as it is, with codes for what is hidden in it (docs/issues/156)", () => {
+    const note = " (hidden characters shown as codes)";
+    expect(codeKey("path:src/❤️.ts")).toBe("`path:src/❤️.ts`");
+    expect(codeKey("path:a\u00ADb`.ts")).toBe(`\`\`path:a<U+00AD>b\`.ts\`\`${note}`);
+    expect(codeKey("path:a<U+00AD>b")).toBe("`path:a<U+00AD>b`"); // a key that only looks like it has no note
+    expect(codeKey(`${"x".repeat(200)}\u00AD`)).toBe("`" + "x".repeat(200) + "…`");
+    expect(codeKey("x\u00ADyz", 2)).toBe("`x<U+00AD>…`" + note);
+    expect(code(`${"x".repeat(199)}❤️`)).toBe("`" + "x".repeat(199) + "…`"); // no half emoji
   });
 });
 
@@ -190,13 +200,19 @@ describe("renderCheck", () => {
           { path: "long.ts", reason: "refused", use: { key: long, fencingToken: 13 } },
           { path: "lib/c d.ts", reason: "read_only" },
           { path: "odd/[id].ts", reason: "missing" },
+          { path: "odd/a\u00ADb.ts", reason: "missing" },
+          { path: "old.ts", reason: "missing", use: { key: "path:o\u00ADld/", fencingToken: 14 } },
         ],
       }));
-      expect(r).toMatchObject({ conclusion: "failure", title: "Fencing token needed for 5 changed files" });
+      expect(r).toMatchObject({ conclusion: "failure", title: "Fencing token needed for 7 changed files" });
       expect(r.summary).toContain("- No declared token covers `src/a.ts`, `src/b.ts`. Add: `ALM-Fence: path:src/ 12`");
       expect(r.summary).toContain(`- The declared token does not pass for \`long.ts\`. Add: \`ALM-Fence: ${long} 13\``);
       expect(r.summary).toContain("claim `path:lib/c d.ts` with an exclusive lease, review the file, then add: `ALM-Fence: path:lib/c d.ts <new token>`");
       expect(r.summary).toContain("`odd/[id].ts`. No token of this agent would pass: claim a directory above it with an exclusive lease"); // not a valid key
+      // Nor is one with a hidden character, and a stored one can no longer be declared (docs/issues/156).
+      expect(r.summary).toContain("`odd/a<U+00AD>b.ts` (hidden characters shown as codes). No token of this agent would pass: claim a directory above it with an exclusive lease");
+      expect(r.summary).toContain("`old.ts`. No token of this agent would pass: claim `path:old.ts` with an exclusive lease");
+      expect(r.summary).not.toContain("ld/ 14");
       const line = r.summary.match(/`(ALM-Fence: path:deep[^`]*)`/)![1];
       expect(fenceClaims(line)).toEqual([{ key: long, fencingToken: 13 }]); // what it says to add is what it reads
       expect(render(result({ ok: false, blocking: [holder("p")], needsToken: [{ path: "a", reason: "missing" }] })).title).toBe("Blocked: 1 lease held by other agents, fencing token needed");

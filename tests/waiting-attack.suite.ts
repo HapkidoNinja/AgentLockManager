@@ -545,10 +545,10 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
       });
     }
 
-    attack("with a line break, a terminal escape or a known invisible character never gets in", (w) => {
+    attack("with a line break, a terminal escape or an invisible character never gets in", (w) => {
       const [holder, waiter] = [w.agent("holder"), w.agent("waiter")];
       w.hold(holder, "db");
-      for (const c of ["\n", "\r", "\t", "\u001b[2J", "\u009b2J", "\u0007", "\u0000", "\u007f", "\u2028", "\u200b", "\u202e", "\u2066", "\ufeff", "\ud800"]) {
+      for (const c of ["\n", "\r", "\t", "\u001b[2J", "\u009b2J", "\u0007", "\u0000", "\u007f", "\u2028", "\u200b", "\u202e", "\u2066", "\ufeff", "\ud800", "\u00ad", "\u061c", "\u3164", "\u206a", "\ufe0f", "\u{e0061}", "\u{e0100}"]) {
         for (const bad of [{ key: `db${c}x` }, { key: "db", purpose: `a${c}b` }]) {
           expect(() => w.engine.claim({ agentId: waiter, nonce: "x", wait: {}, ...bad }), JSON.stringify(c)).toThrow(/not allowed|invalid Unicode/);
         }

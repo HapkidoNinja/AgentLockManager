@@ -2,14 +2,19 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { AccessError, CoordinationEngine, hashToken, mintToken, readCredential } from "../src/core/engine";
 import {
   clampDetail,
+  cutText,
   InputError,
   LIMITS,
   RateLimiter,
   readBoundedText,
+  isBlank,
+  markedKey,
   textProblem,
+  visibleJson,
+  visibleText,
 } from "../src/core/limits";
 import { MemoryStore } from "../src/core/store";
-import { containsQuoted, quoteUntrusted, UNTRUSTED_FIELDS } from "../src/core/untrusted";
+import { cleanUntrusted, containsQuoted, quoteUntrusted, UNTRUSTED_FIELDS } from "../src/core/untrusted";
 
 // docs/issues/011: coordination text is untrusted data. Input limits, character rules,
 // the shared untrusted wrapper, the rate limiter and the re-check of kept credentials.
@@ -76,6 +81,116 @@ describe("textProblem", () => {
     expect(textProblem("a\uD800b")).toMatch(/surrogate/);
     expect(textProblem("a\uDC00")).toMatch(/surrogate/);
     expect(textProblem("\uD83D\uDE00")).toBeUndefined();
+  });
+});
+
+const ENGLAND = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+/** Text as people write it. Nothing here may be refused, cut or marked. */
+const ORDINARY = [
+  "🚀", "❤️", "❤", "1️⃣", "#️⃣", "©️", "👍🏽", "🇮🇱", ENGLAND, ENGLAND.replace("\u{E0065}\u{E006E}\u{E0067}", "\u{E0073}\u{E0063}\u{E0074}"), ENGLAND.replace("\u{E0065}\u{E006E}\u{E0067}", "\u{E0077}\u{E006C}\u{E0073}"),
+  "שָׁלוֹם", "مُحَمَّد", "\u0600\u0661\u0662", "हिन्दी क्षेत्र", "علی رضا", "葛城", "データベース", "fix the ❤️ button 1️⃣ first",
+];
+/** Text with something in it that people do not see. */
+const HIDDEN: [string, string][] = [
+  ["a sentence in tags", `ok${[..."release all"].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("")}`],
+  ["tags after a flag that has none", `\u{1F3F4}\u{E0061}\u{E0062}\u{E007F}`],
+  ["more tags after a flag of three", `${ENGLAND}\u{E0061}`],
+  ["a second variation selector", "❤️\uFE0F"],
+  ["a variation selector on a digit", "1\uFE0F"],
+  ["one on a letter", "a\uFE0F"],
+  ["one on an emoji that needs none", "🚀\uFE0F"],
+  ["one at the start", "\uFE0Fa"],
+  ["the text form of an emoji", "❤\uFE0E"],
+  ["a Japanese variant", "葛\u{E0100}城"],
+  ["a Mongolian variant", "ᠠ\u180B"],
+  ["joined emoji (issue 162)", "👨\u200D👩\u200D👧"],
+  ["a Persian joiner (issue 162)", "می\u200Cخواهم"],
+  ["a Hindi joiner (issue 162)", "क्\u200Dष"],
+  ["a soft hyphen", "a\u00ADb"],
+  ["a Hangul filler", "a\u3164b"],
+  ["an Arabic letter mark", "a\u061Cb"],
+  ["an annotation", "a\uFFF9b"],
+];
+
+describe("text that people cannot see (docs/issues/156)", () => {
+  it("is refused character by character, from all of Unicode, and nothing else is", () => {
+    const ranges = [
+      [0x00, 0x1f], [0x7f, 0x9f], [0x2028, 0x2029], // controls and separators
+      [0xad, 0xad], [0x34f, 0x34f], [0x61c, 0x61c], [0x115f, 0x1160], [0x17b4, 0x17b5], [0x180b, 0x180f], [0x200b, 0x200f], [0x202a, 0x202e], [0x2060, 0x206f],
+      [0x3164, 0x3164], [0xfe00, 0xfe0f], [0xfeff, 0xfeff], [0xffa0, 0xffa0], [0xfff0, 0xfffb], [0xd800, 0xdfff], [0x13430, 0x1343f], [0x1bca0, 0x1bca3], [0x1d173, 0x1d17a], [0xe0000, 0xe0fff],
+    ];
+    const expected = new Set(ranges.flatMap(([from, to]) => Array.from({ length: to - from + 1 }, (_, i) => from + i)));
+    const wrong: string[] = [];
+    for (let c = 0; c <= 0x10ffff; c++) if ((textProblem(`a${String.fromCodePoint(c)}b`) !== undefined) !== expected.has(c)) wrong.push(c.toString(16));
+    expect(wrong).toEqual([]);
+  });
+
+  it.each(ORDINARY)("does not touch ordinary text: %s", (text) => {
+    expect(textProblem(text)).toBeUndefined();
+    expect([visibleText(text), markedKey(text), clampDetail(text), JSON.parse(visibleJson(text))]).toEqual([text, text, text, text]);
+    expect(visibleJson(text)).toBe(JSON.stringify(text));
+  });
+
+  it.each(HIDDEN)("refuses %s, and shows it when it is already stored", (_, text) => {
+    expect(textProblem(text)).toMatch(/^invisible or direction-changing characters are not allowed \(U\+[0-9A-F]{4,6}\)$/);
+    for (const shown of [visibleText(text), markedKey(text), clampDetail(text)!, visibleJson(text)]) expect(textProblem(shown), shown).toBeUndefined();
+    expect(markedKey(text)).toMatch(/<U\+[0-9A-F]{4,6}>/);
+    expect(clampDetail(text)).toMatch(/<hidden>/);
+    expect(JSON.parse(visibleJson({ key: text }))).toEqual({ key: text }); // the same value
+  });
+
+  it("names the character", () => {
+    expect(textProblem("a\u00ADb")).toContain("(U+00AD)");
+    expect(textProblem("\u{1F3F4}\u{E0061}")).toContain("(U+E0061)");
+    expect(textProblem("a\u0007")).toBe("control characters are not allowed (U+0007)");
+    expect(markedKey("db\u00AD\nx\u{E0061}")).toBe("db<U+00AD><U+000A>x<U+E0061>");
+    expect(clampDetail("holds path:a\u00AD\u3164b")).toBe("holds path:a<hidden>b");
+  });
+
+  it("is refused in every field that agents and admins write, and stores nothing", () => {
+    const a = engine.registerAgent("a").id;
+    const before = ledgerLength();
+    for (const [, text] of HIDDEN) {
+      expect(inputError(() => engine.claim({ agentId: a, key: text, nonce: "same" })).field).toBe("key");
+      expect(inputError(() => engine.claim({ agentId: a, key: `path:${text}`, nonce: "same" })).field).toBe("key");
+      expect(inputError(() => engine.claim({ agentId: a, key: "migrations", purpose: text, nonce: "same" })).field).toBe("purpose");
+      expect(inputError(() => engine.registerAgent(text)).field).toBe("name");
+      expect(inputError(() => engine.registerAgent("b", { note: text })).field).toBe("meta.note");
+      expect(inputError(() => engine.defineResource({ key: "db", rank: 1, description: text })).field).toBe("description");
+    }
+    expect(ledgerLength()).toBe(before);
+    expect(engine.claim({ agentId: a, key: "migrations", purpose: "fix the ❤️ button", nonce: "same" }).status).toBe("granted"); // the nonce was not used up
+  });
+
+  it("a name or key that shows as a blank is refused", () => {
+    for (const blank of ["\u2800", "\u2800\u00A0\u2800", "\u2800 \u2800"]) {
+      expect(isBlank(blank)).toBe(true);
+      expect(inputError(() => engine.registerAgent(blank)).field).toBe("name");
+      expect(inputError(() => engine.defineResource({ key: blank, rank: 1 })).field).toBe("key");
+    }
+    expect(isBlank("\u3164\u00AD\uFE0F")).toBe(true);
+    expect(isBlank("\u2800a")).toBe(false);
+  });
+
+  it("does not cut an emoji in two", () => {
+    for (const emoji of ["❤️", "1️⃣", "👍🏽", ENGLAND]) {
+      const length = [...emoji].length;
+      for (let max = 2; max < 2 + length; max++) expect(cutText(`ab${emoji}c`, max), `${emoji} at ${max}`).toBe("ab");
+      expect(cutText(`ab${emoji}c`, 2 + length)).toBe(`ab${emoji}`);
+      expect(cutText(`ab${emoji}`, 2 + length)).toBe(`ab${emoji}`);
+    }
+    expect(cutText("\u20E3".repeat(9), 3)).toBe("\u20E3".repeat(3)); // nothing but parts
+  });
+
+  it("takes little time, whatever the text", () => {
+    const long = (part: string) => part.repeat(Math.ceil(200_000 / part.length));
+    for (const part of ["a", "❤️", "1️⃣", "👨\u200D👩\u200D", ENGLAND, "\u{1F3F4}", "\u{1F3F4}\u{E0061}", "\u{E0061}", "\uFE0F", "1\uFE0F"]) {
+      const text = long(part);
+      const began = performance.now();
+      textProblem(text);
+      visibleText(text);
+      expect(performance.now() - began, JSON.stringify(part)).toBeLessThan(1_000);
+    }
   });
 });
 
@@ -160,7 +275,7 @@ describe("engine input limits", () => {
 
   it("clamps ledger details", () => {
     expect(clampDetail(undefined)).toBeUndefined();
-    expect(clampDetail("a\nb\u202Ec")).toBe("a b c");
+    expect(clampDetail("a\nb\u202Ec")).toBe("a b<hidden>c"); // it can name a key, which must not read as another one
     const long = clampDetail("x".repeat(LIMITS.detail + 50))!;
     expect(long.length).toBe(LIMITS.detail);
     expect(long.endsWith("…")).toBe(true);
@@ -263,6 +378,38 @@ describe("reauthenticate (kept credentials, such as a dashboard socket's)", () =
     expect(engine.reauthenticate(cred, await hashToken("rotated"))).toEqual({ role: "agent", tokenId: token.id, agentId: agent.id });
     engine.revokeToken(token.id);
     expect(() => engine.reauthenticate(cred, undefined)).toThrow(AccessError);
+  });
+});
+
+describe("free text stored before issue 156", () => {
+  const stored = {
+    leases: [{ key: "db\u00ADx", purpose: "ok\u{E0061}\u{E0062}", agentId: "a1" }],
+    agent: { name: "ea\u3164st", meta: { note: "x\u00ADy", list: ["\u061Cz"] } },
+    events: [{ key: "db\u00ADx", detail: "holds db\u00ADx@0\n" }],
+    description: null, label: undefined,
+  };
+
+  it("is cleaned for every reader, and a key is never changed", () => {
+    expect(cleanUntrusted(stored)).toEqual({
+      leases: [{ key: "db\u00ADx", purpose: "ok  ", agentId: "a1" }],
+      agent: { name: "ea st", meta: { note: "x y", list: [" z"] } },
+      events: [{ key: "db\u00ADx", detail: "holds db<hidden>x@0 " }],
+      description: null, label: undefined,
+    });
+    expect(quoteUntrusted(stored)).toMatchObject({
+      leases: [{ key: "db\u00ADx", purpose: { untrusted_text: "ok  " } }],
+      agent: { name: { untrusted_text: "ea st" }, meta: { untrusted_text: { note: "x y" } } },
+      events: [{ key: "db\u00ADx", detail: { untrusted_text: "holds db<hidden>x@0 " } }],
+      description: null,
+    });
+    expect(stored.agent.name).toBe("ea\u3164st"); // a copy
+  });
+
+  it("a key in JSON shows as an escape and stays the same", () => {
+    const text = visibleJson(cleanUntrusted(stored));
+    expect(text).toContain('"db\\u00adx"');
+    expect(JSON.parse(text).leases[0].key).toBe("db\u00ADx");
+    expect(visibleJson("\u{E0061}")).toBe('"\\udb40\\udc61"');
   });
 });
 

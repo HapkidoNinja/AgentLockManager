@@ -11,6 +11,8 @@
 //
 // No Cloudflare imports: the unit tests run this file in Node.
 
+import { visibleDetail, visibleText } from "./limits";
+
 /** Fields whose values are free text written by an agent or admin, or (`note`) by a probe (docs/issues/016). */
 export const UNTRUSTED_FIELDS: readonly string[] = ["purpose", "name", "description", "detail", "label", "meta", "note"];
 const FIELDS: ReadonlySet<string> = new Set(UNTRUSTED_FIELDS);
@@ -25,15 +27,31 @@ export interface QuotedText {
 }
 
 /**
- * Returns a copy of a value in which every free-text field is wrapped as `{ "untrusted_text": ... }`,
+ * Free text as readers get it. New text has nothing hidden in it, but some stored before issue 156 can, and stays
+ * stored as it is. Keys are not free text: callers must pass them back, so they are never changed here.
+ */
+function clean(field: string, value: unknown): unknown {
+  if (typeof value === "string") return field === "detail" ? visibleDetail(value) : visibleText(value);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map((v) => clean(field, v));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, clean(field, v)]));
+}
+
+/** Returns a copy of a value with every free-text field cleaned, for replies that are not wrapped. */
+export const cleanUntrusted = (value: unknown): unknown => mapFields(value, clean);
+
+/**
+ * Returns a copy of a value in which every free-text field is cleaned and wrapped as `{ "untrusted_text": ... }`,
  * so a reader can tell data written by agents apart from the service's own fields.
  */
-export function quoteUntrusted(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(quoteUntrusted);
+export const quoteUntrusted = (value: unknown): unknown => mapFields(value, (field, v) => ({ untrusted_text: clean(field, v) }) satisfies QuotedText);
+
+function mapFields(value: unknown, change: (field: string, v: unknown) => unknown): unknown {
+  if (Array.isArray(value)) return value.map((v) => mapFields(v, change));
   if (value === null || typeof value !== "object") return value;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
-    out[k] = FIELDS.has(k) && v !== undefined && v !== null ? ({ untrusted_text: v } satisfies QuotedText) : quoteUntrusted(v);
+    out[k] = FIELDS.has(k) && v !== undefined && v !== null ? change(k, v) : mapFields(v, change);
   }
   return out;
 }
