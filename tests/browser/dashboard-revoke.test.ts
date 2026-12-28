@@ -155,7 +155,7 @@ describe.concurrent("revoking agents from the dashboard", () => {
 
   it("shows inactive agents without alarm, and in the dialog puts first what is active or holds something", async () => {
     const s = await Space.create();
-    const [idle, holds, awake, unseen] = [await s.agent("idle"), await s.agent("holds"), await s.agent("awake"), await s.agent("unseen")];
+    const [idle, holds, awake, unseen] = [await s.agent("done"), await s.agent("holds"), await s.agent("awake"), await s.agent("unseen")];
     await s.heard(idle);
     await s.claim(holds, "path:src/a.ts");
     await s.dark(idle, holds);
@@ -176,8 +176,9 @@ describe.concurrent("revoking agents from the dashboard", () => {
     expect(await d.page.locator("#revoke-title").innerText()).toBe("Revoke 4 agents?");
     const lines = (await d.lines()).map((l) => l.replace(/\s+/g, " "));
     const id = (a: Agent) => a.id.slice(0, 8);
+    // In the table "done" comes before "holds". Here the one that holds a file does.
     expect(lines).toEqual([`awake ${id(awake)} active holds path:src/b.ts`, `holds ${id(holds)} inactive holds path:src/a.ts`,
-      `idle ${id(idle)} inactive`, `unseen ${id(unseen)} unseen`]);
+      `done ${id(idle)} inactive`, `unseen ${id(unseen)} unseen`]);
     await d.says("1 of these is still active, and 1 more still holds files. Revoking frees their files, but doesn't stop their windows.");
     await d.says("If any has an open pull request, its merge check will fail.");
     expect(await d.dialog.innerText()).not.toMatch(/dark/i);
