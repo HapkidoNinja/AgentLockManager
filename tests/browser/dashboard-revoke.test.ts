@@ -267,7 +267,8 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.cancel.click();
     expect(await d.ticks()).toEqual([]);
     expect([await d.button.innerText(), await d.button.isDisabled()]).toEqual(["Revoke (0)", true]);
-    expect(await d.focused()).toBe("agents-title"); // the button is disabled now
+    // The button is disabled now. The browser says that the dialog closed a moment after it did, and only then does the page move the focus.
+    await until(async () => (await d.focused()) === "agents-title");
     expect(await s.listed()).toEqual([c.id]);
     await d.done();
   });
