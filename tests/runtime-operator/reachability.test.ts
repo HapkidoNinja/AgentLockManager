@@ -1,6 +1,7 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { sendSignOff } from "../../src/client/hook";
 import { DEFAULT_REACHABILITY } from "../../src/core/reachability";
 import { SqlStore } from "../../src/do/sql-store";
 import worker from "../../src/index";
@@ -142,9 +143,49 @@ describe("reachability with tokens", () => {
     const call = async (args: object) => (await client.callTool({ name: "sign_off", arguments: { ...args } })).structuredContent as any;
     expect(await call({})).toMatchObject({ status: "holding", leases: [{ id: lease.id }] });
     expect(await call({ releaseLeaseIds: [lease.id] })).toMatchObject({ status: "signed_off", released: [{ id: lease.id }] });
-    expect((await w.get(`reachability?agentId=${w.a.id}`, w.admin)).body.agents[0]).toMatchObject({ state: "signed_off", leases: [] });
+    const signedOff = (await w.get(`reachability?agentId=${w.a.id}`, w.admin)).body.agents[0];
+    expect(signedOff).toMatchObject({ state: "signed_off", leases: [] });
+    const rows = async () => ((await w.get("ledger?since=0", w.admin)).body as any[]).filter((r) => r.agentId === w.a.id).map((r) => r.event);
+    const before = await rows();
+    expect(before.filter((e) => e === "agent_signed_off")).toHaveLength(1);
+    // Signing off again: the same answer, no return and no row. A bad token is still refused before the call.
+    expect(await call({})).toEqual({ status: "signed_off", signedOffAt: signedOff.signedOffAt, released: [] });
+    expect(await rows()).toEqual(before);
+    const refused = await workerFetch(`${ORIGIN}/mcp/${w.ws}`, {
+      method: "POST",
+      headers: { authorization: "Bearer alm_wrong", "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "sign_off", arguments: {} } }),
+    });
+    expect(refused.status).toBe(401);
     await client.close();
     expect((await w.get(`reachability?agentId=${w.a.id}`, w.admin)).body.agents[0].state).toBe("signed_off"); // closing is no request that counts
+  });
+
+  // `alm hook sessionend` sends from a process that outlives the session, for up to 5 seconds (docs/client.md).
+  it("a sign-off that arrives after the session was reopened frees no lease, and the next call undoes the rest (docs/issues/148)", async () => {
+    const w = await setup();
+    const late = () => sendSignOff({ ALM_URL: ORIGIN, ALM_WORKSPACE: w.ws, ALM_TOKEN: w.a.token }, workerFetch as typeof fetch);
+    const seen = async () => (await w.get(`reachability?agentId=${w.a.id}`, w.admin)).body.agents[0];
+
+    // The reopened session holds a lease: nothing changes.
+    const { lease } = (await w.post("claim", w.a.token, { key: "migrations", nonce: "n1" })).body;
+    await late();
+    expect(await seen()).toMatchObject({ state: "active", leases: [{ id: lease.id }] });
+    await w.post("release", w.a.token, { leaseId: lease.id });
+
+    // It holds nothing and waits: it shows as signed off and its wait ends, until it asks again.
+    const other = (await w.post("claim", w.b.token, { key: "migrations", nonce: "n2" })).body.lease;
+    const ask = async () => (await w.post("claim", w.a.token, { key: "migrations", nonce: crypto.randomUUID(), wait: {} })).body;
+    const first = await ask();
+    expect(first).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
+    await late();
+    expect((await seen()).state).toBe("signed_off");
+    const again = await ask();
+    expect(again).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
+    expect(again.wait.id).not.toBe(first.wait.id);
+    expect((await seen()).state).toBe("active");
+    await w.post("release", w.b.token, { leaseId: other.id });
+    expect((await ask()).status).toBe("granted");
   });
 
   it("answers the MCP reachability tool for an agent, with names quoted", async () => {

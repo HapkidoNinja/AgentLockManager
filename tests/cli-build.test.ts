@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -96,69 +96,111 @@ describe("built alm CLI", () => {
     }
   }, 20_000); // starts three real node processes in turn, each slow to start on a busy machine
 
-  // docs/issues/148: real processes, because this hook must end by itself, with exit 0, in every one of these cases.
-  it("runs the SessionEnd hook from the built JavaScript: signs off, and always ends soon with exit 0", async () => {
-    let answer: (res: ServerResponse) => void = () => undefined;
-    const requests: string[] = [];
-    const server = createServer((req, res) => {
+  // docs/issues/148: real processes, because the hook must end by itself, at once and with exit 0, and its sender must outlive it but not for long.
+  it("runs the SessionEnd hook from the built JavaScript: ends at once with exit 0, and a second process signs off", async () => {
+    interface Sent { line: string; res: ServerResponse; closed: Promise<{ ms: number; answered: boolean }> }
+    const sent: Sent[] = [];
+    let onRequest: () => void = () => undefined;
+    const server = createServer((req: IncomingMessage, res) => {
+      const at = Date.now();
+      const closed = new Promise<{ ms: number; answered: boolean }>((resolve) => res.on("close", () => resolve({ ms: Date.now() - at, answered: res.writableFinished })));
       let body = "";
       req.on("data", (c) => (body += c)).on("end", () => {
-        requests.push(`${req.method} ${req.url} ${body}`);
-        answer(res);
+        sent.push({ line: `${req.method} ${req.url} ${body} ${req.headers.authorization}`, res, closed });
+        onRequest();
       });
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const json = (status: number, body: unknown) => (res: ServerResponse) => void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-    const run = (opts: { answer?: typeof answer; url?: string; keepStdinOpen?: boolean; preload?: string; hook?: string } = {}) => {
-      answer = opts.answer ?? json(200, { status: "signed_off", signedOffAt: 1, released: [] });
-      return new Promise<{ code: number | null; signal: string | null; stderr: string; ms: number }>((resolve, reject) => {
-        const started = Date.now();
-        const child = spawn(process.execPath, ["--no-experimental-strip-types", ...(opts.preload ? ["--import", `data:text/javascript,${encodeURIComponent(opts.preload)}`] : []), bin, "hook", opts.hook ?? "sessionend"], {
-          env: { PATH: process.env.PATH ?? "", ALM_URL: opts.url ?? url, ALM_WORKSPACE: "ws", ALM_TOKEN: "alm_agent" },
-        });
-        hangUp = () => child.kill("SIGHUP");
-        let stderr = "";
-        child.stderr.on("data", (c) => (stderr += c));
-        child.on("error", reject);
-        child.on("close", (code, signal) => resolve({ code, signal, stderr, ms: Date.now() - started }));
-        if (!opts.keepStdinOpen) child.stdin.end(JSON.stringify({ hook_event_name: "SessionEnd", reason: "other" }));
+    const nextRequest = () => new Promise<Sent>((resolve) => (onRequest = () => resolve(sent.at(-1)!)));
+    const answer = ({ res }: Sent, status = 200) => void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ status: "signed_off", signedOffAt: 1, released: [] }));
+    const input = JSON.stringify({ hook_event_name: "SessionEnd", reason: "other" });
+    const start = (opts: { url?: string; keepStdinOpen?: boolean; preload?: string; hook?: string; group?: boolean } = {}) => {
+      const started = Date.now();
+      const child = spawn(process.execPath, ["--no-experimental-strip-types", ...(opts.preload ? ["--import", `data:text/javascript,${encodeURIComponent(opts.preload)}`] : []), bin, "hook", opts.hook ?? "sessionend"], {
+        detached: opts.group ?? false,
+        env: { PATH: process.env.PATH ?? "", ALM_URL: opts.url ?? url, ALM_WORKSPACE: "ws", ALM_TOKEN: "alm_agent" },
       });
+      let output = "";
+      child.stderr.on("data", (c) => (output += c));
+      child.stdout.on("data", (c) => (output += c));
+      const ended = new Promise<{ code: number | null; signal: string | null; output: string; ms: number }>((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", (code, signal) => resolve({ code, signal, output, ms: Date.now() - started }));
+      });
+      if (!opts.keepStdinOpen) child.stdin.end(input);
+      return { child, ended };
     };
-    let hangUp: () => void = () => undefined;
-    const crash = 'setTimeout(() => { throw new Error("boom"); }, 300)';
+    const quiet = { code: 0, signal: null, output: "" };
     try {
-      expect(await run()).toMatchObject({ code: 0, stderr: "" });
-      expect(requests).toEqual(["POST /v1/workspaces/ws/sign-off {}"]);
+      // The hook is gone before the service has answered, and one request is made, whatever the answer.
+      for (const status of [200, 503]) {
+        const request = nextRequest();
+        expect(await start().ended).toMatchObject(quiet);
+        const r = await request;
+        answer(r, status);
+        expect((await r.closed).answered).toBe(true);
+      }
+      // A service that never answers: the sender gives up at its limit, and does not try again.
+      const silent = nextRequest();
+      expect(await start().ended).toMatchObject(quiet);
+      const gaveUp = await (await silent).closed;
+      expect(gaveUp.answered).toBe(false);
+      expect(gaveUp.ms).toBeGreaterThan(3_000);
+      expect(gaveUp.ms).toBeLessThan(10_000); // the limit is 5 s from its start; the rest is for a busy machine
+      expect(await start({ url: "http://127.0.0.1:9" }).ended).toMatchObject(quiet);
+      expect(sent.map((s) => s.line)).toEqual(Array(3).fill("POST /v1/workspaces/ws/sign-off {} Bearer alm_agent"));
 
-      const failures: [Parameters<typeof run>[0], RegExp][] = [
-        [{ url: "http://127.0.0.1:9" }, /could not be reached/],
-        [{ answer: json(401, { error: "unauthorized" }) }, /HTTP 401/],
-        [{ answer: json(404, { error: "not_found" }) }, /HTTP 404/],
-        [{ answer: json(200, { status: "holding", leases: [{}] }) }, /still holds 1 lease/],
-        [{ answer: () => undefined }, /no answer within 1000 ms/],
-        [{ keepStdinOpen: true }, /no answer within 1000 ms/],
-        [{ answer: () => undefined, preload: crash }, /the hook crashed \(boom\)/],
-      ];
-      for (const [opts, says] of failures) {
-        const r = await run(opts);
-        expect(r).toMatchObject({ code: 0, stderr: expect.stringMatching(says) });
-        expect(r.stderr.trimEnd().split("\n")).toHaveLength(1);
+      // The hook's own faults: one line, exit 0, and nothing sent. The same crash still blocks an edit.
+      const crash = 'setTimeout(() => { throw new Error("boom"); }, 300)';
+      for (const [opts, says] of [[{ keepStdinOpen: true }, /input did not arrive within 1000 ms/], [{ keepStdinOpen: true, preload: crash }, /the hook crashed \(boom\)/]] as const) {
+        const r = await start(opts).ended;
+        expect(r).toMatchObject({ code: 0, output: expect.stringMatching(says) });
+        expect(r.output.trimEnd().split("\n")).toHaveLength(1);
         expect(r.ms).toBeLessThan(5_000); // the time the documented setup gives it
       }
-      // The same crash still blocks an edit.
-      expect(await run({ keepStdinOpen: true, preload: crash, hook: "pretooluse" })).toMatchObject({ code: 2 });
+      expect(await start({ keepStdinOpen: true, preload: crash, hook: "pretooluse" }).ended).toMatchObject({ code: 2 });
+      expect(sent).toHaveLength(3);
 
-      // A closed terminal window: the sign-off that is on its way is still finished. Windows cannot send this signal to one process.
+      // A closed terminal window: SIGHUP to the whole group stops neither the hook nor, later, its sender. Windows has no such signal.
       if (process.platform !== "win32") {
-        const closed = await run({ answer: (res) => (hangUp(), void setTimeout(() => json(200, { status: "signed_off", signedOffAt: 1, released: [] })(res), 200)) });
-        expect(closed).toMatchObject({ code: 0, signal: null, stderr: "" });
+        const listens = 'const t = setInterval(() => { if (process.listenerCount("SIGHUP")) { clearInterval(t); process.stdout.write("ready"); } }, 5)';
+        const { child, ended } = start({ group: true, keepStdinOpen: true, preload: listens });
+        const request = nextRequest();
+        await new Promise((resolve) => child.stdout.once("data", resolve));
+        process.kill(-child.pid!, "SIGHUP");
+        child.stdin.end(input);
+        const r = await request;
+        try {
+          process.kill(-child.pid!, "SIGHUP");
+        } catch {
+          // The hook has ended and its sender is in a group of its own, so the group is empty.
+        }
+        expect(await ended).toMatchObject({ code: 0, signal: null, output: "ready" });
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        answer(r);
+        expect((await r.closed).answered).toBe(true);
       }
     } finally {
       server.closeAllConnections();
       server.close();
     }
-  }, 60_000); // about ten real node processes in turn, three of which wait for the hook's own limit
+  }, 60_000); // about eight real node processes in turn, one of which waits for the sender's limit
+
+  // Node cannot cancel a name lookup, and process.exit waits for it. CI must run this one, so there it is never skipped.
+  const canIsolate = process.platform === "linux" && (process.env.CI !== undefined || spawnSync("sudo", ["-n", "unshare", "--net", "--mount", "true"]).status === 0);
+  it.skipIf(!canIsolate)("ends the SessionEnd hook at once, and its sender within its limit, when the name server never answers", () => {
+    const run = spawnSync(process.execPath, ["tests/silent-dns.mjs", bin], { encoding: "utf8" });
+    expect(run.stderr).toBe("");
+    const seen = JSON.parse(run.stdout);
+    expect(seen.lookups).toBeGreaterThan(0); // the lookup was made, and hung
+    expect(seen).toMatchObject({ hook: { code: 0 }, output: "" });
+    expect(seen.hook.ms).toBeLessThan(1_500); // starting node included, which the hook's own limit is not
+    expect(seen.sender.goneAfterMs).toBeGreaterThan(3_000);
+    expect(seen.sender.goneAfterMs).toBeLessThan(9_000); // Linux gives up on the lookup after 10 s
+    expect(seen.sender.commandLine).toContain("hook sessionend-send");
+    expect(seen.sender.commandLine).not.toContain("alm_agent");
+  }, 40_000);
 
   it("runCli prints the version it is given, without a URL or workspace", async () => {
     const out: string[] = [];

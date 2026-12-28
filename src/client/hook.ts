@@ -158,26 +158,33 @@ export async function runPreToolUseHook(io: HookIo): Promise<number> {
 
 /** The session-end hook answers within this, stdin included. Claude Code gives such hooks 1.5 seconds unless told otherwise. */
 export const SESSION_END_LIMIT_MS = 1000;
+/** The process that sends the sign-off is gone after this, whatever the network does. */
+export const SENDER_LIMIT_MS = 5000;
+/** The hidden argument after `alm hook` that makes a process the sender. */
+export const SENDER = "sessionend-send";
 /** Reasons for a SessionEnd after which the same window works on, so the agent has not finished. */
 const CARRIES_ON: ReadonlySet<unknown> = new Set(["clear", "resume"]);
+
+export interface SessionEndIo extends Omit<HookIo, "fetch"> {
+  /** Starts a process of its own that calls sendSignOff. Resolves once it runs. */
+  startSender(): Promise<void>;
+}
 
 /**
  * `alm hook sessionend`: a Claude Code SessionEnd hook that signs the agent off (docs/issues/148, docs/client.md).
  *
- * One request, POST sign-off, without a retry. It names no lease to release, so the service refuses it while the agent
- * holds any: a closed window may be opened again to carry on, and its leases are left to the normal expiry rules.
+ * It does not touch the network. A name lookup that never ends cannot be cancelled, and Node waits for it before it exits,
+ * so the request is made by a second, detached process, which the end of the session does not wait for (sendSignOff).
  *
- * It always resolves to 0, within SESSION_END_LIMIT_MS, with at most one line on stderr. If it cannot sign off, the agent
+ * It always resolves to 0, within SESSION_END_LIMIT_MS, with at most one line on stderr. If the agent is not signed off, it
  * goes quiet and then dark, as it would without the hook.
  */
-export async function runSessionEndHook(io: HookIo): Promise<number> {
-  const limit = new AbortController();
-  // Not AbortSignal.timeout: its timer does not keep the process alive, which must live to answer.
-  const timer = setTimeout(() => limit.abort(), SESSION_END_LIMIT_MS);
+export async function runSessionEndHook(io: SessionEndIo): Promise<number> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const why = await Promise.race([
-      signOff(),
-      new Promise<string>((resolve) => limit.signal.addEventListener("abort", () => resolve(`no answer within ${SESSION_END_LIMIT_MS} ms`), { once: true })),
+      start(),
+      new Promise<string>((resolve) => (timer = setTimeout(() => resolve(`Claude Code's input did not arrive within ${SESSION_END_LIMIT_MS} ms`), SESSION_END_LIMIT_MS))),
     ]);
     if (why) io.stderr(`Agent Lock Manager did not sign this agent off: ${why}.\n`);
   } catch (error) {
@@ -187,8 +194,8 @@ export async function runSessionEndHook(io: HookIo): Promise<number> {
   }
   return 0;
 
-  /** Why the agent is not signed off, or undefined if it is, or is not meant to be. */
-  async function signOff(): Promise<string | undefined> {
+  /** Why no sign-off is sent, or undefined if one is, or none is meant to be. */
+  async function start(): Promise<string | undefined> {
     let input: any;
     try {
       input = JSON.parse(await io.stdin());
@@ -198,27 +205,34 @@ export async function runSessionEndHook(io: HookIo): Promise<number> {
     // On another event, such as Stop, it would sign off an agent that is still at work.
     if (input?.hook_event_name !== "SessionEnd") return "this hook is only for the SessionEnd event";
     if (CARRIES_ON.has(input.reason)) return undefined;
-    const { ALM_URL: baseUrl, ALM_WORKSPACE: workspace, ALM_TOKEN: token, ALM_TENANT: tenant } = io.env;
-    if (!baseUrl || !workspace || !token) return "ALM_URL, ALM_WORKSPACE and ALM_TOKEN are not all set";
-    const base = workspaceBase(baseUrl, workspace, tenant || undefined);
-    if (!base.ok) return base.reason.replace(/\.$/, "");
-    let res: Response;
-    try {
-      res = await (io.fetch ?? fetch)(`${base.url}/sign-off`, {
-        method: "POST",
-        headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${token}` },
-        body: "{}",
-        signal: limit.signal,
-      });
-    } catch {
-      return "the lock service could not be reached";
-    }
-    if (!res.ok) return `the lock service answered HTTP ${res.status}${res.status === 404 ? " (it may be too old to know sign-off)" : ""}`;
-    const result = (await res.json().catch(() => undefined)) as { status?: unknown; leases?: unknown } | undefined;
-    if (result?.status === "signed_off") return undefined;
-    if (result?.status === "holding" && Array.isArray(result.leases)) return `it still holds ${result.leases.length} lease(s), which end by release or expiry`;
-    return "the lock service gave an unexpected answer";
+    const target = signOffTarget(io.env);
+    if (!target.ok) return target.why;
+    await io.startSender();
+    return undefined;
   }
+}
+
+/**
+ * What the sender does: one request, POST sign-off, without a retry. It names no lease to release, so the service refuses it
+ * while the agent holds any: a closed window may be opened again to carry on, and its leases are left to the normal expiry
+ * rules. It says nothing, because nobody reads it. Its process must be ended after SENDER_LIMIT_MS (bin.ts).
+ */
+export async function sendSignOff(env: HookIo["env"], fetchFn: FetchFn = fetch): Promise<void> {
+  const target = signOffTarget(env);
+  if (!target.ok) return;
+  const res = await fetchFn(target.url, {
+    method: "POST",
+    headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${target.token}` },
+    body: "{}",
+  }).catch(() => undefined);
+  await res?.arrayBuffer().catch(() => undefined);
+}
+
+function signOffTarget(env: HookIo["env"]): { ok: true; url: string; token: string } | { ok: false; why: string } {
+  const { ALM_URL: baseUrl, ALM_WORKSPACE: workspace, ALM_TOKEN: token, ALM_TENANT: tenant } = env;
+  if (!baseUrl || !workspace || !token) return { ok: false, why: "ALM_URL, ALM_WORKSPACE and ALM_TOKEN are not all set" };
+  const base = workspaceBase(baseUrl, workspace, tenant || undefined);
+  return base.ok ? { ok: true, url: `${base.url}/sign-off`, token } : { ok: false, why: base.reason.replace(/\.$/, "") };
 }
 
 function covers(leaseKey: string, rel: string, opts: PathOptions): boolean {

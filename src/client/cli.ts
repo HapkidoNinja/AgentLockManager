@@ -44,6 +44,8 @@ export interface CliIo {
   version?: string;
   /** Reads stdin whole. `alm hook` reads Claude Code's input from it. */
   stdin?: () => Promise<string>;
+  /** Starts the process that signs off after `alm hook sessionend` has answered (sendSignOff in hook.ts). */
+  startSender?: () => Promise<void>;
 }
 
 export const USAGE = `alm: client for Agent Lock Manager
@@ -99,16 +101,8 @@ hook pretooluse is a Claude Code PreToolUse hook (docs/client.md): it reads the 
 and exits 0 only if this agent holds a live exclusive lease covering the file; otherwise, and on any
 error or timeout, it exits 2 with the reason on stderr (fail closed).
 hook sessionend is a Claude Code SessionEnd hook: it signs off, unless a lease is held or the session
-was only cleared or switched. It gives up after 1 second and always exits 0.
-
-metrics prints claims, refused conflicts, takeovers, escalations, merge checks and active agents for
-the last N UTC days (default 7, at most 90), by week. It needs an admin token in ALM_TOKEN.
-
-Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
-ALM_TENANT or --tenant names the tenant that owns the workspace; leave it unset for a workspace that predates tenants.
-Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
-Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 5 rate limited;
-6 fence refused; 130 interrupted.
+was only cleared or switched. It exits 0 at once; a second process sends the request, tries it once,
+and is gone after 5 seconds.
 `;
 
 class UsageError extends Error {}
@@ -162,7 +156,10 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
   // failure, a usage mistake included, exits 2 (block) with the reason on stderr. The exception is the
   // hook for the end of a session: there is nothing to block, so it always exits 0.
   if (argv[0] === "hook") {
-    if (argv[1] === "sessionend") return runSessionEndHook({ env: io.env, stdin: io.stdin ?? (async () => ""), stderr: io.stderr, fetch: io.fetch });
+    if (argv[1] === "sessionend") {
+      const startSender = io.startSender ?? (() => Promise.reject(new Error("no second process can be started here")));
+      return runSessionEndHook({ env: io.env, stdin: io.stdin ?? (async () => ""), stderr: io.stderr, startSender });
+    }
     if (argv[1] !== "pretooluse" || argv.length !== 2) {
       io.stderr(`alm: hook takes one argument, pretooluse or sessionend. Blocking (exit 2).\n`);
       return 2;

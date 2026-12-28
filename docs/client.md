@@ -284,7 +284,9 @@ An agent whose window is closed goes quiet and then dark, exactly like one that 
 
 Give it no `matcher`. The hook reads the reason itself: after `clear` and `resume` the same window works on, so it does nothing. On every other reason it signs off, `other` included, which is what closing the window gives. Keep the `timeout`: without one, Claude Code allows 1.5 seconds, which starting the program can use up on a busy machine.
 
-- **It never holds up or fails the end of a session.** One request, no retry, at most 1 second in all, and always exit `0`. If it could not sign off, it says why in one line on stderr.
+- **It never holds up or fails the end of a session.** The hook starts a second process that sends the sign-off, and exits `0` at once, whatever the network does. If it cannot start it, for example because a setting is missing, it says why in one line on stderr.
+- **The second process** makes one request, without a retry, and is gone after 5 seconds at most. It opens no window and prints nothing, so a refused token or an unreachable service shows only as an agent that is not signed off. To see the reason, run `alm sign-off` yourself. The token is passed in the environment, not on the command line.
+- **Opening the session again at once is safe.** The sign-off may then arrive late, up to 5 seconds after the window closed. It never frees a lease. If the agent holds none, it shows as signed off and its waits end, until its next call.
 - **It releases nothing.** An agent that still holds a lease is not signed off. Its work may be unfinished, and the window may be opened again to go on. The lease ends as it always does, by release, expiry or takeover.
 - **It is the second line, not the first.** Tell your agents to sign off themselves as their last call (MCP `sign_off`, or `alm sign-off`). A window that stays open for days after the work is done runs no hook.
 - **What cannot sign off:** a killed process, a lost connection, a machine that was switched off. Such an agent still goes dark. Whether to remove it is for the workspace's administrator to decide ([runbook](runbooks/agent-revocation.md)).
