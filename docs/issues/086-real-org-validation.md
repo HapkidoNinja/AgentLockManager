@@ -8,10 +8,11 @@ Check the whole path on real GitHub organizations before a partner does it.
 **Do**
 - On two throwaway orgs against staging: install, binding, branch protection with the required check, webhook failure, reinstall, uninstall.
 - A timed onboarding dry run and a timed quickstart.
+- A timed run of `docs/first-test.md` by the owner on staging, and then by the first outside tester. The aim is 20 minutes from the code to the Slack message. This part needs no GitHub organization.
 - Check that revoking an agent stops its CLI command and fails its MCP calls.
 
 **Acceptance**
-A signed run log in `docs/pilot/validation-log.md` covering Gate B and the quickstart time.
+A signed run log in `docs/pilot/validation-log.md` covering Gate B, the quickstart time and the time of the first test.
 
 **Gate:** B and F - required before design partners.
 
