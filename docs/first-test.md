@@ -43,13 +43,18 @@ In the setup terminal:
 ```bash
 {
 printf 'Service address (https://...): '; read -r ALM_URL; ALM_URL=${ALM_URL%/}
-printf 'Tenant id: '; read -r ALM_TENANT
-printf 'One-time code (not shown): '; read -rs CODE; echo
-T="$ALM_URL/v1/tenants/$ALM_TENANT"
-ANSWER=$(curl -sS -X POST "$T/enroll" -d "{\"code\":\"$CODE\"}")
-CRED=$(printf '%s' "$ANSWER" | sed -n 's/.*"credential":"\([^"]*\)".*/\1/p')
-RECOVERY=$(printf '%s' "$ANSWER" | sed -n 's/.*"recoveryCode":"\([^"]*\)".*/\1/p')
-if [ -n "$CRED" ]; then printf '\nCredential:    %s\nRecovery code: %s\n' "$CRED" "$RECOVERY"; else printf '%s\n' "$ANSWER"; fi
+case "$ALM_URL" in
+https://*)
+  printf 'Tenant id: '; read -r ALM_TENANT
+  printf 'One-time code (not shown): '; read -rs CODE; echo
+  T="$ALM_URL/v1/tenants/$ALM_TENANT"
+  ANSWER=$(curl -sS -X POST "$T/enroll" -d "{\"code\":\"$CODE\"}")
+  CRED=$(printf '%s' "$ANSWER" | sed -n 's/.*"credential":"\([^"]*\)".*/\1/p')
+  RECOVERY=$(printf '%s' "$ANSWER" | sed -n 's/.*"recoveryCode":"\([^"]*\)".*/\1/p')
+  if [ -n "$CRED" ]; then printf '\nCredential:    %s\nRecovery code: %s\n' "$CRED" "$RECOVERY"; else printf '%s\n' "$ANSWER"; fi
+  ;;
+*) unset T; echo 'Stopped: the address must start with https:// - nothing was sent. Paste the block again.' ;;
+esac
 }
 ```
 
@@ -64,23 +69,27 @@ In the setup terminal. This also makes a small test folder, `~/alm-first-test`, 
 ```bash
 {
 W="$T/workspaces/first-test"; AUTH="authorization: Bearer $CRED"
-mkdir -p ~/alm-first-test/project
-echo '# Test' > ~/alm-first-test/project/README.md
-curl -sS -X POST "$T/workspaces" -H "$AUTH" -d '{"name":"first-test"}'; echo
-curl -sS -X POST "$W/notice-address" -H "$AUTH" -d "{\"kind\":\"slack\",\"url\":\"$SLACK_URL\"}"; echo
-for A in a b; do
-  ANSWER=$(curl -sS -X POST "$W/agents" -H "$AUTH" -d "{\"name\":\"agent-$A\"}")
-  TOKEN=$(printf '%s' "$ANSWER" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-  (umask 077; printf 'export ALM_URL=%s ALM_TENANT=%s ALM_WORKSPACE=first-test ALM_TOKEN=%s\n' "$ALM_URL" "$ALM_TENANT" "$TOKEN" > ~/alm-first-test/agent-$A.env)
-  if [ -n "$TOKEN" ]; then echo "agent-$A is ready"; else printf '%s\n' "$ANSWER"; fi
-done
-cat > ~/alm-first-test/project/.mcp.json <<END
-{"mcpServers":{"agent-locks":{"type":"http","url":"$ALM_URL/mcp/$ALM_TENANT/first-test","headers":{"Authorization":"Bearer \${ALM_TOKEN}"}}}}
-END
+ANSWER=$(curl -sS -X POST "$T/workspaces" -H "$AUTH" -d '{"name":"first-test"}'); printf '%s\n' "$ANSWER"
+case "$ANSWER" in
+*'"created":'*)
+  mkdir -p ~/alm-first-test/project
+  echo '# Test' > ~/alm-first-test/project/README.md
+  curl -sS -X POST "$W/notice-address" -H "$AUTH" -d "{\"kind\":\"slack\",\"url\":\"$SLACK_URL\"}"; echo
+  for A in a b; do
+    ANSWER=$(curl -sS -X POST "$W/agents" -H "$AUTH" -d "{\"name\":\"agent-$A\"}")
+    TOKEN=$(printf '%s' "$ANSWER" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+    if [ -n "$TOKEN" ]; then
+      (umask 077; printf 'export ALM_URL=%s ALM_TENANT=%s ALM_WORKSPACE=first-test ALM_TOKEN=%s\n' "$ALM_URL" "$ALM_TENANT" "$TOKEN" > ~/alm-first-test/agent-$A.env)
+      echo "agent-$A is ready"
+    else printf '%s\n' "$ANSWER"; fi
+  done
+  printf '{"mcpServers":{"agent-locks":{"type":"http","url":"%s","headers":{"Authorization":"Bearer ${ALM_TOKEN}"}}}}\n' "$ALM_URL/mcp/$ALM_TENANT/first-test" > ~/alm-first-test/project/.mcp.json
+  ;;
+esac
 }
 ```
 
-**You should see** four lines: one with `"created":true`, one with `"kind":"slack"`, then `agent-a is ready` and `agent-b is ready`.
+**You should see** four lines: one with `"created":true`, one with `"kind":"slack"`, then `agent-a is ready` and `agent-b is ready`. Once you have seen them, do not run this step again: it would make two new agents, and the file would still belong to the old one.
 
 ## 4. Window A: take the file
 
@@ -129,18 +138,35 @@ Using agent-locks, claim path:README.md with the purpose "fix a typo" and wait s
 |---|---|
 | Window B says `granted` | Both windows are the same agent. Close window B and start it with the block in step 5, in a terminal of its own. |
 | Claude finds no `agent-locks` tools | The server was not allowed, or the token is missing. Leave Claude Code (`/exit`), start it again with the block of that step, and choose **Use this MCP server**. |
-| `conflict`, but no Slack message after two minutes | Tell window B `Show me the raw JSON of that answer.` Without `wait` in it, paste the prompt again. With `wait` but no `pingAt`, the Slack address is not set: run step 3 again, then start both windows again. |
-| `unauthorized` in step 3 | The setup terminal lost the credential, for example because it was closed. Run the block below, then step 3 again. This time `"created":false` is fine. |
+| `conflict`, but no Slack message after two minutes | Tell window B `Show me the raw JSON of that answer.` Without `wait` in it, paste the prompt again. With `wait` but no `pingAt`, the Slack address is not set: run both blocks below, then paste the prompt of step 5 into window B again. Leave window A as it is. |
+| No `"kind":"slack"` in step 3 | The Slack address was refused. Run both blocks below. |
+| `unauthorized` or a `curl` error in step 3, and no agents | The setup terminal lost the credential, for example because it was closed. Nothing was changed. If you have already seen `agent-b is ready` once, go on with step 4. If not, run the first block below, then step 3. |
+| Window A says `conflict` | Step 3 was run again, and the earlier agent-a still has the file, for up to 30 minutes. Do not wait: paste the prompts of steps 4 and 5 with `path:second.md` in place of `path:README.md`. |
+
+Enter your details again:
 
 ```bash
 {
 printf 'Service address (https://...): '; read -r ALM_URL; ALM_URL=${ALM_URL%/}
-printf 'Tenant id: '; read -r ALM_TENANT
-printf 'Credential, almt_... (not shown): '; read -rs CRED; echo
-printf 'Slack webhook URL (not shown): '; read -rs SLACK_URL; echo
-T="$ALM_URL/v1/tenants/$ALM_TENANT"
+case "$ALM_URL" in
+https://*)
+  printf 'Tenant id: '; read -r ALM_TENANT
+  printf 'Credential, almt_... (not shown): '; read -rs CRED; echo
+  printf 'Slack webhook URL (not shown): '; read -rs SLACK_URL; echo
+  T="$ALM_URL/v1/tenants/$ALM_TENANT"
+  ;;
+*) unset T; echo 'Stopped: the address must start with https:// - nothing was sent. Paste the block again.' ;;
+esac
 }
 ```
+
+Set the Slack address again, in the same terminal:
+
+```bash
+curl -sS -X POST "$T/workspaces/first-test/notice-address" -H "authorization: Bearer $CRED" -d "{\"kind\":\"slack\",\"url\":\"$SLACK_URL\"}"; echo
+```
+
+**You should see** `"kind":"slack"`.
 
 ## Next
 
@@ -161,18 +187,23 @@ T="$ALM_URL/v1/tenants/$ALM_TENANT"
 
 ## Delete your data
 
-This deletes your tenant with everything in it, and the test folder. It cannot be undone. Close windows A and B first. Then open a new terminal:
+This deletes your tenant with everything in it, and the folder `~/alm-first-test` with **everything** in it, also files that you put there yourself. It does not remove `alm`, or an `.mcp.json` that you copied to another project. It cannot be undone. Close windows A and B first. Then open a new terminal:
 
 ```bash
 {
 printf 'Service address (https://...): '; read -r ALM_URL; ALM_URL=${ALM_URL%/}
-printf 'Tenant id: '; read -r ALM_TENANT
-printf 'Credential, almt_... (not shown): '; read -rs CRED; echo
-ANSWER=$(curl -sS -X DELETE "$ALM_URL/v1/tenants/$ALM_TENANT" -H "authorization: Bearer $CRED"); printf '%s\n' "$ANSWER"
-case "$ANSWER" in *'"deleted":true'*) rm -r ~/alm-first-test; echo "All deleted.";; esac
+case "$ALM_URL" in
+https://*)
+  printf 'Tenant id: '; read -r ALM_TENANT
+  printf 'Credential, almt_... (not shown): '; read -rs CRED; echo
+  ANSWER=$(curl -sS -X DELETE "$ALM_URL/v1/tenants/$ALM_TENANT" -H "authorization: Bearer $CRED"); printf '%s\n' "$ANSWER"
+  case "$ANSWER" in *'"deleted":true'*) rm -r ~/alm-first-test && echo "All deleted." ;; esac
+  ;;
+*) unset T; echo 'Stopped: the address must start with https:// - nothing was sent. Paste the block again.' ;;
+esac
 }
 ```
 
-**You should see** `All deleted.` With `unauthorized` nothing was deleted: check the tenant id and the credential, and run the block again. If you have lost the credential, ask whoever invited you to delete the tenant.
+**You should see** `All deleted.` With `unauthorized` nothing was deleted: check the tenant id and the credential, and run the block again. With `"deleted":true` but no `All deleted.`, only the folder is left: delete it by hand (running the block again would only say `unauthorized`). If you have lost the credential, ask whoever invited you to delete the tenant.
 
 What remains: the hosting provider keeps a recoverable copy for up to 30 days and request logs for up to 7. The person who runs the service keeps a note that the tenant existed and was deleted. Messages stay in your Slack; remove the app there to end the webhook.
