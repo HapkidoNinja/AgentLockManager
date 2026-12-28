@@ -9,6 +9,9 @@
 // Runtime-agnostic: no Cloudflare imports, so the unit tests run this file in Node.
 
 import type { LeaseMode } from "./types";
+import { isBlank, textProblem, visibleDetail } from "./visible";
+
+export * from "./visible";
 
 /** Upper bounds on every piece of client-supplied input. Lengths are in UTF-16 code units. */
 export const LIMITS = {
@@ -59,28 +62,11 @@ export class InputError extends Error {
   }
 }
 
-// C0 and C1 controls (tab and newline included), DEL, and the Unicode line and paragraph separators.
-const CONTROL = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
-// Invisible and direction-changing characters, which can make text read differently from what it is:
-// zero-width spaces and joiners, bidi marks, embeddings, overrides and isolates, word joiner, BOM.
-const INVISIBLE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/;
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const META_KEY = /^[A-Za-z0-9._:-]+$/;
-
-/**
- * Why a string is not acceptable coordination text, or undefined if it is. All agent text is
- * one line of visible characters: no controls, no invisible or bidi characters, valid UTF-16.
- */
-export function textProblem(value: string): string | undefined {
-  if (CONTROL.test(value)) return "control characters are not allowed";
-  if (INVISIBLE.test(value)) return "invisible or bidirectional control characters are not allowed";
-  if (LONE_SURROGATE.test(value)) return "invalid Unicode (unpaired surrogate)";
-  return undefined;
-}
 
 interface TextRule {
   max: number;
-  /** Refuse leading or trailing whitespace, so two values cannot differ only by it. */
+  /** Refuse leading or trailing whitespace, so two values cannot differ only by it, and a value that shows as a blank. */
   trimmed?: boolean;
 }
 
@@ -91,6 +77,7 @@ function checkString(field: string, value: unknown, rule: TextRule): string {
   const problem = textProblem(value);
   if (problem) throw new InputError(field, `${field}: ${problem}.`);
   if (rule.trimmed && value.trim() !== value) throw new InputError(field, `${field} must not start or end with whitespace.`);
+  if (rule.trimmed && isBlank(value)) throw new InputError(field, `${field} must have a character that people can see.`);
   return value;
 }
 
@@ -189,21 +176,13 @@ export function checkRank(rank: unknown): number {
 }
 
 /**
- * Makes a ledger detail safe to store and show: controls and invisible characters become
- * spaces, and it is cut to `LIMITS.detail`. Inputs are validated before they get here, so
- * this only matters for text the service composes from older, unvalidated values.
+ * Makes a ledger detail safe to store and show (`visibleDetail`), and cuts it to `LIMITS.detail`. Inputs are validated
+ * before they get here, so this only matters for text the service composes from older, unvalidated values.
  */
 export function clampDetail(detail: string | undefined): string | undefined {
   if (detail === undefined) return undefined;
-  const clean = visibleText(detail);
+  const clean = visibleDetail(detail);
   return clean.length > LIMITS.detail ? `${clean.slice(0, LIMITS.detail - 1)}…` : clean;
-}
-
-const UNSHOWABLE = new RegExp(`${CONTROL.source}|${INVISIBLE.source}|${LONE_SURROGATE.source}`, "g");
-
-/** `text` with every character textProblem refuses replaced by a space: for showing text from outside, such as GitHub's. */
-export function visibleText(text: string): string {
-  return text.replace(UNSHOWABLE, " ");
 }
 
 /**

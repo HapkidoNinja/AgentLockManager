@@ -47,6 +47,27 @@ describe("parseDuration", () => {
   });
 });
 
+describe("keys with characters that people cannot see (issue 156)", () => {
+  const old = { ...lease, key: "db\u00ADx" };
+  const NOTE = "alm: characters that people cannot see are shown as codes, such as <U+00AD>\n";
+
+  it("prints JSON with the exact key, and the hidden part as an escape", async () => {
+    const h = harness(() => reply({ leases: [old], resources: [] }));
+    expect(await runCli(["state"], h.io)).toBe(0);
+    expect(h.out.join("")).toContain('"key": "db\\u00adx"');
+    expect(JSON.parse(h.out.join("")).leases[0].key).toBe("db\u00ADx");
+  });
+
+  it("shows codes in messages, and says so on a line that no key can write", async () => {
+    const h = harness(() => reply({ status: "conflict", holders: [old] }));
+    expect(await runCli(["claim", "db", "--", "true"], h.io)).toBe(3);
+    expect(h.err.join("")).toBe(`alm: lease not granted: held by a1 on db<U+00AD>x\n${NOTE}`);
+    const fake = harness(() => reply({ status: "conflict", holders: [{ ...lease, key: "db<U+00AD>x ❤️" }] }));
+    await runCli(["claim", "db", "--", "true"], fake.io);
+    expect(fake.err.join("")).toBe("alm: lease not granted: held by a1 on db<U+00AD>x ❤️\n");
+  });
+});
+
 describe("alm claim -- command", () => {
   it("holds the lease around the command and passes the fencing token in its environment", async () => {
     const h = harness(granted);

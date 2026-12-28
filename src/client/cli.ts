@@ -28,6 +28,7 @@
 
 import { DOCTOR_CHECKS, formatDoctor, runDoctor } from "./doctor.ts";
 import { runPreToolUseHook, runSessionEndHook } from "./hook.ts";
+import { markedKey, visibleJson } from "../core/visible.ts";
 import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseMode, type RefusalReason, type TakeoverResult } from "./client.ts";
 
 export interface CliIo {
@@ -159,8 +160,16 @@ function parseArgs(argv: string[]): Parsed {
   return { command: positional[0] ?? "", positional: positional.slice(1), flags, rest };
 }
 
-export async function runCli(argv: string[], io: CliIo): Promise<number> {
-  const out = (value: unknown) => io.stdout(`${JSON.stringify(value, null, 2)}\n`);
+/** Text for a person or an agent to read. A key in it can have characters that people do not see: those show as codes. */
+function readable(text: string): string {
+  const shown = text.split("\n").map(markedKey).join("\n");
+  // On a line of its own, which no key can write.
+  return shown === text ? text : `${shown}alm: characters that people cannot see are shown as codes, such as <U+00AD>\n`;
+}
+
+export async function runCli(argv: string[], given: CliIo): Promise<number> {
+  const io: CliIo = { ...given, stderr: (text) => given.stderr(readable(text)) };
+  const out = (value: unknown) => io.stdout(`${visibleJson(value, 2)}\n`);
   // The hook answers Claude Code, never the terminal: it decides from the environment, and every
   // failure, a usage mistake included, exits 2 (block) with the reason on stderr. The exception is the
   // hook for the end of a session: there is nothing to block, so it always exits 0.
@@ -192,7 +201,7 @@ export async function runCli(argv: string[], io: CliIo): Promise<number> {
       if (p.positional.length > 0) throw new UsageError("doctor takes no arguments.");
       const checks = await runDoctor({ baseUrl, workspace, tenant: str(p.flags.get("tenant")) ?? io.env.ALM_TENANT, token: io.env.ALM_TOKEN }, { fetch: io.fetch });
       if (p.flags.get("json") === true) out({ checks, failed: checks.filter((c) => c.status === "fail").map((c) => c.name), order: DOCTOR_CHECKS });
-      else io.stdout(formatDoctor(checks));
+      else io.stdout(readable(formatDoctor(checks))); // a check can name a key that the agent holds
       return checks.some((c) => c.status === "fail") ? 1 : 0;
     }
     if (!baseUrl) throw new UsageError("Set ALM_URL or pass --url.");

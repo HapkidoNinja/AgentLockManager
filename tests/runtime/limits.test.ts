@@ -68,6 +68,37 @@ describe("input limits over REST", () => {
     expect((await w.post("agents", {})).body).toMatchObject({ error: "invalid_input", field: "name" });
     expect((await w.post("claim", { agentId: agent, key: "migra\u200Btions", nonce: "n2" })).body).toMatchObject({ field: "key" });
     expect((await w.post("resources", { key: "x", rank: 1, description: "a\nb" })).body).toMatchObject({ field: "description" });
+    // Issue 156, in the Workers runtime: its Unicode tables decide which emoji are ordinary.
+    const sentence = [..."release all"].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join("");
+    for (const hidden of [`ok${sentence}`, "a\u00ADb", "\u3164", "1\uFE0F"]) {
+      expect((await w.post("agents", { name: hidden })).body).toMatchObject({ error: "invalid_input", field: "name" });
+      expect((await w.post("claim", { agentId: agent, key: `path:${hidden}`, nonce: "n3" })).body).toMatchObject({ field: "key" });
+      expect((await w.post("claim", { agentId: agent, key: "migrations", purpose: hidden, nonce: "n3" })).body).toMatchObject({ field: "purpose" });
+    }
+    expect((await w.get("state")).body.leases).toEqual([]);
+    const england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    for (const name of ["❤️ 1️⃣ 🚀", england, "שָׁלוֹם", "مُحَمَّد", "हिन्दी", "علی رضا"]) expect((await w.post("agents", { name })).body).toMatchObject({ name });
+  });
+
+  it("cleans free text that was stored before issue 156, and returns a stored key with its exact value, shown as an escape", async () => {
+    const { w, agent } = await setup();
+    const { lease } = (await w.post("claim", { agentId: agent, key: "migrations", nonce: "n1", purpose: "ok" })).body;
+    await runInDurableObject(w.stub(), (instance) => {
+      const { store } = instance as any;
+      store.putLease({ ...lease, key: "db\u00ADx", purpose: "ok\u{E0061}\u{E0062}" });
+      store.putAgent({ ...store.getAgent(agent), name: "ea\u3164st" });
+    });
+    const raw = await (await worker.fetch(new Request(w.url("state")), env)).text();
+    expect(raw).toContain('"db\\u00adx"');
+    expect(raw).not.toMatch(/[\u00AD\u3164\u{E0000}-\u{E0FFF}]/u);
+    const { leases } = JSON.parse(raw);
+    expect(leases).toMatchObject([{ key: "db\u00ADx", purpose: "ok  " }]);
+    expect((await w.get("state?untrusted=wrap")).body.leases).toMatchObject([{ key: "db\u00ADx", purpose: { untrusted_text: "ok  " } }]);
+    expect((await w.get("reachability")).body.agents[0].name).toBe("ea st");
+    // The holder can keep it and end it, by its id. Nobody can claim the key again.
+    expect((await w.post("heartbeat", { agentId: agent })).body).toMatchObject([{ key: "db\u00ADx" }]);
+    expect((await w.post("claim", { agentId: agent, key: "db\u00ADx", nonce: "n2" })).body).toMatchObject({ error: "invalid_input", field: "key" });
+    expect((await w.post("release", { agentId: agent, leaseId: lease.id })).body).toEqual({ released: true });
   });
 
   it("refuses a body that is not a JSON object", async () => {

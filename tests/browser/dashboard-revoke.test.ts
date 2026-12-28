@@ -677,6 +677,22 @@ describe.concurrent("revoking agents from the dashboard", () => {
     await d.done();
   });
 
+  it("shows two spaces in a key as two, in the lists and in the dialog (issue 156)", async () => {
+    const s = await Space.create();
+    const a = await s.agent("spaces");
+    await s.claim(a, "path:src/a  b.ts");
+    const d = await open(s);
+    await until(async () => (await d.page.locator("#ledger").innerText()).includes("path:src/a  b.ts"));
+    expect(await d.page.locator("#resources").innerText()).toContain("path:src/a  b.ts");
+    expect(await d.row(a).innerText()).toContain("path:src/a  b.ts");
+    await d.ask(a);
+    expect((await d.lines())[0]).toContain("holds path:src/a  b.ts");
+    await s.claim(a, "path:src/c  d.ts");
+    await until(async () => (await d.page.locator("#revoke-alert").innerText()).includes("path:src/c  d.ts"));
+    await d.cancel.click();
+    await d.done();
+  });
+
   it("warns separately, and more strongly, about an active escalation", async () => {
     const s = await Space.create();
     const [a, b] = [await s.agent("east"), await s.agent("west")];

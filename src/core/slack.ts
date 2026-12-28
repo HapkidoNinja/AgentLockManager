@@ -6,7 +6,7 @@
 //
 // No Cloudflare imports: unit tests run this in Node.
 
-import { visibleText } from "./limits";
+import { cutText, isBlank, markedKey, visibleText } from "./limits";
 import { isLoopbackHost, probeUrlProblem } from "./probes";
 import type { NoticeHolder, NoticeWaiter, WaitNotice } from "./types";
 
@@ -66,7 +66,7 @@ type Agent = { agentId: string; name?: string };
 /** The first line is about the longest wait, which comes first in a ping. */
 function ping(n: WaitNotice): Line[] {
   const [first, ...others] = n.waiters.slice(0, SLACK_LIMITS.listed);
-  if (!first) return [[bold("An agent is waiting for "), ...quote(short(n.key))]];
+  if (!first) return [[bold("An agent is waiting for "), ...quoteKey(n.key)]];
   const holders = n.holders.slice(0, SLACK_LIMITS.listed);
   const call = namer([first, ...others, ...holders]);
   // An agent can have several waits, and whose the left out ones are is not known.
@@ -74,7 +74,7 @@ function ping(n: WaitNotice): Line[] {
   const waited = lasted(first.waitedMs);
   const alone = n.holders.length + n.moreHolders === 1;
   return [
-    [...call(first), bold(besides > 0 ? ` and ${n.moreWaiters > 0 ? "at least " : ""}${besides} ${besides > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quote(short(first.key))],
+    [...call(first), bold(besides > 0 ? ` and ${n.moreWaiters > 0 ? "at least " : ""}${besides} ${besides > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quoteKey(first.key)],
     ...holders.flatMap((h): Line[] => {
       const state = [...call(h), say(" has "), ...it(h.key, first.key), say(contact(h, n.at, alone))];
       if (h.purpose === undefined) return [state];
@@ -84,7 +84,7 @@ function ping(n: WaitNotice): Line[] {
     ...rest(n.holders.length + n.moreHolders, "lease"),
     ...(first.purpose === undefined ? [] : [[...call(first), say(" needs it for: "), ...quote(first.purpose, SLACK_LIMITS.text)]]),
     ...others.map((w): Line => [
-      ...call(w), say(` has waited ${lasted(w.waitedMs)}`), ...(w.key === first.key ? [] : [say(" for "), ...quote(short(w.key), SLACK_LIMITS.text)]),
+      ...call(w), say(` has waited ${lasted(w.waitedMs)}`), ...(w.key === first.key ? [] : [say(" for "), ...quoteKey(w.key, SLACK_LIMITS.text)]),
       ...(w.purpose === undefined ? [say(".")] : [say(" and needs it for: "), ...quote(w.purpose, SLACK_LIMITS.text)]),
     ]),
     ...rest(n.waiters.length + n.moreWaiters, "wait"),
@@ -102,12 +102,12 @@ function contact(h: NoticeHolder, now: number, alone: boolean): string {
 /** The first line is about the longest wait again. The notice has them in the order they ended. */
 function resolved(n: WaitNotice): Line[] {
   const [first, ...others] = [...n.waiters].sort((a, b) => b.waitedMs - a.waitedMs).slice(0, SLACK_LIMITS.listed);
-  if (!first) return [[bold("No agent is waiting any more for "), ...quote(short(n.key))]];
+  if (!first) return [[bold("No agent is waiting any more for "), ...quoteKey(n.key)]];
   const call = namer([first, ...others]);
   const how = (w: NoticeWaiter) => (w.ended?.how === "granted" ? " got " : " stopped waiting for ");
   const after = (w: NoticeWaiter) => say(` after ${lasted(w.waitedMs)}.`);
   return [
-    [...call(first), bold(how(first)), ...quote(short(first.key)), after(first)],
+    [...call(first), bold(how(first)), ...quoteKey(first.key), after(first)],
     ...others.map((w): Line => [...call(w), say(how(w)), ...it(w.key, first.key), after(w)]),
     ...rest(n.waiters.length + n.moreWaiters, "wait"),
   ];
@@ -120,19 +120,25 @@ function rest(all: number, what: "lease" | "wait"): Line[] {
 }
 
 /** "it" is what the first line names. Another key, such as a directory that holds the file, is written out. */
-const it = (key: string, first: string): Inline[] => (key === first ? [say("it")] : quote(short(key), SLACK_LIMITS.text));
-
-/** People know a file by its path. Other kinds of key keep their prefix. */
-const short = (key: string): string => key.replace(/^path:/, "");
+const it = (key: string, first: string): Inline[] => (key === first ? [say("it")] : quoteKey(key, SLACK_LIMITS.text));
 
 const say = (text: string): SlackText => ({ type: "text", text });
 const bold = (text: string): SlackText => ({ type: "text", text, style: { bold: true } });
 
 /** Text from outside, as data. This is the only way any gets into a message, apart from the admin's link. */
 function quote(text: string, max = Infinity): SlackText[] {
-  const chars = [...visibleText(text)];
-  const shown: SlackText = { type: "text", text: chars.slice(0, max).join("") || " ", style: { code: true } }; // Slack refuses an empty text
-  return chars.length > max ? [shown, say(" (cut short)")] : [shown];
+  const all = visibleText(text);
+  const cut = cutText(all, max);
+  const shown: SlackText = { type: "text", text: cut || " ", style: { code: true } }; // Slack refuses an empty text
+  return cut.length < all.length ? [shown, say(" (cut short)")] : [shown];
+}
+
+/** A key as people know it: a file by its path, other kinds with their prefix. What is hidden in it shows as codes, and that is said. */
+function quoteKey(key: string, max = Infinity): SlackText[] {
+  const path = key.replace(/^path:/, "");
+  const cut = cutText(path, max);
+  const marked = markedKey(cut);
+  return [...quote(marked), ...(cut.length < path.length ? [say(" (cut short)")] : []), ...(marked !== cut ? [say(" (hidden characters shown as codes)")] : [])];
 }
 
 /** Characters that may be shown as nothing at all, such as a soft hyphen. Names can have some of them. */
@@ -147,7 +153,7 @@ function namer(agents: Agent[]): (a: Agent) => Inline[] {
   return (a) => {
     const id = quote([...a.agentId].slice(0, 8).join(""));
     const { name } = a;
-    if (name === undefined) return [say("Agent "), ...id];
+    if (name === undefined || isBlank(name)) return [say("Agent "), ...id];
     const shared = agents.some((b) => b.agentId !== a.agentId && b.name !== undefined && alike(b.name, name));
     return [...quote(name, SLACK_LIMITS.name), ...(shared ? [say(" ("), ...id, say(")")] : [])];
   };

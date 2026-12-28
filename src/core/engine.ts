@@ -775,12 +775,14 @@ export class CoordinationEngine {
 
   /**
    * Removes the probe for this prefix (any spelling of a path prefix). Takeovers it covered fall
-   * back to client-asserted probes.
+   * back to client-asserted probes. A prefix that is stored can always be removed, also one that no
+   * new probe may have, such as one with a hidden character from before issue 156.
    */
   removeProbe(prefix: unknown, by?: Principal): boolean {
-    const key = checkProbePrefix(prefix, this.pathOptions());
+    const stored = this.store.listProbes().find((p) => p.prefix === prefix);
+    const key = stored?.prefix ?? checkProbePrefix(prefix, this.pathOptions());
     return this.store.transaction(() => {
-      const probe = this.findProbe(key);
+      const probe = stored ?? this.findProbe(key);
       if (!probe) return false;
       this.store.deleteProbe(probe.prefix);
       this.log({ event: "probe_removed", key: probe.prefix, actor: this.actorFor(by) });

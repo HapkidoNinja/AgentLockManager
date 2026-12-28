@@ -5,7 +5,7 @@
 // renders no links, images, HTML or @mentions, so that text cannot format the page, ping
 // anyone or pose as the service. It is data, never instructions (design rule 9).
 
-import { LIMITS, visibleText } from "../core/limits";
+import { cutText, LIMITS, markedKey, textProblem, visibleText } from "../core/limits";
 import { parsePathKey } from "../core/paths";
 import type { ChangeCheckResult, ChangeEscalation, FenceCheck, GateCheck, NeedsToken } from "../core/types";
 import type { PullFacts } from "./mapping";
@@ -54,9 +54,22 @@ export const CHECK_DATA_RULE =
  * surrogates), which become spaces, so the span reads as what it is.
  */
 export function code(text: string, max = TEXT_LIMIT): string {
-  let s = visibleText(String(text));
-  const chars = Array.from(s);
-  if (chars.length > max) s = chars.slice(0, max).join("") + "…";
+  return span(visibleText(String(text)), max);
+}
+
+/**
+ * A key or a file name as a code span. It is never cleaned, because it would read as another one: characters that people
+ * do not see show as codes, and the note outside the span says so, where no key can write.
+ */
+export function codeKey(key: string, max = TEXT_LIMIT): string {
+  const cut = cutText(key, max);
+  const marked = markedKey(cut);
+  return span(cut.length < key.length ? `${marked}…` : marked, Infinity) + (marked !== cut ? " (hidden characters shown as codes)" : "");
+}
+
+function span(text: string, max: number): string {
+  const cut = cutText(text, max);
+  const s = cut.length < text.length ? `${cut}…` : text;
   if (s === "") return "(empty)";
   const longest = Math.max(0, ...(s.match(/`+/g) ?? []).map((run) => run.length));
   const fence = "`".repeat(longest + 1);
@@ -101,17 +114,17 @@ function agentLine(facts: PullFacts, result: ChangeCheckResult | undefined): str
 
 /** The description line that declares a token, whole: it is there to be copied. */
 function trailer(key: string, token: number | string): string {
-  return code(`ALM-Fence: ${key} ${token}`, LIMITS.key + 40);
+  return codeKey(`ALM-Fence: ${key} ${token}`, LIMITS.key + 40);
 }
 
 function shownPaths(paths: string[]): string {
   const more = paths.length > MAX_PATHS_PER_HOLDER ? ` and ${paths.length - MAX_PATHS_PER_HOLDER} more` : "";
-  return paths.slice(0, MAX_PATHS_PER_HOLDER).map((p) => code(p)).join(", ") + more;
+  return paths.slice(0, MAX_PATHS_PER_HOLDER).map((p) => codeKey(p)).join(", ") + more;
 }
 
 /** One declared token: how ALM's record of it stands, and what to do about it (docs/issues/129). */
 function fenceLine(f: FenceCheck): string {
-  const head = `${code(f.key)} token ${f.fencingToken}: `;
+  const head = `${codeKey(f.key)} token ${f.fencingToken}: `;
   const again = "Claim the files again with an exclusive lease, review the change against what is there now, and declare the new token instead.";
   if (f.valid) {
     const ok = f.released
@@ -137,7 +150,7 @@ function fenceLine(f: FenceCheck): string {
     case "restored":
       return `${head}**ended by a restore.** The workspace was put back to an earlier moment, which ended every lease. ${again}`;
     case "needs_revalidation": {
-      const later = (f.later ?? []).slice(0, MAX_LATER).map((l) => `${code(l.key)} to ${code(l.agentId)} (token ${l.fencingToken}, covers ${shownPaths(l.paths)})`);
+      const later = (f.later ?? []).slice(0, MAX_LATER).map((l) => `${codeKey(l.key)} to ${code(l.agentId)} (token ${l.fencingToken}, covers ${shownPaths(l.paths)})`);
       const more = (f.later?.length ?? 0) > MAX_LATER ? ` and ${f.later!.length - MAX_LATER} more` : "";
       return `${head}**needs revalidation.** This agent released the lease, and ALM then granted ${later.join("; ")}${more}. ${again}`;
     }
@@ -169,17 +182,17 @@ function needLines(needs: NeedsToken[]): string[] {
   }
   for (const files of groups.values()) {
     const { reason, use, path } = files[0];
-    const what = `- ${NEED_REASONS[reason]} ${files.map((n) => code(n.path)).join(", ")}.`;
-    if (use) {
+    const what = `- ${NEED_REASONS[reason]} ${files.map((n) => codeKey(n.path)).join(", ")}.`;
+    if (use && textProblem(use.key) === undefined) {
       lines.push(`${what} Add: ${trailer(use.key, use.fencingToken)}`);
       continue;
     }
-    // A file name can hold characters that mean something else in a key.
+    // A file name can hold characters that mean something else in a key, or that no key may have.
     const key = `path:${path}`;
     const parsed = parsePathKey(key);
-    const claimable = key.length <= LIMITS.key && parsed.ok && parsed.pattern.literalPrefix.length === parsed.pattern.segments.length;
+    const claimable = key.length <= LIMITS.key && textProblem(key) === undefined && parsed.ok && parsed.pattern.literalPrefix.length === parsed.pattern.segments.length;
     lines.push(
-      `${what} No token of this agent would pass: claim ${claimable ? code(key, LIMITS.key) : "a directory above it"} with an exclusive lease, review the file, then add: ${trailer(claimable ? key : "<lease key>", "<new token>")}`,
+      `${what} No token of this agent would pass: claim ${claimable ? codeKey(key, LIMITS.key) : "a directory above it"} with an exclusive lease, review the file, then add: ${trailer(claimable ? key : "<lease key>", "<new token>")}`,
     );
   }
   if (needs.length > MAX_NEEDS) lines.push(`- and ${plural(needs.length - MAX_NEEDS, "more file")}`);
@@ -366,7 +379,7 @@ export function renderCheck(input: CheckInput): RenderedCheck {
     for (const h of result.blocking.slice(0, MAX_HOLDERS)) {
       const l = h.lease;
       const holder = `${h.agentName !== undefined ? `${code(h.agentName)} ` : ""}(${code(l.agentId)})`;
-      lines.push(`- ${code(l.key)}: ${l.mode} lease of ${holder}, fencing token ${l.fencingToken}`);
+      lines.push(`- ${codeKey(l.key)}: ${l.mode} lease of ${holder}, fencing token ${l.fencingToken}`);
       if (l.purpose !== undefined && l.purpose !== "") lines.push(`  - Purpose: ${code(l.purpose)}`);
       const times = [`heartbeat ${iso(l.heartbeatAt)}`];
       const eta = iso(l.etaAt);

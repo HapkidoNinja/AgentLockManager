@@ -109,6 +109,21 @@ describe("a ping", () => {
     expect(pair("east", "eastt")).not.toMatch(/4b8e45e7|99c1d2e3/);
   });
 
+  it("calls an agent by its id if its name shows as nothing", () => {
+    for (const name of ["\u3164", "\u00ad\ufe0f", "\u2800", "\u2800 \u3164"]) {
+      expect(read({ ...PING, holders: [{ ...HOLDER, name, purpose: undefined }], waiters: [{ ...WAITER, name, purpose: undefined }] })).toEqual(["Agent 99c1d2e3 has waited 5 min for src/api/", "Agent 4b8e45e7 has src/ and was active 10 s ago."]);
+    }
+  });
+
+  it("never shows a key as another one: what is hidden in it shows as codes, and our own words say so", () => {
+    const note = " (hidden characters shown as codes)";
+    const ping = { ...PING, holders: [{ ...HOLDER, key: "path:src\u3164/", purpose: undefined }], waiters: [{ ...WAITER, key: "path:src/a\u00ad.ts", purpose: undefined }] };
+    expect(read(ping)).toEqual([`east has waited 5 min for src/a<U+00AD>.ts${note}`, `west has src<U+3164>/${note} and was active 10 s ago.`]);
+    expect(parts(ping).filter((e) => e.text === note)).toEqual([{ type: "text", text: note }, { type: "text", text: note }]); // not in code style, so no key can fake it
+    expect(read({ ...ping, holders: [], waiters: [{ ...WAITER, key: "path:src/a<U+00AD>.ts", purpose: undefined }] })).toEqual(["east has waited 5 min for src/a<U+00AD>.ts"]);
+    expect(read({ ...RESOLVED, waiters: [{ ...ended("granted"), key: "db\u00adx" }] })).toEqual([`east got db<U+00AD>x${note} after 7 min.`]);
+  });
+
   it("shows the first few of many and counts the rest, also those the notice left out", () => {
     const many = <A extends { agentId: string; name?: string }>(a: A, count: number) => Array.from({ length: count }, (_, i) => ({ ...a, agentId: `${a.name}-${i}`, name: `${a.name}-${i}` }));
     const lines = read({ ...PING, holders: many(HOLDER, 20), moreHolders: 3, waiters: many(WAITER, 6), moreWaiters: 2 });

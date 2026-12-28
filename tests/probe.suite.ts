@@ -108,6 +108,17 @@ export function probeSuite(makeStore: () => Store | Promise<Store>, run: (fn: ()
       expect(engine.listProbes()).toHaveLength(20);
     });
 
+    it("removes a probe whose stored prefix no new probe may have (issue 156)", () => {
+      for (const prefix of ["db\u00AD:", "path:src/\u3164/"]) {
+        expect(inputError(() => engine.defineProbe({ prefix, url: URL_DB })).field).toBe("key");
+        expect(inputError(() => engine.removeProbe(prefix)).field).toBe("key"); // not stored: refused like any other key
+        store.putProbe({ prefix, url: URL_DB, timeoutMs: 1_000, retries: 0, definedAt: 0 });
+        expect(engine.removeProbe(prefix)).toBe(true);
+        expect(ledger().at(-1)).toMatchObject({ event: "probe_removed", key: prefix });
+      }
+      expect(engine.listProbes()).toEqual([]);
+    });
+
     it("removes a probe by its exact prefix and rotates the secret", () => {
       const { secret } = engine.defineProbe({ prefix: "db:", url: URL_DB });
       expect(engine.removeProbe("db")).toBe(false);

@@ -13,6 +13,8 @@
 // over the live WebSocket, which passes the Worker's auth check, except the pilot metrics
 // (docs/issues/087): those need an admin token, so the page fetches GET metrics with it.
 
+import { EMOJI_OR_REFUSED } from "../core/visible";
+
 export function renderDashboardPage(): Response {
   const nonce = crypto.randomUUID().replace(/-/g, "");
   const html = PAGE.replaceAll("__NONCE__", nonce);
@@ -65,7 +67,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-weight: 600; font-size: 12px; color: var(--muted); }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .data { unicode-bidi: isolate; overflow-wrap: anywhere; }
+  .data { unicode-bidi: isolate; overflow-wrap: anywhere; white-space: pre-wrap; } /* two spaces in a key show as two */
   .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
   .muted { color: var(--muted); }
   .chip { display: inline-block; margin: 0 6px 4px 0; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); max-width: 42em; }
@@ -292,6 +294,18 @@ const PAGE = /* html */ `<!DOCTYPE html>
     keys.forEach(function (k) { out[k] = unwrap(v[k]); });
     return out;
   }
+  // A key for a person. It is never cleaned, because it would read as another one: what people cannot see in it shows as
+  // codes (issue 156, src/core/visible.ts). A key that holds "<U+" itself shows its "<" as a code, so no key can fake one.
+  var REFUSED;
+  try { REFUSED = new RegExp(${JSON.stringify(`${EMOJI_OR_REFUSED}|(<)(?=U\\+[0-9A-F])`)}, "gv"); }
+  catch (e) { REFUSED = /([\\p{Default_Ignorable_Code_Point}\\p{Cf}\\p{Cc}\\p{Cs}\\u2028\\u2029])|(<)(?=U\\+[0-9A-F])/gu; } // an old browser: emoji show codes too
+  function keyText(key) {
+    if (!key) return "";
+    var text = String(key).replace(REFUSED, function (all, refused, bracket) {
+      return refused || bracket ? "<U+" + all.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + ">" : all;
+    });
+    return text === String(key) ? text : text + " (hidden characters shown as codes)";
+  }
   function replace(node, children) { node.replaceChildren.apply(node, children); }
 
   function serverNow() { return Date.now() + skew; }
@@ -478,7 +492,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (pending) {
       var waiting = view.leases.filter(function (l) { return !l.escalation && l.agentId !== e.agentId; });
       children.push(el("div", "muted data", ["Waiting on " + waiting.length + " lease(s): " +
-        waiting.map(function (l) { return agentLabel(l.agentId) + " on " + l.key; }).join(", ")]));
+        waiting.map(function (l) { return agentLabel(l.agentId) + " on " + keyText(l.key); }).join(", ")]));
     }
     replace(body, children);
   }
@@ -561,7 +575,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       row.reach.title = title;
       setText(row.reach, stateText(state));
       setText(row.contact, contact);
-      setText(row.held, held.map(function (l) { return String(l.key); }).join(", "));
+      setText(row.held, held.map(function (l) { return keyText(l.key); }).join(", "));
       row.tick.hidden = !mayRevoke;
       row.box.ariaLabel = "Select " + agentLabel(a.agentId);
       return row.tr;
@@ -604,7 +618,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     return "The service refused it (" + r.status + ")" + (said ? ": " + said : ".");
   }
 
-  function leaseText(l) { return l.escalation ? "the workspace escalation (" + l.escalation.state + ")" : l.key + " (" + l.mode + ")"; }
+  function leaseText(l) { return l.escalation ? "the workspace escalation (" + l.escalation.state + ")" : keyText(l.key) + " (" + l.mode + ")"; }
 
   // What revoking each agent would end, from a frame or from a fresh answer.
   function factsOf(reach, leases, waits) {
@@ -617,11 +631,11 @@ const PAGE = /* html */ `<!DOCTYPE html>
       var f = agents.get(l.agentId);
       if (!f || l.heartbeatAt + l.ttlMs <= now) return;
       if (l.escalation) f.escalation = l.escalation.state;
-      f.leases.push({ id: l.id, text: l.escalation ? leaseText(l) : String(l.key) });
+      f.leases.push({ id: l.id, text: l.escalation ? leaseText(l) : keyText(l.key) });
     });
     waits.forEach(function (w) {
       var f = agents.get(w.agentId);
-      if (f && w.lapsesAt > now) f.waits.push({ id: w.id, text: String(w.key) });
+      if (f && w.lapsesAt > now) f.waits.push({ id: w.id, text: keyText(w.key) });
     });
     return { agents: agents, asOf: reach.serverTime };
   }
@@ -808,7 +822,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
         if (!now) { lines.push(label(f) + " was already revoked."); selected.delete(f.id); continue; }
         var late = now.leases.filter(function (l) { return known.indexOf(l.id) < 0; });
         if (late.length || (recent(now) && !recent(f))) {
-          lines.push(label(f) + " was left alone: it was " + (late.length ? "just granted " + late.map(function (l) { return String(l.key); }).join(", ") : "heard from again") + ".");
+          lines.push(label(f) + " was left alone: it was " + (late.length ? "just granted " + late.map(function (l) { return keyText(l.key); }).join(", ") : "heard from again") + ".");
           continue;
         }
       }
@@ -870,7 +884,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       return el("tr", null, [
         el("td", null, [typeof r.reportedAt === "number" ? new Date(r.reportedAt).toLocaleString() : ""], r.id || ""),
         el("td", "data", who ? [agentLabel(who.agentId), who.source === "alm" ? null : el("span", "muted", [" (named by the reporter)"])] : [el("span", "muted", ["unknown"])], who ? who.agentId : ""),
-        el("td", "data mono", [r.key || ""]),
+        el("td", "data mono", [keyText(r.key)]),
         el("td", "data", [reasonText(r)]),
         el("td", "data", [token + findingText(r)], r.leaseId ? "lease " + r.leaseId : ""),
         el("td", "data", [agentLabel(r.enforcementPoint)], r.enforcementPoint || ""),
@@ -924,7 +938,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   function waiterItem(w) {
     var told = typeof w.notifiedAt === "number";
     return el("li", null, [
-      el("strong", "data", [agentLabel(w.agentId)], w.agentId), " waits for ", el("span", "data mono", [w.key]),
+      el("strong", "data", [agentLabel(w.agentId)], w.agentId), " waits for ", el("span", "data mono", [keyText(w.key)]),
       " (" + w.mode + ") · waiting " + dur(Math.max(0, Math.round((serverNow() - w.since) / 1000))) + " · ",
       el("span", told ? "notified" : "muted", [told ? "person notified " + ago(w.notifiedAt) : "no person notified"]),
       w.purpose ? el("span", "purpose data", [w.purpose], w.purpose) : null,
@@ -960,7 +974,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       return el("tr", null, [
         el("td", "num", [el("span", "order", [String(i + 1)])]),
         el("td", "num", [String(r.rank)]),
-        el("td", "data mono", [r.key], r.description || ""),
+        el("td", "data mono", [keyText(r.key)], r.description || ""),
         el("td", "holders", holderCell),
         el("td", null, contCell),
       ]);
@@ -981,7 +995,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       refused.set(e.agentId + "\\u0000" + e.key, e);
     });
     replace(head, [el("tr", null, [el("th", "agent", ["Agent"])].concat(view.resources.map(function (r, i) {
-      return el("th", "data mono", [String(i + 1) + ". " + r.key], "rank " + r.rank);
+      return el("th", "data mono", [String(i + 1) + ". " + keyText(r.key)], "rank " + r.rank);
     })))]);
     if (!agents.length) {
       var td = el("td", "empty agent", ["No agent holds anything."]); td.colSpan = view.resources.length + 1;
@@ -1008,7 +1022,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (p.source !== "server") return null;
     var checks = Array.isArray(p.checks) ? p.checks : [];
     var title = checks.map(function (c) {
-      return String(c.prefix) + " @ " + String(c.host) + ": " + String(c.verdict) + (c.error ? " (" + String(c.error) + (c.status ? " " + c.status : "") + ")" : "") +
+      return keyText(c.prefix) + " @ " + String(c.host) + ": " + String(c.verdict) + (c.error ? " (" + String(c.error) + (c.status ? " " + c.status : "") + ")" : "") +
         ", " + String(c.latencyMs) + " ms, " + String(c.attempts) + " attempt(s)" + (c.note ? " · note: " + String(c.note) : "");
     }).join("\\n"); // doubled: this script lives in a template literal (tests/dashboard-page.test.ts)
     var verdict = p.verdict === "free" || p.verdict === "busy" ? p.verdict : "error";
@@ -1050,7 +1064,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
         el("td", "ev mono", [e.event === "agent_dark" ? "agent_inactive" : String(e.event)], e.event === "agent_dark" ? "agent_dark in the API" : ""),
         el("td", "data", [agentLabel(e.agentId)], e.agentId || ""),
         el("td", "data mono", [actorText(e.actor)], actorTitle(e.actor)),
-        el("td", "data mono", [e.key || ""]),
+        el("td", "data mono", [keyText(e.key)]),
         el("td", "", [modeText(e)]),
         el("td", "num", [e.fencingToken === undefined ? "" : String(e.fencingToken)]),
         el("td", "data", [e.detail || "", probeBadge(e.probe)]),

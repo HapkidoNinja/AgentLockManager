@@ -22,6 +22,7 @@
 import { isDotName } from "../core/names.ts";
 import { coversPath, parseFilePath, parsePathKey, type PathOptions } from "../core/paths.ts";
 import type { Lease } from "../core/types";
+import { textProblem } from "../core/visible.ts";
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -147,6 +148,14 @@ export async function runPreToolUseHook(io: HookIo): Promise<number> {
       if (settings.data?.pathCase === "insensitive") found = covering({ case: "insensitive" });
     }
     if (found.some((l) => l.mode === "exclusive")) return 0;
+    // The service refuses a key with characters that people cannot see, so such a file is claimed by a folder above it.
+    const claimable = (k: string) => textProblem(k) === undefined;
+    if (!claimable(key)) {
+      const parts = rel.split("/").slice(0, -1);
+      while (parts.length && !claimable(parts.join("/"))) parts.pop();
+      const how = parts.length ? `Claim the folder instead (claim with key "path:${parts.join("/")}/"), mode exclusive, then retry the edit.` : "Rename the file, or claim a pattern that covers it.";
+      return block(`you hold no live exclusive lease covering it, and no key can name it: its path has characters that people cannot see. ${how}`);
+    }
     if (found.length > 0) {
       return block(`you hold only a shared lease covering it (${found.map((l) => l.key).join(", ")}). Editing is a write and needs an exclusive lease: release the shared lease, then claim "${key}" (or a directory key above it) with mode exclusive.`);
     }

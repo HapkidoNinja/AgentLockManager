@@ -13,6 +13,7 @@ import { isHosted } from "../core/config";
 import { hashToken, TENANT_TOKEN_PREFIX } from "../core/engine";
 import { InputError, readBoundedText } from "../core/limits";
 import { DEFAULT_TENANT, doNameFor, equalHashes, limitsFor, TENANT_ADMIN_HEADER, TENANT_AGENT_LIMIT_HEADER, TENANT_HEADER, TENANT_ID, WORKSPACE_NAME, type Resolution, type TenantCaller, type TenantLimits } from "../core/tenancy";
+import { cleanUntrusted } from "../core/untrusted";
 import type { Coordinator, Env } from "../do/coordinator";
 import type { RegistryReply } from "../do/registry";
 import { limitTenant, ResolveCache, type LimitEnv } from "./limits";
@@ -184,8 +185,9 @@ async function readJson(request: Request): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
+/** The registry's answer. Labels and reasons stored before issue 156 can have hidden characters: they are cleaned here. */
 export function reply<T>(r: RegistryReply<T>, status = 200): Response {
-  return r.ok ? json(r.value, status, { "cache-control": "no-store" }) : json({ error: r.error, message: r.message, ...(r.limit ? { limit: r.limit } : {}), ...(r.field ? { field: r.field } : {}) }, r.status);
+  return r.ok ? json(cleanUntrusted(r.value), status, { "cache-control": "no-store" }) : json({ error: r.error, message: r.message, ...(r.limit ? { limit: r.limit } : {}), ...(r.field ? { field: r.field } : {}) }, r.status);
 }
 
 /** Who is calling a tenant route: the operator, a candidate tenant administrator (the registry checks the credential), or open mode. */
