@@ -84,7 +84,7 @@ describe("a declared wait that passes its limit", () => {
     await w.arrived(1);
     await w.idle();
     const [ping] = await w.seen();
-    expect(ping.body.text).toBe("Agent Lock Manager: an agent has waited 30 s for something another agent holds.");
+    expect(ping.body.text).toBe("An agent has been stuck for 30 s. Open Slack to see which.");
     const shown = JSON.stringify(ping.body.blocks);
     for (const part of ["db", `notices-${counter}`, "migrate", "<!channel> add a column", "https://alm.example.com/dashboard/x"]) expect(shown).toContain(part);
     expect((await w.claim(w.b, "db", { wait: {} })).wait.notifiedAt).toBe(w.clock.now);
@@ -108,7 +108,7 @@ describe("a declared wait that passes its limit", () => {
       await w.alarm();
       await w.idle();
     }
-    expect((await w.seen()).map((r) => r.body.text)).toEqual([ping.body.text, "Agent Lock Manager: a long wait is over."]);
+    expect((await w.seen()).map((r) => r.body.text)).toEqual([ping.body.text, "An agent is no longer waiting. Open Slack to see which."]);
     expect(await w.events("notice_delivered")).toEqual(["ping: attempt 1", "resolved: attempt 1"]);
     await w.noSecret();
   });

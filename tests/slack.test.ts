@@ -16,7 +16,8 @@ type Element = { type: string; text?: string; url?: string; style?: object; elem
 /** Every element that holds no other. */
 const leaves = (e: Element | Element[]): Element[] => (Array.isArray(e) ? e.flatMap(leaves) : e.elements ? leaves(e.elements) : [e]);
 const parts = (n: WaitNotice, ws?: string) => leaves(slackMessage(n, ws).blocks as Element[]);
-const read = (n: WaitNotice, ws?: string) => parts(n, ws).map((e) => e.text).join("");
+/** The lines a person reads. */
+const read = (n: WaitNotice, ws?: string) => (slackMessage(n, ws).blocks as Element[]).flatMap((b) => leaves(b).map((e) => e.text).join("").split("\n"));
 
 describe("the address", () => {
   it("is on Slack's own webhook host, over https, on its port", () => {
@@ -43,50 +44,101 @@ describe("the address", () => {
   });
 });
 
+const LINK = "https://alm.example.com/dashboard/main";
+const third: NoticeWaiter = { ...WAITER, agentId: "77aa88bb-cccc", name: "north", purpose: "fix a typo", waitedMs: 3 * MIN };
+
 describe("a ping", () => {
-  it("names the resource, who holds it and who waits, with their purposes as their own words", () => {
-    expect(read({ ...PING, dashboardUrl: "https://alm.example.com/dashboard/main" }, "main")).toBe(
-      "Waiting for 5 min: path:src/api/ in workspace main" +
-        "Held by" + "west (4b8e45e7) holds path:src/. The lease ends in 12 min unless the agent is heard from. Last heard from: 10 s ago. Purpose, in the agent's words: rename the API" +
-        "Waiting" + "east (99c1d2e3) for 5 min, last asked 20 s ago. Purpose, in the agent's words: add an endpoint" +
-        "Open the dashboard",
-    );
+  it("says who is stuck on what, who has it, and what each is doing, in their own words", () => {
+    expect(read({ ...PING, holders: [{ ...HOLDER, key: PING.key }], dashboardUrl: LINK }, "main")).toEqual([
+      "east has waited 5 min for src/api/",
+      "west has it and was active 10 s ago.",
+      "west is doing: rename the API",
+      "east needs it for: add an endpoint",
+      "Open the dashboard",
+      "Workspace main",
+    ]);
   });
 
-  it("says when the holder has gone silent, and when a waiter wants another key than the heading's", () => {
-    const text = read({ ...PING, holders: [{ ...HOLDER, mode: "shared", silent: true, reachability: "dark", lastContactAt: T - 4 * MIN }], waiters: [WAITER, { ...WAITER, key: "path:src/ui/", waitedMs: MIN }] });
-    expect(text).toContain("holds path:src/ (shared). The lease ends in 12 min unless the agent is heard from. It has gone silent (last heard from: 4 min ago) and may be gone, but it keeps the lease until that ends.");
-    expect(text).toContain("for 1 min, last asked 20 s ago, for path:src/ui/.");
+  it("says when a silent holder's lease frees the resource", () => {
+    const silent = { ...HOLDER, key: PING.key, purpose: undefined, silent: true, reachability: "dark" as const, lastContactAt: T - 6 * MIN, leaseEndsAt: T + 9 * MIN };
+    const line = (h: Partial<NoticeHolder>, more: Partial<WaitNotice> = {}) => read({ ...PING, holders: [{ ...silent, ...h }], ...more })[1];
+    expect(line({})).toBe("west has it but has been silent for 6 min. It frees up in 9 min.");
+    expect(line({ leaseEndsAt: Infinity })).toBe("west has it but has been silent for 6 min.");
+    expect(line({ lastContactAt: undefined })).toBe("west has it but has gone silent. It frees up in 9 min.");
+    expect(line({}, { moreHolders: 1 })).toBe("west has it but has been silent for 6 min. Its lease ends in 9 min."); // the other one may keep it longer
+  });
+
+  it("names the key a holder has, or a waiter wants, where it is not the one in the first line", () => {
+    const lines = read({ ...PING, waiters: [WAITER, { ...third, key: "db:schema", purpose: undefined }] });
+    expect(lines[1]).toBe("west has src/ and was active 10 s ago.");
+    expect(lines).toContain("north has waited 3 min for db:schema.");
+  });
+
+  it("starts with the longest wait, and has one line for each of several", () => {
+    const lines = read({ ...PING, holders: [{ ...HOLDER, key: PING.key }, { ...HOLDER, agentId: "h2", name: "south", purpose: undefined }], waiters: [WAITER, third, { ...third, agentId: "w3", name: "up", purpose: undefined, waitedMs: MIN }] });
+    expect(lines).toEqual([
+      "east and 2 others have waited up to 5 min for src/api/",
+      "west has it and was active 10 s ago. Doing: rename the API",
+      "south has src/ and was active 10 s ago.",
+      "east needs it for: add an endpoint",
+      "north has waited 3 min and needs it for: fix a typo",
+      "up has waited 1 min.",
+    ]);
+    expect(read({ ...PING, waiters: [WAITER, third] })[0]).toBe("east and 1 other have waited up to 5 min for src/api/");
+    expect(read({ ...PING, waiters: [WAITER, { ...WAITER, key: "path:src/ui/" }] })[0]).toBe("east has waited 5 min for src/api/"); // one agent, two waits
+  });
+
+  it("shows an id only for agents that look the same", () => {
+    const lines = read({ ...PING, holders: [{ ...HOLDER, name: "east" }], waiters: [WAITER, third] });
+    expect(lines[0]).toBe("east (99c1d2e3) and 1 other have waited up to 5 min for src/api/");
+    expect(lines[1]).toBe("east (4b8e45e7) has src/ and was active 10 s ago.");
+    expect(lines.filter((l) => l.includes("north"))).toEqual(["north has waited 3 min and needs it for: fix a typo"]);
+    const long = "n".repeat(SLACK_LIMITS.name); // they differ only where the name is cut
+    expect(read({ ...PING, holders: [{ ...HOLDER, name: `${long}a` }], waiters: [{ ...WAITER, name: `${long}b` }] })[0]).toContain("(99c1d2e3)");
+    expect(read(PING).join()).not.toMatch(/4b8e45e7|99c1d2e3/);
   });
 
   it("shows the first few of many and counts the rest, also those the notice left out", () => {
-    const text = read({ ...PING, holders: Array(20).fill(HOLDER), moreHolders: 3, waiters: Array(6).fill(WAITER) });
-    expect(text.match(/west/g)).toHaveLength(SLACK_LIMITS.listed);
-    expect(text).toContain("and 18 more");
-    expect(text).toContain("and 1 more");
+    const many = <A extends { agentId: string; name?: string }>(a: A, count: number) => Array.from({ length: count }, (_, i) => ({ ...a, agentId: `${a.name}-${i}`, name: `${a.name}-${i}` }));
+    const lines = read({ ...PING, holders: many(HOLDER, 20), moreHolders: 3, waiters: many(WAITER, 6), moreWaiters: 2 });
+    expect(lines[0]).toBe("east-0 and 7 others have waited up to 5 min for src/api/");
+    expect(lines.filter((l) => l.startsWith("west-"))).toHaveLength(SLACK_LIMITS.listed);
+    expect(lines).toContain("18 more are in the way.");
+    expect(lines.filter((l) => l.startsWith("east-"))).toHaveLength(1 + SLACK_LIMITS.listed);
+    expect(lines).toContain("3 more are waiting.");
   });
 
-  it("never cuts the key in the heading, and says when it cut anything else", () => {
+  it("never cuts the key in the first line, and says when it cut anything else", () => {
     const key = `path:${"k".repeat(1019)}`;
-    const text = read({ ...PING, key, holders: [{ ...HOLDER, key, purpose: "🙂".repeat(256) }] });
-    expect(text.split(key)).toHaveLength(2);
-    expect(text).toContain(`${"🙂".repeat(SLACK_LIMITS.text)} (cut short)`); // whole characters
+    const lines = read({ ...PING, holders: [{ ...HOLDER, key: `${key}/`, purpose: "🙂".repeat(256) }], waiters: [{ ...WAITER, key }] });
+    expect(lines[0]).toBe(`east has waited 5 min for ${"k".repeat(1019)}`);
+    expect(lines[1]).toBe(`west has ${"k".repeat(SLACK_LIMITS.text)} (cut short) and was active 10 s ago.`);
+    expect(lines[2]).toBe(`west is doing: ${"🙂".repeat(SLACK_LIMITS.text)} (cut short)`); // whole characters
   });
 
-  it("needs no name, purpose, contact, workspace or dashboard", () => {
-    const bare = { ...HOLDER, name: undefined, purpose: undefined, lastContactAt: undefined, leaseEndsAt: Infinity };
-    expect(read({ ...PING, holders: [bare], waiters: [{ ...WAITER, name: undefined, purpose: undefined }] })).toBe(
-      "Waiting for 5 min: path:src/api/Held byagent 4b8e45e7 holds path:src/. The lease has no end. Last heard from: never.Waitingagent 99c1d2e3 for 5 min, last asked 20 s ago.",
-    );
-    expect(JSON.stringify(slackMessage({ ...PING, holders: [] }))).not.toContain('"elements":[]'); // Slack refuses an empty list
+  it("leaves out what it does not know", () => {
+    const bare = { name: undefined, purpose: undefined };
+    expect(read({ ...PING, holders: [{ ...HOLDER, ...bare, key: PING.key, lastContactAt: undefined }], waiters: [{ ...WAITER, ...bare }] })).toEqual(["Agent 99c1d2e3 has waited 5 min for src/api/", "Agent 4b8e45e7 has it."]);
+    expect(read({ ...PING, holders: [], waiters: [{ ...WAITER, ...bare }] })).toEqual(["Agent 99c1d2e3 has waited 5 min for src/api/"]);
+    expect(read({ ...PING, holders: [], waiters: [] })).toEqual(["An agent is waiting for src/api/"]);
   });
 });
 
 describe("a resolved message", () => {
-  it("says that nobody waits any more, and how each wait ended", () => {
-    expect(read(RESOLVED, "main")).toBe("No longer waited for: path:src/api/ in workspace main. This was open for 2 min.Who waitedeast (99c1d2e3) got it after 7 min.");
-    const text = read({ ...RESOLVED, waiters: [ended("withdrawn"), ended("lapsed"), ended("revoked")] });
-    for (const how of ["stopped waiting after 7 min", "stopped asking after 7 min", "was cut off (revoked, or the workspace was restored) after 7 min"]) expect(text).toContain(how);
+  it("says how the wait ended, and one time: how long that agent waited", () => {
+    expect(read({ ...RESOLVED, dashboardUrl: LINK }, "main")).toEqual(["east got src/api/ after 7 min.", "Open the dashboard", "Workspace main"]);
+    for (const how of ["withdrawn", "lapsed", "revoked"] as const) expect(read({ ...RESOLVED, waiters: [ended(how)] })).toEqual(["east stopped waiting for src/api/ after 7 min."]);
+  });
+
+  it("starts with the longest wait, and has one line for each of the others", () => {
+    const other = (o: Partial<NoticeWaiter>, how: "granted" | "lapsed") => ({ ...ended(how), agentId: "77aa88bb", name: "north", ...o });
+    expect(read({ ...RESOLVED, waiters: [other({ waitedMs: MIN }, "granted"), other({ agentId: "w3", name: "up", waitedMs: 2 * MIN, key: "path:src/" }, "lapsed"), ended("granted")], moreWaiters: 4 })).toEqual([
+      "east got src/api/ after 7 min.",
+      "up stopped waiting for src/ after 2 min.",
+      "north got it after 1 min.",
+      "2 more are no longer waiting.",
+    ]);
+    expect(read({ ...RESOLVED, waiters: [] })).toEqual(["No agent is waiting any more for src/api/"]);
   });
 });
 
@@ -94,23 +146,25 @@ describe("text from agents", () => {
   const NASTY = ["<!channel>", "<!here|x>", "<@U123>", "<#C123>", "<https://evil.example/|click>", "https://evil.example/x", "`code` ```block```", "*bold* _it_ ~no~", ":rotating_light:", "@channel", "&lt;!channel&gt;", '"}],"type":"link"', "{\"type\":\"broadcast\"}"];
 
   it.each(NASTY)("is shown as it is, and is no mention, link or formatting: %s", (text) => {
-    const from = { name: text, purpose: text, key: text };
+    const from = { name: text, purpose: text, key: `path:${text}` }; // people see it without the prefix
     const link = "https://alm.example.com/dashboard/main";
     for (const n of [
-      { ...PING, key: text, holders: [{ ...HOLDER, ...from, agentId: text }], waiters: [{ ...WAITER, ...from }], dashboardUrl: link },
-      { ...RESOLVED, key: text, waiters: [{ ...ended("granted"), ...from }], dashboardUrl: link },
+      { ...PING, holders: [{ ...HOLDER, ...from, agentId: text }], waiters: [{ ...WAITER, ...from }], dashboardUrl: link },
+      { ...PING, holders: [{ ...HOLDER, ...from, key: text }, { ...HOLDER, ...from, silent: true }], waiters: [{ ...WAITER, ...from }, { ...WAITER, ...from, key: text, agentId: text }], dashboardUrl: link },
+      { ...RESOLVED, waiters: [{ ...ended("granted"), ...from }], dashboardUrl: link },
+      { ...RESOLVED, waiters: [{ ...ended("granted"), ...from }, { ...ended("lapsed"), ...from, key: text }], dashboardUrl: link },
     ] as WaitNotice[]) {
       const message = JSON.parse(JSON.stringify(slackMessage(n, "main"))) as ReturnType<typeof slackMessage>;
       // The one field Slack parses has none of it.
       expect(message.text).not.toContain(text);
-      expect(message.text).toMatch(/^[A-Za-z0-9 :.]+$/);
+      expect(message.text).toMatch(/^An agent (has been stuck for \d+ min|is no longer waiting)\. Open Slack to see which\.$/);
       const all = leaves(message.blocks as Element[]);
       const holding = all.filter((e) => e.text!.includes(text));
-      expect(holding.length).toBeGreaterThanOrEqual(n.kind === "ping" ? 6 : 2);
+      expect(holding.length).toBeGreaterThanOrEqual(n.kind === "ping" ? 5 * n.waiters.length : 2 * n.waiters.length);
       for (const e of holding) expect(e).toEqual({ type: "text", text, style: { code: true } });
-      // Nothing but plain text elements, and the admin's link.
-      expect(all.filter((e) => e.type !== "text")).toEqual([{ type: "link", url: link, text: "Open the dashboard" }]);
-      expect(message.blocks.map((b) => b.type)).toEqual(["rich_text"]);
+      // Nothing but plain text, and the admin's link.
+      expect(all.filter((e) => e.type !== "text")).toEqual([{ type: "link", url: link, text: "Open the dashboard" }, { type: "plain_text", text: "Workspace main", emoji: false }]);
+      expect(message.blocks.map((b) => b.type)).toEqual(["rich_text", "context"]);
     }
   });
 
