@@ -1,0 +1,79 @@
+name: Release check
+
+# Installs a published alm the way a new user does: from the GitHub Release's address, on a fresh machine with
+# Node 20 and no clone, and runs it. Start it by hand after a release: Actions, "Release check", "Run workflow".
+# It needs no secrets, and the hooks talk to a stand-in on the same machine. It changes nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The published version, such as 0.1.0"
+        required: true
+
+permissions: {}
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ inputs.version }}
+      URL: https://github.com/${{ github.repository }}/releases/download/v${{ inputs.version }}/agent-lock-manager-cli-${{ inputs.version }}.tgz
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install from the release
+        run: npm install -g "$URL"
+      - name: alm --version and alm help
+        run: |
+          test "$(alm --version)" = "$VERSION"
+          alm help | tee help.txt
+          grep -q "^Settings: ALM_URL" help.txt
+          grep -q "^Exit codes:" help.txt
+      - name: Both hooks
+        run: |
+          cat > hooks.mjs <<'END'
+          import assert from "node:assert/strict";
+          import { spawn } from "node:child_process";
+          import { once } from "node:events";
+          import { createServer } from "node:http";
+          import { join } from "node:path";
+
+          // The stand-in: this agent holds a lease on src/, and may sign off.
+          const calls = [];
+          const server = createServer((req, res) => {
+            calls.push(`${req.method} ${req.url} ${req.headers.authorization}`);
+            server.emit("called");
+            res.setHeader("content-type", "application/json");
+            res.end(req.url.endsWith("/heartbeat") ? '[{"id":"l1","key":"path:src/","mode":"exclusive"}]' : '{"status":"signed_off","signedOffAt":1,"released":[]}');
+          });
+          server.listen(0, "127.0.0.1");
+          await once(server, "listening");
+
+          const root = process.cwd();
+          const env = { ...process.env, ALM_URL: `http://127.0.0.1:${server.address().port}`, ALM_WORKSPACE: "check", ALM_TENANT: "", ALM_TOKEN: "check", CLAUDE_PROJECT_DIR: root };
+          const hook = async (name, input) => {
+            const child = spawn(`alm hook ${name}`, { env, shell: true, stdio: ["pipe", "inherit", "inherit"] });
+            child.stdin.end(JSON.stringify(input));
+            return (await once(child, "close"))[0];
+          };
+          const edit = (...file) => hook("pretooluse", { hook_event_name: "PreToolUse", tool_name: "Edit", tool_input: { file_path: join(root, ...file) }, cwd: root });
+
+          assert.equal(await edit("src", "a.ts"), 0, "an edit under a lease goes through");
+          assert.equal(await edit("README.md"), 2, "an edit without a lease is blocked");
+          const signedOff = once(server, "called", { signal: AbortSignal.timeout(10_000) }); // sent by a second process, after the hook has ended
+          assert.equal(await hook("sessionend", { hook_event_name: "SessionEnd", reason: "other" }), 0);
+          await signedOff;
+          assert.deepEqual(calls.slice(2), ["POST /v1/workspaces/check/sign-off Bearer check"]);
+          server.close();
+          console.log(`ok: both hooks, on ${process.platform} with Node ${process.version}`);
+          END
+          node hooks.mjs

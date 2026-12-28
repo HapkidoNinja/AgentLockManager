@@ -4,6 +4,7 @@
 // Released: `npm run build:cli` compiles it to plain JavaScript (dist/client/bin.js), which runs on Node 20 or newer.
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { parse } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCli } from "./cli.ts";
 import { SENDER, SENDER_LIMIT_MS, sendSignOff } from "./hook.ts";
@@ -20,6 +21,13 @@ if (hook && process.argv[3] === SENDER) {
   process.on("uncaughtException", end);
   process.on("unhandledRejection", end);
   setTimeout(end, SENDER_LIMIT_MS);
+  // It starts in the user's project, and Windows cannot delete a folder that a process works in. So it leaves, for the one folder
+  // that is always there and in nobody's project. Not with spawn's `cwd`: execArgv may name a loader relative to the project.
+  try {
+    process.chdir(parse(process.execPath).root);
+  } catch {
+    // The sign-off matters more.
+  }
   await sendSignOff(process.env);
   end();
 }

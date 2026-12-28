@@ -2,6 +2,8 @@
 
 One developer, one agent: from a new tenant to Claude Code claiming and releasing a file. The target is **10 minutes or less**. It has not been timed by anyone other than the author; the timed run is tracked in [#86](https://github.com/HapkidoNinja/AgentLockManager/issues/86).
 
+Were you invited to try a hosted deployment, and want to see two agents and a Slack message? Follow [First test](first-test.md) instead.
+
 This path is **advisory**: nothing here stops an edit made without a lease. For the GitHub merge check, more agents and troubleshooting, use the [onboarding runbook](onboarding.md), which also lists [what enforces what](onboarding.md#read-this-first-what-enforces-what).
 
 **You need**

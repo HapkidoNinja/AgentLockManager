@@ -4,7 +4,7 @@ For a design partner joining a shared, hosted Agent Lock Manager deployment. It 
 
 **This runbook has not been dry-run by anyone other than its author yet.** That dry run, and its timing, are tracked in [#86](https://github.com/HapkidoNinja/AgentLockManager/issues/86). The 30 minutes is a target, not a measurement.
 
-Just one developer and one agent, without GitHub? Use the [10-minute quickstart](quickstart.md).
+Just one developer and one agent, without GitHub? Use the [10-minute quickstart](quickstart.md). Invited to try it out with a one-time code? [First test](first-test.md) goes from the code to two agents, one file and a Slack message.
 
 ## Read this first: what enforces what
 
@@ -55,7 +55,7 @@ These are not part of the 30 minutes.
    curl -i $ALM_URL/v1/workspaces/x/state       # 404: hosted mode is on (401 means it is off)
    curl -i $ALM_URL/github/webhook              # 405: the GitHub App is configured (404 means it is not)
    ```
-5. Get the CLI tarball, `agent-lock-manager-cli-<version>.tgz`, to the partner. It comes from a GitHub Release for a `v*` tag. **No release has been published yet** ([how to publish one](client.md#publish-a-release)), so until there is one, build it from a clone with `npm ci && npm run build:cli` (it lands in `build/`) and send it.
+5. Check that the CLI version you want the partner to install is on the [Releases page](https://github.com/HapkidoNinja/AgentLockManager/releases) ([how to publish one](client.md#publish-a-release)), and tell them its number. They install it from there in step 7.
 
 ### Partner
 
@@ -278,7 +278,8 @@ A named agent also declares its leases: one line `ALM-Fence: <lease key> <fencin
 ## 7. Developer: install the CLI
 
 ```bash
-npm install -g ./agent-lock-manager-cli-<version>.tgz
+V=0.1.0    # the version the operator named
+npm install -g https://github.com/HapkidoNinja/AgentLockManager/releases/download/v$V/agent-lock-manager-cli-$V.tgz
 alm --version
 export ALM_URL=https://<the deployment> ALM_TENANT=acme ALM_WORKSPACE=octo.app
 read -rs ALM_TOKEN; export ALM_TOKEN      # paste the agent token
