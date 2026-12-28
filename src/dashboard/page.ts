@@ -91,8 +91,6 @@ const PAGE = /* html */ `<!DOCTYPE html>
   /* Revoking agents (docs/issues/149): a tick box in each row, one button above the list, and one dialog. */
   .bar { margin: 0 0 8px; }
   #revoke-note:empty { margin: 0; }
-  #signed-off { margin-top: 12px; }
-  #signed-off summary { cursor: pointer; color: var(--muted); }
   .tick { width: 1%; white-space: nowrap; }
   .tick label { display: block; }
   .tick input { display: inline-block; margin: 0; vertical-align: middle; }
@@ -121,7 +119,6 @@ const PAGE = /* html */ `<!DOCTYPE html>
     .tick label { min-width: 44px; min-height: 44px; padding: 10px 0; }
     .tick input { width: 20px; height: 20px; }
     .bar button, .actions button { min-height: 44px; }
-    #signed-off summary { padding: 12px 0; min-height: 44px; }
   }
   /* Narrow screens: each agent is a block, so nothing of it is off to the side. */
   @media (max-width: 700px) {
@@ -165,7 +162,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .reach.active { color: var(--ok); border-color: var(--ok); }
   .reach.quiet { color: var(--warn); border-color: var(--warn); }
   .reach.dark { color: #fff; border-color: var(--idle); background: var(--idle); }
-  .reach.unseen, .reach.signed_off { color: var(--muted); }
+  .reach.unseen { color: var(--muted); }
+  .reach.signed_off { color: var(--muted); background: var(--panel); }
   tr.ev-agent_dark td.ev, tr.ev-agent_signed_off td.ev { color: var(--muted); }
   tr.ev-agent_back td.ev { color: var(--ok); }
   .conf { display: inline-block; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line); font-size: 11px; }
@@ -206,14 +204,6 @@ const PAGE = /* html */ `<!DOCTYPE html>
       <thead><tr><th id="agents-tick" class="tick" hidden><label><input type="checkbox" id="tick-all" aria-label="Select all agents"><span class="words"> Select all</span></label></th><th>Agent</th><th>State</th><th>Last contact</th><th>Leases held</th></tr></thead>
       <tbody id="agents"><tr><td colspan="5" class="empty">No data yet.</td></tr></tbody>
     </table></div>
-    <details id="signed-off" hidden>
-      <summary id="signed-off-count"></summary>
-      <p class="hint">These agents said that they are done for now, and hold nothing. The next request brings an agent back to the list above.</p>
-      <div class="scroll"><table class="agents">
-        <thead><tr><th id="off-tick" class="tick" hidden><label><input type="checkbox" id="tick-all-off" aria-label="Select all signed-off agents"><span class="words"> Select all</span></label></th><th>Agent</th><th>State</th><th>Signed off</th><th>Leases held</th></tr></thead>
-        <tbody id="agents-off"></tbody>
-      </table></div>
-    </details>
   </section>
   <section>
     <h2>Holds by agent</h2>
@@ -534,42 +524,31 @@ const PAGE = /* html */ `<!DOCTYPE html>
     agentRows.set(id, row);
     return row;
   }
-  // The agents in one of the two lists: those that signed off, or the others.
-  function listed(off) { return Array.from(agentRows.keys()).filter(function (id) { return agentRows.get(id).off === off; }); }
-  function ticked(ids) { return ids.filter(function (id) { return selected.has(id); }).length; }
-  function renderTickAll(all, ids) {
-    var n = ticked(ids);
-    all.checked = n > 0 && n === ids.length;
-    all.indeterminate = n > 0 && n < ids.length;
-    all.disabled = ids.length === 0;
-  }
-  // Only the reader ticks. The number on the button is the number of agents the dialog will name, from both lists.
+  // Only the reader ticks. The number on the button is the number of agents the dialog will name.
   function renderTicks() {
     agentRows.forEach(function (row, id) { row.box.checked = selected.has(id); });
-    var off = listed(true), n = selected.size, offTicked = ticked(off);
-    renderTickAll($("tick-all"), listed(false));
-    renderTickAll($("tick-all-off"), off);
-    $("signed-off").hidden = off.length === 0;
-    // The list is collapsed, so its line says if something in it is ticked.
-    setText($("signed-off-count"), "Signed off (" + off.length + ")" + (offTicked ? ", " + offTicked + " ticked" : ""));
-    $("agents-tick").hidden = $("off-tick").hidden = $("revoke-bar").hidden = !mayRevoke;
+    var all = $("tick-all"), n = selected.size;
+    all.checked = n > 0 && n === agentRows.size;
+    all.indeterminate = n > 0 && n < agentRows.size;
+    all.disabled = agentRows.size === 0;
+    $("agents-tick").hidden = $("revoke-bar").hidden = !mayRevoke;
     setText($("revoke-ticked"), "Revoke (" + n + ")");
     $("revoke-ticked").disabled = n === 0;
   }
   function renderAgents() {
     var body = $("agents"), r = view.reachability;
     if (!r || !Array.isArray(r.agents) || !r.agents.length) {
-      agentRows = new Map(); selected = new Set(); renderTicks(); replace($("agents-off"), []);
+      agentRows = new Map(); selected = new Set(); renderTicks();
       var td = el("td", "empty", ["No agents registered."]); td.colSpan = 5; replace(body, [el("tr", null, [td])]); return;
     }
     $("reach-thresholds").textContent = "quiet after " + dur(Math.round(r.quietAfterMs / 1000)) + " without contact, inactive after " + dur(Math.round(r.darkAfterMs / 1000));
     var now = factsOf(r, view.leases, view.waits);
     agentRows.forEach(function (_row, id) { if (!now.agents.has(id)) { agentRows.delete(id); selected.delete(id); } });
-    var shown = [], off = [];
-    r.agents.forEach(function (a) {
-      var state = reachState(a, r), row = agentRow(a.agentId), signedOff = state === "signed_off";
-      var contact = signedOff ? ago(a.signedOffAt) : typeof a.lastContactAt === "number" ? [ago(a.lastContactAt), a.via ? " via " + String(a.via) : ""].join("") : "never";
-      var title = typeof a.darkSince === "number" ? "recorded inactive at " + new Date(a.darkSince).toISOString() : signedOff ? "signed off at " + new Date(a.signedOffAt).toISOString() : "";
+    // In the service's order: agents that signed off come after all the others.
+    var rows = r.agents.map(function (a) {
+      var state = reachState(a, r), row = agentRow(a.agentId);
+      var contact = typeof a.lastContactAt === "number" ? [ago(a.lastContactAt), a.via ? " via " + String(a.via) : ""].join("") : "never";
+      var title = typeof a.darkSince === "number" ? "recorded inactive at " + new Date(a.darkSince).toISOString() : typeof a.signedOffAt === "number" ? "signed off at " + new Date(a.signedOffAt).toISOString() : "";
       var held = Array.isArray(a.leases) ? a.leases : [];
       setText(row.name, agentLabel(a.agentId));
       row.reach.className = "reach " + state;
@@ -579,19 +558,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
       setText(row.held, held.map(function (l) { return String(l.key); }).join(", "));
       row.tick.hidden = !mayRevoke;
       row.box.ariaLabel = "Select " + agentLabel(a.agentId);
-      row.off = signedOff && !held.length; // one that holds something is never out of sight
-      (row.off ? off : shown).push(row.tr);
+      return row.tr;
     });
-    if (!shown.length) { var none = el("td", "empty", ["Every agent has signed off."]); none.colSpan = 5; shown.push(el("tr", null, [none])); }
-    var focused = document.activeElement;
-    place(body, shown);
-    place($("agents-off"), off);
+    place(body, rows);
     renderTicks();
-    // A row that moved to the other list takes the focus with it, or leaves it on that list's line while it is collapsed.
-    if (focused && focused !== document.activeElement && $("agents-off").contains(focused)) {
-      focused.focus({ preventScroll: true });
-      if (focused !== document.activeElement) $("signed-off-count").focus({ preventScroll: true });
-    }
   }
 
   // ----- Revoking agents (docs/issues/149) -----
@@ -846,13 +816,10 @@ const PAGE = /* html */ `<!DOCTYPE html>
   }
 
   $("revoke-ticked").addEventListener("click", askRevoke);
-  // Each box is for its own list: ticking what is in sight ticks nothing in the collapsed one.
-  [["tick-all", false], ["tick-all-off", true]].forEach(function (box) {
-    $(box[0]).addEventListener("change", function () {
-      var ids = listed(box[1]), all = ticked(ids) < ids.length;
-      ids.forEach(function (id) { if (all) selected.add(id); else selected.delete(id); });
-      renderTicks();
-    });
+  $("tick-all").addEventListener("change", function () {
+    var all = selected.size < agentRows.size;
+    selected = new Set(all ? agentRows.keys() : []);
+    renderTicks();
   });
   $("revoke-go").addEventListener("click", goRevoke);
   $("revoke-cancel").addEventListener("click", function () {

@@ -257,30 +257,21 @@ describe("dashboard page: revoking agents (issue 149)", () => {
     expect(action(page).map((td) => td.hidden)).toEqual([false, false]);
   });
 
-  it("lists agents that signed off apart, collapsed, with no warning, and moves the same row back when one returns (issue 148)", async () => {
+  it("shows agents that signed off in the same table, in the service's order, and keeps the row when one returns (issue 148)", async () => {
     const { html } = await servedPage();
-    expect(html).toMatch(/<details id="signed-off" hidden>/); // not open
+    expect(html).not.toContain("<details id=\"signed-off\"");
     const page = runPage(html);
     const now = Date.now();
     const show = (...agents: object[]) => page.frame(snapshot({ mayRevoke: true, reachability: { ...reachability, serverTime: now, agents } }));
-    show(agent("d1", "dark", { lastContactAt: 1 }));
-    expect(page.node("signed-off").hidden).toBe(true);
-    const off = { lastContactAt: now - 60_000, signedOffAt: now - 60_000 };
-    show(agent("d1", "dark", { lastContactAt: 1 }), agent("s1", "signed_off", off));
-    expect(page.rows("agents").map((r) => r[1])).toEqual(["<b>d1</b> (d1)"]);
-    expect(page.rows("agents-off").map((r) => r.slice(1, 3))).toEqual([["<b>s1</b> (s1)", "signed off"]]);
-    expect(page.rows("agents-off")[0][3]).toMatch(/^(1m|60s|1 min|59s)/);
-    expect([page.node("signed-off").hidden, page.node("signed-off-count").textContent]).toEqual([false, "Signed off (1)"]);
-    const row = page.node("agents-off").children[0];
-    show(agent("s1", "active", { lastContactAt: now }));
-    expect(page.node("agents").children).toEqual([row]);
-    expect([page.node("signed-off").hidden, page.rows("agents-off")]).toEqual([true, []]);
-    show(agent("s1", "signed_off", off));
-    expect(page.rows("agents")).toEqual([["Every agent has signed off."]]);
-    // One that somehow holds something is never tucked away.
-    show(agent("s1", "signed_off", { ...off, leases: [{ key: "migrations", mode: "exclusive", fencingToken: 1 }] }));
-    expect(page.rows("agents")).toHaveLength(1);
-    expect(page.node("signed-off").hidden).toBe(true);
+    show(agent("d1", "dark", { lastContactAt: 1 }), agent("s1", "signed_off", { lastContactAt: 1, via: "sign_off", signedOffAt: 1 }));
+    // However long ago it was, the page's own clock never makes it inactive.
+    page.tick();
+    expect(page.rows("agents").map((r) => r.slice(1, 3))).toEqual([["<b>d1</b> (d1)", "inactive"], ["<b>s1</b> (s1)", "signed off"]]);
+    expect(action(page).map((td) => td.hidden)).toEqual([false, false]);
+    const row = page.node("agents").children[1];
+    show(agent("s1", "active", { lastContactAt: now }), agent("d1", "dark", { lastContactAt: 1 }));
+    expect(page.node("agents").children[0]).toBe(row);
+    expect(page.rows("agents")[0][2]).toBe("active");
   });
 
   it("puts its token in the Authorization header only", async () => {
