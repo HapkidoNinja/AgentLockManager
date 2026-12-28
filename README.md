@@ -6,7 +6,7 @@
 
 > Status: early prototype (v0.1). The coordination engine, MCP server, live dashboard, CLI client and GitHub merge check are built and tested. See [Known limitations](#known-limitations) and the [roadmap](docs/roadmap.md).
 
-**New here?** Follow the [10-minute quickstart](docs/quickstart.md) (one developer, one agent) or the [onboarding runbook](docs/onboarding.md) (a team on a shared deployment, with the GitHub merge check).
+**New here?** Follow the [first test](docs/first-test.md) (you were sent a one-time code: two agents, one file, one Slack message), the [10-minute quickstart](docs/quickstart.md) (one developer, one agent) or the [onboarding runbook](docs/onboarding.md) (a team on a shared deployment, with the GitHub merge check).
 
 ## Why
 
@@ -201,6 +201,7 @@ Secrets are shown once. Only their hashes are stored. Revoking an agent's last t
 
 ## Documentation
 
+- [docs/first-test.md](docs/first-test.md): for an invited tester, from the one-time code to a Slack message about a waiting agent.
 - [docs/quickstart.md](docs/quickstart.md): from nothing to a first claim in Claude Code.
 - [docs/onboarding.md](docs/onboarding.md): the runbook for a new team: enrollment, GitHub App, tokens, CLI, troubleshooting and recovery.
 - [docs/design.md](docs/design.md): the model, invariants, identity, tenants, path resources, fencing, probes, merge check, expiry.

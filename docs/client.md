@@ -117,8 +117,8 @@ Claiming one key at a time in a plain-sorted order gets `rank_violation`; its `m
 Each release (a `v*` tag) attaches `agent-lock-manager-cli-<version>.tgz` to its GitHub Release. It holds the CLI built to plain JavaScript, has no dependencies and needs **Node 20 or newer**. No TypeScript, no clone.
 
 ```
-# download the tarball from the Release page, then:
-npm install -g ./agent-lock-manager-cli-<version>.tgz     # or: npm install ./agent-lock-manager-cli-<version>.tgz && npx alm ...
+V=0.1.0     # a version from https://github.com/HapkidoNinja/AgentLockManager/releases
+npm install -g https://github.com/HapkidoNinja/AgentLockManager/releases/download/v$V/agent-lock-manager-cli-$V.tgz
 alm --version
 export ALM_URL=https://<your-worker> ALM_WORKSPACE=my-repo ALM_TOKEN=alm_...
 alm claim migrations --ttl 10m -- npm run migrate
@@ -147,6 +147,7 @@ Pushing a `v*` tag publishes; nothing else does. From an up-to-date `main` with 
    ```
 3. The release workflow (`.github/workflows/release.yml`) refuses a tag that does not match, runs the tests, builds the tarball once, runs it on Linux, macOS and Windows with Node 20 and 24 (`cli-package.yml`), and only then creates the GitHub Release with that same tarball.
 4. Check the published file: `gh release download v<version> --pattern '*.tgz'`, then `node scripts/smoke-cli.mjs <file> --live` with a staging agent token.
+5. Check it as a new user gets it: run the workflow **Release check** by hand (Actions, or `gh workflow run release-check.yml -f version=<version>`). On fresh Linux, macOS and Windows machines with Node 20 and no clone, it installs the file from the release address and runs `alm --version`, `alm help` and both Claude Code hooks. It needs no secrets.
 
 If the workflow fails, no Release exists. Fix `main`, delete the tag (`git push origin :v<version>` and `git tag -d v<version>`) and tag again. Once a Release exists, don't move its tag: release a new version.
 
@@ -170,7 +171,7 @@ npm run alm -- claim migrations --ttl 10m -- npm run migrate
 | `alm heartbeat` | Refreshes your leases. |
 | `alm release <leaseId>` | Releases one lease. |
 | `alm takeover <leaseId> [--probe-confirmed-free]` | Asks for a takeover. Prints the result, and on stderr how the resource was confirmed free: by the service's probe (with its latency) or client-asserted. Where the workspace has a probe for the resource, the service asks it and ignores the flag. Elsewhere, only pass the flag if you checked that the resource is free. |
-| `alm state`, `alm ledger [--since N]` | Print JSON. In all JSON that `alm` prints, characters that people cannot see are escaped, such as `\u00ad`; the values stay the same. In messages on stderr they show as codes, such as `<U+00AD>`. |
+| `alm state`, `alm ledger [--since N]` | Print JSON. In all JSON that `alm` prints, characters that people cannot see are escaped, such as `\u00ad`; the values stay the same. In messages on stderr and in the lines of `alm doctor` they show as codes, such as `<U+00AD>`. |
 | `alm agents [<agentId>]` | Prints JSON: which agents are active, quiet, dark, unseen or signed off, their last contact and live leases. |
 | `alm sign-off [<leaseId>...]` | This agent is done for now: ends its waits, and it is not shown as gone dark. Releases the leases named. While it holds any other, nothing changes: it prints them and exits `1`. |
 | `alm metrics [--days N]` | Prints the [pilot metrics](pilot/metrics.md) as JSON: per calendar week and in total, for the last `N` UTC days (default 7, at most 90). Needs an admin token in `ALM_TOKEN`; an agent token is refused (exit `1`). |
