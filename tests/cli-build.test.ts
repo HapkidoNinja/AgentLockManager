@@ -1,6 +1,6 @@
 /// <reference types="node" />
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -44,7 +44,8 @@ describe("built alm CLI", () => {
     expect(run.stderr).toBe("");
     expect(run.status).toBe(0);
     expect(run.stdout).toContain(`ok: alm ${pkg.version}, 11 files`);
-  }, 60_000); // npm install and four real node processes
+    expect(run.stdout).toContain("ok: the sign-off does not keep the project folder in use");
+  }, 60_000); // npm install and about ten real node processes
 
   // docs/issues/082: the Claude Code hook must work from the built package, not only from sources.
   // A real `node dist/client/bin.js hook pretooluse` process, fed Claude Code's JSON on stdin,
@@ -115,9 +116,10 @@ describe("built alm CLI", () => {
     const nextRequest = () => new Promise<Sent>((resolve) => (onRequest = () => resolve(sent.at(-1)!)));
     const answer = ({ res }: Sent, status = 200) => void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ status: "signed_off", signedOffAt: 1, released: [] }));
     const input = JSON.stringify({ hook_event_name: "SessionEnd", reason: "other" });
-    const start = (opts: { url?: string; keepStdinOpen?: boolean; preload?: string; hook?: string; group?: boolean } = {}) => {
+    const start = (opts: { url?: string; keepStdinOpen?: boolean; preload?: string; hook?: string; group?: boolean; cwd?: string; nodeArgs?: string[] } = {}) => {
       const started = Date.now();
-      const child = spawn(process.execPath, ["--no-experimental-strip-types", ...(opts.preload ? ["--import", `data:text/javascript,${encodeURIComponent(opts.preload)}`] : []), bin, "hook", opts.hook ?? "sessionend"], {
+      const child = spawn(process.execPath, ["--no-experimental-strip-types", ...(opts.nodeArgs ?? []), ...(opts.preload ? ["--import", `data:text/javascript,${encodeURIComponent(opts.preload)}`] : []), bin, "hook", opts.hook ?? "sessionend"], {
+        cwd: opts.cwd,
         detached: opts.group ?? false,
         env: { PATH: process.env.PATH ?? "", ALM_URL: opts.url ?? url, ALM_WORKSPACE: "ws", ALM_TOKEN: "alm_agent" },
       });
@@ -151,6 +153,14 @@ describe("built alm CLI", () => {
       expect(await start({ url: "http://127.0.0.1:9" }).ended).toMatchObject(quiet);
       expect(sent.map((s) => s.line)).toEqual(Array(3).fill("POST /v1/workspaces/ws/sign-off {} Bearer alm_agent"));
 
+      // The sender leaves the project folder (scripts/smoke-cli.mjs checks that), but only once node has found what its own arguments name there.
+      const project = join(dir, "sessionend project");
+      mkdirSync(project);
+      writeFileSync(join(project, "loader.mjs"), "");
+      const loaded = nextRequest();
+      expect(await start({ cwd: project, nodeArgs: ["--import", "./loader.mjs"] }).ended).toMatchObject(quiet);
+      answer(await loaded);
+
       // The hook's own faults: one line, exit 0, and nothing sent. The same crash still blocks an edit.
       const crash = 'setTimeout(() => { throw new Error("boom"); }, 300)';
       for (const [opts, says] of [[{ keepStdinOpen: true }, /input did not arrive within 1000 ms/], [{ keepStdinOpen: true, preload: crash }, /the hook crashed \(boom\)/]] as const) {
@@ -160,7 +170,7 @@ describe("built alm CLI", () => {
         expect(r.ms).toBeLessThan(5_000); // the time the documented setup gives it
       }
       expect(await start({ keepStdinOpen: true, preload: crash, hook: "pretooluse" }).ended).toMatchObject({ code: 2 });
-      expect(sent).toHaveLength(3);
+      expect(sent).toHaveLength(4);
 
       // A closed terminal window: SIGHUP to the whole group stops neither the hook nor, later, its sender. Windows has no such signal.
       if (process.platform !== "win32") {
@@ -185,7 +195,7 @@ describe("built alm CLI", () => {
       server.closeAllConnections();
       server.close();
     }
-  }, 60_000); // about eight real node processes in turn, one of which waits for the sender's limit
+  }, 60_000); // about ten real node processes in turn, one of which waits for the sender's limit
 
   // Node cannot cancel a name lookup, and process.exit waits for it. CI must run this one, so there it is never skipped.
   const canIsolate = process.platform === "linux" && (process.env.CI !== undefined || spawnSync("sudo", ["-n", "unshare", "--net", "--mount", "true"]).status === 0);

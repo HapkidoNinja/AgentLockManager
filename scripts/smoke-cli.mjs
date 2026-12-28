@@ -46,6 +46,7 @@ const dir = mkdtempSync(join(tmpdir(), "alm smoke ")); // a space, as in many Wi
 const key = `path:.alm-smoke/${randomBytes(6).toString("hex")}`;
 const calls = [];
 let held = [];
+let unanswered; // set to a function: the next sign-off is given to it, and gets no answer
 
 // Just enough of the service for one claim: grant, release, state.
 const server = createServer((req, res) => {
@@ -54,6 +55,7 @@ const server = createServer((req, res) => {
   req.on("end", () => {
     const route = req.url.replace("/v1/workspaces/smoke/", "");
     calls.push(route);
+    if (route === "sign-off" && unanswered) return unanswered(res);
     const input = body ? JSON.parse(body) : {};
     let answer = { error: "not_found" };
     if (req.headers.authorization !== "Bearer smoke") res.statusCode = 401;
@@ -100,10 +102,10 @@ try {
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     env = { ...process.env, ALM_URL: `http://127.0.0.1:${server.address().port}`, ALM_WORKSPACE: "smoke", ALM_TOKEN: "smoke", ALM_TENANT: "" };
   }
-  const shim = process.platform === "win32" ? "node_modules\\.bin\\alm.cmd" : "node_modules/.bin/alm";
-  const alm = (args, input) =>
+  const shim = process.platform === "win32" ? "alm.cmd" : "alm";
+  const alm = (args, input, cwd = dir) =>
     new Promise((resolve, reject) => {
-      const child = spawn(`${shim} ${args}`, { cwd: dir, env, shell: true, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(`"${join(dir, "node_modules", ".bin", shim)}" ${args}`, { cwd, env, shell: true, stdio: ["pipe", "pipe", "pipe"] });
       child.stdin.on("error", () => {}); // a command that ends without reading it
       child.stdin.end(input && JSON.stringify(input));
       let stdout = "";
@@ -151,11 +153,30 @@ try {
     for (let i = 0; i < 100 && !calls.includes("sign-off"); i++) await new Promise((r) => setTimeout(r, 100)); // a second process sends it
     assert.deepEqual(calls.slice(3), ["heartbeat", "heartbeat", "sign-off"]);
     console.log("ok: both Claude Code hooks");
+
+    // The process that signs off outlives the session, for seconds if the service does not answer. Windows cannot delete a
+    // folder that a process works in, so it must have left the project by the time it asks. No retry here: that would hide it.
+    const project = mkdtempSync(join(tmpdir(), "alm project "));
+    const asked = new Promise((resolve) => (unanswered = resolve));
+    const ended = await alm("hook sessionend", { hook_event_name: "SessionEnd", reason: "other" }, project);
+    assert.deepEqual([ended.code, ended.stderr], [0, ""]);
+    const waiting = await Promise.race([asked, new Promise((r) => setTimeout(r, 10_000))]);
+    assert.ok(waiting, "the second process asked to sign off");
+    let refused;
+    try {
+      rmSync(project, { recursive: true });
+    } catch (error) {
+      refused = error.code;
+    }
+    assert.equal(refused, undefined, "the project folder can be deleted while the sign-off waits for an answer");
+    assert.equal(waiting.closed, false, "the second process was still waiting");
+    console.log("ok: the sign-off does not keep the project folder in use");
   }
 
   console.log(`ok: alm ${pkg.version}, ${files.length} files, on ${process.platform} with Node ${process.version}`);
   console.log(`ok: claimed and released ${key} (fencing token ${token}) on ${live ? new URL(env.ALM_URL).origin : "the local stand-in"}`);
 } finally {
   server.close();
+  server.closeAllConnections();
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }
