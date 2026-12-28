@@ -251,10 +251,10 @@ describe("engine input limits", () => {
     expect(inputError(() => engine.claim({ agentId: a, key: "migrations", ttlMs: 0, nonce: nonce() })).field).toBe("ttlMs");
     expect(inputError(() => engine.claim({ agentId: a, key: "migrations", ttlMs: LIMITS.maxTtlMs + 1, nonce: nonce() })).field).toBe("ttlMs");
     expect(inputError(() => engine.claim({ agentId: a, key: "migrations", ttlMs: 1.5e3 + 0.5, nonce: nonce() })).field).toBe("ttlMs");
-    expect(inputError(() => engine.claim({ agentId: a, key: "migrations", etaAt: Number.NaN, nonce: nonce() })).field).toBe("etaAt");
+    expect(inputError(() => engine.claim({ agentId: a, key: "migrations", etaMs: Number.NaN, nonce: nonce() })).field).toBe("etaMs");
     expect(inputError(() => engine.claim({ agentId: a, key: "migrations", nonce: "n".repeat(LIMITS.nonce + 1) })).field).toBe("nonce");
     expect(inputError(() => engine.claim({ agentId: a, key: "migrations", nonce: "" })).field).toBe("nonce");
-    expect(inputError(() => engine.heartbeat(a, "soon" as any)).field).toBe("etaAt");
+    expect(inputError(() => engine.heartbeat(a, { etaMs: "soon" } as any)).field).toBe("etaMs");
     expect(ledgerLength()).toBe(before);
   });
 

@@ -94,6 +94,21 @@ const WAIT_RULE =
   `it lapses ${WAIT_LIMITS.lapseMs / 60_000} minutes after your last such claim. If you stop before \`granted\`, call \`withdraw_wait\`. ` +
   "A wait gives no priority. `wait.notifiedAt`: a person has been told. `wait.notRecorded`: nobody will be told.";
 
+/** A holder's estimate of how much longer it needs (docs/design.md "Finish times"). In minutes: models are poor at absolute times. */
+const etaMinutes = z
+  .number()
+  .int()
+  .min(1)
+  .max(LIMITS.maxEtaMs / 60_000)
+  .optional()
+  .describe("How many more minutes you expect to need. An estimate for agents that wait for you; it never ends your lease. If it changes, give a new one with `heartbeat`.");
+const etaMs = (minutes: number | undefined) => (minutes === undefined ? undefined : minutes * 60_000);
+
+/** What a waiter reads in a refusal. */
+const HOLDER_RULE =
+  "Each of the `holders` has `heldMs`, how long ago it was granted its lease, and `etaInMs`, how much longer it expects to need by its own estimate: " +
+  "negative means overdue, absent means that it gave none. It is no promise, and overdue does not free the resource.";
+
 /** `wait` in a claim. Strict, so that a time or a misspelt field is refused and not dropped. */
 const waitAsk = z
   .strictObject({
@@ -164,7 +179,7 @@ export const TOOLS = [
       "Shared to exclusive is granted only if nobody else holds it right now; otherwise the result is `upgrade_conflict`: you keep your shared lease, " +
       "and must not retry the upgrade while holding it. Release your shared lease, then claim exclusive (in rank order, waiting on `conflict` as usual). " +
       "To claim several resources, use `claim_batch`, which orders them for you; `rank_violation` carries a `message` naming the key that should have come first. " +
-      `${WAIT_RULE} ${DATA_RULE}`,
+      `${HOLDER_RULE} ${WAIT_RULE} ${DATA_RULE}`,
     inputSchema: z.object({
       key: resourceKey,
       mode: z.enum(["exclusive", "shared"]).optional().describe("Defaults to exclusive. Shared leases coexist with other shared leases."),
@@ -180,17 +195,19 @@ export const TOOLS = [
         .max(LIMITS.purpose)
         .optional()
         .describe("What you are doing, shown to other agents as data. One line of plain text; no control or invisible characters."),
+      etaMinutes,
       wait: waitAsk,
       nonce,
     }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    toCall: ({ key, mode, ttlSeconds, purpose, wait, nonce: given }, ctx) => ({
+    toCall: ({ key, mode, ttlSeconds, purpose, etaMinutes, wait, nonce: given }, ctx) => ({
       method: "POST",
       path: "claim",
       body: {
         key,
         mode,
         ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000,
+        etaMs: etaMs(etaMinutes),
         purpose,
         wait: wait && { pingAfterMs: wait.pingAfterSeconds === undefined ? undefined : wait.pingAfterSeconds * 1000 },
         nonce: given ?? ctx.newNonce(),
@@ -257,13 +274,14 @@ export const TOOLS = [
         .max(LIMITS.purpose)
         .optional()
         .describe("What you are doing, shown to other agents as data. One line of plain text; no control or invisible characters."),
+      etaMinutes,
       nonce,
     }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    toCall: ({ keys, mode, ttlSeconds, purpose, nonce: given }, ctx) => ({
+    toCall: ({ keys, mode, ttlSeconds, purpose, etaMinutes, nonce: given }, ctx) => ({
       method: "POST",
       path: "claim/batch",
-      body: { keys, mode, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, purpose, nonce: given ?? ctx.newNonce() },
+      body: { keys, mode, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, etaMs: etaMs(etaMinutes), purpose, nonce: given ?? ctx.newNonce() },
     }),
   }),
 
@@ -284,10 +302,10 @@ export const TOOLS = [
     description:
       "Refreshes every live lease you hold. Call it about once a minute while you work: a lease without heartbeats expires after its TTL, " +
       "and a lease whose heartbeat is stale can be taken over. Any call you make also tells other agents you are reachable (see `reachability`). " +
-      "It does not keep a wait alive (see `claim`).",
-    inputSchema: z.object({}),
+      "It does not keep a wait alive (see `claim`). Give `etaMinutes` when you know, or when it has changed, how much longer you need: it applies to all your leases.",
+    inputSchema: z.object({ etaMinutes }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    toCall: () => ({ method: "POST", path: "heartbeat", body: {} }),
+    toCall: ({ etaMinutes }) => ({ method: "POST", path: "heartbeat", body: { etaMs: etaMs(etaMinutes) } }),
   }),
 
   tool({
@@ -344,13 +362,14 @@ export const TOOLS = [
     inputSchema: z.object({
       reason: z.string().min(1).max(LIMITS.purpose).describe("Required: the destructive operation, for example `drop legacy tables in prod`. One line of plain text."),
       ttlSeconds: z.number().int().positive().max(600).optional().describe("Lifetime without a heartbeat, in seconds. At most 600; defaults to 300."),
+      etaMinutes,
       nonce,
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    toCall: ({ reason, ttlSeconds, nonce: given }, ctx) => ({
+    toCall: ({ reason, ttlSeconds, etaMinutes, nonce: given }, ctx) => ({
       method: "POST",
       path: "escalate",
-      body: { reason, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, nonce: given ?? ctx.newNonce() },
+      body: { reason, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, etaMs: etaMs(etaMinutes), nonce: given ?? ctx.newNonce() },
     }),
   }),
 
@@ -360,6 +379,7 @@ export const TOOLS = [
     description:
       "Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose), and `escalation` when a workspace escalation is live. " +
       "`waits`: agents that said they are waiting. `blockedBy` names the leases in each one's way: if one is yours, others need what you hold. " +
+      "`etaAt`: when a holder expects to be done, by its own estimate; compare it with `serverTime`. " +
       `${DATA_RULE}`,
     inputSchema: z.object({}),
     annotations: { readOnlyHint: true, openWorldHint: false },

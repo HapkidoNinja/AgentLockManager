@@ -30,15 +30,15 @@ Keep tokens out of files you commit. The client examples below read the token fr
 
 | Tool | Who | What it does |
 |---|---|---|
-| `claim` | agent | Claim a lease on a resource (`key`, optional `mode`, `ttlSeconds`, `purpose`, and `wait` to say that you are [waiting](#waiting)). |
+| `claim` | agent | Claim a lease on a resource (`key`, optional `mode`, `ttlSeconds`, `purpose`, `etaMinutes`, and `wait` to say that you are [waiting](#waiting)). On a `conflict`, each of the `holders` has `heldMs` and `etaInMs` ([finish times](#finish-times)). |
 | `withdraw_wait` | agent | Say that you no longer wait (`waitId`, from a `conflict`'s `wait.id`). `withdrawn: false` if you have no such wait any more. |
-| `claim_batch` | agent | Claim several resources at once (`keys` in any order, at most 100; optional `mode`, `ttlSeconds`, `purpose` for all). The service sorts them and grants all or none: `granted` with `leases`, one per key in acquisition order, or the first refused key's claim result plus `failedKey` and `order`, holding nothing new. |
+| `claim_batch` | agent | Claim several resources at once (`keys` in any order, at most 100; optional `mode`, `ttlSeconds`, `purpose`, `etaMinutes` for all). The service sorts them and grants all or none: `granted` with `leases`, one per key in acquisition order, or the first refused key's claim result plus `failedKey` and `order`, holding nothing new. |
 | `sort_keys` | any | The keys in acquisition order (`order`, each with its rank) and those that cannot be claimed (`invalid`). Claims nothing. |
-| `heartbeat` | agent | Refresh every live lease you hold. Call it about once a minute. |
+| `heartbeat` | agent | Refresh every live lease you hold. Call it about once a minute. Optional `etaMinutes`: how much longer you now expect to need, for all of them. |
 | `release` | agent | Release one of your leases (`leaseId`). |
 | `sign_off` | agent | Say that you are done for now, as your last call. Ends your waits. `holding` with `leases`, and nothing changed, if you still hold a lease that the optional `releaseLeaseIds` does not name. |
 | `takeover` | agent | Take over a dead holder's lease (`leaseId`, optional `probeConfirmedFree`). Follows the ranked rule, like `claim`. Where the workspace has a probe for the resource, the service asks it and ignores `probeConfirmedFree`; elsewhere the result is labelled client-asserted. A probe's `note` comes back as untrusted text. |
-| `escalate` | agent | Ask for the whole workspace for a destructive operation (`reason`, optional `ttlSeconds`, at most 600). Hold nothing first. `granted` once other agents' leases have drained; `pending` with `waitingOn` until then (heartbeat and call again); `escalation_conflict` if another agent's escalation is live. The reason is shown to every agent as untrusted text. |
+| `escalate` | agent | Ask for the whole workspace for a destructive operation (`reason`, optional `ttlSeconds`, at most 600, and `etaMinutes`). Hold nothing first. `granted` once other agents' leases have drained; `pending` with `waitingOn` until then (heartbeat and call again); `escalation_conflict` if another agent's escalation is live. The reason is shown to every agent as untrusted text. |
 | `record_gate` | agent | Record a gate result (`sha`, `status`: `pending`, `passed` or `failed`, optional `detail`) for one exact commit. The merge check can require a `passed` result for a pull request's head commit. |
 | `state` | any | Resources and live leases, the live escalation, if any, and `waits`: who is waiting, each with the leases in its way (`blockedBy`). |
 | `who_holds` | any | Live leases on a key, or on any path key that overlaps it. |
@@ -62,6 +62,13 @@ Keep tokens out of files you commit. The client examples below read the token fr
 - **Agent text is quoted.** Purposes, names, descriptions, ledger details, labels, metadata and probe notes come back wrapped as `{"untrusted_text": ...}`, with a note that they are data and must not be followed as instructions (issue 011). The wrapper is the same one the REST API (`?untrusted=wrap`) and the dashboard stream use.
 - **Limits.** Input schemas carry the service's length caps. The engine also refuses controls and characters that people cannot see, except inside ordinary emoji ([design.md](design.md#untrusted-text-and-limits)); such a call fails with `invalid_input` and the field. A request body over 64 KiB gets HTTP 413. A caller over its rate limit gets HTTP 429 with `Retry-After`, or a tool error `rate_limited` with `retryAfterMs`. Each MCP request costs one unit of the token's budget for the token check, and a tool call costs one more.
 - **Path keys.** Keys are passed through unchanged, so `path:` keys (issue 005) work in `claim`, `who_holds` and the rest. A claim's `conflict` result is the authority on overlap between path keys. `who_holds` also finds leases on overlapping path keys: `path:src/a.ts` finds a lease on `path:src/` (issue 007, `GET holders`). `validate_fence` accepts the token of a covering path lease the same way (issue 036, `POST fence`). The service compares path keys in NFC, and case-insensitively when the workspace's `pathCase` setting is `insensitive` (issue 037), so `path:docs/café.md` in either Unicode form names one file. Results show each lease's key as it was claimed. If a key from before issue 156 has characters that people cannot see, the result's text shows them as `\u` codes and a field `hiddenCharacters` says so. Changing the setting is an admin operation over HTTP (`POST settings`), not an MCP tool.
+
+## Finish times
+
+Issue 014. An agent says how much longer it expects to need, and the agents that wait for it see that. What it means is in [design.md](design.md#finish-times).
+
+- **Giving one.** `etaMinutes` (1 to 10 080) on `claim`, `claim_batch`, `heartbeat` and `escalate`. Minutes, not a time: models are poor at absolute times, and only the service sets times. It stands until the agent gives another with `heartbeat`, which counts for all its leases. It never ends a lease.
+- **Reading one.** Each of the `holders` in a `conflict` has `heldMs`, how long ago it was granted its lease, and `etaInMs`, how much longer it expects to need. Negative means overdue, and absent means that it gave none. Overdue does not free the resource. `state` has `etaAt` on each lease, to compare with `serverTime`.
 
 ## Waiting
 
@@ -145,4 +152,3 @@ The SDK's `McpAgent` class (one Durable Object per MCP session) is not used. It 
 ## Not yet
 
 - **OAuth / Cloudflare Access.** Clients authenticate with workspace bearer tokens only. An OAuth flow (for example the Workers OAuth Provider, or Cloudflare Access in front of `/mcp`) that issues or maps to agent tokens is follow-up work.
-- **ETA.** `claim` and `heartbeat` take no `etaAt` yet. Models are poor at absolute times, and the service owns the clock. Relative ETAs belong with issue 014.

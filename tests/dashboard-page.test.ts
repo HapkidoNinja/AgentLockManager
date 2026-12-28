@@ -27,8 +27,9 @@ function runPage(html: string) {
     children: FakeNode[] = [];
     text = "";
     [key: string]: unknown;
-    append(...nodes: FakeNode[]) { this.children.push(...nodes); }
-    replaceChildren(...nodes: FakeNode[]) { this.children = nodes; this.text = ""; }
+    // As in a browser, what is not a node becomes text, null included.
+    append(...nodes: unknown[]) { this.children.push(...nodes.map((c) => (c instanceof FakeNode ? c : Object.assign(new FakeNode(), { text: String(c) })))); }
+    replaceChildren(...nodes: unknown[]) { this.children = []; this.text = ""; this.append(...nodes); }
     addEventListener() {}
     set innerHTML(_: string) { throw new Error("the page must not parse HTML"); }
     set outerHTML(_: string) { throw new Error("the page must not parse HTML"); }
@@ -355,6 +356,41 @@ describe("dashboard page: revoking agents (issue 149)", () => {
     // Revocation is the only change the page can make.
     expect(script.match(/"POST", "[^"]*"/g)).toEqual(['"POST", "revoke"']);
     expect(script.match(/method: "POST"/g)).toHaveLength(1); // the socket's ticket
+  });
+});
+
+describe("dashboard page: finish times (issue 014)", () => {
+  const MIN = 60_000;
+  /** The class and text of the estimate under a node, however deep; undefined if there is none. */
+  function estimate(node: any): [string, string] | undefined {
+    if (node.title === "The holder's own estimate. The lease does not end by it.") return [node.className ?? "", node.textContent];
+    for (const c of node.children) { const found = estimate(c); if (found) return found; }
+    return undefined;
+  }
+
+  it("shows a holder's estimate, and marks it once it is overdue, on the lease and on an escalation", async () => {
+    const p = runPage((await servedPage()).html);
+    const now = Date.now();
+    const lease = (more: object) => ({ id: "l1", agentId: "h1", key: "db", mode: "exclusive", rank: 0, fencingToken: 1, grantedAt: now - 60 * MIN, heartbeatAt: now, ttlMs: 15 * MIN, ...more });
+    const show = (l: object) => p.frame({ type: "snapshot", serverTime: now, events: [], refusals: [], resources: [{ key: "db", rank: 0 }], leases: [l], waits: [] });
+    const onLease = (more: object) => { show(lease(more)); return estimate(p.node("resources")); };
+    expect(onLease({})).toBeUndefined();
+    const [cls, text] = onLease({ etaAt: now + 12 * MIN + 30_000 })!;
+    expect(cls).toBe("");
+    expect(text).toMatch(/^ · ETA in 12m \d+s$/);
+    const [lateCls, late] = onLease({ etaAt: now - 5 * MIN })!;
+    expect(lateCls).toBe("overdue");
+    expect(late).toMatch(/^ · 5m \d+s overdue$/);
+    // A lapsed lease blocks nobody, so its estimate means nothing.
+    expect(onLease({ etaAt: now - 5 * MIN, heartbeatAt: now - 20 * MIN })).toBeUndefined();
+
+    const escalation = { key: "alm:escalation", escalation: { state: "active", requestedAt: now - 10 * MIN } };
+    show(lease(escalation));
+    expect(estimate(p.node("escalation-body"))).toBeUndefined();
+    expect(p.node("escalation-body").textContent).toMatch(/fence #1$/);
+    show(lease({ ...escalation, etaAt: now - 5 * MIN }));
+    expect(p.node("escalation").hidden).toBe(false);
+    expect(estimate(p.node("escalation-body"))?.[0]).toBe("overdue");
   });
 });
 

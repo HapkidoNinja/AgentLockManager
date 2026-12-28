@@ -64,7 +64,7 @@ describe("over HTTP", () => {
     const { lease } = await w.claim(w.a, "db", { purpose: "migrate" });
     const { status, body } = await w.call("POST", "claim", { agentId: w.b, key: "db", nonce: "n1" });
     expect(status).toBe(200);
-    expect(body).toEqual({ status: "conflict", holders: [{ agentId: w.a, key: "db", mode: "exclusive", heartbeatAt: lease.heartbeatAt }] });
+    expect(body).toEqual({ status: "conflict", holders: [{ agentId: w.a, key: "db", mode: "exclusive", heartbeatAt: lease.heartbeatAt, heldMs: expect.any(Number) }] });
     expect((await w.get("state")).waits).toEqual([]);
     expect(await w.events("wait_started")).toEqual([]);
   });

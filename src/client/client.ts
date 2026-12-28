@@ -14,9 +14,9 @@
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -136,8 +136,8 @@ export interface ClaimOptions {
   /** Lease lifetime without a heartbeat. The service default applies when omitted. */
   ttlMs?: number;
   purpose?: string;
-  /** Estimated release time, as the service's clock sees it. */
-  etaAt?: number;
+  /** How much longer you expect to need, counted from the grant. An estimate for agents that wait for you: it never ends the lease. */
+  etaMs?: number;
   /** Pass the same nonce to retry a call whose answer you never received. Generated when omitted. */
   nonce?: string;
 }
@@ -194,8 +194,8 @@ export interface ProbeDefinition {
 export interface EscalateOptions {
   /** Lifetime without a heartbeat. At most 10 minutes; the service default (5 minutes) applies when omitted. */
   ttlMs?: number;
-  /** Estimated end, as the service's clock sees it. */
-  etaAt?: number;
+  /** How much longer you expect to need, counted from the answer. An estimate for others: it never ends the escalation. */
+  etaMs?: number;
   /** Pass the same nonce to retry a call whose answer you never received. Generated when omitted. */
   nonce?: string;
 }
@@ -299,8 +299,8 @@ export class AlmClient {
    * that arrives after an abort is released. Without `waitMs` this is one `claim`.
    */
   async claimAndWait(key: string, options: WaitOptions = {}): Promise<ClaimResult> {
-    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, nonce, mode, ttlMs, purpose, etaAt } = options;
-    const claimOptions = { mode, ttlMs, purpose, etaAt };
+    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, nonce, mode, ttlMs, purpose, etaMs } = options;
+    const claimOptions = { mode, ttlMs, purpose, etaMs };
     if (waitMs <= 0) return this.claim(key, { ...claimOptions, nonce }, signal);
 
     // Every attempt carries the limit: one that leaves it out goes back to the workspace's setting.
@@ -366,9 +366,12 @@ export class AlmClient {
     return this.request<KeyOrder>("POST", "sort", { keys }, signal);
   }
 
-  /** Refreshes every live lease this agent holds and returns them. */
-  heartbeat(etaAt?: number, signal?: AbortSignal): Promise<Lease[]> {
-    return this.request<Lease[]>("POST", "heartbeat", etaAt === undefined ? {} : { etaAt }, signal);
+  /**
+   * Refreshes every live lease this agent holds and returns them. `etaMs`: how much longer you expect to need, for all
+   * of them. Without it, what you said before stands.
+   */
+  heartbeat(etaMs?: number, signal?: AbortSignal): Promise<Lease[]> {
+    return this.request<Lease[]>("POST", "heartbeat", etaMs === undefined ? {} : { etaMs }, signal);
   }
 
   /** Returns false if the lease was not held by this agent (already released, expired, or someone else's). */
@@ -423,8 +426,9 @@ export class AlmClient {
    * `nextExpiryAt`: when the earliest live lease lapses, on the service clock (absent if none).
    * `escalation`: the live workspace escalation, if any (also among `leases`). `waits`: who said they are
    * waiting, oldest first, each with the leases in its way (`blockedBy`). Absent from a service without the feature.
+   * `serverTime`: the service clock, to compare the times in the reply with, such as a lease's `etaAt`.
    */
-  state(signal?: AbortSignal): Promise<{ resources: ResourceSpec[]; leases: Lease[]; waits?: WaitView[]; nextExpiryAt?: number; escalation?: Lease }> {
+  state(signal?: AbortSignal): Promise<{ serverTime?: number; resources: ResourceSpec[]; leases: Lease[]; waits?: WaitView[]; nextExpiryAt?: number; escalation?: Lease }> {
     return this.request("GET", "state", undefined, signal);
   }
 
@@ -581,14 +585,14 @@ export class AlmClient {
   }
 
   private async acquireEscalation(reason: string, options: WithEscalationOptions): Promise<Lease> {
-    const { waitMs = 0, pollMs = 2000, signal, ttlMs, etaAt, nonce } = options;
+    const { waitMs = 0, pollMs = 2000, signal, ttlMs, etaMs, nonce } = options;
     const deadline = Date.now() + waitMs;
     let pending: Lease | undefined;
     let lastBeat = Date.now();
     try {
       for (let attempt = 0; ; attempt++) {
         // A pending result is remembered under its nonce, so each later attempt needs a new one.
-        const result = await this.escalate(reason, { ttlMs, etaAt, nonce: attempt === 0 ? nonce : undefined }, signal);
+        const result = await this.escalate(reason, { ttlMs, etaMs, nonce: attempt === 0 ? nonce : undefined }, signal);
         if (result.status === "granted") return result.lease;
         pending = result.status === "pending" ? result.lease : undefined;
         const waitable = result.status === "pending" || result.status === "escalation_conflict";

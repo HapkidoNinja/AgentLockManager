@@ -575,7 +575,7 @@ export class Waits {
       const { state, lastContactAt } = this.host.contact(l.agentId);
       return {
         ...named(l.agentId), key: l.key, mode: l.mode, ...(l.purpose !== undefined ? { purpose: l.purpose } : {}),
-        leaseEndsAt: this.host.leaseEndsAt(l), reachability: state, ...(lastContactAt !== undefined ? { lastContactAt } : {}), silent: state === "dark",
+        leaseEndsAt: this.host.leaseEndsAt(l), ...(l.etaAt !== undefined ? { etaAt: l.etaAt } : {}), reachability: state, ...(lastContactAt !== undefined ? { lastContactAt } : {}), silent: state === "dark",
       };
     });
     const waiters = waits.map((w): NoticeWaiter => ({

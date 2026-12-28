@@ -336,13 +336,13 @@ export class Coordinator extends DurableObject<Env> {
           break;
         case "POST claim/batch":
           requireFields({ ...body, agentId }, ["agentId", "keys", "nonce"]);
-          result = this.engine.claimBatch({ agentId: agentId!, keys: body.keys, mode: body.mode, ttlMs: body.ttlMs, etaAt: body.etaAt, purpose: body.purpose, nonce: body.nonce });
+          result = this.engine.claimBatch({ agentId: agentId!, keys: body.keys, mode: body.mode, ttlMs: body.ttlMs, etaMs: body.etaMs, etaAt: body.etaAt, purpose: body.purpose, nonce: body.nonce });
           break;
         case "POST sort":
           return read(this.engine.sortKeys(body.keys));
         case "POST heartbeat":
           requireFields({ agentId }, ["agentId"]);
-          result = this.engine.heartbeat(agentId!, body.etaAt);
+          result = this.engine.heartbeat(agentId!, { etaMs: body.etaMs, etaAt: body.etaAt });
           break;
         case "POST release":
           requireFields({ ...body, agentId }, ["agentId", "leaseId"]);
@@ -366,7 +366,7 @@ export class Coordinator extends DurableObject<Env> {
         }
         case "POST escalate":
           requireFields({ ...body, agentId }, ["agentId", "reason", "nonce"]);
-          result = this.engine.escalate({ agentId: agentId!, reason: body.reason, ttlMs: body.ttlMs, etaAt: body.etaAt, nonce: body.nonce });
+          result = this.engine.escalate({ agentId: agentId!, reason: body.reason, ttlMs: body.ttlMs, etaMs: body.etaMs, etaAt: body.etaAt, nonce: body.nonce });
           break;
         case "POST wait/withdraw":
           requireFields({ ...body, agentId }, ["agentId", "waitId"]);

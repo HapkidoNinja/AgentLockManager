@@ -68,6 +68,16 @@ describe("a ping", () => {
     expect(line({}, { moreHolders: 1 })).toBe("west has it but has been silent for 6 min. Its lease ends in 9 min."); // the other one may keep it longer
   });
 
+  it("says when the holder expects to be done, by its own estimate, unless it is silent (docs/issues/014)", () => {
+    const line = (h: Partial<NoticeHolder>) => read({ ...PING, holders: [{ ...HOLDER, key: PING.key, purpose: undefined, ...h }] })[1];
+    expect(line({})).toBe("west has it and was active 10 s ago.");
+    expect(line({ etaAt: T + 12 * MIN })).toBe("west has it and was active 10 s ago. It expects to be done in 12 min.");
+    expect(line({ etaAt: T - 5 * MIN })).toBe("west has it and was active 10 s ago. It expected to be done 5 min ago.");
+    expect(line({ etaAt: T + 12 * MIN, lastContactAt: undefined })).toBe("west has it. It expects to be done in 12 min.");
+    const silent = { silent: true, reachability: "dark" as const, lastContactAt: T - 6 * MIN, leaseEndsAt: T + 9 * MIN };
+    expect(line({ ...silent, etaAt: T + 2 * MIN })).toBe(line(silent));
+  });
+
   it("names the key a holder has, or a waiter wants, where it is not the one in the first line", () => {
     const lines = read({ ...PING, waiters: [WAITER, { ...third, key: "db:schema", purpose: undefined }] });
     expect(lines[1]).toBe("west has src/ and was active 10 s ago.");

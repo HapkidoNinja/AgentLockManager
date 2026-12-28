@@ -132,8 +132,7 @@ describe("GitHub merge check, end to end", () => {
   it("fails while another agent holds an overlapping lease and passes once it is released", async () => {
     const { a, b, stub } = await setup();
     await useFutureClock(stub); // so the due check cannot be posted by an alarm the runtime fires itself
-    const etaAt = Date.now() + 3_600_000;
-    const held = await rest("claim", b.token, { key: "path:src/api/", purpose: "Rework the retry policy", etaAt, nonce: "b-1" });
+    const held = await rest("claim", b.token, { key: "path:src/api/", purpose: "Rework the retry policy", etaMs: 3_600_000, nonce: "b-1" });
     expect(held.status).toBe("granted");
 
     await send("pull_request.opened", a.id);
@@ -155,7 +154,7 @@ describe("GitHub merge check, end to end", () => {
     const summary = run.body.output.summary;
     expect(summary).toContain(`- \`path:src/api/\`: exclusive lease of \`agent-b\` (\`${b.id}\`), fencing token ${held.lease.fencingToken}`);
     expect(summary).toContain("Purpose: `Rework the retry policy`");
-    expect(summary).toContain(`ETA ${new Date(etaAt).toISOString().replace(/\.\d{3}Z$/, "Z")}`);
+    expect(summary).toContain(`ETA ${new Date(held.lease.etaAt).toISOString().replace(/\.\d{3}Z$/, "Z")}`);
     expect(summary).toContain("Covers 2 changed files: `src/api/client.ts`, `src/api/retry.ts`");
     expect(summary).toContain(`**Agent:** \`agent-a\` (\`${a.id}\`) named by the branch`);
     // The description's attempt at instructions changed nothing: it is not even shown.

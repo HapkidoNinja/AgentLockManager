@@ -78,7 +78,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .waiters { list-style: none; margin: 0 6px 8px 10px; padding: 0 0 0 8px; border-left: 2px solid var(--warn); font-size: 12px; }
   .waiters li { margin-top: 4px; }
   .waiters .purpose { display: block; color: var(--muted); max-height: 3em; overflow: hidden; }
-  .notified { color: var(--warn); font-weight: 600; }
+  .notified, .overdue { color: var(--warn); font-weight: 600; }
   /* Narrow screens: each resource is a block, so holders and their waiters get the full width. */
   @media (max-width: 700px) {
     .resources thead { display: none; }
@@ -306,7 +306,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
     });
     return text === String(key) ? text : text + " (hidden characters shown as codes)";
   }
-  function replace(node, children) { node.replaceChildren.apply(node, children); }
+  /** Skips null, as el() does: the browser would write it out as text. */
+  function replace(node, children) { node.replaceChildren.apply(node, children.filter(function (c) { return c !== null; })); }
 
   function serverNow() { return Date.now() + skew; }
   function short(id) { return id ? String(id).slice(0, 8) : ""; }
@@ -329,6 +330,12 @@ const PAGE = /* html */ `<!DOCTYPE html>
     if (s < 60) return s + "s";
     if (s < 3600) return Math.floor(s / 60) + "m " + (s % 60) + "s";
     return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
+  }
+  // The holder's own estimate of when it will be done (docs/design.md "Finish times"). Being overdue changes nothing about the lease.
+  function finishItem(l) {
+    if (typeof l.etaAt !== "number") return null;
+    var over = l.etaAt < serverNow();
+    return el("span", over ? "overdue" : null, [" · " + (over ? "" : "ETA ") + until(l.etaAt)], "The holder's own estimate. The lease does not end by it.");
   }
   function time(ts) { return typeof ts === "number" ? new Date(ts).toLocaleTimeString() : ""; }
 
@@ -482,13 +489,12 @@ const PAGE = /* html */ `<!DOCTYPE html>
       "requested " + ago(e.escalation.requestedAt), "heartbeat " + ago(e.heartbeatAt), "lapses " + until(e.heartbeatAt + e.ttlMs),
     ];
     if (!pending) bits.push("fence #" + e.fencingToken);
-    if (typeof e.etaAt === "number") bits.push("ETA " + until(e.etaAt));
     // A quiet or dark escalator is shown here (docs/issues/019): an escalation is never taken over,
     // so waiting agents learn that it ends when it lapses. Being dark ends nothing by itself.
     var escalatorState = agentStates().get(e.agentId);
     if (escalatorState === "dark") bits.push("escalator inactive: never taken over, the workspace frees when it lapses");
     else if (escalatorState === "quiet") bits.push("escalator quiet");
-    var children = [el("strong", "data", [agentLabel(e.agentId)]), " · ", bits.join(" · "), e.purpose ? el("div", "reason data", [e.purpose]) : null];
+    var children = [el("strong", "data", [agentLabel(e.agentId)]), " · ", bits.join(" · "), finishItem(e), e.purpose ? el("div", "reason data", [e.purpose]) : null];
     if (pending) {
       var waiting = view.leases.filter(function (l) { return !l.escalation && l.agentId !== e.agentId; });
       children.push(el("div", "muted data", ["Waiting on " + waiting.length + " lease(s): " +
@@ -953,7 +959,6 @@ const PAGE = /* html */ `<!DOCTYPE html>
       var holderCell = holders.length ? holders.map(function (l) {
         var lapsed = l.heartbeatAt + l.ttlMs <= serverNow();
         var bits = [l.mode, "fence #" + l.fencingToken, "held " + dur(Math.max(0, Math.round((serverNow() - l.grantedAt) / 1000))), "heartbeat " + ago(l.heartbeatAt)];
-        if (typeof l.etaAt === "number") bits.push("ETA " + until(l.etaAt));
         if (lapsed) bits.push("lapsed");
         var holderState = states.get(l.agentId);
         if (holderState === "dark" || holderState === "quiet") bits.push("holder " + stateText(holderState));
@@ -962,6 +967,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
         return el("div", "holder", [
           el("span", "chip" + (lapsed ? " lapsed" : ""), [
             el("strong", "data", [agentLabel(l.agentId)]), " · ", bits.join(" · "),
+            lapsed ? null : finishItem(l),
             l.purpose ? el("span", "purpose data", [l.purpose], l.purpose) : null,
           ]),
           waiters.length ? el("ul", "waiters", waiters.map(waiterItem)) : null,

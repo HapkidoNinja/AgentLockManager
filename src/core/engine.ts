@@ -128,6 +128,7 @@ import {
   type FenceProblem,
   type FenceValidation,
   type EngineConfig,
+  type EtaAsk,
   type Actor,
   type GateCheck,
   type GateRecord,
@@ -167,12 +168,11 @@ import {
   type WaitView,
 } from "./types";
 
-export interface ClaimRequest {
+export interface ClaimRequest extends EtaAsk {
   agentId: string;
   key: string;
   mode?: LeaseMode;
   ttlMs?: number;
-  etaAt?: number;
   purpose?: string;
   /** Required. A retry with the same nonce returns the original result. */
   nonce: string;
@@ -184,13 +184,12 @@ export interface ClaimRequest {
  * A batch claim (issue 096): several keys in any order, one mode, TTL and purpose for all. The
  * service puts them in acquisition order and grants every one or none.
  */
-export interface BatchClaimRequest {
+export interface BatchClaimRequest extends EtaAsk {
   agentId: string;
   /** 1 to MAX_BATCH_KEYS keys, in any order. A key given twice (in any spelling) counts once. */
   keys: string[];
   mode?: LeaseMode;
   ttlMs?: number;
-  etaAt?: number;
   purpose?: string;
   /** Required. A retry with the same nonce returns the original result. */
   nonce: string;
@@ -221,13 +220,12 @@ class BatchRefused extends Error {
 }
 
 /** A workspace escalation request (issue 017). */
-export interface EscalateRequest {
+export interface EscalateRequest extends EtaAsk {
   agentId: string;
   /** Required: the destructive operation that needs the workspace. Shown to other agents as data. */
   reason: string;
   /** At most `config.escalationMaxTtlMs`. Defaults to `config.escalationTtlMs`. */
   ttlMs?: number;
-  etaAt?: number;
   /** Required. A retry with the same nonce returns the original result. */
   nonce: string;
 }
@@ -450,8 +448,17 @@ export function isEscalation(lease: Pick<Lease, "key">): boolean {
   return lease.key === ESCALATION_KEY;
 }
 
-function holderOf({ agentId, key, mode, etaAt, heartbeatAt }: Lease): LeaseHolder {
-  return { agentId, key, mode, etaAt, heartbeatAt };
+/** A lease in someone's way, as a reply made at `now` shows it. */
+function holderOf({ agentId, key, mode, etaAt, heartbeatAt, grantedAt }: Lease, now: number): LeaseHolder {
+  return { agentId, key, mode, etaAt, heartbeatAt, heldMs: Math.max(0, now - grantedAt), ...(etaAt !== undefined ? { etaInMs: etaAt - now } : {}) };
+}
+
+/**
+ * When the holder expects to be done, on the service clock (docs/design.md "Finish times"): `etaMs` from now, or what it
+ * said before for this lease, which stands until it says something else. Shown to waiters; no rule reads it.
+ */
+function finishTime(etaMs: number | undefined, now: number, lease?: Lease): number | undefined {
+  return etaMs === undefined ? lease?.etaAt : now + etaMs;
 }
 
 /** The ledger detail of a claim or takeover an escalation refused. */
@@ -1178,7 +1185,7 @@ export class CoordinationEngine {
       key: checkKey(input.key),
       mode: checkMode(input.mode),
       ttlMs: checkTtl(input.ttlMs),
-      etaAt: checkEta(input.etaAt),
+      etaMs: checkEta(input),
       purpose: checkPurpose(input.purpose),
       nonce: checkNonce(input.nonce),
     };
@@ -1228,7 +1235,7 @@ export class CoordinationEngine {
       agentId: checkId("agentId", input.agentId),
       mode: checkMode(input.mode),
       ttlMs: checkTtl(input.ttlMs),
-      etaAt: checkEta(input.etaAt),
+      etaMs: checkEta(input),
       purpose: checkPurpose(input.purpose),
       nonce: checkNonce(input.nonce),
     };
@@ -1379,7 +1386,8 @@ export class CoordinationEngine {
     const others = this.liveLeases(this.overlappingLeases(req.key, path)).filter((l) => l.agentId !== req.agentId);
     const blocking = others.filter((l) => modesConflict(l.mode, mode));
     if (blocking.length > 0) {
-      const holders = blocking.map(({ agentId, key, mode: m, etaAt, heartbeatAt }) => ({ agentId, key, mode: m, etaAt, heartbeatAt }));
+      const now = this.now();
+      const holders = blocking.map((l) => holderOf(l, now));
       // An upgrade is a second acquisition of a resource already held, so ranking cannot order
       // it: two shared holders upgrading would each wait on the other forever. It is granted
       // only at once, never waited for. The agent keeps its shared lease and is told to release
@@ -1399,7 +1407,7 @@ export class CoordinationEngine {
       grantedAt: t,
       heartbeatAt: t,
       ttlMs: req.ttlMs ?? this.config.defaultTtlMs,
-      etaAt: req.etaAt,
+      etaAt: finishTime(req.etaMs, t, existing),
       purpose: req.purpose,
     };
     this.store.putLease(lease);
@@ -1408,16 +1416,16 @@ export class CoordinationEngine {
     return { result: { status: "granted", lease } };
   }
 
-  /** Refreshes every lease the agent holds. Heartbeats are state writes, never messages. */
-  heartbeat(agentId: string, etaAt?: number): Lease[] {
+  /** Refreshes every lease the agent holds, and their finish time if it gives one. Heartbeats are state writes, never messages. */
+  heartbeat(agentId: string, ask: EtaAsk = {}): Lease[] {
     agentId = checkId("agentId", agentId);
-    etaAt = checkEta(etaAt);
+    const etaMs = checkEta(ask);
     return this.store.transaction(() => {
       const t = this.now();
       const leases = this.liveLeases(this.store.leasesForAgent(agentId));
       for (const l of leases) {
         l.heartbeatAt = t;
-        if (etaAt !== undefined) l.etaAt = etaAt;
+        l.etaAt = finishTime(etaMs, t, l);
         this.store.putLease(l);
       }
       if (leases.length) this.log({ event: "heartbeat", agentId, detail: `${leases.length} lease(s)` });
@@ -1462,7 +1470,7 @@ export class CoordinationEngine {
       agentId: checkId("agentId", input.agentId),
       reason: checkReason(input.reason),
       ttlMs: this.checkEscalationTtl(input.ttlMs),
-      etaAt: checkEta(input.etaAt),
+      etaMs: checkEta(input),
       nonce: checkNonce(input.nonce),
     };
     return this.store.transaction(() => {
@@ -1509,14 +1517,20 @@ export class CoordinationEngine {
         grantedAt: t,
         heartbeatAt: t,
         ttlMs: req.ttlMs ?? this.config.escalationTtlMs,
-        etaAt: req.etaAt,
+        etaAt: finishTime(req.etaMs, t),
         purpose: req.reason,
         escalation: { state: "pending", requestedAt: t },
       };
       this.store.putLease(lease);
       this.log({ event: "escalation_requested", ...row, leaseId: lease.id, detail: req.reason });
+    } else if (req.etaMs !== undefined) {
+      lease = { ...lease, etaAt: finishTime(req.etaMs, this.now()) };
+      this.store.putLease(lease);
     }
-    if (waitingOn.length > 0) return { status: "pending", lease, waitingOn: waitingOn.map(holderOf) };
+    if (waitingOn.length > 0) {
+      const now = this.now();
+      return { status: "pending", lease, waitingOn: waitingOn.map((l) => holderOf(l, now)) };
+    }
 
     // Drained: nobody else holds a live lease, and nobody else can get one now. Grant it.
     const t = this.now();
@@ -2532,10 +2546,12 @@ export class CoordinationEngine {
    * `nextExpiryAt` is when the earliest live lease lapses (service clock), for the dashboard.
    * `escalation` is the live workspace escalation (issue 017), which is also among `leases`.
    * `waits` are the agents that said they are waiting, oldest first (docs/design.md "Waiting agents").
+   * `serverTime` is what the times in it, such as a lease's `etaAt`, are to be compared with.
    */
-  state(): { resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease; waits: WaitView[] } {
+  state(): { serverTime: number; resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease; waits: WaitView[] } {
     const escalation = this.liveEscalation();
     return {
+      serverTime: this.now(),
       resources: this.store.listResources(),
       leases: this.liveLeases(this.store.allLeases()),
       nextExpiryAt: this.nextExpiryAt(),

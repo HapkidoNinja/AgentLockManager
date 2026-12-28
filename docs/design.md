@@ -8,7 +8,7 @@
 - **Path resource**: a resource whose key starts with `path:`, such as `path:src/api/` or `path:src/**/*.test.ts`. Path resources need no definition, overlap by prefix and glob, and all share one rank (`pathRank`). See [Path resources](#path-resources).
 - **Agent**: a registered participant, identified by an id the service issues and authenticated by an agent token bound to that id.
 - **Token**: a bearer credential for one workspace. An *admin* token manages the workspace; an *agent* token acts as exactly one agent. Only the SHA-256 hash of a token is stored.
-- **Lease**: a time-bounded hold on a resource, with a heartbeat, a TTL, an optional ETA and purpose, and a fencing token.
+- **Lease**: a time-bounded hold on a resource, with a heartbeat, a TTL, an optional purpose and [finish time](#finish-times), and a fencing token.
 - **Ledger**: an append-only log of every transition.
 - **Merge check**: a GitHub check run on each pull request that fails while another agent's live lease covers a file the pull request changes, while a file that its own agent has leased has no passing fencing token, and, where the workspace requires it, until a green gate result is recorded for the pull request's exact head commit. See [Merge check](#merge-check).
 - **Probe**: an https endpoint a workspace admin configures for a key prefix. Before a takeover of a lease under that prefix, the service calls it, signed, to ask whether the resource is free. See [Probes](#probes).
@@ -23,7 +23,7 @@
 3. **Leases expire.** A lease is live while `heartbeatAt + ttlMs > now`. A lapsed lease never blocks anyone, even before the alarm sweeps it. The sweep removes exactly the leases that are not live, each with one `expire` row (see [Expiry and the alarm](#expiry-and-the-alarm)).
 4. **Takeover requires two independent signals:** the heartbeat is older than `staleFactor × heartbeatInterval` (default 3 × 60 s), *and* a probe confirms the resource is free. A stale heartbeat alone may just mean a slow network; a free-looking resource alone may just mean the holder hasn't written yet. The taker must also pass the ranking check (invariant 2). Where a workspace admin has configured a probe for the key, the service calls it and only its answer counts; the taker's `probeConfirmedFree` is ignored. Where none is configured, `probeConfirmedFree` counts, and the result and ledger label it client-asserted (issue 016, see [Probes](#probes)).
 5. **Fencing.** Every grant or takeover issues a strictly increasing fencing token, and so does an escalation when it becomes active. Downstream systems should check each write's token and reject the write unless a live lease with that token covers what it writes (`fence`, `validateFence`; see [Fencing writes](#fencing-writes)). An active escalation covers every key.
-6. **One clock.** All times come from the service. A resource that checks [signed grants](#signed-grants) may use its own clock to refuse one, never to extend it: only the service issues and renews.
+6. **One clock.** All times come from the service. A client may give a duration, never a time. A resource that checks [signed grants](#signed-grants) may use its own clock to refuse one, never to extend it: only the service issues and renews.
 7. **Transactional ledger.** A state change and its ledger entry are written in the same transaction (`transactionSync` in the Durable Object). The engine rejects ledger events outside `LEDGER_EVENTS`. An administrative row also names the acting credential (see [Who acted](#identity-and-access)).
 8. **Idempotent mutations.** `claim`, `takeover` and `escalate` require a nonce. The first result is stored, and a retry with the same `(agentId, nonce)` returns it unchanged. The stored result is kept for the retry window (24 hours by default; see [Retention](#retention)). A retry after the window is a new request.
 9. **Coordination text is data.** Purposes, names and notes from one agent are shown to others, never executed or followed as instructions. It is bounded and validated on the way in, and marked as untrusted on the way out (see [Untrusted text and limits](#untrusted-text-and-limits)).
@@ -334,7 +334,7 @@ A takeover needs a probe confirming the resource is free (invariant 4). Without 
 
 ## Escalation
 
-Some operations need everyone else to stop: a force-push to `main`, a migration that drops data, a production deploy. `POST escalate {reason, ttlMs?, etaAt?, nonce}` (agent token; MCP `escalate`; client `escalate` and `withEscalation`; `alm escalate`, issue 017) asks for the whole workspace. The rules are the engine's `escalate`. The adapters only call it.
+Some operations need everyone else to stop: a force-push to `main`, a migration that drops data, a production deploy. `POST escalate {reason, ttlMs?, etaMs?, nonce}` (agent token; MCP `escalate`; client `escalate` and `withEscalation`; `alm escalate`, issue 017) asks for the whole workspace. The rules are the engine's `escalate`. The adapters only call it.
 
 - **One lease.** The escalation is a lease on the reserved key `alm:escalation`, which no claim or resource definition may use. It has a heartbeat and a TTL like any lease, so heartbeats keep it, `release` ends it, revoking the agent ends it, and a lapsed escalation blocks nobody, even before the sweep (invariant 3). Its `escalation` field says `pending` or `active` and when it was requested. Its `purpose` is the required `reason`: one line of agent text, validated like a purpose and wrapped as untrusted text on the way out (invariant 9).
 - **Short TTL.** At most `escalationMaxTtlMs` (10 minutes), default `escalationTtlMs` (5 minutes), so a dead escalator frees the workspace soon. It is never taken over (`escalation_lease`): it lapses instead.
@@ -416,7 +416,7 @@ Every agent reads text other agents wrote, which makes that text a prompt-inject
   - **Ordinary emoji are accepted**, although some hold such a character: ❤️ and 1️⃣ (U+FE0F), and the flags of England, Scotland and Wales (tags). The characters count only inside a sequence on Unicode's own lists (`Basic_Emoji`, `Emoji_Keycap_Sequence`, `RGI_Emoji_Tag_Sequence`), so a tag cannot spell out text. Joined emoji, such as families, and the joiners of Persian and Hindi (U+200C, U+200D) are still refused (issue 162). The lists are those of the runtime, so a very new emoji can be refused.
   - Keys and names may not start or end with whitespace, so two values cannot differ only by it. One that shows as a blank (only spaces or the empty braille cell, U+2800) is refused.
   - A file whose path has a refused character cannot be claimed by its own key. A lease on a folder above it covers it, and the merge check and the Claude Code hook say so.
-  - `mode` must be `exclusive` or `shared`. `ttlMs` must be a whole number from 1 s to 7 days, and `etaAt` a finite, non-negative number.
+  - `mode` must be `exclusive` or `shared`. `ttlMs` and `etaMs` must each be a whole number of milliseconds from 1 s to 7 days. `etaAt` is refused: only the service sets times.
   - A resource definition keeps only its known fields.
   - Path syntax errors are still the claim result `invalid_key`, as before.
 - **Ledger details** are clamped to 1024 characters. A control becomes a space and other hidden characters become `<hidden>`, as defense in depth for text composed from older values. A detail can name a key, so what is hidden is marked and not only taken out.
@@ -546,6 +546,26 @@ Issue 148. An agent that has finished and one that crashed both fall silent, and
 - **A late sign-off.** If the session is opened again within those 5 seconds, the sign-off can arrive after the agent's first new call. It frees no lease: while the agent holds one, nothing changes. If it holds none, it shows as signed off and its waits end, until its next call. A waiting agent asks again about once a minute, which opens a new wait, and the time until a person is told starts again.
 - **Limits.** A killed process, a lost connection or a machine that was switched off cannot sign off. That agent goes dark like any other, and removing it is the administrator's decision. Two windows that share a token are one agent: closing one signs off both and ends the other's waits, until its next call.
 
+## Finish times
+
+Issue 014: when a holder expects to be done, for the agents and people who wait for it. The rules are in `src/core/engine.ts`.
+
+- **An estimate, and nothing else.** No rule reads it. It never ends a lease, extends one, makes a takeover possible or decides who gets a key, and an overdue lease is as good as any other. It writes no ledger row.
+- **The holder gives a duration, the service stamps the time (invariant 6).** `etaMs` on `POST claim`, `claim/batch`, `heartbeat` and `escalate` is how much longer the agent expects to need, from 1 s to 7 days. The lease then has `etaAt`: the service's clock at the grant or heartbeat, plus `etaMs`. `etaAt` from a client is 400 `invalid_input`, so that a caller which still sends a time finds out. `null` is the same as leaving it out.
+- **It stands until the holder gives another.** A heartbeat with `etaMs` sets it on every lease the agent holds. A heartbeat, or a new claim of a key the agent holds, without `etaMs` keeps it. A nonce that is replayed returns the stored reply and changes nothing (invariant 8).
+- **It belongs to one holder.** A takeover starts without one, and so does the next lease on the key.
+- **An escalation** can give a new one each time it asks while it is pending. It keeps the last one when it becomes active, and from then on a heartbeat changes it, as for any lease.
+
+**Who sees it.**
+
+- **An agent that is refused.** Each of the `holders` in `conflict` and `upgrade_conflict`, and each entry in an escalation's `waitingOn`, is `{agentId, key, mode, heartbeatAt, heldMs, etaAt?, etaInMs?}`. `heldMs` is how long ago the lease was granted (`grantedAt`); a holder that claims its key again gets a new grant, so it starts over. `etaInMs` is the time left, negative once it is overdue, and absent if the holder gave no estimate. Both are worked out for the reply, so that nobody has to compare clocks. In a replayed reply they are those of then.
+- **Whoever reads the state.** `GET state` has `serverTime`, to compare `etaAt` and the other times with.
+- **A person.** The Slack message about a wait says "It expects to be done in 12 min." or "It expected to be done 5 min ago." after the holder's last activity. For a holder that has gone silent it leaves the estimate out, because the end of its lease is what counts then. An estimate never holds a message back.
+- **The dashboard** shows it on the lease and on the escalation banner, highlighted once it is overdue. A lapsed lease shows none. A new estimate given with a heartbeat reaches an open page with the next ledger event, as the time of the heartbeat does. While an agent waits, that is its next ask.
+- **The merge check** names it, as a time in UTC.
+
+How long a waiting agent has to wait in all is not worked out yet: that needs the queue (issue 013).
+
 ## Waiting agents
 
 Issue 143: who is waiting for what, and when a person should be told. The rules are in `src/core/waiting.ts`, and every type named here is in `src/core/types.ts`. The engine calls the rules, both stores hold the records, and the Durable Object only passes requests on and plans its alarm. How a message reaches a person is in [Delivery](#delivery).
@@ -610,12 +630,12 @@ A notice is one blockage that a person is told about. It has at most two message
 
 ```
 {"id", "kind": "ping" | "resolved", "at", "key", "openedAt", "dashboardUrl"?,
- "holders": [{"agentId", "name"?, "key", "mode", "purpose"?, "leaseEndsAt", "reachability", "lastContactAt"?, "silent"}], "moreHolders",
+ "holders": [{"agentId", "name"?, "key", "mode", "purpose"?, "leaseEndsAt", "etaAt"?, "reachability", "lastContactAt"?, "silent"}], "moreHolders",
  "waiters": [{"agentId", "name"?, "key", "mode", "purpose"?, "since", "askedAt", "waitedMs", "ended"?: {"at", "how"}}], "moreWaiters"}
 ```
 
 - `key` is what the wait that opened the notice asked for. `at` is when the message was put together, and `waitedMs` runs until then, or in a `resolved` message until the wait ended.
-- `holders` are the leases in the way now, in acquisition order, and empty in a `resolved` message. `leaseEndsAt` is when the lease ends if its holder is not heard from again. `silent` is true when the holder is `dark` ([Reachability](#reachability)): it may be gone, but it keeps the lease until that ends.
+- `holders` are the leases in the way now, in acquisition order, and empty in a `resolved` message. `leaseEndsAt` is when the lease ends if its holder is not heard from again, and `etaAt` when the holder expects to be done ([Finish times](#finish-times)). `silent` is true when the holder is `dark` ([Reachability](#reachability)): it may be gone, but it keeps the lease until that ends.
 - `waiters` are those waiting now, longest first. `askedAt` can be up to 7 minutes ago, and one that has been quiet for minutes may be gone. In a `resolved` message they are those who were, in the order they stopped, each with `ended` and without a purpose.
 - Lists stop at 20, and `moreHolders` and `moreWaiters` count the rest.
 - `name`, `purpose` and `key` are text that agents and admins wrote. Show them as data (invariant 9). They must not become a mention, a link or formatting.

@@ -7,6 +7,7 @@ import { batchClaimSuite } from "../batch-claim.suite";
 import { changeCheckSuite } from "../change-check.suite";
 import { engineSuite } from "../engine.suite";
 import { escalationSuite } from "../escalation.suite";
+import { etaSuite } from "../eta.suite";
 import { fenceSuite } from "../fence.suite";
 import { grantsSuite } from "../grants.suite";
 import { ledgerModeSuite } from "../ledger-mode.suite";
@@ -107,6 +108,12 @@ describe("lease mode in the ledger over SqlStore", () =>
 
 describe("batch claims over SqlStore", () =>
   batchClaimSuite(
+    () => new SqlStore(current),
+    (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
+  ));
+
+describe("finish times over SqlStore", () =>
+  etaSuite(
     () => new SqlStore(current),
     (fn) => inFreshStorage((storage) => { current = storage; return fn(); }),
   ));

@@ -27,6 +27,22 @@ describe("MCP tool definitions", () => {
     );
   });
 
+  it("takes finish times in minutes and sends a duration, never a time (docs/issues/014)", () => {
+    const asks: [string, Record<string, unknown>][] = [["claim", { key: "db" }], ["claim_batch", { keys: ["db"] }], ["heartbeat", {}], ["escalate", { reason: "r" }]];
+    for (const [name, args] of asks) {
+      expect(translate(name, { ...args, etaMinutes: 25 }).body, name).toMatchObject({ etaMs: 1_500_000 });
+      expect((translate(name, args).body as any).etaMs, name).toBeUndefined();
+      expect(translate(name, { ...args, etaAt: 1 }).body, name).not.toHaveProperty("etaAt");
+      const { inputSchema } = def(name);
+      for (const etaMinutes of [1, 10_080]) expect(inputSchema.safeParse({ ...args, etaMinutes }).success, name).toBe(true);
+      for (const etaMinutes of [0, -5, 1.5, 10_081, "25"]) expect(inputSchema.safeParse({ ...args, etaMinutes }).success, name).toBe(false);
+      expect((inputSchema.shape as any).etaMinutes.description, name).toMatch(/estimate.*never ends your lease.*`heartbeat`/);
+    }
+    for (const text of [/`heldMs`/, /`etaInMs`/, /negative means overdue/, /overdue does not free the resource/]) expect(def("claim").description).toMatch(text);
+    expect(def("heartbeat").description).toMatch(/`etaMinutes`.*all your leases/);
+    expect(def("state").description).toMatch(/`etaAt`.*`serverTime`/);
+  });
+
   it("signs off as the last call, naming the leases to release (docs/issues/148)", () => {
     expect(translate("sign_off", {})).toEqual({ method: "POST", path: "sign-off", body: { releaseLeaseIds: undefined } });
     expect(translate("sign_off", { releaseLeaseIds: ["L1"] })).toEqual({ method: "POST", path: "sign-off", body: { releaseLeaseIds: ["L1"] } });

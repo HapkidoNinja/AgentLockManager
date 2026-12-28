@@ -94,9 +94,15 @@ function ping(n: WaitNotice): Line[] {
 /** `alone`: no other lease is in the way, so the end of this lease frees what is waited for. */
 function contact(h: NoticeHolder, now: number, alone: boolean): string {
   const heard = h.lastContactAt === undefined ? undefined : lasted(now - h.lastContactAt);
-  if (!h.silent) return heard === undefined ? "." : ` and was active ${heard} ago.`;
+  if (!h.silent) return `${heard === undefined ? "." : ` and was active ${heard} ago.`}${estimate(h, now)}`;
   const ends = Number.isFinite(h.leaseEndsAt) ? ` ${alone ? "It frees up" : "Its lease ends"} in ${lasted(h.leaseEndsAt - now)}.` : "";
   return ` but has ${heard === undefined ? "gone silent" : `been silent for ${heard}`}.${ends}`;
+}
+
+/** What the holder itself said about when it will be done. Not used for a silent one: then the end of its lease is what counts. */
+function estimate(h: NoticeHolder, now: number): string {
+  if (h.etaAt === undefined) return "";
+  return h.etaAt >= now ? ` It expects to be done in ${lasted(h.etaAt - now)}.` : ` It expected to be done ${lasted(now - h.etaAt)} ago.`;
 }
 
 /** The first line is about the longest wait again. The notice has them in the order they ended. */

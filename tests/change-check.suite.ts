@@ -33,7 +33,7 @@ export function changeCheckSuite(
   const it = (name: string, fn: () => void | Promise<void>) => vitestIt(name, () => run(async () => { await setup(); await fn(); }));
 
   const agent = (name: string, meta?: Record<string, string>) => engine.registerAgent(name, meta).id;
-  function claim(agentId: string, key: string, extra: { mode?: "exclusive" | "shared"; purpose?: string; etaAt?: number; ttlMs?: number } = {}) {
+  function claim(agentId: string, key: string, extra: { mode?: "exclusive" | "shared"; purpose?: string; etaMs?: number; ttlMs?: number } = {}) {
     const r = engine.claim({ agentId, key, nonce: nonce(), ...extra });
     if (r.status !== "granted") throw new Error(`claim of ${key} by ${agentId}: ${r.status}`);
     return r.lease;
@@ -96,7 +96,7 @@ export function changeCheckSuite(
 
     it("blocks on another agent's lease and names the holder, purpose, ETA and covered files", () => {
       const [a, b] = [agent("a"), agent("builder-b")];
-      const lease = claim(b, "path:src/api/", { purpose: "refactor auth", etaAt: clock + 30 * MIN });
+      const lease = claim(b, "path:src/api/", { purpose: "refactor auth", etaMs: 30 * MIN });
       const r = engine.checkChange({ agentId: a, paths: ["src/api/user.ts", "src/web/x.ts", "src/api/v2/z.ts"] });
       expect(r.ok).toBe(false);
       expect(r.actor).toEqual({ status: "recognised", agentId: a, agentName: "a" });
