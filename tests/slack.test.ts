@@ -98,14 +98,43 @@ describe("a ping", () => {
     expect(read(PING).join()).not.toMatch(/4b8e45e7|99c1d2e3/);
   });
 
+  it("shows the ids of agents whose names differ only in what nobody sees", () => {
+    const pair = (a: string, b: string) => read({ ...PING, holders: [{ ...HOLDER, name: a, purpose: undefined }], waiters: [{ ...WAITER, name: b, purpose: undefined }] }).join();
+    const n = "n".repeat(SLACK_LIMITS.name - 1);
+    for (const c of ["\u00ad", "\u3164", "\u115f", "\u034f", "\ufe0f", "\u{e0001}"]) {
+      for (const [a, b] of [["east", `ea${c}st`], ["east", `${c}east`], ["east", `east${c}${c}`], [`${n}n`, `${c}${n}n`], [`${c}${n}a`, `${c}${n}b`]]) {
+        for (const text of [pair(a, b), pair(b, a)]) expect(text, JSON.stringify([a, b])).toMatch(/\(99c1d2e3\).*\(4b8e45e7\)/);
+      }
+    }
+    expect(pair("east", "eastt")).not.toMatch(/4b8e45e7|99c1d2e3/);
+  });
+
   it("shows the first few of many and counts the rest, also those the notice left out", () => {
     const many = <A extends { agentId: string; name?: string }>(a: A, count: number) => Array.from({ length: count }, (_, i) => ({ ...a, agentId: `${a.name}-${i}`, name: `${a.name}-${i}` }));
     const lines = read({ ...PING, holders: many(HOLDER, 20), moreHolders: 3, waiters: many(WAITER, 6), moreWaiters: 2 });
-    expect(lines[0]).toBe("east-0 and 7 others have waited up to 5 min for src/api/");
+    expect(lines[0]).toBe("east-0 and at least 5 others have waited up to 5 min for src/api/");
     expect(lines.filter((l) => l.startsWith("west-"))).toHaveLength(SLACK_LIMITS.listed);
-    expect(lines).toContain("18 more are in the way.");
+    expect(lines).toContain("18 more leases.");
     expect(lines.filter((l) => l.startsWith("east-"))).toHaveLength(1 + SLACK_LIMITS.listed);
-    expect(lines).toContain("3 more are waiting.");
+    expect(lines).toContain("3 more waits.");
+  });
+
+  it("counts agents in the first line, and waits and leases at the end of a list", () => {
+    const waits = (w: NoticeWaiter, count: number) => Array.from({ length: count }, (_, i): NoticeWaiter => ({ ...w, key: i === 0 ? w.key : `${w.key}${i}` }));
+    const ends = (waiters: NoticeWaiter[], moreWaiters = 0, more: Partial<WaitNotice> = {}) => {
+      const lines = read({ ...PING, holders: [], waiters, moreWaiters, ...more });
+      return [lines[0].replace(/ for .*/, ""), lines.at(-1)];
+    };
+    expect(ends(waits(WAITER, 6))).toEqual(["east has waited 5 min", "1 more wait."]);
+    expect(ends(waits(WAITER, 8))).toEqual(["east has waited 5 min", "3 more waits."]);
+    // More than a notice names: 20 of its waits, and the number of the others, which can be anyone's.
+    expect(ends(waits(WAITER, 20), 5)).toEqual(["east has waited 5 min", "20 more waits."]);
+    expect(ends([...waits(WAITER, 19), third], 5)).toEqual(["east and at least 1 other have waited up to 5 min", "20 more waits."]);
+    expect(ends([...waits(WAITER, 7), ...waits(third, 3)])).toEqual(["east and 1 other have waited up to 5 min", "5 more waits."]);
+    // One agent's leases.
+    const leases = Array(6).fill({ ...HOLDER, purpose: undefined }) as NoticeHolder[];
+    expect(read({ ...PING, holders: leases }).slice(5, 7)).toEqual(["west has src/ and was active 10 s ago.", "1 more lease."]);
+    expect(read({ ...RESOLVED, waiters: Array(8).fill(ended("granted")) }).at(-1)).toBe("3 more waits.");
   });
 
   it("never cuts the key in the first line, and says when it cut anything else", () => {
@@ -136,7 +165,7 @@ describe("a resolved message", () => {
       "east got src/api/ after 7 min.",
       "up stopped waiting for src/ after 2 min.",
       "north got it after 1 min.",
-      "2 more are no longer waiting.",
+      "2 more waits.",
     ]);
     expect(read({ ...RESOLVED, waiters: [] })).toEqual(["No agent is waiting any more for src/api/"]);
   });

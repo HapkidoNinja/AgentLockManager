@@ -37,7 +37,7 @@ type Section = { type: "rich_text_section"; elements: Inline[] };
 type Context = { type: "context"; elements: { type: "plain_text"; text: string; emoji: false }[] };
 
 export interface SlackMessage {
-  /** For notifications, and all that a phone's shows. Never holds text from outside. */
+  /** All that a phone's notification shows; one on a desktop may use the blocks. Never holds text from outside. */
   text: string;
   blocks: ({ type: "rich_text"; elements: Section[] } | Context)[];
   unfurl_links: false;
@@ -69,28 +69,29 @@ function ping(n: WaitNotice): Line[] {
   if (!first) return [[bold("An agent is waiting for "), ...quote(short(n.key))]];
   const holders = n.holders.slice(0, SLACK_LIMITS.listed);
   const call = namer([first, ...others, ...holders]);
-  const stuck = new Set(n.waiters.map((w) => w.agentId)).size - 1 + n.moreWaiters;
+  // An agent can have several waits, and whose the left out ones are is not known.
+  const besides = new Set(n.waiters.map((w) => w.agentId)).size - 1;
   const waited = lasted(first.waitedMs);
   const alone = n.holders.length + n.moreHolders === 1;
   return [
-    [...call(first), bold(stuck > 0 ? ` and ${stuck} ${stuck > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quote(short(first.key))],
+    [...call(first), bold(besides > 0 ? ` and ${n.moreWaiters > 0 ? "at least " : ""}${besides} ${besides > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quote(short(first.key))],
     ...holders.flatMap((h): Line[] => {
       const state = [...call(h), say(" has "), ...it(h.key, first.key), say(contact(h, n.at, alone))];
       if (h.purpose === undefined) return [state];
       const doing = quote(h.purpose, SLACK_LIMITS.text);
       return alone ? [state, [...call(h), say(" is doing: "), ...doing]] : [[...state, say(" Doing: "), ...doing]];
     }),
-    ...rest(n.holders.length + n.moreHolders, "in the way"),
+    ...rest(n.holders.length + n.moreHolders, "lease"),
     ...(first.purpose === undefined ? [] : [[...call(first), say(" needs it for: "), ...quote(first.purpose, SLACK_LIMITS.text)]]),
     ...others.map((w): Line => [
       ...call(w), say(` has waited ${lasted(w.waitedMs)}`), ...(w.key === first.key ? [] : [say(" for "), ...quote(short(w.key), SLACK_LIMITS.text)]),
       ...(w.purpose === undefined ? [say(".")] : [say(" and needs it for: "), ...quote(w.purpose, SLACK_LIMITS.text)]),
     ]),
-    ...rest(n.waiters.length + n.moreWaiters, "waiting"),
+    ...rest(n.waiters.length + n.moreWaiters, "wait"),
   ];
 }
 
-/** `alone`: nobody else is in the way, so the end of this lease frees what is waited for. */
+/** `alone`: no other lease is in the way, so the end of this lease frees what is waited for. */
 function contact(h: NoticeHolder, now: number, alone: boolean): string {
   const heard = h.lastContactAt === undefined ? undefined : lasted(now - h.lastContactAt);
   if (!h.silent) return heard === undefined ? "." : ` and was active ${heard} ago.`;
@@ -108,12 +109,15 @@ function resolved(n: WaitNotice): Line[] {
   return [
     [...call(first), bold(how(first)), ...quote(short(first.key)), after(first)],
     ...others.map((w): Line => [...call(w), say(how(w)), ...it(w.key, first.key), after(w)]),
-    ...rest(n.waiters.length + n.moreWaiters, "no longer waiting"),
+    ...rest(n.waiters.length + n.moreWaiters, "wait"),
   ];
 }
 
-/** Counts those that are not listed. */
-const rest = (all: number, doing: string): Line[] => (all > SLACK_LIMITS.listed ? [[say(`${all - SLACK_LIMITS.listed} more ${all - SLACK_LIMITS.listed > 1 ? "are" : "is"} ${doing}.`)]] : []);
+/** Counts the leases or waits that are not listed. Not agents: one can have several. */
+function rest(all: number, what: "lease" | "wait"): Line[] {
+  const more = all - SLACK_LIMITS.listed;
+  return more > 0 ? [[say(`${more} more ${what}${more > 1 ? "s" : ""}.`)]] : [];
+}
 
 /** "it" is what the first line names. Another key, such as a directory that holds the file, is written out. */
 const it = (key: string, first: string): Inline[] => (key === first ? [say("it")] : quote(short(key), SLACK_LIMITS.text));
@@ -131,14 +135,21 @@ function quote(text: string, max = Infinity): SlackText[] {
   return chars.length > max ? [shown, say(" (cut short)")] : [shown];
 }
 
+/** Characters that may be shown as nothing at all, such as a soft hyphen. Names can have some of them. */
+const UNSEEN = /\p{Default_Ignorable_Code_Point}/gu;
+
 /** What to call each of the agents in a message: by name, with the start of the id where two of them look the same. */
 function namer(agents: Agent[]): (a: Agent) => Inline[] {
-  const look = (a: Agent) => (a.name === undefined ? undefined : JSON.stringify(quote(a.name, SLACK_LIMITS.name)));
+  const seen = (text: string) => text.replace(UNSEEN, "");
+  const shown = (name: string) => seen(quote(name, SLACK_LIMITS.name).map((e) => e.text).join(""));
+  // Whole as well: an unseen character moves the place where a long name is cut.
+  const alike = (a: string, b: string) => shown(a) === shown(b) || seen(a) === seen(b);
   return (a) => {
     const id = quote([...a.agentId].slice(0, 8).join(""));
-    if (a.name === undefined) return [say("Agent "), ...id];
-    const shared = agents.some((b) => b.agentId !== a.agentId && look(b) === look(a));
-    return [...quote(a.name, SLACK_LIMITS.name), ...(shared ? [say(" ("), ...id, say(")")] : [])];
+    const { name } = a;
+    if (name === undefined) return [say("Agent "), ...id];
+    const shared = agents.some((b) => b.agentId !== a.agentId && b.name !== undefined && alike(b.name, name));
+    return [...quote(name, SLACK_LIMITS.name), ...(shared ? [say(" ("), ...id, say(")")] : [])];
   };
 }
 

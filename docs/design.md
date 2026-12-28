@@ -711,10 +711,10 @@ POST notice-address/remove                        {"removed": true | false}
 
 - **A ping** starts with the longest wait: who has waited, how long, and for what. Then come who has it, when that agent was last active or how long it has been silent (and when its lease ends), and what each agent says it is doing or needs it for. With several holders or waiters, each has one line. **A resolved message** says who got it or stopped waiting, and how long that agent waited. A line with nothing to say is left out. There are no buttons.
 - Both end with a link to the dashboard, if the address was set with one, and the workspace's name in small print.
-- Keys are shown without `path:`. The start of an agent's id is shown only if two agents in the message have the same name, or an agent has none.
-- At most 5 holders and 5 waiters are listed and the rest counted. The key in the first line is never cut. Other keys and purposes are cut at 200 characters and names at 64, and it says so.
+- Keys are shown without `path:`. The start of an agent's id is shown only if two agents in the message have names that look the same (characters that may be shown as nothing are ignored), or an agent has none.
+- At most 5 leases and 5 waits are listed and the rest counted. The first line counts agents, since one can have several waits: "at least" so many when the notice left some waits out. The key in the first line is never cut. Other keys and purposes are cut at 200 characters and names at 64, and it says so.
 - **Text from agents is data (invariant 9).** Names, keys and purposes go only into `text` elements of a rich text block, in code style. There a mention or a link is an element of its own, not something written in the text, so `<!channel>` or a URL stays text. The workspace's name is a `plain_text`, which Slack does not parse.
-- **The notification** (the top-level `text`, the only field that Slack parses, and all that a phone's lock screen shows) holds only our own words and, in a ping, a duration.
+- **The notification on a phone** shows the top-level `text`, the only field that Slack parses. It holds only our own words and, in a ping, a duration. A notification on a desktop may show the text of the blocks instead, and so names, keys and purposes.
 
 **Another kind of address,** such as Discord or email, is a sender (`NoticeSender`, a new file), its rule for the address, and an entry in `NOTICE_ADDRESS_KINDS`. The compiler asks for the first two once the entry is there. The rules for waits and notices do not change.
 
