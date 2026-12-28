@@ -25,7 +25,8 @@
     "demo:contention": "node --disable-warning=ExperimentalWarning examples/partner-demo/contention.ts",
     "demo:history": "node --disable-warning=ExperimentalWarning examples/partner-demo/history.ts",
     "build:cli": "node scripts/pack-cli.mjs",
-    "test:postgres": "vitest run --config vitest.postgres.config.ts"
+    "test:postgres": "vitest run --config vitest.postgres.config.ts",
+    "test:browser": "vitest run --config vitest.browser.config.ts"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.0",
@@ -34,6 +35,7 @@
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "pg": "^8.23.1",
+    "playwright-core": "1.66.1",
     "typescript": "^5.9.3",
     "vitest": "^5.1.2",
     "wrangler": "^4.176.0"

@@ -145,6 +145,30 @@ describe("live dashboard auth (operator mode)", () => {
     expect((await w.get("state", admin.token)).body.leases).toEqual([]);
   });
 
+  it("tells the page who may revoke, and refuses an agent whatever the page shows (issue 149)", async () => {
+    const { w, admin, agent } = await setup();
+    const other = (await w.post("agents", admin.token, { name: "other" })).body;
+    const told = async (token: string) => (await frames(await byTicket(w, token)).next()).mayRevoke;
+    expect([await told(OPERATOR), await told(admin.token), await told(agent.token)]).toEqual([true, true, false]);
+
+    const byHand = await w.post("revoke", agent.token, { agentId: other.id });
+    expect([byHand.status, byHand.body.error]).toEqual([403, "forbidden"]);
+    // A ticket opens the socket and nothing else, even an administrator's.
+    const { ticket } = (await w.post("live/ticket", admin.token)).body;
+    expect((await w.post("revoke", ticket, { agentId: other.id })).status).toBe(401);
+    // The socket itself revokes nothing.
+    const live = frames(await byTicket(w, admin.token));
+    await live.next();
+    live.ws.send(JSON.stringify({ op: "revoke", agentId: other.id }));
+    live.ws.send("resync");
+    expect((await live.next()).reachability.agents.map((a: any) => a.agentId)).toContain(other.id);
+
+    expect((await w.post("revoke", admin.token, { agentId: other.id })).status).toBe(200);
+    const frame = await live.until((f) => f.events.some((e: any) => e.event === "agent_revoked"));
+    expect(frame.reachability.agents.map((a: any) => a.agentId)).not.toContain(other.id);
+    expect(frame.events.find((e: any) => e.event === "agent_revoked")).toMatchObject({ agentId: other.id, actor: { role: "admin", tokenId: admin.id } });
+  });
+
   it("never echoes the token, in headers or frames", async () => {
     const { w, admin } = await setup();
     const res = await byTicket(w, admin.token);

@@ -56,6 +56,7 @@ function runPage(html: string) {
   return {
     frame: (f: unknown) => sockets[0].onmessage!({ data: JSON.stringify(f) }),
     rows: (id: string) => byId.get(id)!.children.map((tr) => tr.children.map((td) => td.textContent)),
+    node: (id: string) => byId.get(id)!,
     /** What the page's one-second and one-minute timers do. */
     tick: () => timers.forEach((fn) => fn()),
     /** By resource key, then by holder: the lines under that holder's chip. */
@@ -146,7 +147,7 @@ describe("dashboard page script", () => {
     expect(script).toContain("function renderAgents()");
     const banner = script.slice(script.indexOf("function renderEscalation()"), script.indexOf("function reachState("));
     expect(banner).toContain("agentStates().get(e.agentId)");
-    expect(banner).toContain("escalator dark: never taken over, the workspace frees when it lapses");
+    expect(banner).toContain("escalator inactive: never taken over, the workspace frees when it lapses");
   });
 
   it("serves the page and the socket for a tenant's workspace, and names a tenant administrator (issue 049)", async () => {
@@ -221,6 +222,48 @@ describe("dashboard page script", () => {
 
   it("catches a broken string literal (the check itself works)", () => {
     expect(() => new Function('var s = ["a", "b"].join("\n");')).toThrow(SyntaxError);
+  });
+});
+
+describe("dashboard page: revoking agents (issue 149)", () => {
+  const agent = (agentId: string, state: string, more: object = {}) => ({ agentId, name: { untrusted_text: `<b>${agentId}</b>` }, state, leases: [], ...more });
+  const reachability = { quietAfterMs: 1_000, darkAfterMs: 2_000, serverTime: Date.now(), agents: [agent("d1", "dark", { lastContactAt: 1 }), agent("u1", "unseen")] };
+  const snapshot = (more: object = {}) => ({ type: "snapshot", serverTime: Date.now(), events: [], refusals: [], resources: [], leases: [], waits: [], reachability, ...more });
+  const action = (page: ReturnType<typeof runPage>) => page.node("agents").children.map((tr) => tr.children[0]);
+
+  it("offers it only when the service says so, and ticks nothing by itself", async () => {
+    const page = runPage((await servedPage()).html);
+    for (const mayRevoke of [undefined, false, "yes"]) {
+      page.frame(snapshot({ mayRevoke }));
+      expect(action(page).map((td) => td.hidden)).toEqual([true, true]);
+      expect([page.node("agents-tick").hidden, page.node("revoke-bar").hidden]).toEqual([true, true]);
+    }
+    page.frame(snapshot({ mayRevoke: true }));
+    expect(action(page).map((td) => td.hidden)).toEqual([false, false]);
+    expect([page.node("agents-tick").hidden, page.node("revoke-bar").hidden]).toEqual([false, false]);
+    expect([page.node("revoke-ticked").textContent, page.node("revoke-ticked").disabled]).toEqual(["Revoke (0)", true]);
+    // The API's "dark" is "inactive" to a reader.
+    expect(page.rows("agents").map((r) => r.slice(1, 3))).toEqual([["<b>d1</b> (d1)", "inactive"], ["<b>u1</b> (u1)", "unseen"]]);
+  });
+
+  it("keeps each agent's row while the list updates, so that the focus stays", async () => {
+    const page = runPage((await servedPage()).html);
+    page.frame(snapshot({ mayRevoke: true }));
+    const [dark, unseen] = page.node("agents").children;
+    page.tick();
+    page.frame({ ...snapshot(), type: "events", reachability: { ...reachability, agents: [...reachability.agents].reverse() } });
+    expect(page.node("agents").children[0]).toBe(unseen);
+    expect(page.node("agents").children[1]).toBe(dark);
+    expect(action(page).map((td) => td.hidden)).toEqual([false, false]);
+  });
+
+  it("puts its token in the Authorization header only", async () => {
+    const script = inlineScripts((await servedPage()).html).map((s) => s.body).join("\n");
+    expect(script).toContain('if (at.token) headers.authorization = "Bearer " + at.token;');
+    expect(script.match(/\bat\.token\b/g)).toHaveLength(2);
+    // Revocation is the only change the page can make.
+    expect(script.match(/"POST", "[^"]*"/g)).toEqual(['"POST", "revoke"']);
+    expect(script.match(/method: "POST"/g)).toHaveLength(1); // the socket's ticket
   });
 });
 
