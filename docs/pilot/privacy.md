@@ -100,7 +100,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | X4 | Cloudflare keeps a recovery history of the stored data for **30 days** |
 | X5 | If a merge check keeps failing, an alert goes to our own alert channel, if we have set one up: your tenant id, workspace name, and the **repository names** and numbers of the pull requests. [Operator: name the channel and how long it keeps messages.] |
 | X6 | If you set a security webhook, we send that address a notice of what we do to your account and of changes to its credentials: ids, event, time, workspace name, role of who acted, and our reason |
-| X7 | If you set a Slack address for messages about waiting agents, we send that channel a message when an agent has waited too long, and another when it is over: the workspace name, the key (can be a **file path**), and the names, start of the ids and purposes of the agents that hold it and wait for it. Everyone in the channel can read it. We cannot remove it; your agreement with Slack applies |
+| X7 | If you set a Slack address for messages about waiting agents, we send that channel a message when an agent has waited too long, and another when it is over: the workspace name, the key (can be a **file path**), the names and purposes of the agents that hold it and wait for it, and how long they have waited or been silent. The start of an agent's id is sent only if its name does not tell it apart. Everyone in the channel can read it. We cannot remove it; your agreement with Slack applies |
 
 ## Who can see it
 
