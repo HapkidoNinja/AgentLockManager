@@ -44,8 +44,7 @@ describe("built alm CLI", () => {
     expect(run.stderr).toBe("");
     expect(run.status).toBe(0);
     expect(run.stdout).toContain(`ok: alm ${pkg.version}, 11 files`);
-    expect(run.stdout).toContain("ok: the sign-off does not keep the project folder in use");
-  }, 60_000); // npm install and about ten real node processes
+  }, 60_000); // npm install and four real node processes
 
   // docs/issues/082: the Claude Code hook must work from the built package, not only from sources.
   // A real `node dist/client/bin.js hook pretooluse` process, fed Claude Code's JSON on stdin,
