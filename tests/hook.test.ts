@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/client/cli";
-import { relativePath, runPreToolUseHook } from "../src/client/hook";
+import { relativePath, runPreToolUseHook, runSessionEndHook, sendSignOff, SESSION_END_LIMIT_MS } from "../src/client/hook";
 
 // docs/issues/082: the Claude Code PreToolUse hook. It exits 0 only when this agent holds a live
 // exclusive lease covering the file, and 2 (block, reason on stderr) on everything else, including
@@ -203,6 +203,95 @@ describe("PreToolUse hook (fail closed)", () => {
     expect(await runCli(["hook", "pretooluse"], io)).toBe(0);
     expect(await runCli(["hook", "posttooluse"], io)).toBe(2);
     expect(await runCli(["hook"], io)).toBe(2);
+  });
+});
+
+// docs/issues/148. The opposite of the hook above: whatever happens, it lets the session end, at once and with exit 0.
+describe("SessionEnd hook (always lets go)", () => {
+  async function end(input: unknown, env: Record<string, string | undefined> = ENV, over: Partial<Parameters<typeof runSessionEndHook>[0]> = {}) {
+    let started = 0;
+    const err: string[] = [];
+    const code = await runSessionEndHook({
+      env,
+      stdin: async () => (typeof input === "string" ? input : JSON.stringify(input)),
+      stderr: (t) => void err.push(t),
+      startSender: async () => void started++,
+      ...over,
+    });
+    return { code, stderr: err.join(""), started };
+  }
+  const ending = (reason?: string) => ({ hook_event_name: "SessionEnd", reason, cwd: ROOT });
+  const oneLine = (text: string) => expect(text).toMatch(/^Agent Lock Manager did not sign this agent off: [^\n]+\.\n$/);
+
+  it("starts one sender, and says nothing", async () => {
+    for (const reason of ["other", "logout", "prompt_input_exit", "something_new", undefined]) expect(await end(ending(reason))).toEqual({ code: 0, stderr: "", started: 1 });
+  });
+
+  it("does nothing when the same window works on: after /clear, and when another session is opened", async () => {
+    for (const reason of ["clear", "resume"]) expect(await end(ending(reason))).toEqual({ code: 0, stderr: "", started: 0 });
+  });
+
+  it("does nothing on another event, on input it cannot read, or without settings, and says so in one line", async () => {
+    const cases: [unknown, Record<string, string | undefined>][] = [
+      [{ hook_event_name: "Stop" }, ENV], [{}, ENV], ["null", ENV], ["not json", ENV], ["", ENV],
+      [ending("other"), {}], [ending("other"), { ...ENV, ALM_TOKEN: undefined }], [ending("other"), { ...ENV, ALM_WORKSPACE: ".." }], [ending("other"), { ...ENV, ALM_URL: "nonsense" }],
+    ];
+    for (const [input, env] of cases) {
+      const r = await end(input, env);
+      expect([r.code, r.started]).toEqual([0, 0]);
+      oneLine(r.stderr);
+      expect(r.stderr).not.toContain("alm_agent");
+    }
+  });
+
+  it("exits 0 when the sender cannot be started, and when stdin never comes", async () => {
+    const failed = await end(ending("other"), ENV, { startSender: () => Promise.reject(new Error("spawn EAGAIN")) });
+    expect(failed).toEqual({ code: 0, stderr: "Agent Lock Manager did not sign this agent off: spawn EAGAIN.\n", started: 0 });
+
+    vi.useFakeTimers();
+    try {
+      let done = false;
+      const run = end(undefined, ENV, { stdin: () => new Promise<never>(() => {}) }).finally(() => (done = true));
+      await vi.advanceTimersByTimeAsync(SESSION_END_LIMIT_MS - 1);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await run).toEqual({ code: 0, stderr: "Agent Lock Manager did not sign this agent off: Claude Code's input did not arrive within 1000 ms.\n", started: 0 });
+      expect(SESSION_END_LIMIT_MS).toBeLessThan(1_500); // Claude Code's own limit when the hook sets none
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends one request that names no lease, whatever the answer", async () => {
+    const answers: (() => Response | Promise<Response>)[] = [
+      () => Response.json({ status: "signed_off", signedOffAt: 1, released: [] }),
+      () => Response.json({ status: "holding", leases: [lease("path:a.ts")] }),
+      () => Response.json({ error: "unauthorized" }, { status: 401 }),
+      () => new Response("busy", { status: 503 }),
+      () => Promise.reject(new Error("connect ECONNREFUSED")),
+    ];
+    for (const answer of answers) {
+      const calls: { url: string; init?: RequestInit }[] = [];
+      await sendSignOff(ENV, async (url, init) => (calls.push({ url, init }), answer()));
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ url: "https://alm.example.test/v1/workspaces/ws/sign-off", init: { method: "POST", body: "{}", headers: { authorization: "Bearer alm_agent" } } });
+    }
+    const urls: string[] = [];
+    const note = async (url: string) => (urls.push(url), answers[0]());
+    await sendSignOff({ ...ENV, ALM_TENANT: "acme" }, note);
+    await sendSignOff({ ...ENV, ALM_TOKEN: undefined }, note);
+    expect(urls).toEqual([expect.stringContaining("/acme/")]);
+  });
+
+  it("runs through runCli, exiting 0 even when called wrongly", async () => {
+    const err: string[] = [];
+    let started = 0;
+    const io = { env: ENV, stdout: () => undefined, stderr: (t: string) => void err.push(t), runCommand: async () => 0, stdin: async () => JSON.stringify(ending("other")), startSender: async () => void started++ };
+    expect(await runCli(["hook", "sessionend"], io)).toBe(0);
+    expect([err, started]).toEqual([[], 1]);
+    expect(await runCli(["hook", "sessionend", "--now"], { ...io, stdin: undefined })).toBe(0);
+    expect(await runCli(["hook", "sessionend"], { ...io, startSender: undefined })).toBe(0);
+    expect([err.length, started]).toEqual([2, 1]);
   });
 });
 

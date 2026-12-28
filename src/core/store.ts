@@ -25,7 +25,7 @@ export interface Store extends HistoryStore, RefusalStore, WaitStore {
   putContact(contact: AgentContact): void;
   deleteContact(agentId: string): void;
   listContacts(): AgentContact[];
-  /** The oldest lastContactAt among agents not recorded dark, if any. One indexed read: it plans the alarm. */
+  /** The oldest lastContactAt among agents that can still go dark (not recorded dark, not signed off), if any. One indexed read: it plans the alarm. */
   earliestReachableContact(): number | undefined;
 
   /** Looks a credential up by the hash of its secret. */
@@ -190,7 +190,7 @@ export class MemoryStore implements Store {
   listContacts() { return [...this.contacts.values()].map((c) => ({ ...c })); }
   earliestReachableContact() {
     let oldest: number | undefined;
-    for (const c of this.contacts.values()) if (c.darkSince === undefined && (oldest === undefined || c.lastContactAt < oldest)) oldest = c.lastContactAt;
+    for (const c of this.contacts.values()) if (c.darkSince === undefined && c.signedOffAt === undefined && (oldest === undefined || c.lastContactAt < oldest)) oldest = c.lastContactAt;
     return oldest;
   }
 

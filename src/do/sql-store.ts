@@ -33,7 +33,6 @@ CREATE TABLE IF NOT EXISTS probes (prefix TEXT PRIMARY KEY, spec TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS grant_targets (resource TEXT PRIMARY KEY, target TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS contacts (agent_id TEXT PRIMARY KEY, last_at INTEGER NOT NULL, via TEXT NOT NULL, dark_since INTEGER);
-CREATE INDEX IF NOT EXISTS contacts_reachable ON contacts(last_at) WHERE dark_since IS NULL;
 CREATE TABLE IF NOT EXISTS token_history (token INTEGER PRIMARY KEY, lease_id TEXT NOT NULL, ended TEXT, seq INTEGER NOT NULL, record TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS token_history_open ON token_history(lease_id) WHERE ended IS NULL;
 CREATE INDEX IF NOT EXISTS token_history_seq ON token_history(seq, token);
@@ -67,6 +66,15 @@ export class SqlStore implements Store {
       this.storage.sql.exec(stmt);
     }
     this.migrateNonceStamps();
+    this.migrateSignOff();
+  }
+
+  /** Contacts gained the time of a sign-off (docs/issues/148). The index that plans the alarm leaves those agents out. */
+  private migrateSignOff() {
+    const has = this.rows("SELECT 1 FROM pragma_table_info('contacts') WHERE name = 'signed_off_at'").length > 0;
+    if (!has) this.storage.sql.exec("ALTER TABLE contacts ADD COLUMN signed_off_at INTEGER");
+    this.storage.sql.exec("DROP INDEX IF EXISTS contacts_reachable");
+    this.storage.sql.exec("CREATE INDEX IF NOT EXISTS contacts_awake ON contacts(last_at) WHERE dark_since IS NULL AND signed_off_at IS NULL");
   }
 
   /**
@@ -115,26 +123,27 @@ export class SqlStore implements Store {
 
   // Reachability (docs/issues/019): one row per agent, rewritten on contact at most every few seconds.
   private contacts(query: string, ...bindings: unknown[]): AgentContact[] {
-    return this.rows<{ agent_id: string; last_at: number; via: string; dark_since: number | null }>(query, ...bindings).map((r) => ({
+    return this.rows<{ agent_id: string; last_at: number; via: string; dark_since: number | null; signed_off_at: number | null }>(query, ...bindings).map((r) => ({
       agentId: r.agent_id,
       lastContactAt: Number(r.last_at),
       via: r.via,
       ...(r.dark_since === null ? {} : { darkSince: Number(r.dark_since) }),
+      ...(r.signed_off_at === null ? {} : { signedOffAt: Number(r.signed_off_at) }),
     }));
   }
   getContact(agentId: string) {
-    return this.contacts("SELECT agent_id, last_at, via, dark_since FROM contacts WHERE agent_id = ?", agentId)[0];
+    return this.contacts("SELECT agent_id, last_at, via, dark_since, signed_off_at FROM contacts WHERE agent_id = ?", agentId)[0];
   }
   putContact(c: AgentContact) {
     this.storage.sql.exec(
-      "INSERT OR REPLACE INTO contacts (agent_id, last_at, via, dark_since) VALUES (?, ?, ?, ?)",
-      c.agentId, c.lastContactAt, c.via, c.darkSince ?? null,
+      "INSERT OR REPLACE INTO contacts (agent_id, last_at, via, dark_since, signed_off_at) VALUES (?, ?, ?, ?, ?)",
+      c.agentId, c.lastContactAt, c.via, c.darkSince ?? null, c.signedOffAt ?? null,
     );
   }
   deleteContact(agentId: string) { this.storage.sql.exec("DELETE FROM contacts WHERE agent_id = ?", agentId); }
-  listContacts() { return this.contacts("SELECT agent_id, last_at, via, dark_since FROM contacts ORDER BY agent_id"); }
+  listContacts() { return this.contacts("SELECT agent_id, last_at, via, dark_since, signed_off_at FROM contacts ORDER BY agent_id"); }
   earliestReachableContact() {
-    const v = this.rows<{ t: number | null }>("SELECT MIN(last_at) AS t FROM contacts WHERE dark_since IS NULL")[0]?.t;
+    const v = this.rows<{ t: number | null }>("SELECT MIN(last_at) AS t FROM contacts WHERE dark_since IS NULL AND signed_off_at IS NULL")[0]?.t;
     return v === null || v === undefined ? undefined : Number(v);
   }
 

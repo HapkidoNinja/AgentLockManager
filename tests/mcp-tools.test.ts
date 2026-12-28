@@ -23,8 +23,17 @@ function translate(name: string, args: unknown): CoordinatorCall {
 describe("MCP tool definitions", () => {
   it("exposes the coordination tools from issue 003, plus ledger", () => {
     expect(TOOLS.map((t) => t.name).sort()).toEqual(
-      ["claim", "claim_batch", "define_resource", "escalate", "heartbeat", "ledger", "reachability", "record_gate", "register", "release", "report_refused_write", "sort_keys", "state", "takeover", "validate_fence", "who_holds", "withdraw_wait"].sort(),
+      ["claim", "claim_batch", "define_resource", "escalate", "heartbeat", "ledger", "reachability", "record_gate", "register", "release", "report_refused_write", "sign_off", "sort_keys", "state", "takeover", "validate_fence", "who_holds", "withdraw_wait"].sort(),
     );
+  });
+
+  it("signs off as the last call, naming the leases to release (docs/issues/148)", () => {
+    expect(translate("sign_off", {})).toEqual({ method: "POST", path: "sign-off", body: { releaseLeaseIds: undefined } });
+    expect(translate("sign_off", { releaseLeaseIds: ["L1"] })).toEqual({ method: "POST", path: "sign-off", body: { releaseLeaseIds: ["L1"] } });
+    expect(def("sign_off").inputSchema.safeParse({ releaseLeaseIds: Array(501).fill("x") }).success).toBe(false);
+    for (const text of [/last call/, /`holding`/, /never name one whose work is unfinished/, /brings you back/]) expect(def("sign_off").description).toMatch(text);
+    expect(def("sign_off").annotations).toMatchObject({ readOnlyHint: false, idempotentHint: true });
+    expect(def("reachability").description).toContain("`signed_off`");
   });
 
   it("teaches batch claims and the acquisition order (docs/issues/096)", () => {
