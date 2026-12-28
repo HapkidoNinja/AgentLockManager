@@ -103,6 +103,15 @@ error or timeout, it exits 2 with the reason on stderr (fail closed).
 hook sessionend is a Claude Code SessionEnd hook: it signs off, unless a lease is held or the session
 was only cleared or switched. It exits 0 at once; a second process sends the request, tries it once,
 and is gone after 5 seconds.
+
+metrics prints claims, refused conflicts, takeovers, escalations, merge checks and active agents for
+the last N UTC days (default 7, at most 90), by week. It needs an admin token in ALM_TOKEN.
+
+Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN (agent token), or --url and --workspace.
+ALM_TENANT or --tenant names the tenant that owns the workspace; leave it unset for a workspace that predates tenants.
+Durations: 500ms, 30s, 10m, 1h (a bare number is seconds).
+Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 5 rate limited;
+6 fence refused; 130 interrupted.
 `;
 
 class UsageError extends Error {}

@@ -306,6 +306,14 @@ describe("alm fence", () => {
 });
 
 describe("usage", () => {
+  it("names the settings, durations and exit codes in its help, to the end", async () => {
+    const h = harness(() => reply({}));
+    expect(await runCli(["help"], h.io)).toBe(0);
+    const help = h.out.join("");
+    for (const part of ["hook sessionend is", "metrics prints", "Settings: ALM_URL, ALM_WORKSPACE, ALM_TOKEN", "ALM_TENANT or --tenant", "Durations: 500ms", "Exit codes: the command's own; 1 error; 2 usage; 3 lease not granted; 4 lease lost; 5 rate limited;"]) expect(help).toContain(part);
+    expect(help.endsWith("6 fence refused; 130 interrupted.\n")).toBe(true);
+  });
+
   it("prints usage and exits 2 with no command, 0 for --help", async () => {
     const h = harness(granted);
     expect(await runCli([], h.io)).toBe(2);

@@ -151,14 +151,20 @@ describe("reachability with tokens", () => {
     // Signing off again: the same answer, no return and no row. A bad token is still refused before the call.
     expect(await call({})).toEqual({ status: "signed_off", signedOffAt: signedOff.signedOffAt, released: [] });
     expect(await rows()).toEqual(before);
-    const refused = await workerFetch(`${ORIGIN}/mcp/${w.ws}`, {
+    const callWith = (token: string) => workerFetch(`${ORIGIN}/mcp/${w.ws}`, {
       method: "POST",
-      headers: { authorization: "Bearer alm_wrong", "content-type": "application/json", accept: "application/json, text/event-stream" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "sign_off", arguments: {} } }),
     });
-    expect(refused.status).toBe(401);
+    expect((await callWith("alm_wrong")).status).toBe(401);
     await client.close();
     expect((await w.get(`reachability?agentId=${w.a.id}`, w.admin)).body.agents[0].state).toBe("signed_off"); // closing is no request that counts
+    // A revoked token is refused too, and leaves no row.
+    expect((await callWith(w.a.token)).status).toBe(200);
+    expect((await w.post("revoke", w.admin, { agentId: w.a.id })).status).toBe(200);
+    const revoked = await rows();
+    expect((await callWith(w.a.token)).status).toBe(401);
+    expect(await rows()).toEqual(revoked);
   });
 
   // `alm hook sessionend` sends from a process that outlives the session, for up to 5 seconds (docs/client.md).
