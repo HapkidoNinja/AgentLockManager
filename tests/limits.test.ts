@@ -254,7 +254,6 @@ describe("engine input limits", () => {
     expect(inputError(() => engine.claim({ agentId: a, key: "migrations", etaMs: Number.NaN, nonce: nonce() })).field).toBe("etaMs");
     expect(inputError(() => engine.claim({ agentId: a, key: "migrations", nonce: "n".repeat(LIMITS.nonce + 1) })).field).toBe("nonce");
     expect(inputError(() => engine.claim({ agentId: a, key: "migrations", nonce: "" })).field).toBe("nonce");
-    expect(inputError(() => engine.heartbeat(a, { etaMs: "soon" } as any)).field).toBe("etaMs");
     expect(ledgerLength()).toBe(before);
   });
 

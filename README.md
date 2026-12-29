@@ -246,7 +246,7 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `notice-address/remove` | `{}` | admin, operator |
 | POST | `claim/batch` | `{ keys, mode?, ttlMs?, etaMs?, purpose?, nonce }`: up to 100 keys in any order. The service sorts them and grants all or none: `granted` with `leases`, or the first refused key's claim result plus `failedKey` and `order`, with nothing new held | agent |
 | POST | `sort` | `{ keys }`: returns `{ order, invalid }`, the keys in acquisition order and those that cannot be claimed. Claims nothing | any |
-| POST | `heartbeat` | `{ etaMs? }`: with it, a new estimate for every lease the agent holds | agent |
+| POST | `heartbeat` | `{ etaMs? }`: with it, a new estimate for every lease the agent holds. Returns the leases. An estimate that cannot be used is left out, and `etaIgnored` on each lease says why | agent |
 | POST | `release` | `{ leaseId }` | agent |
 | POST | `takeover` | `{ leaseId, nonce, probeConfirmedFree? }`. Where a probe covers the key, the service asks it and ignores `probeConfirmedFree` | agent |
 | POST | `escalate` | `{ reason, ttlMs?, etaMs?, nonce }`: the whole workspace, for a destructive operation. Returns `granted`, `pending` (with `waitingOn`; call again to activate), `escalation_conflict` or `rank_violation` | agent |

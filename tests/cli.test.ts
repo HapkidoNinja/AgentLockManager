@@ -431,11 +431,28 @@ describe("finish times (docs/issues/014)", () => {
   });
 
   it("refuses an --eta that is no duration, and asks nothing", async () => {
-    for (const args of [["claim", "db", "--eta", "soon"], ["heartbeat", "--eta", "noon"], ["escalate", "--reason", "r", "--eta", "x"], ["heartbeat", "--eta"]]) {
+    for (const args of [["claim", "db", "--eta", "soon"], ["escalate", "--reason", "r", "--eta", "x"], ["heartbeat", "--eta"]]) {
       const h = harness(() => reply([]));
       expect(await runCli(args, h.io), args.join(" ")).not.toBe(0);
       expect(h.requests, args.join(" ")).toEqual([]);
     }
+  });
+
+  it("heartbeat refreshes the leases even if --eta cannot be used, and says that it was ignored", async () => {
+    // One that `alm` cannot read stays here; one that is out of bounds is the service's to judge.
+    const local = harness(() => reply([lease]));
+    expect(await runCli(["heartbeat", "--eta", "noon"], local.io)).toBe(0);
+    expect(local.requests.map((r) => [r.path, r.body])).toEqual([["heartbeat", {}]]);
+    expect(local.err.join("")).toBe("alm: --eta was ignored: Not a duration: noon. Use forms like 500ms, 30s, 10m, 1h.\n");
+    const etaIgnored = { field: "etaMs", message: "etaMs must be a whole number." };
+    const remote = harness(() => reply([{ ...lease, etaIgnored }]));
+    expect(await runCli(["heartbeat", "--eta", "0s"], remote.io)).toBe(0);
+    expect(remote.requests.map((r) => r.body)).toEqual([{ etaMs: 0 }]);
+    expect(remote.err.join("")).toBe("alm: --eta was ignored: etaMs must be a whole number.\n");
+    expect(JSON.parse(remote.out.join(""))).toEqual([{ ...lease, etaIgnored }]);
+    const fine = harness(() => reply([lease]));
+    expect(await runCli(["heartbeat", "--eta", "10m"], fine.io)).toBe(0);
+    expect(fine.err).toEqual([]);
   });
 
   it("says in a refusal when each holder expects to be done, and nothing for one that did not say", async () => {

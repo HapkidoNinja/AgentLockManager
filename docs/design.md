@@ -416,7 +416,7 @@ Every agent reads text other agents wrote, which makes that text a prompt-inject
   - **Ordinary emoji are accepted**, although some hold such a character: ❤️ and 1️⃣ (U+FE0F), and the flags of England, Scotland and Wales (tags). The characters count only inside a sequence on Unicode's own lists (`Basic_Emoji`, `Emoji_Keycap_Sequence`, `RGI_Emoji_Tag_Sequence`), so a tag cannot spell out text. Joined emoji, such as families, and the joiners of Persian and Hindi (U+200C, U+200D) are still refused (issue 162). The lists are those of the runtime, so a very new emoji can be refused.
   - Keys and names may not start or end with whitespace, so two values cannot differ only by it. One that shows as a blank (only spaces or the empty braille cell, U+2800) is refused.
   - A file whose path has a refused character cannot be claimed by its own key. A lease on a folder above it covers it, and the merge check and the Claude Code hook say so.
-  - `mode` must be `exclusive` or `shared`. `ttlMs` and `etaMs` must each be a whole number of milliseconds from 1 s to 7 days. `etaAt` is refused: only the service sets times.
+  - `mode` must be `exclusive` or `shared`. `ttlMs` and `etaMs` must each be a whole number of milliseconds from 1 s to 7 days. `etaAt` is refused: only the service sets times. A heartbeat is the exception: it is never refused over its estimate ([Finish times](#finish-times)).
   - A resource definition keeps only its known fields.
   - Path syntax errors are still the claim result `invalid_key`, as before.
 - **Ledger details** are clamped to 1024 characters. A control becomes a space and other hidden characters become `<hidden>`, as defense in depth for text composed from older values. A detail can name a key, so what is hidden is marked and not only taken out.
@@ -551,7 +551,8 @@ Issue 148. An agent that has finished and one that crashed both fall silent, and
 Issue 014: when a holder expects to be done, for the agents and people who wait for it. The rules are in `src/core/engine.ts`.
 
 - **An estimate, and nothing else.** No rule reads it. It never ends a lease, extends one, makes a takeover possible or decides who gets a key, and an overdue lease is as good as any other. It writes no ledger row.
-- **The holder gives a duration, the service stamps the time (invariant 6).** `etaMs` on `POST claim`, `claim/batch`, `heartbeat` and `escalate` is how much longer the agent expects to need, from 1 s to 7 days. The lease then has `etaAt`: the service's clock at the grant or heartbeat, plus `etaMs`. `etaAt` from a client is 400 `invalid_input`, so that a caller which still sends a time finds out. `null` is the same as leaving it out.
+- **The holder gives a duration, the service stamps the time (invariant 6).** `etaMs` on `POST claim`, `claim/batch`, `heartbeat` and `escalate` is how much longer the agent expects to need, from 1 s to 7 days. The lease then has `etaAt`: the service's clock at the grant or heartbeat, plus `etaMs`. In a claim or an escalation, `etaAt` from a client or an `etaMs` out of bounds is 400 `invalid_input`, so that a caller which still sends a time finds out. `null` is the same as leaving it out.
+- **A bad estimate never costs a heartbeat.** Refusing the call would refresh nothing, and the leases would end under an agent that is still working. So the leases are refreshed, the estimate is left out and the earlier one stands. The reply is the list of leases, as ever, and each has `etaIgnored: {field, message}`: what could not be used and why. That is in this reply only: it is not stored, and there is no ledger row for it. An agent without leases gets the empty list and no note. Over MCP, the same goes for `etaMinutes`; `alm heartbeat --eta` prints the note on stderr.
 - **It stands until the holder gives another.** A heartbeat with `etaMs` sets it on every lease the agent holds. A heartbeat, or a new claim of a key the agent holds, without `etaMs` keeps it. A nonce that is replayed returns the stored reply and changes nothing (invariant 8).
 - **It belongs to one holder.** A takeover starts without one, and so does the next lease on the key.
 - **An escalation** can give a new one each time it asks while it is pending. It keeps the last one when it becomes active, and from then on a heartbeat changes it, as for any lease.
@@ -562,7 +563,7 @@ Issue 014: when a holder expects to be done, for the agents and people who wait 
 - **Whoever reads the state.** `GET state` has `serverTime`, to compare `etaAt` and the other times with.
 - **A person.** The Slack message about a wait says "It expects to be done in 12 min." or "It expected to be done 5 min ago." after the holder's last activity. For a holder that has gone silent it leaves the estimate out, because the end of its lease is what counts then. An estimate never holds a message back.
 - **The dashboard** shows it on the lease and on the escalation banner, highlighted once it is overdue. A lapsed lease shows none. A new estimate given with a heartbeat reaches an open page with the next ledger event, as the time of the heartbeat does. While an agent waits, that is its next ask.
-- **The merge check** names it, as a time in UTC.
+- **The merge check** names it, as a time in UTC. Until the service set the times, a client could store any number from 0 up as `etaAt`. One that is no date counts as none given.
 
 How long a waiting agent has to wait in all is not worked out yet: that needs the queue (issue 013).
 

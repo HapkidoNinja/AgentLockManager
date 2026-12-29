@@ -78,8 +78,10 @@ function span(text: string, max: number): string {
   return `${fence}${pad}${s}${pad}${fence}`;
 }
 
+/** Undefined for a number that is no date: an `etaAt` stored before the service set the times can be any number. */
 function iso(ms: number | undefined): string | undefined {
-  return ms === undefined || !Number.isFinite(ms) ? undefined : new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const date = new Date(ms ?? Number.NaN);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
 function plural(n: number, one: string, many = `${one}s`): string {

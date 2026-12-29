@@ -101,26 +101,71 @@ export function etaSuite(
     });
   });
 
-  it("refuses a time from the caller, and a duration that is none, and then nothing has happened", () => {
-    const mine = hold(a, "db", { etaMs: 20 * MIN });
+  const BAD_MS = [0, -MIN, LIMITS.minEtaMs - 1, LIMITS.maxEtaMs + 1, 1500.5, Number.NaN, Infinity, T0 + MIN, "60000", {}, true];
+  const BAD_AT = [T0 + MIN, 0, -1, Number.NaN, 1e300, "soon", {}];
+
+  it("a claim and an escalation refuse a time from the caller, and a duration that is none, and then nothing has happened", () => {
+    const mine = { ...hold(a, "db", { etaMs: 20 * MIN }) };
     const rows = engine.ledger(0, 1000).length;
     const field = (fn: () => unknown) => { try { fn(); } catch (e) { if (e instanceof InputError) return e.field; throw e; } return undefined; };
     const everywhere = (ask: Record<string, unknown>) => [
       () => claim(b, "deploy", ask as EtaAsk),
       () => engine.claimBatch({ agentId: b, keys: ["deploy"], nonce: nonce(), ...(ask as EtaAsk) }),
-      () => engine.heartbeat(a, ask as EtaAsk),
       () => escalate(b, ask as EtaAsk),
     ].map(field);
-    for (const etaAt of [clock + MIN, 0, -1, Number.NaN, "soon", {}]) expect(everywhere({ etaAt }), String(etaAt)).toEqual(Array(4).fill("etaAt"));
-    expect(everywhere({ etaMs: MIN, etaAt: clock + MIN })).toEqual(Array(4).fill("etaAt"));
-    for (const etaMs of [0, -MIN, LIMITS.minEtaMs - 1, LIMITS.maxEtaMs + 1, 1500.5, Number.NaN, Infinity, clock + MIN, "60000", {}, true]) {
-      expect(everywhere({ etaMs }), String(etaMs)).toEqual(Array(4).fill("etaMs"));
-    }
+    for (const etaAt of BAD_AT) expect(everywhere({ etaAt }), String(etaAt)).toEqual(Array(3).fill("etaAt"));
+    expect(everywhere({ etaMs: MIN, etaAt: clock + MIN })).toEqual(Array(3).fill("etaAt"));
+    for (const etaMs of BAD_MS) expect(everywhere({ etaMs }), String(etaMs)).toEqual(Array(3).fill("etaMs"));
     expect(engine.ledger(0, 1000)).toHaveLength(rows);
     expect(engine.state().leases).toEqual([mine]);
     // Null is the same as leaving it out, as for the other options.
     expect(engine.heartbeat(a, { etaMs: null, etaAt: null } as never).map((l) => l.etaAt)).toEqual([T0 + 20 * MIN]);
     for (const etaMs of [LIMITS.minEtaMs, LIMITS.maxEtaMs]) expect(engine.heartbeat(a, { etaMs })[0].etaAt).toBe(clock + etaMs);
+  });
+
+  describe("a heartbeat with an estimate that cannot be used", () => {
+    const asks: [Record<string, unknown>, string][] = [
+      ...BAD_AT.map((etaAt): [Record<string, unknown>, string] => [{ etaAt }, "etaAt"]),
+      ...BAD_MS.map((etaMs): [Record<string, unknown>, string] => [{ etaMs }, "etaMs"]),
+      [{ etaMs: MIN, etaAt: T0 + MIN }, "etaAt"],
+    ];
+
+    it("refreshes every lease all the same, keeps the old estimate, and says in the reply what it ignored and why", () => {
+      // Copies: MemoryStore hands out the object it stores.
+      const [db, deploy] = [{ ...hold(a, "db", { etaMs: 20 * MIN }) }, { ...hold(a, "deploy") }];
+      for (const [ask, field] of asks) {
+        clock += MIN;
+        const reply = engine.heartbeat(a, ask as EtaAsk);
+        const etaIgnored = { field, message: expect.stringMatching(/etaMs.*how (much longer|many more milliseconds) you expect to need/) };
+        expect(reply, JSON.stringify(ask)).toEqual([{ ...db, heartbeatAt: clock, etaIgnored }, { ...deploy, heartbeatAt: clock, etaIgnored }]);
+        // In that reply only: never stored, nor in the next one.
+        expect(engine.state().leases).toEqual([{ ...db, heartbeatAt: clock }, { ...deploy, heartbeatAt: clock }]);
+        for (const l of engine.heartbeat(a)) expect(l).not.toHaveProperty("etaIgnored");
+      }
+      for (const l of engine.heartbeat(a, { etaMs: MIN })) expect(l).not.toHaveProperty("etaIgnored");
+    });
+
+    it("so the lease outlives its TTL under an agent that never gets it right", () => {
+      const { id } = hold(a, "db", { ttlMs: 5 * MIN });
+      for (const [ask] of asks) {
+        clock += 4 * MIN;
+        engine.heartbeat(a, ask as EtaAsk);
+        expect(engine.expireStale().expired).toEqual([]);
+      }
+      expect(claim(b, "db")).toMatchObject({ status: "conflict", holders: [{ agentId: a }] });
+      expect(engine.state().leases.map((l) => l.id)).toEqual([id]);
+    });
+
+    it("writes the same ledger row as any heartbeat, and says nothing to an agent without leases", () => {
+      hold(a, "db");
+      const last = () => { const { seq, ...row } = engine.ledger(0, 1000).at(-1)!; return row; };
+      engine.heartbeat(a);
+      const plain = last();
+      engine.heartbeat(a, { etaMs: -1 });
+      expect(last()).toEqual(plain);
+      expect(engine.heartbeat(b, { etaMs: -1 })).toEqual([]);
+      expect(last()).toEqual(plain);
+    });
   });
 
   describe("who is refused reads", () => {

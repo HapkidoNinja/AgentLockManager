@@ -150,6 +150,7 @@ import {
   type NoticeOutcome,
   type ReachabilityState,
   type ReachabilityView,
+  type RefreshedLease,
   type SignOffResult,
   type RefusalConfidence,
   type RefusedWrite,
@@ -1416,10 +1417,20 @@ export class CoordinationEngine {
     return { result: { status: "granted", lease } };
   }
 
-  /** Refreshes every lease the agent holds, and their finish time if it gives one. Heartbeats are state writes, never messages. */
-  heartbeat(agentId: string, ask: EtaAsk = {}): Lease[] {
+  /**
+   * Refreshes every lease the agent holds, and their finish time if it gives one. An estimate that cannot be used never
+   * costs the agent its leases: it is left out, and the reply says so. Heartbeats are state writes, never messages.
+   */
+  heartbeat(agentId: string, ask: EtaAsk = {}): RefreshedLease[] {
     agentId = checkId("agentId", agentId);
-    const etaMs = checkEta(ask);
+    let etaMs: number | undefined;
+    let etaIgnored: RefreshedLease["etaIgnored"];
+    try {
+      etaMs = checkEta(ask);
+    } catch (err) {
+      if (!(err instanceof InputError)) throw err;
+      etaIgnored = { field: err.field, message: err.message };
+    }
     return this.store.transaction(() => {
       const t = this.now();
       const leases = this.liveLeases(this.store.leasesForAgent(agentId));
@@ -1429,7 +1440,7 @@ export class CoordinationEngine {
         this.store.putLease(l);
       }
       if (leases.length) this.log({ event: "heartbeat", agentId, detail: `${leases.length} lease(s)` });
-      return leases;
+      return etaIgnored ? leases.map((l) => ({ ...l, etaIgnored })) : leases;
     });
   }
 

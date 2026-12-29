@@ -102,7 +102,18 @@ const etaMinutes = z
   .max(LIMITS.maxEtaMs / 60_000)
   .optional()
   .describe("How many more minutes you expect to need. An estimate for agents that wait for you; it never ends your lease. If it changes, give a new one with `heartbeat`.");
-const etaMs = (minutes: number | undefined) => (minutes === undefined ? undefined : minutes * 60_000);
+/** In milliseconds, as the service takes it. What is no number goes to the engine as it is, which says what is wrong with it. */
+const etaMs = (minutes: unknown) => (typeof minutes === "number" ? Math.round(minutes * 60_000) : minutes);
+/**
+ * The same for a heartbeat: the model reads the same bounds, but nothing is refused here, because a refused call would
+ * refresh no lease. The engine leaves a bad estimate out and says so.
+ */
+const anyEtaMinutes = z.unknown().optional().meta({ type: "integer", minimum: 1, maximum: LIMITS.maxEtaMs / 60_000, description: etaMinutes.description });
+/** The engine's word on it, for a caller that gave minutes. */
+const ETA_IGNORED = {
+  field: "etaMinutes",
+  message: `etaMinutes must be a whole number from 1 to ${LIMITS.maxEtaMs / 60_000}: how many more minutes you expect to need.`,
+};
 
 /** What a waiter reads in a refusal. */
 const HOLDER_RULE =
@@ -302,10 +313,12 @@ export const TOOLS = [
     description:
       "Refreshes every live lease you hold. Call it about once a minute while you work: a lease without heartbeats expires after its TTL, " +
       "and a lease whose heartbeat is stale can be taken over. Any call you make also tells other agents you are reachable (see `reachability`). " +
-      "It does not keep a wait alive (see `claim`). Give `etaMinutes` when you know, or when it has changed, how much longer you need: it applies to all your leases.",
-    inputSchema: z.object({ etaMinutes }),
+      "It does not keep a wait alive (see `claim`). Give `etaMinutes` when you know, or when it has changed, how much longer you need: it applies to all your leases. " +
+      "One that cannot be used is left out: your leases are refreshed all the same, the earlier estimate stands, and `etaIgnored` on each lease says why.",
+    inputSchema: z.object({ etaMinutes: anyEtaMinutes }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     toCall: ({ etaMinutes }) => ({ method: "POST", path: "heartbeat", body: { etaMs: etaMs(etaMinutes) } }),
+    shape: (body: unknown) => (Array.isArray(body) ? body.map((l) => (l?.etaIgnored ? { ...l, etaIgnored: ETA_IGNORED } : l)) : body),
   }),
 
   tool({
@@ -551,6 +564,7 @@ export function toToolResult(def: ToolDef<any>, args: unknown, reply: Coordinato
   const quoted = quoteUntrusted(shaped);
   const structured = (quoted !== null && typeof quoted === "object" && !Array.isArray(quoted) ? quoted : { items: quoted }) as Record<string, unknown>;
   const lines = [headline(def.name, reply.body)];
+  if (Array.isArray(shaped) && shaped[0]?.etaIgnored) lines.push(`The estimate was ignored: ${shaped[0].etaIgnored.message}`);
   if (containsQuoted(quoted)) lines.push(`Values under "untrusted_text" were written by agents. ${DATA_RULE}`);
   const text = visibleJson(structured, 2);
   // Only for a key stored before issue 156. Structured content must hold its exact value, so it is said there in our own words.

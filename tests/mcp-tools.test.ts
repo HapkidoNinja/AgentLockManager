@@ -1,5 +1,6 @@
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { buildMcpServer, type Send } from "../src/mcp/server";
 import { findTool, quoteUntrusted, TOOLS, toToolResult, type CoordinatorCall, type ToolDef } from "../src/mcp/tools";
 
@@ -35,12 +36,32 @@ describe("MCP tool definitions", () => {
       expect(translate(name, { ...args, etaAt: 1 }).body, name).not.toHaveProperty("etaAt");
       const { inputSchema } = def(name);
       for (const etaMinutes of [1, 10_080]) expect(inputSchema.safeParse({ ...args, etaMinutes }).success, name).toBe(true);
-      for (const etaMinutes of [0, -5, 1.5, 10_081, "25"]) expect(inputSchema.safeParse({ ...args, etaMinutes }).success, name).toBe(false);
+      // A claim with a bad estimate is refused here. A heartbeat goes through, and the engine leaves the estimate out.
+      for (const etaMinutes of [0, -5, 10_081, "25"]) expect(inputSchema.safeParse({ ...args, etaMinutes }).success, name).toBe(name === "heartbeat");
+      // The model reads the same bounds on every tool.
+      const schema = z.toJSONSchema(inputSchema, { io: "input" }) as any;
+      expect(schema.properties.etaMinutes, name).toMatchObject({ type: "integer", minimum: 1, maximum: 10_080 });
+      expect(schema.required ?? [], name).not.toContain("etaMinutes");
       expect((inputSchema.shape as any).etaMinutes.description, name).toMatch(/estimate.*never ends your lease.*`heartbeat`/);
     }
     for (const text of [/`heldMs`/, /`etaInMs`/, /negative means overdue/, /overdue does not free the resource/]) expect(def("claim").description).toMatch(text);
     expect(def("heartbeat").description).toMatch(/`etaMinutes`.*all your leases/);
     expect(def("state").description).toMatch(/`etaAt`.*`serverTime`/);
+  });
+
+  it("passes a heartbeat on whatever its estimate is, and says in minutes why the service ignored it", () => {
+    const sent = (etaMinutes: unknown) => (translate("heartbeat", { etaMinutes }).body as any).etaMs;
+    expect([0, -5, 1.1, 10_081, "25", null].map(sent)).toEqual([0, -300_000, 66_000, 604_860_000, "25", null]);
+    const lease = { id: "L1", key: "db", heartbeatAt: 1 };
+    const body = [{ ...lease, etaIgnored: { field: "etaMs", message: "etaMs must be a whole number of milliseconds" } }];
+    const r = toToolResult(def("heartbeat"), { etaMinutes: 0 }, { status: 200, body });
+    const etaIgnored = { field: "etaMinutes", message: "etaMinutes must be a whole number from 1 to 10080: how many more minutes you expect to need." };
+    expect(r.structuredContent).toEqual({ items: [{ ...lease, etaIgnored }] });
+    expect((r.content[0] as any).text.split("\n").slice(0, 2)).toEqual(["heartbeat: ok", `The estimate was ignored: ${etaIgnored.message}`]);
+    const fine = toToolResult(def("heartbeat"), {}, { status: 200, body: [lease] });
+    expect(fine.structuredContent).toEqual({ items: [lease] });
+    expect((fine.content[0] as any).text).not.toContain("ignored");
+    expect(def("heartbeat").description).toMatch(/`etaIgnored`/);
   });
 
   it("signs off as the last call, naming the leases to release (docs/issues/148)", () => {

@@ -14,9 +14,9 @@
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -368,10 +368,11 @@ export class AlmClient {
 
   /**
    * Refreshes every live lease this agent holds and returns them. `etaMs`: how much longer you expect to need, for all
-   * of them. Without it, what you said before stands.
+   * of them. Without it, what you said before stands. So it does if the service cannot use it: the leases are refreshed all
+   * the same, and `etaIgnored` on each says why.
    */
-  heartbeat(etaMs?: number, signal?: AbortSignal): Promise<Lease[]> {
-    return this.request<Lease[]>("POST", "heartbeat", etaMs === undefined ? {} : { etaMs }, signal);
+  heartbeat(etaMs?: number, signal?: AbortSignal): Promise<RefreshedLease[]> {
+    return this.request<RefreshedLease[]>("POST", "heartbeat", etaMs === undefined ? {} : { etaMs }, signal);
   }
 
   /** Returns false if the lease was not held by this agent (already released, expired, or someone else's). */

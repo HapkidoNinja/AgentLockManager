@@ -34,7 +34,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 | `withdraw_wait` | agent | Say that you no longer wait (`waitId`, from a `conflict`'s `wait.id`). `withdrawn: false` if you have no such wait any more. |
 | `claim_batch` | agent | Claim several resources at once (`keys` in any order, at most 100; optional `mode`, `ttlSeconds`, `purpose`, `etaMinutes` for all). The service sorts them and grants all or none: `granted` with `leases`, one per key in acquisition order, or the first refused key's claim result plus `failedKey` and `order`, holding nothing new. |
 | `sort_keys` | any | The keys in acquisition order (`order`, each with its rank) and those that cannot be claimed (`invalid`). Claims nothing. |
-| `heartbeat` | agent | Refresh every live lease you hold. Call it about once a minute. Optional `etaMinutes`: how much longer you now expect to need, for all of them. |
+| `heartbeat` | agent | Refresh every live lease you hold. Call it about once a minute. Optional `etaMinutes`: how much longer you now expect to need, for all of them. A value that cannot be used is [ignored](#finish-times), never the heartbeat. |
 | `release` | agent | Release one of your leases (`leaseId`). |
 | `sign_off` | agent | Say that you are done for now, as your last call. Ends your waits. `holding` with `leases`, and nothing changed, if you still hold a lease that the optional `releaseLeaseIds` does not name. |
 | `takeover` | agent | Take over a dead holder's lease (`leaseId`, optional `probeConfirmedFree`). Follows the ranked rule, like `claim`. Where the workspace has a probe for the resource, the service asks it and ignores `probeConfirmedFree`; elsewhere the result is labelled client-asserted. A probe's `note` comes back as untrusted text. |
@@ -68,6 +68,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 Issue 014. An agent says how much longer it expects to need, and the agents that wait for it see that. What it means is in [design.md](design.md#finish-times).
 
 - **Giving one.** `etaMinutes` (1 to 10 080) on `claim`, `claim_batch`, `heartbeat` and `escalate`. Minutes, not a time: models are poor at absolute times, and only the service sets times. It stands until the agent gives another with `heartbeat`, which counts for all its leases. It never ends a lease.
+- **A value that cannot be used** fails a claim or an escalation. A heartbeat still refreshes every lease and keeps the earlier estimate. Its result says so in a line of its own, and each lease has `etaIgnored` with the reason.
 - **Reading one.** Each of the `holders` in a `conflict` has `heldMs`, how long ago it was granted its lease, and `etaInMs`, how much longer it expects to need. Negative means overdue, and absent means that it gave none. Overdue does not free the resource. `state` has `etaAt` on each lease, to compare with `serverTime`.
 
 ## Waiting

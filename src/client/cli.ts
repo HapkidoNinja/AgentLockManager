@@ -77,7 +77,8 @@ and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM
 in state, and a person may be told. It is withdrawn when the time is up or on Ctrl-C. --ping-after
 is how long you may be kept waiting before that (the workspace's setting when left out).
 --eta is how much longer you expect to need, for agents that wait for you. It is only an estimate:
-it never ends a lease. heartbeat --eta changes it, for all your leases.
+it never ends a lease. heartbeat --eta changes it, for all your leases; one that cannot be used
+is ignored, with a note on stderr, and the leases are refreshed all the same.
 claim with several keys (and no command) is one batch claim: the service sorts the keys into its
 acquisition order and grants all or none. sort prints keys in that order, one per line.
 fence asks the service whether a write to <key> may go ahead under <token>. Inside such a
@@ -272,9 +273,22 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
         for (const i of invalid) io.stderr(`alm: cannot claim ${i.key}: ${i.status}${i.reason ? ` (${i.reason})` : ""}\n`);
         return invalid.length > 0 ? 1 : 0;
       }
-      case "heartbeat":
-        out(await client.heartbeat(duration(p.flags, "eta"), io.signal));
+      case "heartbeat": {
+        // Whatever is wrong with the estimate, the leases are refreshed.
+        let etaMs: number | undefined;
+        let ignored: string | undefined;
+        try {
+          etaMs = duration(p.flags, "eta");
+        } catch (e) {
+          if (!(e instanceof UsageError)) throw e;
+          ignored = e.message;
+        }
+        const leases = await client.heartbeat(etaMs, io.signal);
+        ignored ??= leases[0]?.etaIgnored?.message;
+        if (ignored) io.stderr(`alm: --eta was ignored: ${ignored}\n`);
+        out(leases);
         return 0;
+      }
       case "release": {
         const released = await client.release(need(p.positional[0], "a lease id"), io.signal);
         out({ released });

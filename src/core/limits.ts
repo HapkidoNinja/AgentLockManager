@@ -166,7 +166,8 @@ export function checkTtl(ttlMs: unknown): number | undefined {
 
 /**
  * How much longer the agent expects to need: `etaMs`, or undefined if it does not say. An estimate, shown to waiters; it
- * never decides liveness. A time is refused, not ignored, so that a caller which still sends one finds out.
+ * never decides liveness. A time is refused, not dropped in silence, so that a caller which still sends one finds out. A
+ * heartbeat turns the refusal into a note in its reply (`CoordinationEngine.heartbeat`).
  */
 export function checkEta(input: { [K in keyof EtaAsk]?: unknown }): number | undefined {
   if (input.etaAt !== undefined && input.etaAt !== null) {

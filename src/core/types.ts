@@ -112,8 +112,17 @@ export interface LeaseHolder extends Pick<Lease, "agentId" | "key" | "mode" | "e
 /** In a claim, heartbeat or escalation: how much longer the agent expects to need (docs/design.md "Finish times"). */
 export interface EtaAsk {
   etaMs?: number;
-  /** A time, which only the service may set (invariant 6): refused. */
+  /** A time, which only the service may set (invariant 6): refused, or in a heartbeat ignored. */
   etaAt?: never;
+}
+
+/** A lease in the reply to a heartbeat. */
+export interface RefreshedLease extends Lease {
+  /**
+   * The heartbeat's estimate could not be used: `field` says which part and `message` why. The lease was refreshed all the
+   * same, and `etaAt` is what it was. Only in that reply, on every lease in it; never stored.
+   */
+  etaIgnored?: { field: string; message: string };
 }
 
 /** The ledger's closed vocabulary. Anything else is rejected. */
