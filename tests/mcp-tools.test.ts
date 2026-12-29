@@ -437,21 +437,19 @@ describe("MCP input limits and rate limits (docs/issues/011)", () => {
 });
 
 describe("waiting (docs/issues/145)", () => {
-  it("claim passes `wait` on, with the ping limit as a duration in milliseconds", () => {
-    expect(translate("claim", { key: "k" }).body).toMatchObject({ wait: undefined });
-    expect(JSON.parse(JSON.stringify(translate("claim", { key: "k", wait: {} }).body))).toEqual({ key: "k", wait: {}, nonce: "generated-nonce" });
-    expect(translate("claim", { key: "k", wait: { pingAfterSeconds: 120 } }).body).toMatchObject({ wait: { pingAfterMs: 120_000 } });
+  const CLAIMS: [string, object][] = [["claim", { key: "k" }], ["claim_batch", { keys: ["k", "l"] }]];
+
+  it.each(CLAIMS)("%s passes `wait` on, with the ping limit as a duration in milliseconds", (tool, what) => {
+    expect(translate(tool, { ...what }).body).toMatchObject({ wait: undefined });
+    expect(JSON.parse(JSON.stringify(translate(tool, { ...what, wait: {} }).body))).toEqual({ ...what, wait: {}, nonce: "generated-nonce" });
+    expect(translate(tool, { ...what, wait: { pingAfterSeconds: 120 } }).body).toMatchObject({ wait: { pingAfterMs: 120_000 } });
   });
 
-  it("refuses a time, a misspelt field and a limit out of bounds, rather than dropping them", () => {
+  it.each(CLAIMS)("%s refuses a time, a misspelt field and a limit out of bounds, rather than dropping them", (tool, what) => {
     for (const wait of [{ since: 1 }, { pingAfterMs: 120_000 }, { pingAfterSeconds: 29 }, { pingAfterSeconds: 86_401 }, { pingAfterSeconds: 30.5 }, true]) {
-      expect(() => translate("claim", { key: "k", wait }), JSON.stringify(wait)).toThrow();
+      expect(() => translate(tool, { ...what, wait }), JSON.stringify(wait)).toThrow();
     }
-    for (const pingAfterSeconds of [30, 86_400]) expect(() => translate("claim", { key: "k", wait: { pingAfterSeconds } })).not.toThrow();
-  });
-
-  it("claim_batch takes no wait", () => {
-    expect(translate("claim_batch", { keys: ["a"], wait: {} }).body).not.toHaveProperty("wait");
+    for (const pingAfterSeconds of [30, 86_400]) expect(() => translate(tool, { ...what, wait: { pingAfterSeconds } })).not.toThrow();
   });
 
   it("withdraw_wait withdraws by id", () => {
@@ -469,7 +467,11 @@ describe("waiting (docs/issues/145)", () => {
     expect(d).toMatch(/lapses 7 minutes/);
     expect(d).toMatch(/call `withdraw_wait`/);
     expect(def("heartbeat").description).toMatch(/does not keep a wait alive/);
-    expect(def("claim_batch").description).toMatch(/declares no wait/);
+    const batch = def("claim_batch").description;
+    expect(batch).toMatch(/one wait for the whole set/);
+    expect(batch).toMatch(/claim the same keys and mode again, with `wait` and no `nonce`, about once a minute/);
+    expect(batch).toMatch(/call `withdraw_wait`/);
+    for (const { description } of TOOLS) expect(description).not.toMatch(/declares no wait|`failedKey` alone/); // the advice from before
     expect(def("state").description).toMatch(/`blockedBy`/);
   });
 

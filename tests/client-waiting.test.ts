@@ -37,7 +37,7 @@ function service(s: Service = {}) {
     init.signal?.throwIfAborted(); // as fetch does: nothing is sent
     const path = new URL(input).pathname.replace("/v1/workspaces/ws/", "");
     requests.push({ path, body: init.body ? JSON.parse(init.body as string) : undefined });
-    if (path === "claim") return s.claim ? s.claim(++claims, init) : conflict();
+    if (path === "claim" || path === "claim/batch") return s.claim ? s.claim(++claims, init) : conflict();
     if (path === "wait/withdraw") return s.withdraw ? s.withdraw(init) : reply({ withdrawn: true });
     if (path === "release") return reply({ released: true });
     return reply([lease]);
@@ -213,6 +213,67 @@ describe("withdrawing it", () => {
   );
 });
 
+describe("several keys at once (docs/issues/013)", () => {
+  const KEYS = ["path:README.md", "docs", "db"];
+  const order = ["path:README.md", "db", "docs"];
+  const leases = order.map((key, i) => ({ ...lease, id: `L${i}`, key }));
+  const refused = (wait: WaitReply | null = WAIT) => reply({ status: "conflict", holders, failedKey: "db", order, ...(wait ? { wait } : {}) });
+
+  it("are asked for together on every attempt, with one wait for them all", async () => {
+    const svc = service({ claim: (n) => (n < 3 ? refused() : reply({ status: "granted", leases })) });
+    expect(await client(svc).claimBatchAndWait(KEYS, { waitMs: 60_000, pingAfterMs: 120_000, purpose: "p", etaMs: 60_000 })).toEqual({ status: "granted", leases });
+    expect(svc.requests).toEqual([1, 2, 3].map((n) => ({ path: "claim/batch", body: { keys: KEYS, purpose: "p", etaMs: 60_000, wait: { pingAfterMs: 120_000 }, nonce: `nonce-${n}` } })));
+  });
+
+  it("are one attempt that declares nothing without waitMs, and one that does with `wait`", async () => {
+    const svc = service({ claim: () => refused(null) });
+    expect(await client(svc).claimBatchAndWait(KEYS)).toEqual({ status: "conflict", holders, failedKey: "db", order });
+    await client(svc).claimBatch(KEYS, { wait: {} });
+    expect(svc.requests).toEqual([{ path: "claim/batch", body: { keys: KEYS, nonce: "nonce-1" } }, { path: "claim/batch", body: { keys: KEYS, wait: {}, nonce: "nonce-1" } }]);
+  });
+
+  it("are withdrawn once when the time is up, or when a later attempt is refused for another reason", async () => {
+    const svc = service({ claim: () => refused() });
+    expect(await onAClock((sleep) => client(svc, sleep).claimBatchAndWait(KEYS, { waitMs: 3000 }))).toMatchObject({ status: "conflict", failedKey: "db" });
+    expect(svc.paths()).toEqual(["claim/batch", "claim/batch", "wait/withdraw"]);
+    const other = service({ claim: (n) => (n < 2 ? refused() : reply({ status: "rank_violation", failedKey: "db", order })) });
+    expect(await client(other).claimBatchAndWait(KEYS, { waitMs: 60_000 })).toMatchObject({ status: "rank_violation" });
+    expect(other.sent("wait/withdraw")).toEqual([{ waitId: "W1" }]);
+  });
+
+  it("are all released when they are granted after the interruption", async () => {
+    const stop = new AbortController();
+    const svc = service({ claim: (n) => (n < 2 ? refused() : (stop.abort(new Error("stop")), reply({ status: "granted", leases }))) });
+    await expect(client(svc).claimBatchAndWait(KEYS, { waitMs: 60_000, signal: stop.signal })).rejects.toThrow("stop");
+    expect(svc.sent("release").map((b) => b.leaseId).sort()).toEqual(["L0", "L1", "L2"]);
+    expect(svc.paths()).not.toContain("wait/withdraw");
+  });
+
+  it("alm claim <key> <key>... --wait waits for them, and says once that a person was notified", async () => {
+    const svc = service({ claim: (n) => (n < 2 ? refused() : n < 4 ? refused({ ...WAIT, notifiedAt: 5 }) : reply({ status: "granted", leases })) });
+    const h = cli(svc);
+    expect(await runCli(["claim", ...KEYS, "--wait", "1h", "--ping-after", "2m"], h.io)).toBe(0);
+    expect(svc.requests.map((r) => [r.path, r.body.keys, r.body.wait])).toEqual(Array(4).fill(["claim/batch", KEYS, { pingAfterMs: 120_000 }]));
+    expect(h.stderr()).toBe("alm: a person was notified about what is blocking these keys\n");
+    expect(JSON.parse(h.stdout())).toEqual({ status: "granted", leases });
+  });
+
+  it("alm claim <key> <key>... --wait gives up as it does without a wait: exit 3, the last answer and the key that failed", async () => {
+    const svc = service({ claim: () => refused() });
+    const h = cli(svc);
+    expect(await onAClock((sleep) => runCli(["claim", ...KEYS, "--wait", "3s"], { ...h.io, sleep }))).toBe(3);
+    expect(svc.paths()).toEqual(["claim/batch", "claim/batch", "wait/withdraw"]);
+    expect(h.stdout()).toBe(`${JSON.stringify({ status: "conflict", holders, failedKey: "db", order }, null, 2)}\n`);
+    expect(h.stderr()).toBe("alm: nothing claimed: db: held by a2 on migrations\n");
+  });
+
+  it("wait as before at a service that does not know a batch's wait, with nothing to withdraw", async () => {
+    const svc = service({ claim: (n) => (n < 3 ? refused(null) : reply({ status: "granted", leases })) });
+    expect((await client(svc).claimBatchAndWait(KEYS, { waitMs: 60_000 })).status).toBe("granted");
+    expect(svc.paths()).toEqual(["claim/batch", "claim/batch", "claim/batch"]);
+  });
+});
+
 describe("alm claim --wait", () => {
   it("waits without a command too, and prints the last answer as it would without a wait", async () => {
     const svc = service();
@@ -259,8 +320,9 @@ describe("alm claim --wait", () => {
     for (const args of [
       ["claim", "migrations", "--ping-after", "2m"],
       ["claim", "migrations", "--wait", "0", "--ping-after", "2m"],
-      ["claim", "a", "b", "--wait", "1m"],
       ["claim", "a", "b", "--ping-after", "2m"],
+      ["claim", "a", "b", "--wait", "1m", "--heartbeat", "30s"],
+      ["claim", "a", "b", "--wait", "1m", "--", "npm", "test"],
     ]) {
       const h = cli(svc);
       expect(await runCli(args, h.io), args.join(" ")).toBe(2);

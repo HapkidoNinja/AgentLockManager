@@ -44,7 +44,7 @@ export { Coordinator, TenantRegistry };
 //   POST sign-off   { releaseLeaseIds? }  the agent is done for now; refused while it holds a lease it did not name (148)  agent
 //   POST notice-address { kind: "slack", url, dashboardUrl? }  where messages about waiting agents go (144)  admin, operator
 //   GET  notice-address  its host and health, never the URL | POST notice-address/remove   admin, operator
-//   POST claim/batch { keys[], mode?, ttlMs?, etaMs?, purpose?, nonce }  all or none, sorted by the service (096)  agent
+//   POST claim/batch { keys[], mode?, ttlMs?, etaMs?, purpose?, nonce, wait? }  all or none, sorted by the service (096); one wait for all  agent
 //   POST sort       { keys[] }  keys in acquisition order (096)    any
 //   POST heartbeat  { etaMs? }                                      agent
 //   POST release    { leaseId }                                     agent

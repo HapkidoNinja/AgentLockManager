@@ -3,7 +3,7 @@ import { CoordinationEngine } from "../src/core/engine";
 import { verifyStore } from "../src/core/invariants";
 import { slackMessage } from "../src/core/slack";
 import type { Store } from "../src/core/store";
-import type { ClaimResult, Lease, LeaseMode, NoticeMessage, NoticeOutcome } from "../src/core/types";
+import type { BatchClaimResult, ClaimResult, Lease, LeaseMode, NoticeMessage, NoticeOutcome } from "../src/core/types";
 import { WAIT_LIMITS } from "../src/core/waiting";
 
 /**
@@ -45,9 +45,11 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
       store, clock, faults, start,
       engine: start(),
       agent: (name: string) => w.engine.registerAgent(name).id,
-      claim(agentId: string, key: string, more: { mode?: LeaseMode; ttlMs?: number; limit?: number; purpose?: string } = {}): ClaimResult {
+      /** One key, or several at once. */
+      claim<K extends string | string[]>(agentId: string, key: K, more: { mode?: LeaseMode; ttlMs?: number; limit?: number; purpose?: string } = {}): K extends string ? ClaimResult : BatchClaimResult {
         const { limit, ...rest } = more;
-        const r = w.engine.claim({ agentId, key, nonce: `n${++n}`, ...rest, ...(limit === undefined ? {} : { wait: { pingAfterMs: limit } }) });
+        const req = { agentId, nonce: `n${++n}`, ...rest, ...(limit === undefined ? {} : { wait: { pingAfterMs: limit } }) };
+        const r: any = Array.isArray(key) ? w.engine.claimBatch({ ...req, keys: key }) : w.engine.claim({ ...req, key: key as string });
         w.engine.expireStale(); // as the Durable Object does after every commit
         return r;
       },
@@ -247,7 +249,7 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
           return;
         }
         const { waits, leases } = w.engine.state();
-        const named = notice.waiters.map((x) => waits.find((o) => o.agentId === x.agentId && o.key === x.key && o.mode === x.mode && o.since === x.since));
+        const named = notice.waiters.map((x) => waits.find((o) => o.agentId === x.agentId && o.key === x.key && (o.keys?.length ?? 1) === 1 + (x.moreKeys ?? 0) && o.mode === x.mode && o.since === x.since));
         if (named.includes(undefined)) say("names a wait that is over");
         const blocked = named.filter((x) => x !== undefined && x.blockedBy.length > 0) as (typeof waits)[number][];
         const late = blocked.filter((x) => clock.now >= x.since + limits.get(x.id)!);
@@ -307,11 +309,11 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
       };
 
       /** What an agent keeps asking for, until it gets it, gives up or crashes. */
-      const wants = new Map<string, { key: string; mode: LeaseMode; limit: number; every: number; next: number; untold: number }>();
+      const wants = new Map<string, { keys: string[]; mode: LeaseMode; limit: number; every: number; next: number; untold: number }>();
       const askAgain = (agentId: string) => {
         const want = wants.get(agentId)!;
         want.next = clock.now + want.every;
-        const r = w.claim(agentId, want.key, { mode: want.mode, limit: want.limit, ttlMs: pick([2 * MIN, 10 * MIN, HOUR]) });
+        const r = w.claim(agentId, want.keys, { mode: want.mode, limit: want.limit, ttlMs: pick([2 * MIN, 10 * MIN, HOUR]) });
         plan();
         if (r.status !== "conflict") return void wants.delete(agentId);
         if (!r.wait || !("id" in r.wait)) return void wrong.push("a wait was not recorded");
@@ -331,7 +333,7 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
         const agentId = pick(agents);
         const op = random(10);
         if (op < 4 && !wants.has(agentId)) {
-          wants.set(agentId, { key: pick(KEYS), mode: pick(["exclusive", "exclusive", "shared"]), limit: pick([30 * SEC, MIN, 2 * MIN, 5 * MIN, HOUR]), every: pick([MIN, MIN, 90 * SEC]), next: clock.now, untold: 0 });
+          wants.set(agentId, { keys: pick([[pick(KEYS)], [pick(KEYS), pick(KEYS)], [pick(KEYS), pick(KEYS), pick(KEYS)]]), mode: pick(["exclusive", "exclusive", "shared"]), limit: pick([30 * SEC, MIN, 2 * MIN, 5 * MIN, HOUR]), every: pick([MIN, MIN, 90 * SEC]), next: clock.now, untold: 0 });
         } else if (op === 4 && random(3) === 0) {
           const [mine] = store.leasesForAgent(agentId);
           if (mine) w.engine.release(agentId, mine.id);
@@ -602,7 +604,11 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
           if (r.status === "conflict" && r.wait && "id" in r.wait) recorded++;
           decided.push(shape(r));
         } else if (op === 7 && last) decided.push(shape(w.engine.claim({ ...last, ...ask }))); // a retry of a lost reply
-        else if (op === 8) decided.push(shape(w.engine.claimBatch({ ...common, keys: [key, other] })));
+        else if (op === 8) {
+          const r = w.engine.claimBatch({ ...common, keys: [key, other], ...ask });
+          if (r.status === "conflict" && r.wait && "id" in r.wait) recorded++;
+          decided.push(shape(r));
+        }
         else if (op < 11 && mine.length > 0) decided.push(w.engine.release(agentId, mine[nth % mine.length].id));
         else if (op === 11 && all.length > 0) decided.push(shape(w.engine.takeover({ agentId, leaseId: all[nth % all.length].id, probeConfirmedFree: true, nonce: common.nonce })));
         else if (op === 12) decided.push(w.engine.heartbeat(agentId).length);

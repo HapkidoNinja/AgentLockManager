@@ -336,7 +336,7 @@ export class Coordinator extends DurableObject<Env> {
           break;
         case "POST claim/batch":
           requireFields({ ...body, agentId }, ["agentId", "keys", "nonce"]);
-          result = this.engine.claimBatch({ agentId: agentId!, keys: body.keys, mode: body.mode, ttlMs: body.ttlMs, etaMs: body.etaMs, etaAt: body.etaAt, purpose: body.purpose, nonce: body.nonce });
+          result = this.engine.claimBatch({ agentId: agentId!, keys: body.keys, mode: body.mode, ttlMs: body.ttlMs, etaMs: body.etaMs, etaAt: body.etaAt, purpose: body.purpose, nonce: body.nonce, wait: body.wait });
           break;
         case "POST sort":
           return read(this.engine.sortKeys(body.keys));

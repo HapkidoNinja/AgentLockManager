@@ -233,7 +233,7 @@ export type ClaimResult =
   | { status: "granted"; lease: Lease }
   /**
    * `key` is the holder's key, which differs from the requested key when paths overlap. `wait` is there only if the
-   * claim declared a wait (docs/design.md "Waiting agents"), and never in a batch claim's result.
+   * claim declared a wait (docs/design.md "Waiting agents"). For a batch claim it is one wait for all of its keys.
    */
   | { status: "conflict"; holders: LeaseHolder[]; wait?: WaitReply }
   /**
@@ -782,8 +782,13 @@ export type WaitReply =
 export interface WaitView {
   id: string;
   agentId: string;
-  /** As the agent asked for it. A lease that blocks it can have another key, when paths overlap. */
+  /**
+   * As the agent asked for it. A lease that blocks it can have another key, when paths overlap. If it asked for several, the
+   * one that was refused when it last did.
+   */
   key: string;
+  /** Only if it waits for several keys, all or none: all of them, `key` included, in acquisition order. */
+  keys?: string[];
   mode: LeaseMode;
   /** What the waiting agent wants it for (text written by an agent: data). */
   purpose?: string;
@@ -793,13 +798,13 @@ export interface WaitView {
   lapsesAt: number;
   pingAt?: number;
   notifiedAt?: number;
-  /** Other agents' live leases in its way now, in acquisition order. Empty: it is free, and the agent has not asked again yet. */
+  /** Other agents' live leases in its way now, on any of its keys, in acquisition order. Empty: it is free, and the agent has not asked again yet. */
   blockedBy: { leaseId: string; agentId: string; key: string; mode: LeaseMode }[];
 }
 
 /**
  * How a wait ended.
- *  - granted: the agent got a lease that covers it.
+ *  - granted: the agent has leases that cover all its keys.
  *  - withdrawn: the agent said so.
  *  - lapsed: the agent stopped asking.
  *  - revoked: the agent or its last token was revoked, or the workspace was restored.
@@ -852,7 +857,10 @@ export interface NoticeHolder {
 export interface NoticeWaiter {
   agentId: string;
   name?: string;
+  /** What it waits for. If that is several keys, the one that was refused when it last asked. */
   key: string;
+  /** How many other keys it waits for with it, all or none. Absent: none. */
+  moreKeys?: number;
   mode: LeaseMode;
   /** Only in a ping. */
   purpose?: string;

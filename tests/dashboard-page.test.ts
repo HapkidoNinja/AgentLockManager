@@ -438,6 +438,16 @@ describe("dashboard page: waiting agents (issue 114)", () => {
     expect(shown["path:docs/x.md"]).toEqual([[]]);
   });
 
+  it("shows every key of a wait for several, up to five, under each lease in its way (docs/issues/013)", async () => {
+    const p = await page();
+    const keys = ["path:docs/a.md", "path:docs/x\u00ADb.md", "db"];
+    p.send([p.lease("l1", "h1", "path:docs/"), p.lease("l2", "h2", "db")], [p.wait("w1", "db", ["l1", "l2"], { keys })]);
+    for (const key of ["path:docs/", "db"]) expect(p.waiters()[key][0][0]).toContain("waits for path:docs/a.md, path:docs/x<U+00AD>b.md (hidden characters shown as codes), db (exclusive) · waiting 1m 30s");
+    const many = Array.from({ length: 7 }, (_, i) => `k${i}`);
+    p.send([p.lease("l2", "h2", "k6")], [p.wait("w1", "k6", ["l2"], { keys: many })]);
+    expect(p.waiters().k6[0][0]).toContain("waits for k0, k1, k2, k3, k4 and 2 more (exclusive)");
+  });
+
   it("puts a waiter under the lease in its way only, when two agents share a resource", async () => {
     const p = await page();
     p.send([p.lease("l1", "h1", "db", { mode: "shared" }), p.lease("l2", "h2", "db", { mode: "shared" })], [p.wait("w1", "db", ["l2"])]);

@@ -641,7 +641,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     });
     waits.forEach(function (w) {
       var f = agents.get(w.agentId);
-      if (f && w.lapsesAt > now) f.waits.push({ id: w.id, text: keyText(w.key) });
+      if (f && w.lapsesAt > now) f.waits.push({ id: w.id, text: waitText(w) });
     });
     return { agents: agents, asOf: reach.serverTime };
   }
@@ -940,11 +940,18 @@ const PAGE = /* html */ `<!DOCTYPE html>
     });
     return map;
   }
-  // The key is the one the waiter asked for, which can differ from the holder's. Every value becomes a Text node.
+  // The keys are the ones the waiter asked for, which can differ from the holder's. Of a long list, the first few.
+  var KEYS_SHOWN = 5;
+  function waitKeys(w) { return (Array.isArray(w.keys) ? w.keys : [w.key]).map(keyText); }
+  function waitText(w) {
+    var keys = waitKeys(w), more = keys.length - KEYS_SHOWN;
+    return keys.slice(0, KEYS_SHOWN).join(", ") + (more > 0 ? " and " + more + " more" : "");
+  }
+  // Every value becomes a Text node.
   function waiterItem(w) {
     var told = typeof w.notifiedAt === "number";
     return el("li", null, [
-      el("strong", "data", [agentLabel(w.agentId)], w.agentId), " waits for ", el("span", "data mono", [keyText(w.key)]),
+      el("strong", "data", [agentLabel(w.agentId)], w.agentId), " waits for ", el("span", "data mono", [waitText(w)], w.keys ? waitKeys(w).join(", ") : ""),
       " (" + w.mode + ") · waiting " + dur(Math.max(0, Math.round((serverNow() - w.since) / 1000))) + " · ",
       el("span", told ? "notified" : "muted", [told ? "person notified " + ago(w.notifiedAt) : "no person notified"]),
       w.purpose ? el("span", "purpose data", [w.purpose], w.purpose) : null,

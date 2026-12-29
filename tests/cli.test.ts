@@ -431,11 +431,28 @@ describe("finish times (docs/issues/014)", () => {
   });
 
   it("refuses an --eta that is no duration, and asks nothing", async () => {
-    for (const args of [["claim", "db", "--eta", "soon"], ["escalate", "--reason", "r", "--eta", "x"], ["heartbeat", "--eta"]]) {
+    for (const args of [["claim", "db", "--eta", "soon"], ["escalate", "--reason", "r", "--eta", "x"], ["claim", "db", "--eta"], ["claim", "db", "--eta", "--ttl", "5m"], ["claim", "db", "--eta", "--", "x"], ["escalate", "--reason", "r", "--eta="]]) {
       const h = harness(() => reply([]));
-      expect(await runCli(args, h.io), args.join(" ")).not.toBe(0);
+      expect(await runCli(args, h.io), args.join(" ")).toBe(2);
       expect(h.requests, args.join(" ")).toEqual([]);
     }
+  });
+
+  it.each([
+    ["at the end", ["heartbeat", "--eta"]],
+    ["before another option", ["heartbeat", "--eta", "--workspace", "other"]],
+    ["after another option", ["heartbeat", "--workspace", "other", "--eta"]],
+    ["quoted", ["heartbeat", "--eta", ""]],
+    ["with =", ["heartbeat", "--eta="]],
+  ])("heartbeat refreshes the leases also when --eta has no value, such as an empty shell variable: %s", async (_where, args) => {
+    const urls: string[] = [];
+    const h = harness(() => reply([lease]));
+    const io = { ...h.io, fetch: (url: string, init?: RequestInit) => (urls.push(url), h.io.fetch!(url, init)) };
+    expect(await runCli(args, io)).toBe(0);
+    expect(h.requests.map((r) => r.body)).toEqual([{}]);
+    expect(h.err.join("")).toBe("alm: --eta was ignored: --eta needs a value.\n");
+    expect(JSON.parse(h.out.join(""))).toEqual([lease]);
+    if (args.includes("other")) expect(urls[0]).toContain("/workspaces/other/"); // the next option is not taken for the value
   });
 
   it("heartbeat refreshes the leases even if --eta cannot be used, and says that it was ignored", async () => {

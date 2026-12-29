@@ -69,6 +69,22 @@ describe("over HTTP", () => {
     expect(await w.events("wait_started")).toEqual([]);
   });
 
+  it("a batch has one wait for all its keys, which its grant ends (docs/issues/013)", async () => {
+    const w = await workspace();
+    const { lease } = await w.claim(w.a, "docs");
+    const ask = (more: object = {}) => w.post("claim/batch", { agentId: w.b, keys: ["docs", "db"], nonce: crypto.randomUUID(), purpose: "both", wait: { pingAfterMs: MIN }, ...more });
+    const r = await ask();
+    expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: w.a })], failedKey: "docs", order: ["db", "docs"], wait: { id: expect.any(String), since: expect.any(Number), lapsesAt: expect.any(Number) } });
+    expect((await w.get("state")).waits).toEqual([expect.objectContaining({ id: r.wait.id, agentId: w.b, key: "docs", keys: ["db", "docs"], purpose: "both", blockedBy: [expect.objectContaining({ leaseId: lease.id })] })]);
+    await evictDurableObject(w.stub);
+    expect((await ask()).wait).toMatchObject({ id: r.wait.id, since: r.wait.since });
+    expect(await w.call("POST", "claim/batch", { agentId: w.b, keys: ["db", "docs"], nonce: "bad", wait: { since: 1 } })).toMatchObject({ status: 400, body: { error: "invalid_input", field: "wait" } });
+    await w.post("release", { agentId: w.a, leaseId: lease.id });
+    expect((await ask()).status).toBe("granted");
+    expect((await w.get("state")).waits).toEqual([]);
+    expect((await w.events("wait_started", "wait_ended")).map((e: any) => [e.event, e.key, e.waitId])).toEqual([["wait_started", "docs", r.wait.id], ["wait_ended", "docs", r.wait.id]]);
+  });
+
   it("a wait is declared, listed, and withdrawn once, by its own agent", async () => {
     const w = await workspace();
     const { lease } = await w.claim(w.a, "db");

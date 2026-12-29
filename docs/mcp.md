@@ -32,7 +32,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 |---|---|---|
 | `claim` | agent | Claim a lease on a resource (`key`, optional `mode`, `ttlSeconds`, `purpose`, `etaMinutes`, and `wait` to say that you are [waiting](#waiting)). On a `conflict`, each of the `holders` has `heldMs` and `etaInMs` ([finish times](#finish-times)). |
 | `withdraw_wait` | agent | Say that you no longer wait (`waitId`, from a `conflict`'s `wait.id`). `withdrawn: false` if you have no such wait any more. |
-| `claim_batch` | agent | Claim several resources at once (`keys` in any order, at most 100; optional `mode`, `ttlSeconds`, `purpose`, `etaMinutes` for all). The service sorts them and grants all or none: `granted` with `leases`, one per key in acquisition order, or the first refused key's claim result plus `failedKey` and `order`, holding nothing new. |
+| `claim_batch` | agent | Claim several resources at once (`keys` in any order, at most 100; optional `mode`, `ttlSeconds`, `purpose`, `etaMinutes` for all, and `wait` as in `claim`). The service sorts them and grants all or none: `granted` with `leases`, one per key in acquisition order, or the first refused key's claim result plus `failedKey` and `order`, holding nothing new. |
 | `sort_keys` | any | The keys in acquisition order (`order`, each with its rank) and those that cannot be claimed (`invalid`). Claims nothing. |
 | `heartbeat` | agent | Refresh every live lease you hold. Call it about once a minute. Optional `etaMinutes`: how much longer you now expect to need, for all of them. A value that cannot be used is [ignored](#finish-times), never the heartbeat. |
 | `release` | agent | Release one of your leases (`leaseId`). |
@@ -79,7 +79,7 @@ An agent that will keep trying after a `conflict` says so with `wait` ([design.m
 - **Keep it:** claim the same key and mode again, with `wait` and no `nonce`, about once a minute. A repeated nonce returns the old answer and keeps nothing alive, and neither does `heartbeat`. It lapses 7 minutes after the last ask. A `pingAfterSeconds` left out of a later ask goes back to the workspace's setting.
 - **Stop:** `withdraw_wait`. A grant ends the wait by itself.
 - **Information only.** It gives no place in a queue: whoever claims first gets the resource.
-- **Batches.** `claim_batch` declares no wait. To be seen waiting after a refused batch, `claim` the `failedKey` alone with `wait`; once granted, release it and claim the batch again (holding it, the batch would be a `rank_violation`).
+- **Batches.** `claim_batch` takes the same `wait`: one wait for the whole set, still granted all or none. Keep it by claiming the same keys again. Fewer of them keep it too; another key starts a new wait. The `conflict` names the holders of `failedKey` only; in `state`, the wait has all its `keys`, and `blockedBy` every lease in the way.
 
 ## Connecting a client
 
