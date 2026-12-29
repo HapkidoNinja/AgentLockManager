@@ -69,7 +69,10 @@ export interface Lease {
   heartbeatAt: number;
   /** Hard expiry: a lease with no heartbeat for this long is reclaimed. */
   ttlMs: number;
-  /** Optional estimate of when the holder expects to release, for waiters. */
+  /**
+   * When the holder expects to be done, by its own estimate (docs/design.md "Finish times"). Stamped by the service from
+   * the duration the holder gave. For waiters only: nothing that decides a lease reads it.
+   */
   etaAt?: number;
   /** What the holder is doing. On an escalation lease, its required reason. */
   purpose?: string;
@@ -98,8 +101,29 @@ export const ESCALATION_KEY = "alm:escalation";
 /** The escalation sorts before every resource: it is acquired first, so only by an agent holding nothing. */
 export const ESCALATION_RANK = Number.MIN_SAFE_INTEGER;
 
-/** Another agent's live lease, as conflict and escalation results show it. */
-export type LeaseHolder = Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">;
+/** Another agent's live lease, as conflict and escalation results show it. Its durations are as of the reply. */
+export interface LeaseHolder extends Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt"> {
+  /** How long ago the lease was granted. Claiming the key again is a new grant. */
+  heldMs: number;
+  /** How much longer the holder expects to need: `etaAt`, counted from the reply. Negative: it is overdue. Absent: it gave no estimate. */
+  etaInMs?: number;
+}
+
+/** In a claim, heartbeat or escalation: how much longer the agent expects to need (docs/design.md "Finish times"). */
+export interface EtaAsk {
+  etaMs?: number;
+  /** A time, which only the service may set (invariant 6): refused, or in a heartbeat ignored. */
+  etaAt?: never;
+}
+
+/** A lease in the reply to a heartbeat. */
+export interface RefreshedLease extends Lease {
+  /**
+   * The heartbeat's estimate could not be used: `field` says which part and `message` why. The lease was refreshed all the
+   * same, and `etaAt` is what it was. Only in that reply, on every lease in it; never stored.
+   */
+  etaIgnored?: { field: string; message: string };
+}
 
 /** The ledger's closed vocabulary. Anything else is rejected. */
 export const LEDGER_EVENTS = [
@@ -211,12 +235,12 @@ export type ClaimResult =
    * `key` is the holder's key, which differs from the requested key when paths overlap. `wait` is there only if the
    * claim declared a wait (docs/design.md "Waiting agents"), and never in a batch claim's result.
    */
-  | { status: "conflict"; holders: Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">[]; wait?: WaitReply }
+  | { status: "conflict"; holders: LeaseHolder[]; wait?: WaitReply }
   /**
    * A shared-to-exclusive upgrade of a lease the agent holds that cannot be granted at once.
    * The shared lease is kept. Release it, then claim exclusive (docs/design.md, invariant 2).
    */
-  | { status: "upgrade_conflict"; key: string; holders: Pick<Lease, "agentId" | "key" | "mode" | "etaAt" | "heartbeatAt">[] }
+  | { status: "upgrade_conflict"; key: string; holders: LeaseHolder[] }
   /**
    * `message` says which key should have come first, or that the two keys overlap and cannot be
    * held together (issue 096). Set by this service; written from keys only, never from agent text.
@@ -817,6 +841,8 @@ export interface NoticeHolder {
   purpose?: string;
   /** When its lease ends if it is not heard from. A heartbeat moves it. */
   leaseEndsAt: number;
+  /** When it expects to be done, by its own estimate. Past: it is overdue. */
+  etaAt?: number;
   reachability: ReachabilityState;
   lastContactAt?: number;
   /** True: the holder has gone silent (`dark`), and may be gone. It keeps the lease until that ends. */

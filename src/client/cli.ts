@@ -6,7 +6,7 @@
 //   alm claim migrations --wait 20m --ping-after 2m       keeps asking while it is held, and says it is waiting
 //   alm claim path:README.md path:docs/design.md          several keys: one batch claim, all or none
 //   alm sort path:README.md path:docs/design.md           the keys in the service's acquisition order
-//   alm heartbeat | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
+//   alm heartbeat [--eta 10m] | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
 //   alm agents [<agentId>]                                who is active, quiet, dark, unseen or signed off
 //   alm sign-off [<leaseId>...]                           done for now; releases the leases named, and no other
@@ -29,7 +29,7 @@
 import { DOCTOR_CHECKS, formatDoctor, runDoctor } from "./doctor.ts";
 import { runPreToolUseHook, runSessionEndHook } from "./hook.ts";
 import { markedKey, visibleJson } from "../core/visible.ts";
-import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseMode, type RefusalReason, type TakeoverResult } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseHolder, type LeaseMode, type RefusalReason, type TakeoverResult } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -53,10 +53,10 @@ export const USAGE = `alm: client for Agent Lock Manager
 
 Usage:
   alm --version
-  alm claim <key> [--ttl 10m] [--mode exclusive|shared] [--purpose text] [--wait 30s [--ping-after 2m]] [--heartbeat 30s] [-- command args...]
-  alm claim <key> <key>... [--ttl 10m] [--mode exclusive|shared] [--purpose text]
+  alm claim <key> [--ttl 10m] [--eta 25m] [--mode exclusive|shared] [--purpose text] [--wait 30s [--ping-after 2m]] [--heartbeat 30s] [-- command args...]
+  alm claim <key> <key>... [--ttl 10m] [--eta 25m] [--mode exclusive|shared] [--purpose text]
   alm sort <key>...
-  alm heartbeat
+  alm heartbeat [--eta 10m]
   alm release <leaseId>
   alm takeover <leaseId> [--probe-confirmed-free]
   alm state
@@ -67,7 +67,7 @@ Usage:
   alm fence [<key> [<token>]]
   alm report-refused <key> --reason code (--fencing-token N | --no-token) [--attempted-by agentId] [--nonce id]
   alm refused-writes [--limit N] [--before SEQ]
-  alm escalate --reason text [--ttl 5m] [--wait 5m] [--heartbeat 30s] [-- command args...]
+  alm escalate --reason text [--ttl 5m] [--eta 2m] [--wait 5m] [--heartbeat 30s] [-- command args...]
   alm doctor [--json]
   alm hook pretooluse | sessionend
 
@@ -76,6 +76,9 @@ and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM
 --wait keeps asking while the key is held, and tells the service that you are waiting: others see it
 in state, and a person may be told. It is withdrawn when the time is up or on Ctrl-C. --ping-after
 is how long you may be kept waiting before that (the workspace's setting when left out).
+--eta is how much longer you expect to need, for agents that wait for you. It is only an estimate:
+it never ends a lease. heartbeat --eta changes it, for all your leases; one that cannot be used
+is ignored, with a note on stderr, and the leases are refreshed all the same.
 claim with several keys (and no command) is one batch claim: the service sorts the keys into its
 acquisition order and grants all or none. sort prints keys in that order, one per line.
 fence asks the service whether a write to <key> may go ahead under <token>. Inside such a
@@ -134,7 +137,7 @@ interface Parsed {
   rest: string[] | undefined;
 }
 
-const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "mode", "purpose", "wait", "ping-after", "heartbeat", "since", "reason", "days", "fencing-token", "attempted-by", "nonce", "limit", "before"]);
+const VALUE_FLAGS = new Set(["url", "workspace", "tenant", "ttl", "eta", "mode", "purpose", "wait", "ping-after", "heartbeat", "since", "reason", "days", "fencing-token", "attempted-by", "nonce", "limit", "before"]);
 const BOOLEAN_FLAGS = new Set(["probe-confirmed-free", "no-token", "help", "version", "json"]);
 
 function parseArgs(argv: string[]): Parsed {
@@ -270,9 +273,22 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
         for (const i of invalid) io.stderr(`alm: cannot claim ${i.key}: ${i.status}${i.reason ? ` (${i.reason})` : ""}\n`);
         return invalid.length > 0 ? 1 : 0;
       }
-      case "heartbeat":
-        out(await client.heartbeat(undefined, io.signal));
+      case "heartbeat": {
+        // Whatever is wrong with the estimate, the leases are refreshed.
+        let etaMs: number | undefined;
+        let ignored: string | undefined;
+        try {
+          etaMs = duration(p.flags, "eta");
+        } catch (e) {
+          if (!(e instanceof UsageError)) throw e;
+          ignored = e.message;
+        }
+        const leases = await client.heartbeat(etaMs, io.signal);
+        ignored ??= leases[0]?.etaIgnored?.message;
+        if (ignored) io.stderr(`alm: --eta was ignored: ${ignored}\n`);
+        out(leases);
         return 0;
+      }
       case "release": {
         const released = await client.release(need(p.positional[0], "a lease id"), io.signal);
         out({ released });
@@ -348,8 +364,9 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
         const wait = str(p.flags.get("wait"));
         const beat = str(p.flags.get("heartbeat"));
         const ttlMs = ttl ? parseDuration(ttl) : undefined;
+        const etaMs = duration(p.flags, "eta");
         if (p.rest === undefined) {
-          const result = await client.escalate(reason, { ttlMs }, io.signal);
+          const result = await client.escalate(reason, { ttlMs, etaMs }, io.signal);
           out(result);
           if (result.status !== "granted" && result.status !== "pending") io.stderr(`alm: escalation not granted: ${describeEscalation(result)}\n`);
           return result.status === "granted" || result.status === "pending" ? 0 : 3;
@@ -370,6 +387,7 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
           },
           {
             ttlMs,
+            etaMs,
             waitMs: wait ? parseDuration(wait) : undefined,
             heartbeatIntervalMs: beat ? parseDuration(beat) : undefined,
             signal: io.signal,
@@ -411,7 +429,12 @@ function claimOptions(flags: Map<string, string | true>): ClaimOptions {
   const ttl = str(flags.get("ttl"));
   const mode = str(flags.get("mode"));
   if (mode !== undefined && mode !== "exclusive" && mode !== "shared") throw new UsageError("--mode must be exclusive or shared.");
-  return { ttlMs: ttl ? parseDuration(ttl) : undefined, mode: mode as LeaseMode | undefined, purpose: str(flags.get("purpose")) };
+  return { ttlMs: ttl ? parseDuration(ttl) : undefined, etaMs: duration(flags, "eta"), mode: mode as LeaseMode | undefined, purpose: str(flags.get("purpose")) };
+}
+
+function duration(flags: Map<string, string | true>, name: string): number | undefined {
+  const text = str(flags.get(name));
+  return text === undefined ? undefined : parseDuration(text);
 }
 
 /** A fencing token is a whole number. Whether it is valid for a write is the service's call. */
@@ -456,9 +479,17 @@ function describeDenied(error: LeaseDeniedError): string {
   return describeRefusal(error.result);
 }
 
+/** What a holder said about when it will be done, as of the reply. Empty if it said nothing, or the service is older. */
+function finish({ etaInMs }: LeaseHolder): string {
+  if (typeof etaInMs !== "number") return "";
+  const s = Math.round(Math.abs(etaInMs) / 1000);
+  const time = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return etaInMs >= 0 ? ` (expects to be done in ${time})` : ` (overdue: expected to be done ${time} ago)`;
+}
+
 /** One line on why a claim (single or batch) was refused, from fields the service controls. */
 function describeRefusal(r: Exclude<ClaimResult, { status: "granted" }>): string {
-  if (r.status === "conflict") return `held by ${r.holders.map((h) => `${h.agentId} on ${h.key}`).join(", ")}`;
+  if (r.status === "conflict") return `held by ${r.holders.map((h) => `${h.agentId} on ${h.key}${finish(h)}`).join(", ")}`;
   if (r.status === "upgrade_conflict") return `cannot upgrade ${r.key} to exclusive while ${r.holders.map((h) => h.agentId).join(", ")} also hold it. Release your shared lease, then claim exclusive.`;
   // The service's message names the key that should have come first (docs/issues/096); older services send none.
   if (r.status === "rank_violation") return `rank violation: ${r.message ?? `${r.requested.key} sorts before ${r.highestHeld.key}, which you hold. Release first.`}`;
@@ -468,7 +499,7 @@ function describeRefusal(r: Exclude<ClaimResult, { status: "granted" }>): string
 
 /** One line on why an escalation is not active, from fields the service controls (the reason stays in the JSON). */
 function describeEscalation(r: EscalationResult): string {
-  if (r.status === "pending") return `still waiting for ${r.waitingOn.length} lease(s) of other agents: ${r.waitingOn.map((h) => `${h.agentId} on ${h.key}`).join(", ")}. The pending escalation was released.`;
+  if (r.status === "pending") return `still waiting for ${r.waitingOn.length} lease(s) of other agents: ${r.waitingOn.map((h) => `${h.agentId} on ${h.key}${finish(h)}`).join(", ")}. The pending escalation was released.`;
   if (r.status === "escalation_conflict") return `${r.escalation.agentId} already holds the workspace escalation (${r.escalation.escalation?.state ?? "active"}). Escalations are not queued; try again after it ends.`;
   if (r.status === "rank_violation") return `you hold ${r.highestHeld.key}. An escalation comes before every resource: release your leases first.`;
   return r.status;

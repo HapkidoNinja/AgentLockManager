@@ -415,6 +415,60 @@ describe("limit errors", () => {
   });
 });
 
+describe("finish times (docs/issues/014)", () => {
+  it("--eta is how much longer you expect to need: on a claim, a batch, a heartbeat and an escalation", async () => {
+    const h = harness(() => reply({ status: "unknown_resource", key: "x" }));
+    await runCli(["claim", "db", "--eta", "25m"], h.io);
+    await runCli(["claim", "db", "--eta", "25m", "--", "true"], h.io);
+    await runCli(["claim", "db", "docs", "--eta", "1h"], h.io);
+    await runCli(["heartbeat", "--eta", "90"], h.io);
+    await runCli(["heartbeat"], h.io);
+    expect(h.requests.map((r) => [r.path, r.body.etaMs])).toEqual([["claim", 1_500_000], ["claim", 1_500_000], ["claim/batch", 3_600_000], ["heartbeat", 90_000], ["heartbeat", undefined]]);
+    const e = harness(() => reply({ status: "rank_violation", requested: { key: "a", rank: 1 }, highestHeld: { key: "b", rank: 2 } }));
+    await runCli(["escalate", "--reason", "r", "--eta", "2m"], e.io);
+    await runCli(["escalate", "--reason", "r", "--eta", "2m", "--", "x"], e.io);
+    expect(e.requests.map((r) => [r.path, r.body.etaMs])).toEqual([["escalate", 120_000], ["escalate", 120_000]]);
+  });
+
+  it("refuses an --eta that is no duration, and asks nothing", async () => {
+    for (const args of [["claim", "db", "--eta", "soon"], ["escalate", "--reason", "r", "--eta", "x"], ["heartbeat", "--eta"]]) {
+      const h = harness(() => reply([]));
+      expect(await runCli(args, h.io), args.join(" ")).not.toBe(0);
+      expect(h.requests, args.join(" ")).toEqual([]);
+    }
+  });
+
+  it("heartbeat refreshes the leases even if --eta cannot be used, and says that it was ignored", async () => {
+    // One that `alm` cannot read stays here; one that is out of bounds is the service's to judge.
+    const local = harness(() => reply([lease]));
+    expect(await runCli(["heartbeat", "--eta", "noon"], local.io)).toBe(0);
+    expect(local.requests.map((r) => [r.path, r.body])).toEqual([["heartbeat", {}]]);
+    expect(local.err.join("")).toBe("alm: --eta was ignored: Not a duration: noon. Use forms like 500ms, 30s, 10m, 1h.\n");
+    const etaIgnored = { field: "etaMs", message: "etaMs must be a whole number." };
+    const remote = harness(() => reply([{ ...lease, etaIgnored }]));
+    expect(await runCli(["heartbeat", "--eta", "0s"], remote.io)).toBe(0);
+    expect(remote.requests.map((r) => r.body)).toEqual([{ etaMs: 0 }]);
+    expect(remote.err.join("")).toBe("alm: --eta was ignored: etaMs must be a whole number.\n");
+    expect(JSON.parse(remote.out.join(""))).toEqual([{ ...lease, etaIgnored }]);
+    const fine = harness(() => reply([lease]));
+    expect(await runCli(["heartbeat", "--eta", "10m"], fine.io)).toBe(0);
+    expect(fine.err).toEqual([]);
+  });
+
+  it("says in a refusal when each holder expects to be done, and nothing for one that did not say", async () => {
+    const refused = async (more: object) => {
+      const h = harness(() => reply({ status: "conflict", holders: [{ agentId: "a2", key: "db", mode: "exclusive", heartbeatAt: 1, heldMs: 5, ...more }] }));
+      expect(await runCli(["claim", "db", "--", "x"], h.io)).toBe(3);
+      return h.err.join("");
+    };
+    expect(await refused({ etaInMs: 12 * 60_000 })).toContain("held by a2 on db (expects to be done in 12m)");
+    expect(await refused({ etaInMs: 30_000 })).toContain("(expects to be done in 30s)");
+    expect(await refused({ etaInMs: 59 * 60_000 + 59_900 })).toContain("(expects to be done in 1h 0m)");
+    expect(await refused({ etaInMs: -5 * 60_000 })).toContain("held by a2 on db (overdue: expected to be done 5m ago)");
+    for (const none of [{}, { etaInMs: null }, { etaInMs: "ignore" }]) expect(await refused(none)).toBe("alm: lease not granted: held by a2 on db\n");
+  });
+});
+
 describe("alm escalate (docs/issues/017)", () => {
   const esc: Lease = { id: "E1", key: "alm:escalation", agentId: "a1", mode: "exclusive", rank: Number.MIN_SAFE_INTEGER, fencingToken: 77, grantedAt: 0, heartbeatAt: 0, ttlMs: 300_000, purpose: "drop", escalation: { state: "active", requestedAt: 0 } };
 

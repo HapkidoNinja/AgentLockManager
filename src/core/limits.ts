@@ -8,7 +8,7 @@
 //
 // Runtime-agnostic: no Cloudflare imports, so the unit tests run this file in Node.
 
-import type { LeaseMode } from "./types";
+import type { EtaAsk, LeaseMode } from "./types";
 import { isBlank, textProblem, visibleDetail } from "./visible";
 
 export * from "./visible";
@@ -46,6 +46,9 @@ export const LIMITS = {
   /** Lease TTL bounds, in milliseconds. */
   minTtlMs: 1_000,
   maxTtlMs: 7 * 24 * 60 * 60_000,
+  /** Bounds on `etaMs`, a holder's estimate of how much longer it needs. */
+  minEtaMs: 1_000,
+  maxEtaMs: 7 * 24 * 60 * 60_000,
 } as const;
 
 export type InputErrorCode = "invalid_input" | "payload_too_large";
@@ -161,13 +164,21 @@ export function checkTtl(ttlMs: unknown): number | undefined {
   return ttlMs;
 }
 
-/** An ETA is the client's estimate, shown to waiters; it never decides liveness. */
-export function checkEta(etaAt: unknown): number | undefined {
-  if (etaAt === undefined || etaAt === null) return undefined;
-  if (typeof etaAt !== "number" || !Number.isFinite(etaAt) || etaAt < 0) {
-    throw new InputError("etaAt", "etaAt must be a non-negative number of milliseconds since the epoch.");
+/**
+ * How much longer the agent expects to need: `etaMs`, or undefined if it does not say. An estimate, shown to waiters; it
+ * never decides liveness. A time is refused, not dropped in silence, so that a caller which still sends one finds out. A
+ * heartbeat turns the refusal into a note in its reply (`CoordinationEngine.heartbeat`).
+ */
+export function checkEta(input: { [K in keyof EtaAsk]?: unknown }): number | undefined {
+  if (input.etaAt !== undefined && input.etaAt !== null) {
+    throw new InputError("etaAt", "etaAt is not accepted: only the service sets times. Give etaMs, how many more milliseconds you expect to need.");
   }
-  return etaAt;
+  const { etaMs } = input;
+  if (etaMs === undefined || etaMs === null) return undefined;
+  if (typeof etaMs !== "number" || !Number.isInteger(etaMs) || etaMs < LIMITS.minEtaMs || etaMs > LIMITS.maxEtaMs) {
+    throw new InputError("etaMs", `etaMs must be a whole number of milliseconds from ${LIMITS.minEtaMs} to ${LIMITS.maxEtaMs}: how much longer you expect to need.`);
+  }
+  return etaMs;
 }
 
 export function checkRank(rank: unknown): number {

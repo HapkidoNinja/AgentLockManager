@@ -39,14 +39,14 @@ export { Coordinator, TenantRegistry };
 //   POST revoke     { tokenId } | { agentId }                      admin, operator
 //   POST resources  { key, rank, modes? }                          admin, operator
 //   POST agents     { name, meta?, label? }  -> agent + its token  admin, operator
-//   POST claim      { key, mode?, ttlMs?, etaAt?, purpose?, nonce, wait? }  wait: {pingAfterMs?} declares that the agent will ask again (143)  agent
+//   POST claim      { key, mode?, ttlMs?, etaMs?, purpose?, nonce, wait? }  wait: {pingAfterMs?} declares that the agent will ask again (143)  agent
 //   POST wait/withdraw { waitId }  the agent no longer waits (143)  agent
 //   POST sign-off   { releaseLeaseIds? }  the agent is done for now; refused while it holds a lease it did not name (148)  agent
 //   POST notice-address { kind: "slack", url, dashboardUrl? }  where messages about waiting agents go (144)  admin, operator
 //   GET  notice-address  its host and health, never the URL | POST notice-address/remove   admin, operator
-//   POST claim/batch { keys[], mode?, ttlMs?, etaAt?, purpose?, nonce }  all or none, sorted by the service (096)  agent
+//   POST claim/batch { keys[], mode?, ttlMs?, etaMs?, purpose?, nonce }  all or none, sorted by the service (096)  agent
 //   POST sort       { keys[] }  keys in acquisition order (096)    any
-//   POST heartbeat  { etaAt? }                                      agent
+//   POST heartbeat  { etaMs? }                                      agent
 //   POST release    { leaseId }                                     agent
 //   POST takeover   { leaseId, nonce, probeConfirmedFree? }         agent (a configured probe decides; docs/design.md "Probes")
 //   POST probes     { prefix, url, timeoutMs?, retries? }          admin, operator (first probe returns the probe secret once)
