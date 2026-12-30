@@ -174,6 +174,8 @@ export const TOOLS = [
     title: "Define a resource",
     description:
       "Defines or updates a named resource and its rank. Needs an admin token. Lower ranks are claimed first; equal ranks are ordered by key. " +
+      "The rank cannot change while an agent holds the resource: the call then fails with `resource_held`, names the holders and changes nothing. " +
+      "Try again when they are done. `modes` and `description` can change at any time, with the rank as it is. " +
       "Path keys (`path:...`) need no definition.",
     inputSchema: z.object({
       key: resourceKey,

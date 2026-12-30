@@ -46,7 +46,7 @@ Keep tokens out of files you commit. The client examples below read the token fr
 | `validate_fence` | any | Whether a write to a key may go ahead under a fencing token (`key`, `fencingToken`): valid when a live lease with that token covers the key. Names the lease, or says why the token is refused. |
 | `report_refused_write` | agent | For a resource that refused a write: reports it (`key`, `fencingToken` or `null`, `reason`, optional `attemptedBy`). Evidence for people: it changes no lease. Unknown fields are refused, and there is none for content. See [design.md](design.md#refused-writes). |
 | `ledger` | any | The transition log, 500 entries at a time (`sinceSeq`). |
-| `define_resource` | admin | Define a resource and its rank. |
+| `define_resource` | admin | Define a resource and its rank. The rank cannot change while the resource is held: `resource_held`, naming the holders ([what to do](design.md#changing-a-rank)). |
 | `register` | admin | Register an agent and return its first token. |
 
 - **Reachability.** Every tool call an agent makes counts as contact, reads included (all but `report_refused_write`), so an agent that uses the tools at all is visible to others. `reachability` tells a waiting agent whether the holder from a `conflict` result is still around: wait for an `active` holder; for a `dark` one, check whether its resource is free and consider `takeover`. Dark is information only. The holder keeps its leases until it releases them, they expire, or a takeover succeeds, and a takeover still needs a stale heartbeat and a probe. Agent names come back quoted. The thresholds are a workspace setting (`POST settings {"reachability": {...}}` over HTTP, admin only), not an MCP tool.

@@ -436,6 +436,17 @@ describe("MCP input limits and rate limits (docs/issues/011)", () => {
   });
 });
 
+describe("changing a rank (issue 168)", () => {
+  it("define_resource says that a held resource keeps its rank, and hands on the service's explanation", () => {
+    expect(def("define_resource").description).toMatch(/rank cannot change while an agent holds the resource.*`resource_held`.*changes nothing/);
+    const message = "migrations keeps rank 10, and nothing was changed: it is held by a1 (for 12 min).";
+    const result = toToolResult(def("define_resource"), {}, { status: 409, body: { error: "resource_held", message, key: "migrations", rank: 10, requestedRank: 30, holders: [] } });
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toEqual({ error: "resource_held", status: 409, message });
+    expect((result.content[0] as { text: string }).text).toBe(`define_resource failed: resource_held: ${message}`);
+  });
+});
+
 describe("waiting (docs/issues/145)", () => {
   const CLAIMS: [string, object][] = [["claim", { key: "k" }], ["claim_batch", { keys: ["k", "l"] }]];
 

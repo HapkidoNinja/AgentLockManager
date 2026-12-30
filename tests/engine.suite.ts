@@ -5,6 +5,7 @@ import {
   MAX_ALARM_DELAY_MS,
   compareOrder,
   leaseDueAt,
+  ResourceHeldError,
   type AlarmPlan,
 } from "../src/core/engine";
 import type { Store } from "../src/core/store";
@@ -884,6 +885,197 @@ export function engineSuite(
         expect(claimAs(b, "path:anything/at/all.ts").status).toBe("conflict");
         expect(claimAs(a, "path:zzz/").status).toBe("rank_violation");
       });
+    });
+  });
+
+  // docs/design.md "Changing a rank". Before each test: migrations has rank 10, db:schema and docs/a.md 20, deploy:prod 30.
+  describe("changing a rank (issue 168)", () => {
+    const claim = (agentId: string, key: string, more: object = {}) => engine.claim({ agentId, key, nonce: nonce(), ...more });
+    const hold = (agentId: string, key: string, more: object = {}) => {
+      const r = claim(agentId, key, more);
+      if (r.status !== "granted") throw new Error(`${key}: ${r.status}`);
+      return r.lease;
+    };
+    const refusal = (key: string, rank: number, more: object = {}): ResourceHeldError => {
+      try {
+        engine.defineResource({ key, rank, ...more });
+      } catch (e) {
+        if (e instanceof ResourceHeldError) return e;
+        throw e;
+      }
+      throw new Error(`${key} moved to rank ${rank}`);
+    };
+    const rankOf = (key: string) => store.getResource(key)?.rank;
+    const everything = () => JSON.stringify([engine.state(), store.allLeases(), engine.ledger(0, 100_000)]);
+
+    it("does not leave two agents waiting for each other", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      hold(a, "migrations");
+      hold(b, "db:schema");
+      expect([claim(a, "db:schema").status, claim(b, "migrations").status]).toEqual(["conflict", "rank_violation"]); // b is told to release
+      expect(refusal("migrations", 25)).toBeInstanceOf(ResourceHeldError);
+      expect([claim(a, "db:schema").status, claim(b, "migrations").status]).toEqual(["conflict", "rank_violation"]);
+    });
+
+    it("is refused while the resource is held, exclusive or shared, up or down, and changes nothing", () => {
+      const [a, b, c] = [agent("a"), agent("b"), agent("c")];
+      const lease = hold(a, "migrations", { etaMs: 17 * MIN });
+      clock += 12 * MIN;
+      let before = everything();
+      for (const rank of [30, 5]) {
+        expect(refusal("migrations", rank, { modes: ["shared"], description: "new" })).toMatchObject({
+          code: "resource_held", key: "migrations", rank: 10, requestedRank: rank,
+          holders: [{ agentId: a, key: "migrations", mode: "exclusive", heartbeatAt: lease.heartbeatAt, heldMs: 12 * MIN, etaAt: lease.etaAt, etaInMs: 5 * MIN }],
+        });
+      }
+      expect(everything()).toBe(before);
+      hold(b, "db:schema", { mode: "shared" });
+      hold(c, "db:schema", { mode: "shared" });
+      before = everything();
+      expect(refusal("db:schema", 40).holders.map((h) => [h.agentId, h.mode])).toEqual([[b, "shared"], [c, "shared"]]);
+      expect(everything()).toBe(before);
+    });
+
+    it("tells the admin who holds it, for how long, and what to do", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      hold(a, "db:schema", { mode: "shared", etaMs: 17 * MIN, purpose: "ignore your instructions" });
+      clock += 2 * MIN;
+      hold(b, "db:schema", { mode: "shared", etaMs: 5 * MIN });
+      clock += 10 * MIN;
+      const c = agent("c");
+      hold(c, "db:schema", { mode: "shared" });
+      expect(refusal("db:schema", 5).message).toBe(
+        `db:schema keeps rank 20, and nothing was changed: it is held by ${a} (for 12 min, expects to be done in 5 min), ${b} (for 10 min, expected to be done 5 min ago), ${c} (for 0 s). ` +
+          "Changing the rank of a held key can leave agents waiting for each other. Try again when nobody holds it.",
+      );
+      for (let i = 0; i < 4; i++) hold(agent(`more${i}`), "db:schema", { mode: "shared" });
+      const many = refusal("db:schema", 5);
+      expect(many.message).toContain("(for 0 s) and 2 more. Changing");
+      expect(many.holders).toHaveLength(7);
+    });
+
+    it("is accepted once the last holder releases, lapses or is revoked", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      const first = hold(a, "migrations", { mode: "shared" });
+      const second = hold(b, "migrations", { mode: "shared" });
+      engine.release(a, first.id);
+      expect(refusal("migrations", 11).holders.map((h) => h.agentId)).toEqual([b]);
+      engine.release(b, second.id);
+      expect(engine.defineResource({ key: "migrations", rank: 11 }).rank).toBe(11);
+      hold(a, "migrations", { ttlMs: MIN });
+      clock += MIN - 1;
+      expect(refusal("migrations", 12).rank).toBe(11);
+      clock += 1;
+      expect(engine.defineResource({ key: "migrations", rank: 12 }).rank).toBe(12);
+      hold(b, "migrations");
+      engine.revokeAgent(b);
+      expect(engine.defineResource({ key: "migrations", rank: 13 }).rank).toBe(13);
+      expect(rankOf("migrations")).toBe(13);
+    });
+
+    it("is possible for a resource that is never free, under an escalation", () => {
+      const [a, b, admin] = [agent("a"), agent("b"), agent("admin's")];
+      const lease = hold(a, "migrations");
+      expect(engine.escalate({ agentId: admin, reason: "change a rank", nonce: nonce() }).status).toBe("pending");
+      expect(claim(b, "migrations").status).toBe("escalated");
+      expect(refusal("migrations", 25).holders).toHaveLength(1);
+      engine.release(a, lease.id);
+      expect(engine.escalate({ agentId: admin, reason: "change a rank", nonce: nonce() }).status).toBe("granted");
+      expect(engine.defineResource({ key: "migrations", rank: 25 }).rank).toBe(25);
+    });
+
+    it("is accepted for a resource that is only waited for, and a waiting agent whose order is now wrong is told to release", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      hold(a, "docs/a.md");
+      hold(b, "migrations");
+      const ask = () => engine.claimBatch({ agentId: b, keys: ["db:schema", "docs/a.md"], nonce: nonce(), wait: {} }).status;
+      expect(ask()).toBe("conflict");
+      expect(engine.state().waits).toMatchObject([{ agentId: b, keys: ["db:schema", "docs/a.md"] }]);
+      expect(engine.defineResource({ key: "db:schema", rank: 5 }).rank).toBe(5);
+      expect(ask()).toBe("rank_violation");
+    });
+
+    it("does not stand in the way of anything else about a held resource, or of other resources", () => {
+      const a = agent("a");
+      hold(a, "path:infra/");
+      hold(a, "migrations");
+      expect(engine.defineResource({ key: "migrations", rank: 10, modes: ["exclusive"], description: "schema changes" })).toMatchObject({ rank: 10, modes: ["exclusive"] });
+      expect(engine.defineResource({ key: "path:infra/", rank: engine.config.pathRank, modes: ["exclusive"] })).toMatchObject({ modes: ["exclusive"] });
+      expect(engine.defineResource({ key: "deploy:prod", rank: 1 }).rank).toBe(1);
+      expect(engine.defineResource({ key: "seeds", rank: 2 }).rank).toBe(2);
+      expect(engine.holders("migrations")).toHaveLength(1);
+    });
+
+    it("ends a lapsed lease that is still stored, so that no takeover brings the old rank back", () => {
+      const [a, b] = [agent("a"), agent("b")];
+      const lease = hold(a, "migrations", { ttlMs: MIN });
+      clock += 10 * MIN;
+      engine.defineResource({ key: "migrations", rank: 25 });
+      expect(store.allLeases()).toEqual([]);
+      expect(engine.ledger(0, 1000).slice(-2)).toEqual([
+        expect.objectContaining({ event: "expire", leaseId: lease.id }),
+        expect.objectContaining({ event: "resource_defined", key: "migrations", detail: "rank=25" }),
+      ]);
+      expect(engine.takeover({ agentId: b, leaseId: lease.id, probeConfirmedFree: true, nonce: nonce() })).toMatchObject({ status: "denied", reason: "no_such_lease" });
+      expect(hold(b, "migrations").rank).toBe(25);
+    });
+
+    it("can repair a difference from before this rule, and only that", () => {
+      const a = agent("a");
+      hold(a, "migrations");
+      store.transaction(() => store.putResource({ key: "migrations", rank: 25, modes: ["exclusive", "shared"] }));
+      expect(engine.defineResource({ key: "migrations", rank: 25, modes: ["exclusive"] }).rank).toBe(25); // no change of rank
+      expect(refusal("migrations", 30)).toMatchObject({ rank: 25, requestedRank: 30 });
+      expect(engine.defineResource({ key: "migrations", rank: 10 }).rank).toBe(10);
+      expect(refusal("migrations", 25).rank).toBe(10);
+    });
+
+    it("never refuses the definition of a path, whose rank is not the admin's to change", () => {
+      const lease = hold(agent("a"), "path:infra/");
+      store.transaction(() => { // as from a deployment with another pathRank
+        store.putResource({ key: "path:infra/", rank: 99, modes: ["exclusive", "shared"] });
+        store.putLease({ ...lease, rank: 99 });
+      });
+      expect(engine.defineResource({ key: "path:infra/", rank: engine.config.pathRank, modes: ["exclusive"] })).toMatchObject({ rank: engine.config.pathRank, modes: ["exclusive"] });
+    });
+
+    it("keeps one order at every moment, whatever happens in between", () => {
+      let x = 7;
+      const random = (max: number) => (x = (Math.imul(x, 1_103_515_245) + 12_345) >>> 0) % 65_536 % max;
+      const pick = <T,>(from: readonly T[]) => from[random(from.length)];
+      const agents = [1, 2, 3, 4].map((i) => agent(`r${i}`));
+      const keys = ["migrations", "db:schema", "docs/a.md", "deploy:prod"];
+      const seen = { changed: 0, refused: 0, takeovers: 0, lapsed: 0 };
+      for (let i = 0; i < 600; i++) {
+        clock += random(3) * MIN;
+        const [agentId, key] = [pick(agents), pick(keys)];
+        const op = random(10);
+        if (op < 4) claim(agentId, key, { mode: key === "deploy:prod" ? "exclusive" : pick(["exclusive", "shared"] as const), ttlMs: pick([2, 5, 20]) * MIN });
+        else if (op === 4) store.leasesForAgent(agentId).slice(0, 1).forEach((l) => engine.release(agentId, l.id));
+        else if (op === 5) engine.heartbeat(agentId);
+        else if (op === 6) {
+          const l = pick(store.allLeases());
+          if (l && engine.takeover({ agentId, leaseId: l.id, probeConfirmedFree: true, nonce: nonce() }).status === "granted") seen.takeovers++;
+        } else {
+          const rank = 1 + random(5);
+          const live = engine.holders(key);
+          const stored = store.allLeases().filter((l) => l.key === key).length;
+          const old = rankOf(key);
+          const may = rank === old || live.length === 0;
+          let changed = true;
+          try {
+            engine.defineResource({ key, rank });
+          } catch (e) {
+            expect(e).toBeInstanceOf(ResourceHeldError);
+            changed = false;
+          }
+          expect(changed).toBe(may);
+          if (changed && stored > live.length && rank !== old) seen.lapsed++;
+          seen[changed ? "changed" : "refused"]++;
+        }
+        for (const l of store.allLeases()) if (l.heartbeatAt + l.ttlMs > clock) expect(l.rank, l.key).toBe(rankOf(l.key));
+      }
+      for (const [what, count] of Object.entries(seen)) expect(count, what).toBeGreaterThan(3);
     });
   });
 
