@@ -54,8 +54,9 @@ export const WAIT_LIMITS = {
   /** A wait has a turn, and opens a notice, only this soon after the agent last asked: one that is gone holds up nobody for long. */
   freshMs: 2 * MINUTE,
   /**
-   * A wait that something is in the way of keeps only the keys that are fought over. Between these two ages it keeps all of
-   * them, so that a large batch has its chance, but cannot keep what nobody uses from others for as long as it waits.
+   * A wait for more than one file or one named resource, while something is in its way: up to the first age it keeps only the
+   * keys that are fought over. Between the two it keeps all of them, so that it has its chance to find them all free. After
+   * that it keeps nothing, so that it cannot hold up others for as long as it waits.
    */
   keepsAllAfterMs: 10 * MINUTE,
   keepsAllUntilMs: 30 * MINUTE,

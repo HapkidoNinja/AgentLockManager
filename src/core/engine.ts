@@ -267,15 +267,15 @@ interface Waiting {
   keys: number[];
   mode: LeaseMode;
   /** The keys of leases and of older waits that are in its way. Empty: it is its turn. */
-  way: Set<number>;
+  way: NumberSet;
   /** Of the leases it waits for, directly or behind others, the first in the order. */
   floor?: OrderSpan;
-  /** Of the age at which it keeps all of its keys, blocked or not. */
-  keepsAll: boolean;
+  /** What it keeps from others. */
+  kept: NumberSet;
   /** For notices: the leases that it waits for, or else those that the waits ahead of it do. `turn`: without any, the wait whose turn it is. */
   leases?: ReadonlySet<Lease>;
   turn?: string;
-  /** Which keys it keeps from others, as far as that was asked. */
+  /** Which keys that others want it keeps, as far as that was asked. */
   keeps: Map<number, boolean>;
   /** The last question asked of it, and the answer. */
   askedBy: number;
@@ -551,11 +551,38 @@ function canHoldTogether(spans: OrderSpan[]): boolean {
   return sorted.every((s, i) => i === 0 || wholeBefore(sorted[i - 1], s));
 }
 
-/** Whether two sets have a member in common. */
-function meet<T>(a: ReadonlySet<T>, b: ReadonlySet<T>): boolean {
-  const [few, many] = a.size < b.size ? [a, b] : [b, a];
-  for (const item of few) if (many.has(item)) return true;
-  return false;
+/** Whether a key is for one file or one named resource, and not for a directory or a glob. Then all that overlaps it has all of it. */
+function isOneThing(area: PathPattern | string): boolean {
+  return typeof area === "string" || area.literalPrefix.length === area.segments.length;
+}
+
+/** A set of the numbers below `limit`, one bit for each: reading a long line compares such sets hundreds of thousands of times. */
+class NumberSet {
+  private readonly words: Uint32Array;
+  constructor(limit: number, numbers: Iterable<number> = []) {
+    this.words = new Uint32Array(Math.ceil(limit / 32));
+    for (const n of numbers) this.add(n);
+  }
+  add(n: number): void {
+    this.words[n >>> 5] |= 1 << (n & 31);
+  }
+  /** Adds what the two have in common. */
+  addCommon(a: NumberSet, b: NumberSet): void {
+    for (let i = 0; i < this.words.length; i++) this.words[i] |= a.words[i] & b.words[i];
+  }
+  has(n: number): boolean {
+    return (this.words[n >>> 5] & (1 << (n & 31))) !== 0;
+  }
+  isEmpty(): boolean {
+    return this.words.every((word) => word === 0);
+  }
+  meets(other: NumberSet): boolean {
+    for (let i = 0; i < this.words.length; i++) if ((this.words[i] & other.words[i]) !== 0) return true;
+    return false;
+  }
+  equals(other: NumberSet): boolean {
+    return this.words.every((word, i) => word === other.words[i]);
+  }
 }
 
 /** All that is in any of these sets: one of them, if it has everything. `known`: the answers for pairs, which come again and again. */
@@ -1679,7 +1706,7 @@ export class CoordinationEngine {
       .behind.flatMap((x) => {
         const kept = claim.keys.filter((_, i) => keeps(x, claimed[i]));
         const clashes = x.keys.findIndex((o) => claimed.some((k) => near(k).has(o)));
-        return x.waits.filter((w) => w.agentId !== claim.agentId).map((wait) => ({ wait, key: keysOf(wait)[clashes], kept, next: x.way.size === 0 }));
+        return x.waits.filter((w) => w.agentId !== claim.agentId).map((wait) => ({ wait, key: keysOf(wait)[clashes], kept, next: x.way.isEmpty() }));
       })
       .sort((a, b) => age.get(a.wait)! - age.get(b.wait)!);
   }
@@ -1714,14 +1741,16 @@ export class CoordinationEngine {
       if (held) held.push(span);
       else heldBy.set(lease.agentId, [span]);
     }
-    const [find, found] = [overlapFinder(areas, this.patternsOverlap), [] as Set<number>[]];
-    const near = (k: number): Set<number> => (found[k] ??= new Set(find(areas[k])));
+    const [find, found, sets] = [overlapFinder(areas, this.patternsOverlap), [] as number[][], [] as NumberSet[]];
+    /** The keys that overlap this one, itself among them: to go through, and as a set. */
+    const overlapping = (k: number): number[] => (found[k] ??= find(areas[k]));
+    const near = (k: number): NumberSet => (sets[k] ??= new NumberSet(areas.length, overlapping(k)));
 
     // The waits that matter: those that overlap the claim, those that overlap them, and so on. Or all that overlap another.
-    const overlapsAnother = (i: number): boolean => keysOfWait[i].some((k) => [...near(k)].some((o) => waitsOn[o]?.some((other) => other !== i)));
+    const overlapsAnother = (i: number): boolean => keysOfWait[i].some((k) => overlapping(k).some((o) => waitsOn[o]?.some((other) => other !== i)));
     const [matter, keys] = [new Set(claimedKeys ? [] : [...waits.keys()].filter(overlapsAnother)), new Set(claimed)];
     for (const k of keys) {
-      for (const o of near(k)) {
+      for (const o of overlapping(k)) {
         for (const i of waitsOn[o] ?? []) {
           matter.add(i);
           for (const own of keysOfWait[i]) keys.add(own);
@@ -1729,25 +1758,35 @@ export class CoordinationEngine {
       }
     }
 
-    /** R3: whether these waits keep a key from others. While something is in their way they keep only what is fought over, except at a certain age. */
+    /** R3: whether these waits keep a key that others want. */
     const keeps = (x: Waiting, k: number): boolean => {
       let answer = x.keeps.get(k);
       if (answer === undefined) {
         const over = near(k);
-        answer = x.keys.some((o) => over.has(o)) && (x.keepsAll || x.way.size === 0 || meet(over, x.way));
+        answer = x.keys.some((o) => over.has(o)) && over.meets(x.kept);
         x.keeps.set(k, answer);
       }
       return answer;
+    };
+    /**
+     * R2: what a wait keeps from others. All of its keys in its turn, and always if it is for one file or one named resource.
+     * Any other wait that something is in the way of keeps only what is in its way, at a certain age all, and after that nothing.
+     */
+    const keptBy = (wait: WaitRecord, own: number[], way: NumberSet): NumberSet => {
+      const age = t - wait.since;
+      if (way.isEmpty() || (own.length === 1 && isOneThing(areas[own[0]]))) return new NumberSet(areas.length, own);
+      if (age < WAIT_LIMITS.keepsAllAfterMs) return way;
+      return new NumberSet(areas.length, age < WAIT_LIMITS.keepsAllUntilMs ? own : []);
     };
     const inLine: Waiting[][] = []; // by key, the waits that count, oldest first
     let asked = 0;
     /** R2: what is in the way of someone who wants these keys, behind everyone in line so far. */
     const inTheWay = (who: { agentId: string; keys: number[]; mode: LeaseMode; held: OrderSpan[] }) => {
-      const [way, behind] = [new Set<number>(), [] as Waiting[]];
+      const [way, behind] = [new NumberSet(areas.length), [] as Waiting[]];
       let floor: OrderSpan | undefined;
       asked++;
       for (const k of who.keys) {
-        for (const o of near(k)) {
+        for (const o of overlapping(k)) {
           for (const { lease, span } of leasesOn[o] ?? []) {
             if (lease.agentId === who.agentId || !modesConflict(lease.mode, who.mode)) continue;
             way.add(o);
@@ -1767,10 +1806,10 @@ export class CoordinationEngine {
                 floor = earlier(floor, from);
               }
             }
-            if (x.holdsBack) way.add(o);
           }
         }
       }
+      for (const x of behind) for (const k of who.keys) if (keeps(x, k)) way.addCommon(near(k), x.kept);
       return { way, floor, behind };
     };
 
@@ -1778,7 +1817,7 @@ export class CoordinationEngine {
     /** The leases in the way of a wait that counts. None is its own agent's: those come before all of its keys (R1d). */
     const leasesOf = (kind: string, keys: number[], mode: LeaseMode): ReadonlySet<Lease> => {
       let found = direct.get(kind);
-      if (!found) direct.set(kind, (found = new Set(keys.flatMap((k) => [...near(k)].flatMap((o) => (leasesOn[o] ?? []).map((l) => l.lease))).filter((l) => modesConflict(l.mode, mode)))));
+      if (!found) direct.set(kind, (found = new Set(keys.flatMap((k) => overlapping(k).flatMap((o) => (leasesOn[o] ?? []).map((l) => l.lease))).filter((l) => modesConflict(l.mode, mode)))));
       return found;
     };
     const [behind, unions] = [new Map<string, Behind>(), new Map<ReadonlySet<Lease>, Map<ReadonlySet<Lease>, ReadonlySet<Lease>>>()];
@@ -1797,19 +1836,19 @@ export class CoordinationEngine {
         if (waitsFor.size === 0 && ahead.length > 0) {
           waitsFor = union(ahead.map((x) => x.leases!), unions);
           const [x, first] = ahead.map((x) => [x, x.waits.find((w) => w.agentId !== wait.agentId)!] as const).reduce((a, b) => (byAge(a[1], b[1]) < 0 ? a : b));
-          turn = x.way.size === 0 ? first.id : x.turn;
+          turn = x.way.isEmpty() ? first.id : x.turn;
           behind.set(wait.id, { first, key: keysOf(wait)[own.findIndex((k) => keeps(x, k))], leases: waitsFor, turn: turn! });
         }
         if (freshUntil(wait) <= t) continue; // R1b
       }
-      const age = t - wait.since;
-      const keepsAll = age >= WAIT_LIMITS.keepsAllAfterMs && age < WAIT_LIMITS.keepsAllUntilMs;
+      const kept = keptBy(wait, own, way);
+      if (kept.isEmpty()) continue;
       const last = alike.get(kind);
-      if (last && last.keepsAll === keepsAll && last.floor === floor && last.leases === waitsFor && last.way.size === way.size && [...way].every((o) => last.way.has(o))) {
+      if (last && last.kept.equals(kept) && last.floor === floor && last.leases === waitsFor && last.way.equals(way)) {
         last.waits.push(wait);
         continue;
       }
-      const x: Waiting = { waits: [wait], keys: own, mode: wait.mode, way, floor, keepsAll, leases: waitsFor, turn, keeps: new Map(), askedBy: 0, holdsBack: false };
+      const x: Waiting = { waits: [wait], keys: own, mode: wait.mode, way, floor, kept, leases: waitsFor, turn, keeps: new Map(), askedBy: 0, holdsBack: false };
       alike.set(kind, x);
       for (const k of own) listed(inLine, k, x);
     }

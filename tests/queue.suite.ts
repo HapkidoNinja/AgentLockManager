@@ -101,6 +101,9 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
     return { overlap, clash, ranked, before };
   }
 
+  /** One file or one named resource, not a batch, a directory or a glob. */
+  const oneThing = (keys: string[]) => keys.length === 1 && !/\*|\/$/.test(keys[0]);
+
   /** The rules as docs/design.md states them, in its words, and slow. */
   function rules(w: World) {
     const { store, clock } = w;
@@ -114,12 +117,15 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
     const inOrder = (agentId: string, keys: string[]) => held(agentId).every((h) => keys.every((k) => before(h, ranked(k))));
 
     interface Counting extends Asked { id: string; since: number; behind: Counting[]; way: string[]; floor: Lease[] }
+    /** R2: what it keeps */
+    const keeps = (x: Counting): string[] => {
+      const age = now - x.since;
+      if (x.way.length === 0 || oneThing(x.keys) || (age >= 10 * MIN && age < 30 * MIN)) return x.keys;
+      return age < 10 * MIN ? x.way : [];
+    };
     /** R3 */
     const wantsToo = (x: Counting, { keys, mode }: Want) => keys.filter((q) => x.keys.some((k) => clash(q, mode, k, x.mode)));
-    const kept = (x: Counting, who: Want) => {
-      const [hit, age] = [wantsToo(x, who), now - x.since];
-      return x.way.length === 0 || (age >= 10 * MIN && age < 30 * MIN) ? hit : hit.filter((q) => x.way.some((y) => overlap(q, y)));
-    };
+    const kept = (x: Counting, who: Want) => wantsToo(x, who).filter((q) => keeps(x).some((y) => overlap(q, y)));
     const holdsBack = (x: Counting, who: Asked) => kept(x, who).length > 0 && held(who.agentId).every((h) => x.floor.every((l) => before(h, l)));
     /** R2 */
     const leasesOf = (who: Asked) => leases.filter((l) => l.agentId !== who.agentId && who.keys.some((k) => clash(k, who.mode, l.key, l.mode)));
@@ -134,13 +140,13 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
         const b = behind(x, counting);
         counting.push({
           ...x, behind: b,
-          way: [...leasesOf(x).map((l) => l.key), ...b.flatMap((y) => y.keys.filter((k) => x.keys.some((q) => clash(q, x.mode, k, y.mode))))],
+          way: [...leasesOf(x).map((l) => l.key), ...b.flatMap((y) => keeps(y).filter((k) => kept(y, x).some((q) => overlap(q, k))))],
           floor: [...leasesOf(x), ...b.flatMap((y) => y.floor)],
         });
       }
     }
     return {
-      counting, wantsToo, kept, before, held,
+      counting, wantsToo, kept, before, held, overlap,
       /** R4 and R5a: what is in the way of a claim that is in order, and that no escalation refuses. */
       of({ agentId, keys, mode }: Asked) {
         const wanted = { agentId, mode, keys: keys.filter((k) => !held(agentId).some((l) => l.key === k)) };
@@ -241,6 +247,13 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       expect(w.engine.state().leases).toEqual([]);
       expect(w.ask(b, "zz").status).toBe("granted");
       expect(w.ask(c, "zz", { mode: "shared" })).toMatchObject({ holders: [{ agentId: b }], wait: { place: 1 } });
+    });
+
+    test("of several that wait for the same, only the first goes next", (w, a, b, c, d) => {
+      w.hold(a, "zz");
+      for (const agentId of [b, c, d]) w.ask(agentId, "zz"), (w.clock.now += SEC);
+      w.release(a);
+      expect(w.ask(a, "zz")).toMatchObject({ holders: [], ahead: [{ agentId: b, next: true }, { agentId: c, next: false }, { agentId: d, next: false }], wait: { place: 4 } });
     });
 
     test("an agent that does not say it waits has no place, and can be refused by those that do", (w, a, b, c) => {
@@ -409,6 +422,21 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       expect(w.ask(crowd[0], "zz").status).toBe("granted");
     });
 
+    test("and among many more keys that others wait for", (w, a, b, c, d) => {
+      const [busy, many] = [w.agent("busy"), w.agent("many")];
+      w.hold(busy, "path:a/00");
+      w.ask(many, Array.from({ length: 40 }, (_, i) => `path:a/${String(i).padStart(2, "0")}`));
+      const [file, directory] = ["path:s/a.ts", "path:s/"];
+      w.hold(a, file);
+      w.ask(b, file);
+      w.ask(c, file);
+      w.release(a);
+      expect(w.ask(a, file, { wait: false })).toMatchObject({ holders: [], ahead: [{ agentId: b, next: true }, { agentId: c, next: false }] });
+      w.engine.withdrawWait(c, w.waits().find((x) => x.agentId === c)!.id);
+      expect(behindOf(w.ask(d, directory))).toEqual([b]); // it is not d's turn, so d keeps only that file
+      w.hold(a, "path:s/b.ts");
+    });
+
     test("while its keys come after everything its agent holds, by the ranks of now", (w, a, b, c) => {
       w.hold(b, "kk");
       w.hold(a, "zz");
@@ -453,7 +481,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
   });
 
   describe("R2 and R3: what a wait holds back", () => {
-    test("while it is blocked, only the keys that are fought over, but from ten to thirty minutes all of them", (w, a, b, c, d) => {
+    test("a batch, while it is blocked: only the keys that are fought over, from ten to thirty minutes all of them, and then none", (w, a, b, c, d) => {
       w.hold(a, "zz");
       w.ask(b, ["path:src/", "zz"]);
       w.hold(c, "path:src/a.ts"); // free, and b could not use it yet
@@ -468,37 +496,105 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       w.release(d);
       pass(w, 20 * MIN - 1, [b, ["path:src/", "zz"]]);
       expect(behindOf(w.ask(d, "path:src/a.ts"))).toEqual([b]);
+      expect(behindOf(w.ask(d, "zz", { wait: false }))).toEqual([b]);
       w.clock.now += 1;
-      w.hold(d, "path:src/a.ts"); // it has had its chance, and can be passed
+      w.hold(d, "path:src/a.ts"); // it has had its chance, and now keeps nothing
       w.release(d);
-      expect(behindOf(w.ask(d, "zz"))).toEqual([b]);
+      expect(behindOf(w.ask(d, "zz", { wait: false }))).toEqual([]);
       w.release(a);
       expect(w.ask(d, "path:src/a.ts")).toMatchObject({ status: "conflict", holders: [], ahead: [{ agentId: b, next: true }] }); // it is its turn
       expect(w.ask(b, ["path:src/", "zz"]).status).toBe("granted");
     });
 
-    test("so one that wants everything, and waits for one key for hours, stops the others for twenty minutes", (w, a, b, c) => {
-      for (const [held, keys] of [["zz", ["path:**", "zz"]], ["path:src/a.ts", "path:**"]] as const) {
+    // The first of each pair is held for an hour. The agents that wait for the others keep a file that nobody uses from another agent.
+    const all = "path:**";
+    for (const [held, ...waits] of [["zz", [all, "zz"]], ["path:src/a.ts", all], ["path:src/a.ts", all, all], ["path:src/a.ts", "path:src/", all], ["zz", [all, "zz"], [all, "zz"]], ["path:src/a.ts", "path:src/a.ts", all, all]] as [string, ...(string | string[])[]][]) {
+      test(`so while ${held} is held, waits for ${waits.map((x) => [x].flat().join(" + ")).join(", and for ")} stop the others for twenty minutes`, (w, a, b, c, d, e) => {
+        const [free, waiting] = ["path:src/b.ts", [b, c, d].slice(0, waits.length)];
         w.hold(a, held);
-        let refused = 0;
+        const refused: number[] = [];
         for (let i = 0; i < 60; i++, w.clock.now += MIN) {
-          expect(w.ask(b, [...[keys].flat()]).status).toBe("conflict");
-          if (w.ask(c, "path:docs/x.md", { wait: false }).status === "granted") w.release(c);
-          else refused++;
+          for (const [n, agentId] of waiting.entries()) expect(w.ask(agentId, waits[n]).status).toBe("conflict");
+          if (w.ask(e, free, { wait: false }).status === "granted") w.release(e);
+          else refused.push(i);
         }
-        expect(refused).toBe(20);
+        expect(refused).toEqual(Array.from({ length: 20 }, (_, i) => 10 + i));
         w.release(a);
-        expect(w.ask(b, [...[keys].flat()]).status).toBe("granted");
-        w.release(b);
-      }
+        for (const [n, agentId] of waiting.entries()) { // and each has its turn, and keeps all of its keys for that
+          if (waits[n] === held) w.hold(e, free), w.release(e);
+          else expect(w.ask(e, free, { wait: false })).toMatchObject({ holders: [], ahead: [{ agentId, next: true }] });
+          expect(w.ask(agentId, waits[n]).status).toBe("granted");
+          w.release(agentId);
+        }
+        w.hold(e, free);
+      });
+    }
+
+    test("one file always, however old the wait is", (w, a, b, c, d) => {
+      w.hold(a, "path:src/");
+      pass(w, 45 * MIN, [b, "path:src/a.ts"]);
+      const r = w.ask(c, "path:src/**/a.ts");
+      expect(behindOf(r)).toEqual([b]);
+      w.release(a);
+      expect(behindOf(w.ask(d, "path:src/", { wait: false }))).toEqual([b, c]);
+      w.hold(d, "path:src/b.ts");
+      expect(w.ask(b, "path:src/a.ts").status).toBe("granted");
     });
 
-    // A known limit (docs/design.md, "What it does not promise").
-    test("but one that waits behind another keeps from the others all that both of them want", (w, a, b, c, d) => {
+    test("so nobody passes a wait for one file for ever, also behind a batch that is more than thirty minutes old", (w, a, b, c, d, e) => {
+      const [batch, file] = [["path:a.ts", "path:z.ts"], "path:z.ts"];
+      const other = w.agent("other");
+      w.hold(a, "path:a.ts");
+      w.hold(d, "path:k.ts"); // these two hold something for all of the time, and take turns with the file
+      w.hold(e, "path:m.ts");
+      w.hold(d, file, "shared");
+      let [has, next, holder, taker] = [d, e, a, other];
+      let passes = 0;
+      const stream = () => {
+        if (w.ask(next, file, { mode: "shared" }).status === "granted") {
+          w.release(has, file);
+          [has, next] = [next, has];
+          passes++;
+        } else w.release(has, file);
+      };
+      for (let i = 0; i < 33; i++, w.clock.now += MIN) {
+        expect(w.ask(b, batch).status).toBe("conflict");
+        expect(w.ask(c, file).status).toBe("conflict");
+        if (i < 30) stream();
+        else if (w.ask(next, file, { mode: "shared" }).status === "granted") throw new Error("the stream goes on");
+      }
+      expect(passes).toBeGreaterThan(25); // while the batch goes first, for a.ts could be what somebody waits for who has k.ts
+      stream();
+      expect(w.ask(c, file).status).toBe("granted");
+      w.release(c);
+      // The batch can be passed for as long as one of its files is in use at any moment.
+      w.hold(has, file, "shared");
+      for (let i = 0; i < 60; i++, w.clock.now += MIN) {
+        w.release(holder);
+        w.hold(taker, "path:a.ts");
+        [holder, taker] = [taker, holder];
+        stream();
+        expect(w.ask(b, batch).status).toBe("conflict");
+      }
+      expect(passes).toBeGreaterThan(85);
+      w.release(has, file);
+      w.release(holder);
+      expect(w.ask(taker, "path:a.ts")).toMatchObject({ status: "conflict", holders: [], ahead: [{ agentId: b, next: true }] });
+      expect(w.ask(b, batch).status).toBe("granted");
+    });
+
+    test("and what one waits behind is fought over only as far as that one keeps it", (w, a, b, c, d, e) => {
       w.hold(a, "path:src/a.ts");
-      pass(w, 31 * MIN, [b, "path:src/"], [c, "path:**"]);
-      expect(behindOf(w.ask(d, "path:src/b.ts"))).toEqual([c]);
-      expect(w.ask(d, "path:docs/x.md").status).toBe("granted");
+      w.ask(b, "path:src/");
+      pass(w, 10 * MIN, [b, "path:src/"]); // keeps all of it
+      const r = w.ask(c, "path:**");
+      expect(behindOf(r)).toEqual([b]);
+      expect(behindOf(w.ask(d, "path:src/b.ts", { wait: false }))).toEqual([b, c]);
+      w.hold(d, "path:docs/x.md");
+      w.release(d);
+      pass(w, 5 * MIN, [c, "path:**"]); // b has gone, and c keeps only what a has
+      w.hold(e, "path:src/b.ts");
+      expect(behindOf(w.ask(d, "path:src/a.ts", { wait: false }))).toEqual([c]);
     });
 
     test("by its own age, also next to an older one for the same", (w, a, b, c, d) => {
@@ -885,6 +981,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
     /** The rings that the rules are there to prevent, as small as they get. */
     const RINGS: Record<string, Script[]> = {
       "a directory that somebody works in": [{ steps: [x("path:p/a"), x("path:p/m/x")] }, { steps: [x("path:p/")] }],
+      "two that want all that somebody works in": [{ steps: [x("path:p/a"), x("path:p/m/x")] }, { steps: [x("path:p/")] }, { steps: [x("path:p/")] }],
       "a line behind a directory": [{ steps: [x("path:p/")] }, { steps: [x("path:p/b"), x("path:p/m/x")] }, { steps: [x("path:p/m/x")] }],
       "a batch that somebody works in": [{ steps: [x("path:p/a", "zz")] }, { steps: [x("path:p/a"), x("zz")] }, { steps: [x("zz")] }],
       "an escalation by an agent that waits": [{ steps: [x("path:q")], escalates: true }, { steps: [x("path:p/a"), x("path:q")] }, { steps: [x("path:q")] }],
@@ -986,6 +1083,14 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       const [should, asked] = [rules(w), { agentId: x.id, ...want }];
       const { leases: inTheWay, ahead, older, wanted, place } = should.of(asked);
       const had = should.held(x.id);
+      const line = (q: (typeof should.counting)[number]): typeof should.counting => q.behind.flatMap((y) => [y, ...line(y)]);
+      for (const q of should.counting) {
+        // Once each large wait ahead, directly or behind others, is thirty minutes old, only what overlaps one file or one named resource holds up a wait for it.
+        const large = line(q).filter((y) => !oneThing(y.keys) && y.way.length > 0);
+        if (!oneThing(q.keys) || large.some((y) => clock.now - y.since < 30 * MIN)) continue;
+        if (large.length > 0 || q.floor.some((l) => !should.overlap(l.key, q.keys[0]))) say("rule: a large wait holds up one for a single thing");
+        if (older.some((y) => !oneThing(y.keys) && y.way.length > 0 && clock.now - y.since >= 30 * MIN && should.wantsToo(y, q).length > 0)) count("not behind an old large one");
+      }
       const r = w.ask(x.id, want.keys, { mode: want.mode, wait: declares, ttlMs: pick([6 * MIN, 12 * MIN, HOUR]) });
       count(r.status);
       if (r.status === "granted") {
@@ -996,8 +1101,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
           const [age, kept] = [clock.now - q.since, should.kept(q, wanted).length > 0];
           count(kept ? "passed" : age < 10 * MIN ? "not needed yet" : "not kept any more");
           if (kept && had.length === 0) say("rule: an agent that holds nothing passed a wait");
-          // What is in the way of one file or one named resource overlaps it, and so does all that others want of it.
-          const one = q.keys.length === 1 && !/\*|\/$/.test(q.keys[0]);
+          const one = oneThing(q.keys);
           if ((one || (age >= 10 * MIN && age < 30 * MIN)) && had.every((h) => q.floor.every((l) => should.before(h, l)))) say("rule: a wait was passed for no reason");
         }
         if (place && w.waits().some((o) => o.id === place.id)) say("rule: a place was used, and the wait goes on");
@@ -1005,6 +1109,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
         if (inTheWay.length === 0 && ahead.length === 0) say(`rule: ${want.keys} was refused for nothing`);
         if (r.holders.length > 0 !== inTheWay.length > 0) say("rule: the reply names the wrong holders");
         if (inTheWay.length === 0) count("kept for others");
+        if (JSON.stringify((r.ahead ?? []).map((q) => q.next)) !== JSON.stringify(ahead.map((q) => q.way.length === 0))) say("rule: the reply is wrong about whose turn it is");
         if (JSON.stringify((r.ahead ?? []).map((q) => q.agentId)) !== JSON.stringify(ahead.map((q) => q.agentId))) say(`rule: ${want.keys} is behind ${ahead.map((q) => q.agentId)}, and not ${behindOf(r)}`);
         const on = engine.settings().waitQueue === "on";
         if (declares && placeOf(r) !== (on ? ahead.length + 1 : undefined)) say("rule: the place is wrong");
@@ -1174,8 +1279,8 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
         for (const [what, n] of Object.entries(seen)) total[what] = (total[what] ?? 0) + n;
       }
       // It did exercise them. The rare ones only show in many runs.
-      const often = ["granted", "conflict", "kept for others", "passed", "rank_violation", "quiet", "part of a batch", "impossible", "withdrawn"];
-      const rare = ["not needed yet", "not kept any more", "escalated", "upgrade_conflict", "crash", "takeover", "sign-off", "switched", "rank", "modes", "revoked", "restored", "escalation granted", "escalation pending"];
+      const often = ["granted", "conflict", "kept for others", "rank_violation", "quiet", "part of a batch", "impossible", "withdrawn"];
+      const rare = ["passed", "not needed yet", "not kept any more", "not behind an old large one", "escalated", "upgrade_conflict", "crash", "takeover", "sign-off", "switched", "rank", "modes", "revoked", "restored", "escalation granted", "escalation pending"];
       for (const what of runs.walks >= 40 ? [...often, ...rare] : often) expect(total[what] ?? 0, what).toBeGreaterThan(0);
     }, 120_000);
   });

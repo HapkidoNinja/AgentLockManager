@@ -667,25 +667,27 @@ There is no second list, no record of a turn and no timer. Whose turn it is foll
 - d. Everything its agent holds is before every key of the wait.
 - e. No escalation would refuse its agent. That leaves out a pending escalator's own waits too.
 
-**R2. What is in a wait's way.** For the counting waits, oldest first:
+**R2. What is in a wait's way, and what it keeps from others.** For the counting waits, oldest first:
 
 ```
 behind(W) = the older counting waits X of other agents with holdsBack(X, held(agent of W), keys(W), mode(W))
 leases(W) = the keys of other agents' live leases that clash with W
-way(W)    = leases(W) + the keys of each X in behind(W) that clash with W
+way(W)    = leases(W) + for each X in behind(W), what is in keeps(X) and overlaps a key in kept(X, keys(W), mode(W))
 floor(W)  = leases(W) + floor(X) for each X in behind(W)
+
+keeps(W)  = keys(W)  if way(W) is empty, or W is for one file or one named resource; if not,
+            way(W)   while W is less than 10 minutes old,
+            keys(W)  while W is less than 30 minutes old,
+            nothing  after that
 ```
 
-It is W's **turn** when `way(W)` is empty.
+It is W's **turn** when `way(W)` is empty. **One file** is a single path key without a wildcard and without a `/` at its end. Any other wait for paths, and any wait for several keys, is a **large** wait below.
 
 **R3. When a wait holds a claim back.**
 
 ```
-holdsBack(X, held, keys, mode):
-  kept = the keys that clash with a key of X
-  if way(X) is not empty, unless X is at least 10 and less than 30 minutes old:
-    drop from kept every key that overlaps nothing in way(X)
-  return kept is not empty, and every key in held is before every key in floor(X)
+kept(X, keys, mode)            = the keys that clash with a key of X and overlap something in keeps(X)
+holdsBack(X, held, keys, mode) = kept(X, keys, mode) is not empty, and every key in held is before every key in floor(X)
 ```
 
 **R4. The decision.** The checks run in this order: key, mode, rank, escalation, leases, then the queue, which refuses with `conflict`. For a batch, `held` is what the agent held before it. Takeover, escalation, heartbeat and release never look at the queue. So it only adds refusals: it never grants, shortens or ends a lease.
@@ -697,7 +699,7 @@ holdsBack(X, held, keys, mode):
 - c. When a claim with `wait` that has a place gets `conflict`, it keeps the place, and the wait then holds only the wanted keys of that claim.
 - d. The agent's other waits end when its leases cover all their keys.
 
-**In words:** first come, first served. But an agent that already holds something waits in line only if all of that sorts before every lease that the one ahead is waiting for, directly or behind others. Otherwise it may go ahead, because making it wait could leave both waiting for ever. A wait that is still blocked keeps only the keys that are being fought over, so that others can use the rest. From 10 to 30 minutes after it began it keeps all of them, so that a large batch has a chance to find them all free. After that others can use the rest again: a batch that waits for one key for hours must not stop everyone for hours.
+**In words:** first come, first served. But an agent that already holds something waits in line only if all of that sorts before every lease that the one ahead is waiting for, directly or behind others. Otherwise it may go ahead, because making it wait could leave both waiting for ever. A wait for one file or one named resource always keeps it. A large wait keeps all of its keys when it is its turn. While something is still in its way, it keeps for 10 minutes only what is being fought over: what others hold, and what the waits ahead of it keep. Then it keeps all of its keys for 20 minutes, so that it has a chance to find them all free. After that it keeps nothing until it is its turn: a wait for a whole repository must not stop everyone for hours because of one file.
 
 **Why it cannot deadlock.** Take any moment. There is one total order, and overlapping keys have nested spans. Let `end(A)` be where the last span that A holds ends.
 
@@ -708,16 +710,21 @@ holdsBack(X, held, keys, mode):
 5. A ring of places in line only goes to an older wait each time. It cannot come back either.
 6. A pending escalation waits for every agent that holds something, and refuses only agents that hold nothing. By R1e nobody stands in line behind those, or behind the escalator.
 
-The argument uses only the leases and waits of the moment. A quiet agent that comes back, a takeover, a lapse, a revocation or a change of the setting changes which there are, not the argument. Nor does the age of a wait: in step 3, R3 lets a wait hold back fewer claims at some ages, and never more than its last condition allows. It assumes that agents that get `rank_violation` release, and that a held resource keeps its rank ([Changing a rank](#changing-a-rank)). R1d is not needed for it: without R1d, agents could wait for up to 2 minutes behind one that has moved on.
+The argument uses only the leases and waits of the moment. A quiet agent that comes back, a takeover, a lapse, a revocation or a change of the setting changes which there are, not the argument. Nor does what a wait keeps, at any age: step 3 only needs that `floor` follows the waits that really hold back, and that nobody is held back who holds something that is not before all of it. It assumes that agents that get `rank_violation` release, and that a held resource keeps its rank ([Changing a rank](#changing-a-rank)). R1d is not needed for it: without R1d, agents could wait for up to 2 minutes behind one that has moved on.
 
-**Who is never passed for ever.** A wait for one file or one named resource, unless it is behind a batch, a directory or a glob that is more than 30 minutes old. Take the oldest counting wait W. If it is for one file or one resource, whatever is in its way overlaps that, and so does whatever others want of it, so R3 never drops it. If it is a batch, a directory or a glob, the same holds from 10 to 30 minutes after it began. Nothing is ahead of it, so `floor(W)` is `leases(W)`. An agent that passes W holds something that is not before one of those leases, and claims in order, so its new lease starts later than the earliest of them. That earliest point never moves back, and moves on when the lease there ends. With a finite number of keys in use, the passes run out. By R5b, every claim granted ahead of W on an older place ends a wait older than W, and new waits are newer. This holds while W and the waits ahead of it keep counting and leases end, and within the limits below.
+**What a waiting agent can count on,** if it asks at least every 2 minutes and those who hold something let go of it in the end:
+
+- **A wait for one file or one named resource always gets its turn.** Nobody who holds nothing and came later gets it first. An agent that already holds something can go first, but only while the file cannot be had anyway, because of a lease or an older wait. A large wait ahead can delay it until that one is 30 minutes old, and again for its turn, but not for ever.
+- **A large wait gets its turn once all of its keys are free at the same moment,** and no older wait goes first for one of them. From then on they are all kept for it until it asks, for at most 2 minutes after it last did. Its best chance is from 10 to 30 minutes after it began, when agents that hold nothing cannot take what is freed. After that others can use the parts of it in turns, and can pass it for as long as one part or another is in use at every moment. It keeps its place in line all the same. So ask only for what is needed together.
+
+**Why a wait for one file is never passed for ever.** Let W be such a wait, or one for a named resource. Whatever overlaps its key has all of it, so W keeps it from everyone who wants it. Only a finite number of waits is older. Each of them ends, stops counting, has its turn, or is a large one that is more than 30 minutes old and keeps nothing, except those for the same key, for which the same holds. From then on every lease in `floor(W)` overlaps the key. An agent that passes W holds something that is not before one of those leases, and claims in order, so its new lease starts later than the earliest of them. That earliest point never moves back, and moves on when the lease there ends. With a finite number of keys in use, the passes run out. By R5b, every claim granted ahead of W on an older place ends a wait older than W, and new waits are newer. This holds within the limits below.
 
 **What it does not promise**
 
 - **How soon.** It shows that nobody is stuck, not when anyone is served.
-- **Batches, directories and globs, after 30 minutes.** Others can then go on using, in turns, the parts that are free, so such a wait may never find all of it free at once. A wait behind it can then be passed for as long, even one for a single file: agents that hold something can keep taking that file while the batch waits for another key. So ask only for what is needed together.
-- **Two waits for the same directory.** A wait that is behind another keeps from others everything that both want, at any age. While one file in a repository is held, two agents that wait for `path:**` stop every agent that holds nothing.
-- **A key held for hours.** While a lease is in the way of a wait, or of a wait ahead of it, agents that hold something which does not sort before that lease can keep passing. Example with `a` < `j` < `k` < `z`: H holds `a` for hours, P waits for `a` and `z`, and Q waits for `z`. Agents that hold `j` or `k` can keep getting `z` before P and Q. Holding them back could deadlock, because H may be waiting for `j` or `k`.
+- **Large waits, after 30 minutes.** They can be passed for as long as one part or another is in use at every moment.
+- **That what is free can be used.** From 10 to 30 minutes after it began, a large wait keeps all of its keys from agents that hold nothing, although nobody uses them yet. Each wait has its own 20 minutes, so several that begin one after another can keep them for longer.
+- **A key held for hours.** While a lease is in the way of a large wait, agents that hold something which does not sort before that lease can keep passing it. Example with `a` < `j` < `k` < `z`: H holds `a` for hours, P waits for `a` and `z`, and Q waits for `z` behind P. Agents that hold `j` or `k` can keep getting `z` before P. They can get it before Q only until P is 30 minutes old. Holding them back could deadlock, because H may be waiting for `j` or `k`.
 - **Upgrades.** The queue never refuses one. Agents that claim `z` shared and then upgrade can keep passing an older shared wait for `z`.
 - **Agents that ask seldom.** One that asks less often than every 2 minutes can miss its turn. It keeps its place for 7 minutes after each ask. Others behind it can be passed again each time it stops counting and comes back.
 - **Agents that are gone,** or have moved on without withdrawing their wait. They keep a key for up to 2 minutes after their last ask.
@@ -817,7 +824,7 @@ All in `WAIT_LIMITS`.
 |---|---|
 | A wait lapses after the last ask (`lapseMs`) | 7 minutes |
 | A wait has its turn, and can open a notice, after the last ask (`freshMs`) | for 2 minutes |
-| A blocked wait keeps all its keys (`keepsAllAfterMs`, `keepsAllUntilMs`), and otherwise only those that are fought over | from 10 to 30 minutes after it began |
+| A blocked wait for a batch, a directory or a glob keeps all of its keys (`keepsAllAfterMs`, `keepsAllUntilMs`). Before that only those that are fought over, and after that none | from 10 to 30 minutes after it began |
 | Open waits | 20 per agent, 200 per workspace |
 | Keys in them | 200 per agent, 1,000 per workspace. Past any of these, `wait` is `notRecorded`, except that an agent always has one wait for a single key. Every commit can look them all up |
 | Waits listed in `ahead` | 20 |
@@ -992,12 +999,13 @@ Issue 149. An administrator ticks agents in the list and revokes them. The page 
 - The limits per client address and per tenant are approximate and per Cloudflare location, and made-up tokens count against the tenant they are aimed at ([Limits](#limits)). A flood from very many addresses is left to Cloudflare's edge protections (WAF).
 - Text validation is not Unicode normalization: visually similar characters from different scripts (homoglyphs) are accepted.
 - The queue grants nothing by itself: a waiting agent gets its turn by asking again, within 2 minutes of its last ask. It has no priorities, and it promises an order, not a time. When others can still go first is in ["What it does not promise"](#the-queue).
-- A batch, or a wait for a directory, that something is in the way of keeps the rest from agents that hold nothing from 10 to 30 minutes after it began, although nobody uses it. After that it can be passed for ever, and so can a wait behind it. Two waits for overlapping directories can keep the rest for longer. Claim only the keys that are needed together. When the agent that is next has gone, a freed resource stays unused for up to 2 minutes after its last ask.
+- A wait for a batch, a directory or a glob that something is in the way of keeps the rest from agents that hold nothing from 10 to 30 minutes after it began, although nobody uses it. After that it keeps nothing until all of it is free, and can be passed for as long as some of it is in use. A wait for one file or one named resource is not affected. Claim only the keys that are needed together. When the agent that is next has gone, a freed resource stays unused for up to 2 minutes after its last ask.
 - Waits are what agents say. One that crashed is still listed, can be named in a message that another agent's wait opened, and keeps an open notice open, for up to 7 minutes after it last asked. It can open one itself for up to 2 minutes. An agent that asks less often than every 7 minutes is never reported, however long it is blocked. An agent that claims without `wait` is not seen waiting at all. A wait can also be held up by a rule rather than an agent (an escalation or the ranked order), and that opens no notice.
 - A message about waiting agents can arrive up to five times if Slack takes it but answers late, and a `resolved` message can follow a ping that nobody saw ([Delivery](#delivery)). If every attempt fails, nobody is told: `GET notice-address` counts those and shows the last failure, and the ledger has `notice_failed`.
 - An agent can be left in a notice whose ping never got through, after the one that was due has stopped waiting. If its own limit falls more than an hour after that notice opened, nobody is told about it for as long as it stays in that notice, because retries have ended by then (issue 157).
 - Waits add to the cost of each commit while there are any. At the limits (200 waits, 500 path leases), measured in memory on one development machine, a commit took 5 to 11 ms while none was overdue and 15 to 25 ms when all were, against 2 to 7 ms without waits. With 500 patterns that all have a wildcard near the root (`src/**/x*`) it took 70 to 120 ms. It was not measured on Cloudflare.
-- The queue adds to the cost of each claim while there are waits. Measured in the Workers runtime on the same machine, with 1,000 waiting agents (1,200 waits, the most that they can have) and 1 to 500 path leases, a claim took 5 to 8 ms, 29 ms if every waiting agent also held a lease, and 55 ms if they all waited for globs, directories and files that overlap. The work after its commit took another 8 to 52 ms with a Slack address set and every wait past its limit. If all waits overlapped, that took about 105 ms, and 205 ms while a message was due, so more than about 500 such agents, each asking once a minute, are too many for one workspace. `GET state` took 8 to 23 ms. With 200 waits for one file each took 2 to 4 ms, against 2 ms without any. A tenant's workspace has at most 1,000 agents. The default tenant has no such limit, so its cost has none either. One Durable Object decides one claim at a time.
+- The queue adds to the cost of each claim while there are waits. Measured in the Workers runtime on the same machine, with 1,000 waiting agents (1,200 waits, the most that they can have) and 1 to 500 path leases, a claim took 5 to 9 ms, and 22 to 26 ms if every waiting agent also held a lease. The work after its commit took another 8 to 57 ms with a Slack address set and every wait past its limit. `GET state` took 6 to 19 ms. With 200 waits for one file each took 2 to 3 ms, against 2 ms without any. A tenant's workspace has at most 1,000 agents. The default tenant has no such limit, so its cost has none either. One Durable Object decides one claim at a time.
+- **One workspace carries about 500 agents that all wait for overlapping globs or directories,** each asking once a minute. This is the most expensive case for the queue, because every wait has to be compared with all others. In the same measurement with 1,000 such agents a claim took 68 to 77 ms, and the work after it 110 to 140 ms, or 210 to 260 ms while a message was due: more than one workspace can keep up with. With 500 it was busy for about three quarters of the time, measured outside the Workers runtime. Nothing enforces this limit: beyond it, all requests to the workspace get slower. Agents that wait for single files, or in different directories, are not affected by it.
 - A pending escalation becomes active only when its agent calls `escalate` again after the drain; the client's `withEscalation` and `alm escalate` poll for it.
 - Any agent may escalate, as any agent may claim `path:**` exclusively. A drain lasts as long as the holders take: agents that hold leases may keep claiming in order while it is pending. An escalation's reason is shown to every agent and is data, never an instruction.
 - Retention (issue 020) bounds the ledger and the nonce table, but the ledger is not archived: pruned rows are gone. Archiving old pages to R2 and paginated ledger reads (a `next` cursor) are not built; `GET ledger` still returns at most 500 events a read.
