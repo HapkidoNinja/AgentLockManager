@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, type Credential, type Operation, type Principal } from "../core/engine";
+import { AccessError, CoordinationEngine, EXPIRY_RETRY_MS, hashToken, mintToken, readCredential, ResourceHeldError, type Credential, type Operation, type Principal } from "../core/engine";
 import { signDecision } from "../core/grants";
 import { InputError, RateLimiter, readBoundedText, visibleJson, type RateDecision } from "../core/limits";
 import type { RefusedWrite } from "../core/types";
@@ -442,6 +442,9 @@ export class Coordinator extends DurableObject<Env> {
       }
       if (err instanceof InputError) {
         return json({ error: err.code, field: err.field, message: err.message }, err.code === "payload_too_large" ? 413 : 400);
+      }
+      if (err instanceof ResourceHeldError) {
+        return json({ error: err.code, message: err.message, key: err.key, rank: err.rank, requestedRank: err.requestedRank, holders: err.holders }, 409);
       }
       if (err instanceof WorkspaceFrozenError) return restoring(); // stopped while the request was being read
       return json({ error: "bad_request", message: (err as Error).message }, 400);

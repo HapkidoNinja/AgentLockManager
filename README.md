@@ -234,7 +234,7 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `tokens` | `{ role: "admin" \| "agent", agentId?, label? }` | admin, operator |
 | GET | `tokens` | | admin, operator |
 | POST | `revoke` | `{ tokenId }` or `{ agentId }` | admin, operator |
-| POST | `resources` | `{ key, rank, modes? }` | admin, operator |
+| POST | `resources` | `{ key, rank, modes? }`. Changing the rank of a held resource is refused: `409 resource_held` with `holders` ([Changing a rank](docs/design.md#changing-a-rank)) | admin, operator |
 | POST | `agents` | `{ name, meta?, label? }` | admin, operator |
 | POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? }, requireGithubBinding: true \| false, waiting: { pingAfterMs } }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
 | GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding, waiting }` | any |

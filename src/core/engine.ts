@@ -60,6 +60,7 @@ import {
   type PathPattern,
 } from "./paths";
 import { DEFAULT_TENANT, equalHashes } from "./tenancy";
+import { lasted } from "./slack";
 import { checkWaitAsk, checkWaiting, overlapFinder, readWaiting, Waits } from "./waiting";
 import {
   applyReachability,
@@ -331,6 +332,35 @@ export class AccessError extends Error {
   constructor(readonly code: AccessErrorCode, message: string) {
     super(message);
     this.name = "AccessError";
+  }
+}
+
+/** Most holders named in the text of a ResourceHeldError. The reply lists them all. */
+const HOLDERS_NAMED = 5;
+
+/**
+ * Thrown when a rank cannot change because the resource is held (issue 168). Adapters map it to 409. The text has to be
+ * enough alone, since clients pass on little else. It names agents by id: names and purposes are agent text.
+ */
+export class ResourceHeldError extends Error {
+  readonly code = "resource_held";
+  constructor(
+    readonly key: string,
+    /** The rank it has, and keeps. */
+    readonly rank: number,
+    readonly requestedRank: number,
+    readonly holders: LeaseHolder[],
+  ) {
+    const held = (h: LeaseHolder) => {
+      const done = h.etaInMs === undefined ? "" : h.etaInMs >= 0 ? `, expects to be done in ${lasted(h.etaInMs)}` : `, expected to be done ${lasted(-h.etaInMs)} ago`;
+      return `${h.agentId} (for ${lasted(h.heldMs)}${done})`;
+    };
+    const more = holders.length - HOLDERS_NAMED;
+    super(
+      `${key} keeps rank ${rank}, and nothing was changed: it is held by ${holders.slice(0, HOLDERS_NAMED).map(held).join(", ")}${more > 0 ? ` and ${more} more` : ""}. ` +
+        "Changing the rank of a held key can leave agents waiting for each other. Try again when nobody holds it.",
+    );
+    this.name = "ResourceHeldError";
   }
 }
 
@@ -695,6 +725,10 @@ export class CoordinationEngine {
   /**
    * Defines a resource. `path:` keys need no definition; defining one only sets its modes
    * or description, and its rank must be omitted or equal `config.pathRank`.
+   *
+   * The rank of a resource cannot change while a live lease on it has another rank (issue 168). A lease keeps the rank it
+   * was granted with, so there would be two orders at once, and two agents could each wait for what the other holds. A
+   * rank that its leases already have is fine: setting it back repairs a difference from before this rule.
    */
   defineResource(input: ResourceSpec, by?: Principal): ResourceSpec {
     // Only known fields are kept, each validated (docs/issues/011).
@@ -720,6 +754,16 @@ export class CoordinationEngine {
     }
     checkRank(spec.rank);
     return this.store.transaction(() => {
+      const current = isPathKey(spec.key) ? undefined : this.store.getResource(spec.key);
+      if (current && current.rank !== spec.rank) {
+        // A lapsed lease blocks nobody, but while it is stored it can be taken over, with its old rank. So it ends here.
+        this.sweepLapsed(this.now());
+        const inTheWay = this.holders(spec.key).filter((l) => l.rank !== spec.rank);
+        if (inTheWay.length > 0) {
+          const now = this.now();
+          throw new ResourceHeldError(spec.key, current.rank, spec.rank, inTheWay.map((l) => holderOf(l, now)));
+        }
+      }
       const stored: ResourceSpec = { modes: ["exclusive", "shared"], ...spec };
       this.store.putResource(stored);
       this.log({ event: "resource_defined", key: spec.key, detail: `rank=${spec.rank}`, actor: this.actorFor(by) });

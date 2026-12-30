@@ -453,6 +453,7 @@ Start with `alm doctor` (step 8).
 | `rank_violation` | Release what you hold, then claim in order, or use `claim_batch`. The message names the key that should have come first. |
 | `upgrade_conflict` | Others share it. Release your shared lease, then claim exclusive. |
 | `unknown_resource` | A named key such as `migrations` must be defined first: `POST $W/resources {"key":"migrations","rank":10}`. `path:` keys need no definition. |
+| `409 resource_held` on `POST $W/resources` | The rank of a held resource cannot change. Nothing was changed, and the message names the holders. Send it again when they are done. For a holder that is gone, or a resource that is never free, see [Changing a rank](design.md#changing-a-rank). |
 | `invalid_key` | A path key must be relative with `/`: no leading `/`, no `\`, no `..`. |
 | An agent's lease is stuck | It expires after its TTL. To free it now, revoke the holder's token (`POST $W/revoke`); its leases are released when that was its last token. |
 | Claude Code shows no `agent-locks` tools | Run `/mcp` or `claude mcp list`. With `.mcp.json`, `ALM_TOKEN` must be set where `claude` started, and the server approved. |
