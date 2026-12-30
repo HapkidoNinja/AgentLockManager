@@ -495,6 +495,43 @@ export function waitingSuite(
     });
   });
 
+  describe("a grant to a claim that waits", () => {
+    itClean("says which of its leases the agent held before", () => {
+      const got = (r: ClaimResult | BatchClaimResult) => {
+        if (r.status !== "granted") throw new Error(r.status);
+        const leases = "lease" in r ? [r.lease] : r.leases;
+        return [leases.map((l) => l.key), r.alreadyHeld?.map((id) => leases.find((l) => l.id === id)!.key)];
+      };
+      expect(got(claim(a, "db", { wait: {} }))).toEqual([["db"], []]);
+      expect(got(claim(a, "db", { wait: {} }))).toEqual([["db"], ["db"]]);
+      expect(got(claimAll(a, ["docs", "db"], { wait: {} }))).toEqual([["db", "docs"], ["db"]]);
+      hold(b, "path:src/a.ts", { mode: "shared" });
+      expect(got(claim(c, "path:src/a.ts", { wait: {}, mode: "shared" }))).toEqual([["path:src/a.ts"], []]); // another agent's does not count
+      engine.release(c, store.leasesForAgent(c)[0].id);
+      expect(got(claim(b, "path:src/a.ts", { wait: {} }))).toEqual([["path:src/a.ts"], ["path:src/a.ts"]]); // an upgrade
+      hold(d, "deploy", { ttlMs: MIN });
+      clock += MIN;
+      expect(got(claim(d, "deploy", { wait: {} }))).toEqual([["deploy"], []]); // the one it had is over
+    });
+
+    itClean("says so also after a refusal, and a repeated nonce gets the same answer", () => {
+      const lease = hold(a, "docs");
+      const mine = hold(b, "db");
+      waitAll(b, ["db", "docs"]);
+      release(lease);
+      const req = { agentId: b, keys: ["db", "docs"], nonce: "n", wait: {} };
+      const r = engine.claimBatch(req);
+      expect(r).toMatchObject({ status: "granted", alreadyHeld: [mine.id] });
+      expect(engine.claimBatch(req)).toEqual(r);
+    });
+
+    itClean("has no more in it than before without `wait`", () => {
+      hold(a, "db");
+      expect(Object.keys(claim(a, "db"))).toEqual(["status", "lease"]);
+      expect(Object.keys(claimAll(a, ["db", "docs"]))).toEqual(["status", "leases"]);
+    });
+  });
+
   describe("a wait ends once, as", () => {
     itClean("lapsed, seven minutes after the last ask, whatever the heartbeats say", () => {
       hold(a, "db");
@@ -1339,7 +1376,7 @@ export function waitingSuite(
       // Lease ids are random in the service, so they are compared by the order in which they appear.
       const seen = new Map<string, string>();
       const known = (id: string) => seen.get(id) ?? (seen.set(id, `lease${seen.size}`), seen.get(id)!);
-      const shape = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (k, val) => (k === "wait" ? undefined : k === "id" || k === "leaseId" ? known(String(val)) : val)));
+      const shape = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (k, val) => (k === "wait" || k === "alreadyHeld" ? undefined : k === "id" || k === "leaseId" ? known(String(val)) : val)));
       for (let i = 0; i < 250; i++) {
         clock += random(40) * SEC;
         const agentId = pick(agents);

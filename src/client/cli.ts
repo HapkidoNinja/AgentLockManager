@@ -29,7 +29,7 @@
 import { DOCTOR_CHECKS, formatDoctor, runDoctor } from "./doctor.ts";
 import { runPreToolUseHook, runSessionEndHook } from "./hook.ts";
 import { markedKey, visibleJson } from "../core/visible.ts";
-import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseHolder, type LeaseMode, type RefusalReason, type TakeoverResult } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type BatchClaimResult, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseHolder, type LeaseMode, type RefusalReason, type TakeoverResult, type WaitNotRecorded } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -234,18 +234,21 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
           pingAfterMs: pingAfter === undefined ? undefined : parseDuration(pingAfter),
           signal: io.signal,
           onNotified: () => io.stderr(`alm: a person was notified about what is blocking ${batch ? "these keys" : key}\n`),
+          onNotRecorded: (reason: WaitNotRecorded) =>
+            io.stderr(`alm: your wait for ${batch ? "these keys" : key} is not on record, so nobody sees it or is told: ${NOT_RECORDED[reason] ?? "the service gave no known reason"}. alm keeps asking until the time is up.\n`),
         };
+        // The wait is over once there is an answer to print, so what is printed is the same as without one.
+        const print = (result: ClaimResult | BatchClaimResult) => out({ ...result, wait: undefined, alreadyHeld: undefined });
         if (batch) {
           const result = await client.claimBatchAndWait(p.positional, { ...options, ...waiting });
-          out(result.status === "conflict" ? { ...result, wait: undefined } : result);
+          print(result);
           if (result.status === "granted") return 0;
           if (result.status !== "unknown_agent") io.stderr(`alm: nothing claimed: ${result.failedKey}: ${describeRefusal(result)}\n`);
           return 3;
         }
         if (p.rest === undefined) {
           const result = await client.claimAndWait(key, { ...options, ...waiting });
-          // The wait is over by now, so it is not part of what is printed.
-          out(result.status === "conflict" ? { ...result, wait: undefined } : result);
+          print(result);
           return result.status === "granted" ? 0 : 3;
         }
         if (p.rest.length === 0) throw new UsageError("Give a command after --.");
@@ -493,6 +496,13 @@ function finish({ etaInMs }: LeaseHolder): string {
   const time = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
   return etaInMs >= 0 ? ` (expects to be done in ${time})` : ` (overdue: expected to be done ${time} ago)`;
 }
+
+/** Why a wait is not on record. The numbers are the service's (docs/design.md "Waiting limits"), and may change there. */
+const NOT_RECORDED: Record<WaitNotRecorded, string> = {
+  agent_limit: "this agent has too many open waits, or too many keys in them",
+  workspace_limit: "the workspace has too many open waits, or too many keys in them",
+  error: "the service had a fault with it",
+};
 
 /** One line on why a claim (single or batch) was refused, from fields the service controls. */
 function describeRefusal(r: Exclude<ClaimResult, { status: "granted" }>): string {

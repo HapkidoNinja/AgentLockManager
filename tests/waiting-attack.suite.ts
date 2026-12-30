@@ -586,7 +586,7 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
       // Ids differ between the runs, because waits use some up: they are compared by the order in which they appear.
       const seen = new Map<string, string>();
       const known = (id: string) => seen.get(id) ?? (seen.set(id, `#${seen.size}`), seen.get(id)!);
-      const shape = (v: unknown): unknown => JSON.parse(JSON.stringify(v ?? null, (k, val) => (k === "wait" ? undefined : typeof val === "string" ? val.replace(/\bid\d+\b/g, known) : val)));
+      const shape = (v: unknown): unknown => JSON.parse(JSON.stringify(v ?? null, (k, val) => (k === "wait" || k === "alreadyHeld" ? undefined : typeof val === "string" ? val.replace(/\bid\d+\b/g, known) : val)));
       const decided: unknown[] = [];
       let recorded = 0;
       let last: { agentId: string; key: string; mode: LeaseMode; nonce: string } | undefined;

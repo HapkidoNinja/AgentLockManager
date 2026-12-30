@@ -75,7 +75,7 @@ Issue 014. An agent says how much longer it expects to need, and the agents that
 
 An agent that will keep trying after a `conflict` says so with `wait` ([design.md](design.md#waiting-agents)). The holder then sees it in `state`, and where the workspace has an address for notices a person may be told. The tool descriptions tell the model all of this.
 
-- **Declare:** `claim` with `wait: {}`, or `wait: {"pingAfterSeconds": 120}` (30 to 86400; left out, the workspace's setting). Only a `conflict` records it, and carries `wait`: `id`, `since`, `lapsesAt`, and `pingAt` and `notifiedAt` where they apply, or `notRecorded`. A field it does not know is refused.
+- **Declare:** `claim` with `wait: {}`, or `wait: {"pingAfterSeconds": 120}` (30 to 86400; left out, the workspace's setting). Only a `conflict` records it, and carries `wait`: `id`, `since`, `lapsesAt`, and `pingAt` and `notifiedAt` where they apply, or `notRecorded` with the reason (`agent_limit`, `workspace_limit` or `error`): then nobody sees the wait or will be told, and asking goes on. A `granted` reply has `alreadyHeld`, the ids of the leases that the agent held before. A field it does not know is refused.
 - **Keep it:** claim the same key and mode again, with `wait` and no `nonce`, about once a minute. A repeated nonce returns the old answer and keeps nothing alive, and neither does `heartbeat`. It lapses 7 minutes after the last ask. A `pingAfterSeconds` left out of a later ask goes back to the workspace's setting.
 - **Stop:** `withdraw_wait`. A grant ends the wait by itself.
 - **Information only.** It gives no place in a queue: whoever claims first gets the resource.

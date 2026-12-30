@@ -471,6 +471,10 @@ describe("waiting (docs/issues/145)", () => {
     expect(batch).toMatch(/one wait for the whole set/);
     expect(batch).toMatch(/claim the same keys and mode again, with `wait` and no `nonce`, about once a minute/);
     expect(batch).toMatch(/call `withdraw_wait`/);
+    expect(batch).toMatch(/`wait.notRecorded` instead of an id/);
+    expect(batch).toMatch(/`agent_limit`: you have too many open waits \(at most 20\) or keys in them \(200\): withdraw/);
+    expect(batch).toMatch(/`workspace_limit`: all agents together have \(200 and 1000\)/);
+    expect(batch).toMatch(/Keep asking: it is recorded once there is room/);
     for (const { description } of TOOLS) expect(description).not.toMatch(/declares no wait|`failedKey` alone/); // the advice from before
     expect(def("state").description).toMatch(/`blockedBy`/);
   });

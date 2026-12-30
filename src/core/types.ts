@@ -230,7 +230,11 @@ export interface LedgerEvent {
 }
 
 export type ClaimResult =
-  | { status: "granted"; lease: Lease }
+  /**
+   * `alreadyHeld` is there only if the claim declared a wait: the ids of the leases in this reply that the agent held
+   * before and that the claim only refreshed. An agent that gives up releases the others.
+   */
+  | { status: "granted"; lease: Lease; alreadyHeld?: string[] }
   /**
    * `key` is the holder's key, which differs from the requested key when paths overlap. `wait` is there only if the
    * claim declared a wait (docs/design.md "Waiting agents"). For a batch claim it is one wait for all of its keys.
@@ -288,7 +292,7 @@ export type GrantResult =
  *    before any other. Nothing new is held, and leases the agent already held are unchanged.
  */
 export type BatchClaimResult =
-  | { status: "granted"; leases: Lease[] }
+  | { status: "granted"; leases: Lease[]; alreadyHeld?: string[] }
   | { status: "unknown_agent"; agentId: string }
   | (Exclude<ClaimResult, { status: "granted" | "unknown_agent" }> & { failedKey: string; order: string[] });
 
@@ -776,7 +780,10 @@ export type WaitReply =
       notifiedAt?: number;
     }
   /** The claim was answered as usual, but the wait is not on record: too many already, or a fault. Nobody will be told. */
-  | { notRecorded: "agent_limit" | "workspace_limit" | "error" };
+  | { notRecorded: WaitNotRecorded };
+
+/** `agent_limit` and `workspace_limit`: too many open waits, or too many keys in them (docs/design.md "Waiting limits"). */
+export type WaitNotRecorded = "agent_limit" | "workspace_limit" | "error";
 
 /** An open wait, as `GET state` lists it. */
 export interface WaitView {

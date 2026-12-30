@@ -1201,20 +1201,26 @@ export class CoordinationEngine {
       // Lapsed leases are logged as expired before the decision, so a re-claim after a lapse
       // is a new lease (new id) and the old one still gets its single `expire` row.
       this.sweepLapsed(this.now());
-      const result = this.noteWait(req, [req.key], ask, this.decideClaim(req));
+      const before = this.leaseIds(req.agentId);
+      const result = this.noteWait(req, [req.key], ask, this.decideClaim(req), before);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
   }
 
   /**
-   * After a claim, single or batch, is decided: what it means for the agent's waits (docs/design.md "Waiting agents"). Adds
-   * `wait` to a `conflict` reply if the claim declared one, and changes nothing else about the result. `keys`: those it
-   * asked for, in acquisition order.
+   * After a claim, single or batch, is decided: what it means for the agent's waits (docs/design.md "Waiting agents"). If the
+   * claim declared one, adds `wait` to a `conflict` and `alreadyHeld` to a grant, and changes nothing else about the result.
+   * `keys`: those it asked for, in acquisition order. `before`: the ids of the leases the agent held until then.
    */
-  private noteWait<R extends ClaimResult | BatchClaimResult>(req: Omit<ClaimRequest, "key">, keys: string[], ask: WaitAsk | undefined, result: R): R {
+  private noteWait<R extends ClaimResult | BatchClaimResult>(req: Omit<ClaimRequest, "key">, keys: string[], ask: WaitAsk | undefined, result: R, before: string[] = []): R {
     if (result.status === "granted") this.endWaits(req.agentId);
-    if (ask === undefined || (result.status !== "conflict" && result.status !== "escalated")) return result;
+    if (ask === undefined) return result;
+    if (result.status === "granted") {
+      const leases = "lease" in result ? [result.lease] : result.leases;
+      return { ...result, alreadyHeld: leases.map((l) => l.id).filter((id) => before.includes(id)) };
+    }
+    if (result.status !== "conflict" && result.status !== "escalated") return result;
     const held = this.liveLeases(this.store.leasesForAgent(req.agentId));
     const { agentId, mode, purpose } = req;
     const wanted = { agentId, mode, purpose, keys: keys.filter((k) => !held.some((l) => this.sameKey(l.key, k))) };
@@ -1225,6 +1231,10 @@ export class CoordinationEngine {
     // A workspace escalation holds the agent up for now. It is still asking, so a wait it has goes on.
     this.waiting(undefined, (w) => void w.refresh(wanted, ask));
     return result;
+  }
+
+  private leaseIds(agentId: string): string[] {
+    return this.store.leasesForAgent(agentId).map((l) => l.id);
   }
 
   /** The agent has a new lease: a wait for what it now holds is over. */
@@ -1257,7 +1267,8 @@ export class CoordinationEngine {
         const prior = this.store.getNonceResult(base.agentId, base.nonce);
         if (prior) return JSON.parse(prior) as BatchClaimResult;
         this.sweepLapsed(this.now());
-        const result = this.noteWait(base, keys, ask, this.decideBatch(base, keys));
+        const before = this.leaseIds(base.agentId);
+        const result = this.noteWait(base, keys, ask, this.decideBatch(base, keys), before);
         this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(result), this.now());
         return result;
       });

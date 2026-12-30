@@ -14,9 +14,9 @@
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitNotRecorded, WaitReply, WaitView } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitNotRecorded, WaitReply, WaitView };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -164,6 +164,8 @@ export interface WaitOptions extends ClaimOptions {
   signal?: AbortSignal;
   /** Called once, when the service says a person was notified about what blocks this wait. */
   onNotified?: () => void;
+  /** Called once, when the service says that this wait is not on record, and why: nobody sees it or will be told. Asking goes on. */
+  onNotRecorded?: (reason: WaitNotRecorded) => void;
 }
 
 export interface TakeoverOptions {
@@ -296,7 +298,8 @@ export class AlmClient {
    * answer. With `waitMs` every attempt declares a wait, so that others can see it and a person may be told.
    * The wait is withdrawn on every way out but a grant, which ends it by itself: time up, another refusal,
    * an error, or an abort. A withdrawal that fails is ignored, because the wait then lapses by itself. A grant
-   * that arrives after an abort is released. Without `waitMs` this is one `claim`.
+   * that arrives after an abort is released, but not a lease that this agent held before. Without `waitMs` this is
+   * one `claim`.
    */
   claimAndWait(key: string, options: WaitOptions = {}): Promise<ClaimResult> {
     return this.askUntil((attempt, signal) => this.claim(key, attempt, signal), options);
@@ -308,7 +311,7 @@ export class AlmClient {
   }
 
   private async askUntil<R extends ClaimResult | BatchClaimResult>(ask: (attempt: SingleClaimOptions, signal?: AbortSignal) => Promise<R>, options: WaitOptions): Promise<R> {
-    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, nonce, mode, ttlMs, purpose, etaMs } = options;
+    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, onNotRecorded, nonce, mode, ttlMs, purpose, etaMs } = options;
     const claimOptions = { mode, ttlMs, purpose, etaMs };
     if (waitMs <= 0) return ask({ ...claimOptions, nonce }, signal);
 
@@ -317,6 +320,7 @@ export class AlmClient {
     const deadline = Date.now() + waitMs;
     let waitId: string | undefined;
     let notified = false;
+    let unrecorded = false;
     const attemptSignal = abortedLater(signal, ABORTED_ATTEMPT_GRACE_MS);
     try {
       for (let attempt = 0; ; attempt++) {
@@ -327,9 +331,12 @@ export class AlmClient {
         if (result.status === "granted") {
           waitId = undefined;
           if (signal?.aborted) {
+            // Only what this claim newly got: the agent may be working under a lease that it only refreshed. An older
+            // service does not say which those are. Then none is released, and a new one lapses by itself.
+            const { alreadyHeld } = result;
             const leases = "lease" in result ? [result.lease] : result.leases;
             const until = AbortSignal.timeout(WITHDRAW_TIMEOUT_MS);
-            await Promise.all(leases.map((l) => this.release(l.id, until).catch(() => false)));
+            await Promise.all(leases.filter((l) => alreadyHeld && !alreadyHeld.includes(l.id)).map((l) => this.release(l.id, until).catch(() => false)));
           }
           signal?.throwIfAborted();
           return result;
@@ -340,6 +347,10 @@ export class AlmClient {
             notified = true;
             onNotified?.();
           }
+        }
+        if (result.status === "conflict" && result.wait && "notRecorded" in result.wait && !unrecorded) {
+          unrecorded = true;
+          onNotRecorded?.(result.wait.notRecorded);
         }
         signal?.throwIfAborted();
         if (result.status !== "conflict" || Date.now() + pollMs > deadline) return result;

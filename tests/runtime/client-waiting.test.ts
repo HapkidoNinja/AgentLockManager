@@ -92,6 +92,40 @@ describe("a client that waits", () => {
     expect(await w.events()).toEqual([["wait_started", undefined], ["wait_ended", expect.stringMatching(/^granted/)]]);
   });
 
+  it.each(["claimAndWait", "claimBatchAndWait", "withLease"] as const)("interrupted while a grant is on its way, gives back what it newly got and nothing it held before: %s", async (how) => {
+    const w = await workspace();
+    await w.call("POST", "resources", { key: "seeds", rank: 5 });
+    await w.call("POST", "resources", { key: "tail", rank: 20 });
+    const before = await w.waiter.client.claim("seeds");
+    if (before.status !== "granted") throw new Error(before.status);
+    const stop = new AbortController();
+    let asks = 0;
+    // The n-th claim is granted, and the interruption comes before its answer.
+    const interruptedAt = (n: number) =>
+      new AlmClient({
+        baseUrl: ORIGIN, workspace: w.name, token: w.waiter.token,
+        fetch: async (input, init) => {
+          const res = await workerFetch(input, init);
+          if (/\/claim(\/batch)?$/.test(input) && ++asks === n) stop.abort(new Error("stop"));
+          return res;
+        },
+      });
+    const options = { waitMs: 60_000, pollMs: 10, signal: stop.signal };
+    if (how === "claimBatchAndWait") {
+      const waiting = interruptedAt(2).claimBatchAndWait(["tail", "migrations", "seeds"], { ...options, pollMs: 200 });
+      const rejected = expect(waiting).rejects.toThrow("stop");
+      expect(await w.waitListed()).toMatchObject({ key: "migrations", keys: ["migrations", "tail"] });
+      await w.holder.client.release(w.lease.id);
+      await rejected;
+    } else {
+      const c = interruptedAt(1);
+      await expect(how === "withLease" ? c.withLease("seeds", () => { throw new Error("ran"); }, options) : c.claimAndWait("seeds", options)).rejects.toThrow("stop");
+    }
+    const left = (await w.state()).leases.filter((l) => l.agentId === w.waiter.id);
+    expect(left.map((l) => l.id)).toEqual([before.lease.id]);
+    expect((await w.state()).waits).toEqual([]);
+  });
+
   it("withdraws when the time is up", async () => {
     const w = await workspace();
     await expect(w.waiter.client.withLease("migrations", () => 1, { waitMs: 200, pollMs: 20 })).rejects.toBeInstanceOf(LeaseDeniedError);

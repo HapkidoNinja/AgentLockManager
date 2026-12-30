@@ -98,7 +98,11 @@ const WAIT_RULE =
 const BATCH_WAIT_RULE =
   "If you will keep trying after a `conflict`, pass `wait`, as for `claim`: it is one wait for the whole set, and gives no priority. " +
   "While you wait, claim the same keys and mode again, with `wait` and no `nonce`, about once a minute. Fewer of the keys keep the wait; another key starts a new one. " +
-  "`holders` are those of `failedKey` only: in `state`, `blockedBy` has every lease in the way. If you stop before `granted`, call `withdraw_wait` with `wait.id`.";
+  "`holders` are those of `failedKey` only: in `state`, `blockedBy` has every lease in the way. If you stop before `granted`, call `withdraw_wait` with `wait.id`. " +
+  "`wait.notRecorded` instead of an id: the claim was answered as usual, but the wait is not on record, so nobody sees it or will be told. " +
+  `\`agent_limit\`: you have too many open waits (at most ${WAIT_LIMITS.perAgent}) or keys in them (${WAIT_LIMITS.keysPerAgent}): withdraw those you no longer need. ` +
+  `\`workspace_limit\`: all agents together have (${WAIT_LIMITS.perWorkspace} and ${WAIT_LIMITS.keysPerWorkspace}). \`error\`: a fault in the service. ` +
+  "Keep asking: it is recorded once there is room.";
 
 /** A holder's estimate of how much longer it needs (docs/design.md "Finish times"). In minutes: models are poor at absolute times. */
 const etaMinutes = z
