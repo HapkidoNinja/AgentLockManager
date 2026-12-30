@@ -1020,6 +1020,71 @@ export function engineSuite(
       expect(hold(b, "migrations").rank).toBe(25);
     });
 
+    describe("a takeover of a lease that kept an old rank, from before this rule", () => {
+      /** Until this rule, an admin could change the rank of a held resource. Its lease then kept the rank it was granted with. */
+      const moved = (key: string, rank: number) => store.transaction(() => store.putResource({ ...store.getResource(key)!, rank }));
+      const stale = () => (clock += 4 * MIN); // the heartbeats are too old, and the leases still live
+      const take = (agentId: string, leaseId: string) => engine.takeover({ agentId, leaseId, probeConfirmedFree: true, nonce: nonce() });
+
+      it("gets the rank that the resource has now, so that two agents cannot block each other", () => {
+        const [gone, b, c] = [agent("gone"), agent("b"), agent("c")];
+        const old = hold(gone, "migrations");
+        moved("migrations", 25);
+        stale();
+        hold(c, "db:schema");
+        expect(take(b, old.id)).toMatchObject({ status: "granted", lease: { key: "migrations", rank: 25 } });
+        expect(engine.holders("migrations")).toMatchObject([{ agentId: b, rank: 25 }]);
+        // c waits for b, so b must not wait for c: it is told to release.
+        expect([claim(c, "migrations").status, claim(b, "db:schema").status]).toEqual(["conflict", "rank_violation"]);
+      });
+
+      it("is refused, with the reason, if that rank breaks the order for the agent taking over", () => {
+        const [gone, b] = [agent("gone"), agent("b")];
+        const old = hold(gone, "deploy:prod");
+        moved("deploy:prod", 15); // it was after db:schema, and now it is before it
+        stale();
+        const mine = hold(b, "db:schema");
+        expect(take(b, old.id)).toEqual({
+          status: "denied", reason: "rank_violation", requested: { key: "deploy:prod", rank: 15 }, highestHeld: { key: "db:schema", rank: 20 },
+        });
+        expect(engine.ledger(0, 1000).at(-1)).toMatchObject({ event: "takeover_denied", key: "deploy:prod", leaseId: old.id, detail: "rank_violation: holds db:schema@20" });
+        expect(engine.holders("deploy:prod")).toEqual([old]);
+        engine.release(b, mine.id);
+        expect(take(b, old.id)).toMatchObject({ status: "granted", lease: { rank: 15 } });
+      });
+
+      it("is granted if only the old rank stood in the way", () => {
+        const [gone, b] = [agent("gone"), agent("b")];
+        const old = hold(gone, "migrations");
+        moved("migrations", 25);
+        stale();
+        hold(b, "db:schema");
+        expect(take(b, old.id)).toMatchObject({ status: "granted", lease: { rank: 25 } });
+      });
+
+      it("does not give an agent that shares the resource a second lease on it", () => {
+        const [gone, b] = [agent("gone"), agent("b")];
+        const old = hold(gone, "migrations", { mode: "shared" });
+        hold(b, "migrations", { mode: "shared" });
+        moved("migrations", 25);
+        stale();
+        expect(take(b, old.id)).toMatchObject({ status: "denied", reason: "rank_violation", highestHeld: { key: "migrations", rank: 10 } });
+        expect(engine.holders("migrations")).toHaveLength(2);
+      });
+
+      it("calls no probe when the rank of now refuses it", () => {
+        const [gone, b] = [agent("gone"), agent("b")];
+        engine.defineProbe({ prefix: "deploy:", url: "https://probe.example.com/free" });
+        const old = hold(gone, "deploy:prod");
+        moved("deploy:prod", 15);
+        stale();
+        const ask = () => engine.planTakeover({ agentId: b, leaseId: old.id, nonce: nonce() });
+        expect(ask()?.probes).toHaveLength(1);
+        hold(b, "db:schema");
+        expect(ask()).toBeUndefined();
+      });
+    });
+
     it("can repair a difference from before this rule, and only that", () => {
       const a = agent("a");
       hold(a, "migrations");

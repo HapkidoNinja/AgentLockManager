@@ -1725,8 +1725,11 @@ export class CoordinationEngine {
   /** Everything a takeover needs besides the probe, in order. A refusal carries its ledger row. */
   private takeoverPreconditions(req: Required<TakeoverRequest>): { ok: true; lease: Lease } | { ok: false; result: TakeoverResult; event?: Omit<LedgerEvent, "ts"> } {
     if (!this.isActiveAgent(req.agentId)) return { ok: false, result: { status: "denied", reason: "unknown_agent" } };
-    const lease = this.store.getLease(req.leaseId);
-    if (!lease) return { ok: false, result: { status: "denied", reason: "no_such_lease" } };
+    const stored = this.store.getLease(req.leaseId);
+    if (!stored) return { ok: false, result: { status: "denied", reason: "no_such_lease" } };
+    // The taker gets the rank that the resource has now. A lease from before a rank could no longer change while it is held
+    // (issue 168) may have another, and that must not live on: two agents could each wait for what the other holds.
+    const lease = { ...stored, rank: this.resolveResource(stored.key)?.rank ?? stored.rank };
     // The escalation has a short TTL and covers the whole workspace: it lapses, it is never taken over.
     if (isEscalation(lease)) {
       return {
@@ -1738,11 +1741,11 @@ export class CoordinationEngine {
 
     // Ranked acquisition covers takeover too: the taken-over lease must lie entirely after
     // every other live lease the taker holds, the same span check as a claim. Only the lease
-    // being taken over is left out, so a taker already holding the key is refused as well.
+    // being taken over is left out, so a taker already holding the key is refused as well, also if that lease has an old rank.
     // Checked before the heartbeat, so an out-of-order taker is never told to wait and retry.
     const requested = this.span(lease.key, lease.rank);
     const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => l.id !== lease.id);
-    const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
+    const offending = held.filter((l) => this.sameKey(l.key, lease.key) || !wholeBefore(this.span(l.key, l.rank), requested));
     const highest = this.highestOf(offending);
     if (highest) {
       return {
