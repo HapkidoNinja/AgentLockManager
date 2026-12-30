@@ -115,9 +115,10 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
 
     interface Counting extends Asked { id: string; since: number; behind: Counting[]; way: string[]; floor: Lease[] }
     /** R3 */
-    const kept = (x: Counting, { keys, mode }: Want) => {
-      const hit = keys.filter((q) => x.keys.some((k) => clash(q, mode, k, x.mode)));
-      return x.way.length === 0 || now - x.since >= 10 * MIN ? hit : hit.filter((q) => x.way.some((y) => overlap(q, y)));
+    const wantsToo = (x: Counting, { keys, mode }: Want) => keys.filter((q) => x.keys.some((k) => clash(q, mode, k, x.mode)));
+    const kept = (x: Counting, who: Want) => {
+      const [hit, age] = [wantsToo(x, who), now - x.since];
+      return x.way.length === 0 || (age >= 10 * MIN && age < 30 * MIN) ? hit : hit.filter((q) => x.way.some((y) => overlap(q, y)));
     };
     const holdsBack = (x: Counting, who: Asked) => kept(x, who).length > 0 && held(who.agentId).every((h) => x.floor.every((l) => before(h, l)));
     /** R2 */
@@ -139,7 +140,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       }
     }
     return {
-      counting, kept, before, held,
+      counting, wantsToo, kept, before, held,
       /** R4 and R5a: what is in the way of a claim that is in order, and that no escalation refuses. */
       of({ agentId, keys, mode }: Asked) {
         const wanted = { agentId, mode, keys: keys.filter((k) => !held(agentId).some((l) => l.key === k)) };
@@ -388,6 +389,26 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       expect(behindOf(w.ask(c, "zz", { mode: "shared" }))).toEqual([b]);
     });
 
+    test("and all of that also holds in a long line, for which agents and definitions are read at once", (w, a, b, c, d) => {
+      const accent = (form: "NFC" | "NFD") => "path:docs/\u00e9.md".normalize(form);
+      w.hold(a, "zz");
+      w.ask(b, [accent("NFC"), "zz"]);
+      w.ask(c, ["yy", "zz"]);
+      w.ask(d, "zz");
+      const crowd = Array.from({ length: 60 }, (_, i) => w.engine.registerAgent(`crowd ${i}`).id);
+      for (const agentId of crowd) w.ask(agentId, "zz");
+      w.release(a);
+      const first = () => behindOf(w.peek(() => w.ask(a, "zz")))?.[0];
+      expect(first()).toBe(b);
+      w.engine.defineResource({ key: accent("NFD"), rank: 0, modes: ["shared"] });
+      expect(first()).toBe(c);
+      w.engine.defineResource({ key: "yy", rank: 20, modes: ["shared"] });
+      expect(first()).toBe(d);
+      w.store.putAgent({ ...w.store.getAgent(d)!, revokedAt: w.clock.now });
+      expect(first()).toBe(crowd[0]);
+      expect(w.ask(crowd[0], "zz").status).toBe("granted");
+    });
+
     test("while its keys come after everything its agent holds, by the ranks of now", (w, a, b, c) => {
       w.hold(b, "kk");
       w.hold(a, "zz");
@@ -432,7 +453,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
   });
 
   describe("R2 and R3: what a wait holds back", () => {
-    test("while it is blocked, for ten minutes only the keys that are fought over, and then all of them", (w, a, b, c, d) => {
+    test("while it is blocked, only the keys that are fought over, but from ten to thirty minutes all of them", (w, a, b, c, d) => {
       w.hold(a, "zz");
       w.ask(b, ["path:src/", "zz"]);
       w.hold(c, "path:src/a.ts"); // free, and b could not use it yet
@@ -443,7 +464,41 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       w.release(d);
       w.clock.now += 1;
       expect(w.ask(d, "path:src/a.ts")).toMatchObject({ status: "conflict", holders: [], ahead: [{ agentId: b, key: "path:src/", next: false }] });
-      expect(w.ask(d, "path:docs/").status).toBe("granted");
+      w.hold(d, "path:docs/");
+      w.release(d);
+      pass(w, 20 * MIN - 1, [b, ["path:src/", "zz"]]);
+      expect(behindOf(w.ask(d, "path:src/a.ts"))).toEqual([b]);
+      w.clock.now += 1;
+      w.hold(d, "path:src/a.ts"); // it has had its chance, and can be passed
+      w.release(d);
+      expect(behindOf(w.ask(d, "zz"))).toEqual([b]);
+      w.release(a);
+      expect(w.ask(d, "path:src/a.ts")).toMatchObject({ status: "conflict", holders: [], ahead: [{ agentId: b, next: true }] }); // it is its turn
+      expect(w.ask(b, ["path:src/", "zz"]).status).toBe("granted");
+    });
+
+    test("so one that wants everything, and waits for one key for hours, stops the others for twenty minutes", (w, a, b, c) => {
+      for (const [held, keys] of [["zz", ["path:**", "zz"]], ["path:src/a.ts", "path:**"]] as const) {
+        w.hold(a, held);
+        let refused = 0;
+        for (let i = 0; i < 60; i++, w.clock.now += MIN) {
+          expect(w.ask(b, [...[keys].flat()]).status).toBe("conflict");
+          if (w.ask(c, "path:docs/x.md", { wait: false }).status === "granted") w.release(c);
+          else refused++;
+        }
+        expect(refused).toBe(20);
+        w.release(a);
+        expect(w.ask(b, [...[keys].flat()]).status).toBe("granted");
+        w.release(b);
+      }
+    });
+
+    // A known limit (docs/design.md, "What it does not promise").
+    test("but one that waits behind another keeps from the others all that both of them want", (w, a, b, c, d) => {
+      w.hold(a, "path:src/a.ts");
+      pass(w, 31 * MIN, [b, "path:src/"], [c, "path:**"]);
+      expect(behindOf(w.ask(d, "path:src/b.ts"))).toEqual([c]);
+      expect(w.ask(d, "path:docs/x.md").status).toBe("granted");
     });
 
     test("by its own age, also next to an older one for the same", (w, a, b, c, d) => {
@@ -733,7 +788,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
 
   /**
    * Every order in which these agents can act, with time in between: a wait that goes quiet for two minutes, or turns ten
-   * minutes old. An agent that gets `rank_violation` or `upgrade_conflict` lets go and asks for everything at once. It stops
+   * minutes old, and then thirty. An agent that gets `rank_violation` or `upgrade_conflict` lets go and asks for everything at once. It stops
    * after `most` states, and then `all` is false.
    */
   function everyOrder(store: Store, scripts: Script[], most: number): { states: number; all: boolean; wrong?: string } {
@@ -770,15 +825,18 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       const x = store.listWaits().sort((a, b) => a.since - b.since || (a.id < b.id ? -1 : 1))[n];
       store.putWait({ ...x, askedAt: T0 - 3 * MIN });
     };
-    /** The n oldest waits. */
-    const older = (n: number): Act => () => {
-      for (const x of store.listWaits().filter((x) => x.since > T0 - 10 * MIN).sort((a, b) => a.since - b.since || (a.id < b.id ? -1 : 1)).slice(0, n)) store.putWait({ ...x, since: x.since - 10 * MIN });
+    const AGES = [0, 10 * MIN, 30 * MIN];
+    const ageOf = (x: { since: number }) => AGES.filter((age) => x.since <= T0 - age).length - 1;
+    /** The oldest wait that is not at this age yet. The order stays as it is. */
+    const older = (age: number): Act => () => {
+      const [x] = store.listWaits().filter((x) => ageOf(x) < age).sort((a, b) => a.since - b.since || (a.id < b.id ? -1 : 1));
+      store.putWait({ ...x, since: T0 - AGES[age] });
     };
     const key = (p: At[]) =>
       JSON.stringify([
         p.map((x) => x.pos),
         store.allLeases().map((l) => `${ids.indexOf(l.agentId)} ${l.key} ${l.mode} ${l.escalation?.state ?? ""}`).sort(),
-        w.waits().map((x) => `${ids.indexOf(x.agentId)} ${w.keysOf(x).join("+")} ${x.mode} ${x.askedAt < T0} ${x.since <= T0 - 10 * MIN}`),
+        w.waits().map((x) => `${ids.indexOf(x.agentId)} ${w.keysOf(x).join("+")} ${x.mode} ${x.askedAt < T0} ${ageOf(x)}`),
       ]);
 
     return w.peek(() => {
@@ -810,7 +868,9 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
           if (!moved.includes(true) && p.some((at) => at.pos !== DONE)) return tell("nobody can go on");
           const waits = w.waits();
           waits.forEach((x, n) => x.askedAt >= T0 && next(quiet(n)));
-          if (waits.some((x) => x.since > T0 - 10 * MIN)) next(older(1));
+          if (waits.some((x) => ageOf(x) < 1)) next(older(1));
+          const eldest = waits.find((x) => ageOf(x) < 2);
+          if (eldest && ageOf(eldest) === 1) next(older(2));
           return undefined;
         });
         if (wrong) return { states, all: false, wrong };
@@ -879,6 +939,8 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       /** Says nothing until `next`. */
       quiet: boolean;
       rounds: number;
+      /** Works for most of an hour with the first thing it gets. */
+      slow: boolean;
       /** Crashed or revoked: it does nothing any more. `done`: it has nothing left to do. */
       state: "there" | "gone" | "done";
     }
@@ -894,13 +956,22 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
     const { pool, can } = somePool(store, from, 4 + random(2));
     if (chance(10)) engine.updateSettings({ waitQueue: "off" });
 
+    // In some runs one agent works for most of an hour, and others wait patiently, and for more than half an hour.
+    const patient = seed % 3 === 0;
     const joins = (): Walker => {
-      const escalates = chance(7);
+      const escalates = !patient && chance(7);
       const steps = escalates ? (chance(3) ? [] : [{ keys: [pick(pool)], mode: "exclusive" as const }]) : someSteps(from, pool, can, 1 + random(3));
       if (!escalates && chance(8)) steps.push({ keys: steps[0].keys, mode: "exclusive" }), (steps[0] = { ...steps[0], mode: "shared" }); // an upgrade
-      return { id: w.agent("walker"), steps, pos: 0, declares: !chance(6), escalates, next: clock.now + random(90) * SEC, quiet: false, rounds: 1 + random(4), state: "there" };
+      return { id: w.agent("walker"), steps, pos: 0, declares: !chance(6), escalates, next: clock.now + random(90) * SEC, quiet: false, rounds: 1 + random(4), slow: false, state: "there" };
     };
     const walkers = Array.from({ length: 4 + random(3) }, joins);
+    if (patient) {
+      const paired = pool.filter((k) => pool.some((other) => can([k], other) || can([other], k)));
+      const held = pick(paired.length > 0 ? paired : pool);
+      const both = pool.filter((k) => k === held || can([k], held) || can([held], k)).filter((k, i, all) => all.slice(0, i).every((other) => can([other], k)));
+      Object.assign(walkers[0], { steps: [{ keys: [held], mode: "exclusive" }], slow: true, next: clock.now });
+      Object.assign(walkers[1], { steps: [{ keys: both, mode: "exclusive" }], declares: true, next: clock.now + MIN });
+    }
     const there = () => walkers.filter((x) => x.state === "there");
     const leases = () => JSON.stringify(store.allLeases().sort((a, b) => a.fencingToken - b.fencingToken));
     const mine = (x: Walker) => store.leasesForAgent(x.id).filter((l) => !l.escalation);
@@ -921,10 +992,13 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
         if (inTheWay.length > 0) say(`rule: ${want.keys} was granted over a lease`);
         if (ahead.length > 0) say(`rule: ${want.keys} was granted ahead of ${ahead.map((q) => q.agentId)}`);
         for (const q of older) {
-          if (q.agentId === x.id || should.kept(q, wanted).length === 0) continue;
-          count("passed");
-          if (had.length === 0) say("rule: an agent that holds nothing passed a wait");
-          if (clock.now - q.since >= 10 * MIN && had.every((h) => q.floor.every((l) => should.before(h, l)))) say("rule: an old wait was passed for no reason");
+          if (q.agentId === x.id || should.wantsToo(q, wanted).length === 0) continue;
+          const [age, kept] = [clock.now - q.since, should.kept(q, wanted).length > 0];
+          count(kept ? "passed" : age < 10 * MIN ? "not needed yet" : "not kept any more");
+          if (kept && had.length === 0) say("rule: an agent that holds nothing passed a wait");
+          // What is in the way of one file or one named resource overlaps it, and so does all that others want of it.
+          const one = q.keys.length === 1 && !/\*|\/$/.test(q.keys[0]);
+          if ((one || (age >= 10 * MIN && age < 30 * MIN)) && had.every((h) => q.floor.every((l) => should.before(h, l)))) say("rule: a wait was passed for no reason");
         }
         if (place && w.waits().some((o) => o.id === place.id)) say("rule: a place was used, and the wait goes on");
       } else if (r.status === "conflict") {
@@ -951,7 +1025,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
     const act = (x: Walker, calm: boolean) => {
       x.next = clock.now + (30 + random(40)) * SEC;
       x.quiet = false;
-      if (!calm && misbehaves(x)) return;
+      if (!calm && (!patient || chance(20)) && misbehaves(x)) return;
       if (x.escalates) {
         const want = x.steps[x.pos];
         if (want && ask(x, want, true).status === "granted") w.release(x.id), x.pos++;
@@ -974,7 +1048,8 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       const r = ask(x, want);
       if (r.status === "granted") {
         x.pos++;
-        x.next = clock.now + (!calm && chance(4) ? random(25) * MIN : random(60) * SEC); // it works for a while
+        x.next = clock.now + (!calm && x.slow ? 45 * MIN : !calm && chance(4) ? random(25) * MIN : random(60) * SEC); // it works for a while
+        x.slow = false;
       } else if (r.status === "rank_violation" || r.status === "upgrade_conflict") {
         x.steps = [{ keys: [...new Set(x.steps.flatMap((s) => s.keys))], mode: x.steps.some((s) => s.mode === "exclusive") ? "exclusive" : "shared" }];
         letGo(x);
@@ -1076,7 +1151,10 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       const loop = ring(w, openClaims());
       if (loop) say(`ring: ${loop}`);
     };
-    for (let i = 0; i < 110 && wrong.length === 0; i++) tick(false);
+    for (let i = 0; i < 110 && wrong.length === 0; i++) {
+      if (patient && i === 10) for (const x of store.listWaits()) store.putWait({ ...x, since: x.since - 25 * MIN }); // as if that had passed
+      tick(false);
+    }
     // Nothing new happens. The administrator allows both modes again, or nobody could be granted one of them.
     for (const [key] of NAMED) engine.defineResource({ key, rank: store.getResource(key)!.rank });
     for (const end = clock.now + 6 * HOUR; there().length > 0 && clock.now < end && wrong.length === 0; ) tick(true);
@@ -1097,7 +1175,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       }
       // It did exercise them. The rare ones only show in many runs.
       const often = ["granted", "conflict", "kept for others", "passed", "rank_violation", "quiet", "part of a batch", "impossible", "withdrawn"];
-      const rare = ["escalated", "upgrade_conflict", "crash", "takeover", "sign-off", "switched", "rank", "modes", "revoked", "restored", "escalation granted", "escalation pending"];
+      const rare = ["not needed yet", "not kept any more", "escalated", "upgrade_conflict", "crash", "takeover", "sign-off", "switched", "rank", "modes", "revoked", "restored", "escalation granted", "escalation pending"];
       for (const what of runs.walks >= 40 ? [...often, ...rare] : often) expect(total[what] ?? 0, what).toBeGreaterThan(0);
     }, 120_000);
   });
@@ -1179,4 +1257,45 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       expect(store.listWaits()).toHaveLength(1); // b's, as it was
       expect(verifyStore(store, w.clock.now)).toMatchObject({ ok: true, violations: [] });
     }));
+
+  describe("a fault in any step of the queue code leaves the decision to the leases, for one key and for a batch:", () => {
+    type Steps = Record<"readLine" | "waitsAhead" | "showAhead" | "heldBack", (...args: never[]) => unknown>;
+    const fail = () => {
+      throw new Error("queue failed");
+    };
+    const STEPS: Record<string, (engine: Steps) => void> = {
+      "reading the line": (engine) => (engine.readLine = fail),
+      "finding who is ahead": (engine) => (engine.waitsAhead = fail),
+      "listing them": (engine) => (engine.showAhead = fail),
+      "finding the key that is kept": (engine) => {
+        const { waitsAhead } = engine;
+        engine.waitsAhead = (...args) => (waitsAhead.apply(engine, args) as object[]).map((x) => ({ ...x, kept: undefined }));
+      },
+      "writing the refusal": (engine) => (engine.heldBack = fail),
+    };
+    for (const [what, breakIt] of Object.entries(STEPS)) {
+      it(what, () => withStore((store) => {
+        const w = world(store);
+        setUp(w);
+        const [a, b, c] = ["a", "b", "c"].map(w.agent);
+        w.hold(a, "zz");
+        w.ask(b, "zz");
+        breakIt(w.engine as unknown as Steps);
+        for (const keys of ["zz", ["aa", "zz"]]) {
+          w.faults.length = 0;
+          const refused = w.ask(c, keys);
+          expect(refused).toMatchObject({ status: "conflict", holders: [{ agentId: a }], wait: { id: expect.any(String) } }); // it is recorded all the same
+          expect(refused).not.toHaveProperty("ahead");
+          expect(placeOf(refused)).toBeUndefined();
+          expect(w.faults).toHaveLength(1);
+        }
+        w.release(a);
+        for (const keys of ["zz", ["aa", "zz"]]) {
+          w.hold(c, keys); // b goes first, but nobody can tell
+          w.release(c);
+        }
+        expect(verifyStore(store, w.clock.now)).toMatchObject({ ok: true, violations: [] });
+      }));
+    }
+  });
 }

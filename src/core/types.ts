@@ -858,7 +858,10 @@ export interface WaitNotice {
   /** The key asked for by the wait that opened it. */
   key: string;
   openedAt: number;
-  /** ping: who holds what is waited for, in acquisition order. resolved: empty. */
+  /**
+   * ping: who holds what is waited for. For a waiter with `keptFor`, what those ahead of it wait for. Empty if nobody holds
+   * any of that, and in a resolved message.
+   */
   holders: NoticeHolder[];
   /** Holders left out because there are more than WAIT_LIMITS.listed. */
   moreHolders: number;
@@ -900,6 +903,8 @@ export interface NoticeWaiter {
   askedAt: number;
   /** ping: until now. resolved: until it ended. */
   waitedMs: number;
+  /** Only in a ping, and if no lease is in its way: `key`, one of those it waits for, is kept for this agent, which has waited longer. */
+  keptFor?: { agentId: string; name?: string; key: string; waitedMs: number };
   /** Only in a resolved message. */
   ended?: { at: number; how: WaitEnd };
 }

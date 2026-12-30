@@ -98,6 +98,30 @@ describe("a ping", () => {
     expect(read({ ...PING, kind: "resolved", holders: [], waiters: [{ ...WAITER, moreKeys: 2, ended }, { ...third, moreKeys: 1, ended }] })).toEqual(["east got src/api/ and 2 more keys after 5 min.", "north got it and 1 more key after 3 min."]);
   });
 
+  it("says for whom a key is kept from an agent that is only behind other waits (docs/issues/013)", () => {
+    const keptFor = { agentId: "77aa88bb-cccc", name: "north", key: PING.key, waitedMs: 6 * MIN };
+    const behind: NoticeWaiter = { ...WAITER, purpose: undefined, keptFor };
+    expect(read({ ...PING, holders: [], waiters: [behind] })).toEqual(["east has waited 5 min for src/api/", "Nobody has src/api/, but it is kept for north, which has waited 6 min."]);
+    const holder = { ...HOLDER, key: "db", purpose: undefined };
+    // The one ahead waits for a lease, and is in the message too.
+    const first: NoticeWaiter = { ...third, key: "db", moreKeys: 1, purpose: undefined, waitedMs: 6 * MIN };
+    expect(read({ ...PING, key: "db", holders: [holder], waiters: [first, { ...behind, purpose: "add an endpoint" }, { ...behind, key: "docs", moreKeys: 2 }] })).toEqual([
+      "north and 1 other have waited up to 6 min for db and 1 more key",
+      "west has it and was active 10 s ago.",
+      "east has waited 5 min for src/api/, which is kept for north, and needs it for: add an endpoint",
+      "east has waited 5 min for docs and 2 more keys, and src/api/ is kept for north.",
+    ]);
+    // Or it is not, because it is in another one.
+    expect(read({ ...PING, holders: [holder], waiters: [behind, { ...third, purpose: undefined, keptFor }] })).toEqual([
+      "east and 1 other have waited up to 5 min for src/api/",
+      "src/api/ is kept for north, which has waited 6 min.",
+      "west has db and was active 10 s ago.",
+      "north has waited 3 min for it, which is kept for north.",
+    ]);
+    const same = { ...keptFor, name: "east" }; // two agents with one name
+    expect(read({ ...PING, holders: [], waiters: [{ ...behind, keptFor: same }] })).toEqual(["east (99c1d2e3) has waited 5 min for src/api/", "Nobody has src/api/, but it is kept for east (77aa88bb), which has waited 6 min."]);
+  });
+
   it("starts with the longest wait, and has one line for each of several", () => {
     const lines = read({ ...PING, holders: [{ ...HOLDER, key: PING.key }, { ...HOLDER, agentId: "h2", name: "south", purpose: undefined }], waiters: [WAITER, third, { ...third, agentId: "w3", name: "up", purpose: undefined, waitedMs: MIN }] });
     expect(lines).toEqual([

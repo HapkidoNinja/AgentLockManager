@@ -3,7 +3,7 @@ import { CoordinationEngine } from "../src/core/engine";
 import { verifyStore } from "../src/core/invariants";
 import { slackMessage } from "../src/core/slack";
 import type { Store } from "../src/core/store";
-import type { BatchClaimResult, ClaimResult, Lease, LeaseMode, NoticeMessage, NoticeOutcome } from "../src/core/types";
+import type { BatchClaimResult, ClaimResult, Lease, LeaseMode, NoticeMessage, NoticeOutcome, WaitAhead } from "../src/core/types";
 import { WAIT_LIMITS } from "../src/core/waiting";
 
 /**
@@ -240,6 +240,39 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
         return new Set(store.listNotices().filter((x) => told.has(x.id) && x.closedAt !== undefined && clock.now < x.closedAt + WAIT_LIMITS.cooldownMs).flatMap((x) => [...x.leases, ...(opened.get(x.id)?.leases ?? [])]));
       };
 
+      type Open = ReturnType<typeof w.engine.state>["waits"][number];
+      /**
+       * Why a wait goes on, from the replies to claims, and not from what the notices use: the leases in its way, or else those
+       * in the way of the waits ahead of it. `kept`: the oldest of these. `turn`: without any lease, whose turn it is.
+       */
+      const reason = (x: Open, waits: Open[], known = new Map<string, Why>()): Why => {
+        const had = known.get(x.id);
+        if (had) return had;
+        let ahead: WaitAhead[] = [];
+        if (x.blockedBy.length === 0) {
+          const undo = new Error("undo");
+          try {
+            store.transaction(() => {
+              const r = w.engine.claimBatch({ agentId: x.agentId, keys: x.keys ?? [x.key], mode: x.mode, nonce: "what if" });
+              if (r.status === "conflict") ahead = r.ahead ?? [];
+              throw undo;
+            });
+          } catch (e) {
+            if (e !== undo) throw e;
+          }
+        }
+        const others = ahead.map((q) => ({ next: q.next, why: () => reason(find(q), waits, known), id: find(q).id }));
+        function find(q: WaitAhead): Open {
+          return waits.find((o) => o.agentId === q.agentId && o.mode === q.mode && clock.now - o.since === q.waitedMs && (o.keys ?? [o.key]).includes(q.key))!;
+        }
+        const leases = [...new Set([...x.blockedBy.map((b) => b.leaseId), ...others.flatMap((o) => o.why().leases)])];
+        const why = { leases, kept: ahead[0], turn: others.length > 0 && leases.length === 0 ? (others[0].next ? others[0].id : others[0].why().turn) : undefined };
+        known.set(x.id, why);
+        return why;
+      };
+      interface Why { leases: string[]; kept?: WaitAhead; turn?: string }
+      const causes = (why: Why) => [...why.leases, ...(why.turn ? [why.turn] : [])];
+
       const check = ({ notice, attempt }: NoticeMessage) => {
         const before = sent.filter((s) => s.m.notice.id === notice.id);
         const say = (what: string) => wrong.push(`${what} (${notice.kind}, attempt ${attempt}, ${(clock.now - T0) / SEC} s)`);
@@ -251,19 +284,27 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
         const { waits, leases } = w.engine.state();
         const named = notice.waiters.map((x) => waits.find((o) => o.agentId === x.agentId && o.key === x.key && (o.keys?.length ?? 1) === 1 + (x.moreKeys ?? 0) && o.mode === x.mode && o.since === x.since));
         if (named.includes(undefined)) say("names a wait that is over");
-        const blocked = named.filter((x) => x !== undefined && x.blockedBy.length > 0) as (typeof waits)[number][];
+        const why = new Map<string, Why>();
+        for (const x of named) if (x) reason(x, waits, why);
+        const blocked = named.filter((x) => x !== undefined && causes(why.get(x.id)!).length > 0) as Open[];
         const late = blocked.filter((x) => clock.now >= x.since + limits.get(x.id)!);
         if (blocked.length === 0) say("nothing is in anyone's way");
         else if (late.length === 0) say("nobody has waited past their limit");
         else if (!late.some((x) => clock.now - x.askedAt < WAIT_LIMITS.freshMs)) say("whoever is past their limit has been quiet for 2 minutes");
-        if (notice.holders.length === 0) say("names no holder");
+        for (const [i, x] of named.entries()) {
+          const [kept, told] = [x && why.get(x.id)!.kept, notice.waiters[i].keptFor];
+          if (kept?.agentId !== told?.agentId || kept?.waitedMs !== told?.waitedMs) say("says that it is kept for the wrong agent, or not that it is");
+          if (told && !(x!.keys ?? [x!.key]).includes(told.key)) say("says that something is kept which the agent does not want");
+        }
+        const inTheWay = [...new Set(blocked.flatMap((x) => why.get(x.id)!.leases))];
+        const holders = (list: { agentId: string; key: string; mode: string }[]) => list.map((l) => `${l.agentId} ${l.key} ${l.mode}`).sort().join();
+        if (holders(leases.filter((l) => inTheWay.includes(l.id))) !== holders(notice.holders)) say("does not name exactly the leases that they wait for");
         for (const h of notice.holders) if (!leases.some((l) => l.agentId === h.agentId && l.key === h.key && l.mode === h.mode)) say("names a lease that has ended");
         if (opened.has(notice.id)) return;
-        const inTheWay = blocked.flatMap((x) => x.blockedBy.map((b) => b.leaseId));
         const cold = cooling();
-        if (late.length > 0 && late.every((x) => x.blockedBy.every((b) => cold.has(b.leaseId)))) say("opened during the cooldown");
+        if (late.length > 0 && late.every((x) => causes(why.get(x.id)!).every((id) => cold.has(id)))) say("opened during the cooldown");
         const others = store.listNotices().filter((x) => x.closedAt === undefined && x.id !== notice.id);
-        if (late.length > 0 && late.every((x) => x.blockedBy.some((b) => others.some((o) => o.leases.includes(b.leaseId))))) say("a second notice for one blockage");
+        if (late.length > 0 && late.every((x) => causes(why.get(x.id)!).some((id) => others.some((o) => o.leases.includes(id))))) say("a second notice for one blockage");
         opened.set(notice.id, { at: clock.now, leases: inTheWay });
         if ([...opened.values()].filter((o) => o.at > clock.now - HOUR).length > WAIT_LIMITS.noticesPerHour) say("over the hourly cap");
       };
@@ -321,12 +362,11 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
         limits.set(id, want.limit);
         // And the other way round: a Slack that works, an agent that asks often enough, and still nobody was told?
         const cold = cooling();
-        const { blockedBy } = w.engine.state().waits.find((x) => x.id === id)!;
-        // Only behind others in the queue: no lease is in its way, so there is no holder to name. Their own waits tell of theirs.
-        const queued = blockedBy.length === 0 && r.ahead !== undefined;
-        if (blockedBy.length === 0 && !queued) wrong.push("a claim refused for nothing");
+        const { waits } = w.engine.state();
+        const why = causes(reason(waits.find((x) => x.id === id)!, waits));
+        if (why.length === 0) wrong.push("a claim refused for nothing");
         const full = [...opened.values()].filter((o) => o.at > clock.now - HOUR).length >= WAIT_LIMITS.noticesPerHour;
-        const excused = broken || full || queued || notifiedAt !== undefined || clock.now < since + want.limit || blockedBy.some((b) => cold.has(b.leaseId));
+        const excused = broken || full || notifiedAt !== undefined || clock.now < since + want.limit || why.some((cause) => cold.has(cause));
         want.untold = excused ? 0 : want.untold + 1;
         if (want.untold > 1) wrong.push(`nobody was told of a wait past its limit (${(clock.now - T0) / SEC} s)`);
       };

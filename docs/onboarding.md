@@ -203,7 +203,7 @@ curl -X POST $W/settings -H "authorization: Bearer $ACME_CRED" -d '{"waitQueue":
 
 ### Messages about waiting agents
 
-Optional. A Slack channel can be told when an agent has waited too long for something another agent holds, and again when that is over. Only claims that say they are waiting count ([design.md](design.md#waiting-agents)).
+Optional. A Slack channel can be told when an agent has waited too long for something that another agent holds, or that is kept for one that has waited longer, and again when that is over. Only claims that say they are waiting count ([design.md](design.md#waiting-agents)).
 
 1. In Slack, create an app for your workspace, turn on **Incoming Webhooks**, and add one for the channel. **Its URL works like a password:** whoever has it can post there.
 2. Give it to the workspace. `dashboardUrl` is optional and becomes a link in each message:

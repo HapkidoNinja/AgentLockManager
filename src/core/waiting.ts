@@ -53,8 +53,12 @@ export const WAIT_LIMITS = {
   lapseMs: 7 * MINUTE,
   /** A wait has a turn, and opens a notice, only this soon after the agent last asked: one that is gone holds up nobody for long. */
   freshMs: 2 * MINUTE,
-  /** Until it is this old, a wait that something is in the way of keeps only the keys that are fought over. Then all of them. */
+  /**
+   * A wait that something is in the way of keeps only the keys that are fought over. Between these two ages it keeps all of
+   * them, so that a large batch has its chance, but cannot keep what nobody uses from others for as long as it waits.
+   */
   keepsAllAfterMs: 10 * MINUTE,
+  keepsAllUntilMs: 30 * MINUTE,
   /** Open waits of one agent, and of the workspace. */
   perAgent: 20,
   perWorkspace: 200,
@@ -169,7 +173,10 @@ export interface NoticeRecord {
   id: string;
   key: string;
   openedAt: number;
-  /** The live leases it is about. While it is open they draw later waits into it, and afterwards they are in cooldown. */
+  /**
+   * The live leases it is about, or if nobody holds anything the open wait whose turn it is, by id. While it is open they draw
+   * later waits into it, and afterwards they are in cooldown.
+   */
   leases: string[];
   ended: Omit<NoticeWaiter, "name" | "purpose" | "waitedMs">[];
   /** Ended waits that `ended` has no room for. */
@@ -213,6 +220,18 @@ export interface WaitStore {
   deleteNoticeAddress(): void;
 }
 
+/** Why an agent goes on waiting although no lease is in its way: older waits go first (docs/design.md "The queue"). */
+export interface Behind {
+  /** The oldest wait ahead of it. */
+  first: WaitRecord;
+  /** The key, of those it waits for, that is kept for that one. */
+  key: string;
+  /** The leases that the waits ahead of it wait for, or that those ahead of them do. */
+  leases: ReadonlySet<Lease>;
+  /** If there are none, nobody holds anything: the id of the wait whose turn it is. */
+  turn: string;
+}
+
 /** What the rules need from the engine. */
 export interface WaitHost {
   now(): number;
@@ -229,6 +248,8 @@ export interface WaitHost {
   covers(lease: Lease, key: string, mode: LeaseMode): boolean;
   /** Reads the live leases once, and finds those of other agents in the way of any of these keys, in acquisition order: what a claim's `conflict` is about. */
   blockerFinder(): (wanted: { agentId: string; keys: string[]; mode: LeaseMode }) => Lease[];
+  /** By id, those of these waits, oldest first, that are behind others in the queue and have no lease in their way. */
+  behind(waits: WaitRecord[]): ReadonlyMap<string, Behind>;
   liveLeaseIds(): ReadonlySet<string>;
   leaseEndsAt(lease: Lease): number;
   contact(agentId: string): { state: ReachabilityState; lastContactAt?: number };
@@ -257,24 +278,26 @@ interface Due {
 export const keysOf = (w: Pick<WaitRecord, "key" | "keys">): string[] => w.keys ?? [w.key];
 const lapsesAt = (w: WaitRecord): number => w.askedAt + WAIT_LIMITS.lapseMs;
 export const freshUntil = (w: WaitRecord): number => w.askedAt + WAIT_LIMITS.freshMs;
-const byAge = (a: WaitRecord, b: WaitRecord): number => a.since - b.since || (a.id < b.id ? -1 : 1);
+export const byAge = (a: WaitRecord, b: WaitRecord): number => a.since - b.since || (a.id < b.id ? -1 : 1);
 const freshMessage = (now: number): MessageState => ({ state: "waiting", createdAt: now, attempts: 0, nextAt: now });
 const isPending = (m: MessageState): boolean => m.state === "waiting" || m.state === "sending";
 const wholeSeconds = (ms: number): number => Math.max(0, Math.round(ms / 1000));
 /** Failures after which the message may have arrived all the same: the answer was lost, not the request. */
 const MAYBE_ARRIVED: ReadonlySet<NoticeError> = new Set(["timeout", "network"]);
 
-/** The waits, notices and blocking leases as they are now, read once and used for one decision. */
+/** The waits, notices, blocking leases and the queue as they are now, read once and used for one decision. */
 export class Board {
   readonly waits: WaitRecord[];
   readonly notices: NoticeRecord[];
   private readonly found: Map<string, Lease[]>;
   private find?: ReturnType<WaitHost["blockerFinder"]>;
+  private line?: ReturnType<WaitHost["behind"]>;
 
-  /** `before`: a board from the same step. No lease changed since, so what it found still holds. */
+  /** `before`: a board from the same step. No lease and no place in the queue changed since, so what it found still holds. */
   constructor(store: WaitStore, private readonly host: WaitHost, before?: Board) {
     this.found = before?.found ?? new Map();
     this.find = before?.find;
+    this.line = before?.line;
     this.waits = store.listWaits().sort(byAge);
     this.notices = store.listNotices().sort((a, b) => a.openedAt - b.openedAt || (a.id < b.id ? -1 : 1));
   }
@@ -284,14 +307,31 @@ export class Board {
     if (!leases) this.found.set(w.id, (leases = (this.find ??= this.host.blockerFinder())({ agentId: w.agentId, keys: keysOf(w), mode: w.mode })));
     return leases;
   }
+  /** What is ahead of a wait in the queue, if no lease is in its way. The line is read only once that is needed. */
+  behind(w: WaitRecord): Behind | undefined {
+    return this.blockers(w).length > 0 ? undefined : (this.line ??= this.host.behind(this.waits)).get(w.id);
+  }
+  /** The leases that keep a wait waiting: those in its way, or else those in the way of the waits ahead of it. */
+  leasesFor(w: WaitRecord): Lease[] {
+    return [...(this.behind(w)?.leases ?? this.blockers(w))];
+  }
+  /** What a notice about this wait would be about (NoticeRecord.leases). Nothing: the agent only has to ask. */
+  reasons(w: WaitRecord): string[] {
+    const [leases, turn] = [this.leasesFor(w), this.behind(w)?.turn];
+    return leases.length > 0 || turn === undefined ? leases.map((l) => l.id) : [turn];
+  }
   members(n: NoticeRecord): WaitRecord[] {
     return this.waits.filter((w) => w.noticeId === n.id);
   }
-  /** The leases a notice is about: those on record, and those in its waits' way now, since a resource can change hands. */
-  leasesOf(n: NoticeRecord): Set<string> {
-    const leases = new Set(n.leases);
-    if (n.closedAt === undefined) for (const w of this.members(n)) for (const l of this.blockers(w)) leases.add(l.id);
-    return leases;
+  /**
+   * What a notice is about: what is on record, and what is in its waits' way now, since a resource can change hands. Not the
+   * leases that they are behind now without being in their way: those are another blockage, which a person may not know of.
+   */
+  subjectOf(n: NoticeRecord): Set<string> {
+    const about = new Set(n.leases);
+    if (n.closedAt !== undefined) return about;
+    for (const w of this.members(n)) if (!this.behind(w)?.leases.size) for (const id of this.reasons(w)) about.add(id);
+    return about;
   }
 }
 
@@ -509,7 +549,7 @@ export class Waits {
       board = new Board(this.store, this.host);
     }
     if (board.notices.length > 0) {
-      const live = this.host.liveLeaseIds();
+      const live = new Set([...this.host.liveLeaseIds(), ...board.waits.map((w) => w.id)]);
       for (const n of board.notices) this.tend(n, board, live, now);
       board = new Board(this.store, this.host, board);
     }
@@ -523,7 +563,7 @@ export class Waits {
   }
 
   private tend(n: NoticeRecord, board: Board, live: ReadonlySet<string>, now: number): void {
-    const leases = [...board.leasesOf(n)].filter((id) => live.has(id)); // an ended lease never comes back
+    const leases = [...board.subjectOf(n)].filter((id) => live.has(id)); // an ended lease or wait never comes back
     if (leases.length !== n.leases.length || leases.some((id) => !n.leases.includes(id))) this.store.putNotice((n = { ...n, leases }));
     if (n.done) {
       const cooling = leases.length > 0 && now < n.closedAt! + WAIT_LIMITS.cooldownMs;
@@ -547,21 +587,22 @@ export class Waits {
     this.host.log({ event: "notice_joined", agentId: w.agentId, key: w.key, mode: w.mode, waitId: w.id, noticeId: n.id });
   }
 
-  /** Opens a notice for a wait past its limit. Everyone already waiting on the same leases is in it from the start. */
+  /** Opens a notice for a wait past its limit. Everyone already waiting for the same reason is in it from the start. */
   private open(w: WaitRecord, board: Board, now: number): NoticeRecord {
-    const leases = new Set(board.blockers(w).map((l) => l.id));
+    const [about, first] = [new Set(board.reasons(w)), board.behind(w)?.first];
     const others: WaitRecord[] = [];
     for (const other of board.waits) {
       if (other.id === w.id || other.noticeId !== undefined) continue;
-      const blockers = board.blockers(other);
-      if (!blockers.some((l) => leases.has(l.id))) continue;
+      const reasons = board.reasons(other);
+      if (!reasons.some((id) => about.has(id))) continue;
       others.push(other);
-      for (const l of blockers) leases.add(l.id);
+      for (const id of reasons) about.add(id);
     }
-    const n: NoticeRecord = { id: this.host.newId(), key: w.key, openedAt: now, leases: [...leases], ended: [], endedMore: 0, ping: freshMessage(now) };
+    const n: NoticeRecord = { id: this.host.newId(), key: w.key, openedAt: now, leases: [...about], ended: [], endedMore: 0, ping: freshMessage(now) };
     this.store.putNotice(n);
     this.store.putWait({ ...w, noticeId: n.id });
-    this.host.log({ event: "notice_opened", agentId: w.agentId, key: w.key, mode: w.mode, waitId: w.id, noticeId: n.id, detail: `waited ${wholeSeconds(now - w.since)}s; leases in the way: ${leases.size}` });
+    const [behind, inTheWay] = [first ? `; behind the wait of ${first.agentId}` : "", board.leasesFor(w).length > 0 ? about.size : 0];
+    this.host.log({ event: "notice_opened", agentId: w.agentId, key: w.key, mode: w.mode, waitId: w.id, noticeId: n.id, detail: `waited ${wholeSeconds(now - w.since)}s; leases in the way: ${inTheWay}${behind}` });
     for (const other of others) {
       this.store.putWait({ ...other, noticeId: n.id });
       this.host.log({ event: "notice_joined", agentId: other.agentId, key: other.key, mode: other.mode, waitId: other.id, noticeId: n.id });
@@ -570,9 +611,10 @@ export class Waits {
   }
 
   /**
-   * What is due, now or later, and when. The one rule for the alarm and for `take`, so they cannot disagree. A ping is
-   * due only while something is in the way: what was just released is not reported, though its waiter has not asked again.
-   * One for which no wait past its limit is still fresh is left out, so it wakes nobody. The next ask puts it back.
+   * What is due, now or later, and when. The one rule for the alarm and for `take`, so they cannot disagree. A ping is due
+   * only while something is in the way, a lease or an older wait: what was just released, and is kept for nobody else, is not
+   * reported, though its waiter has not asked again. One for which no wait past its limit is still fresh is left out, so it
+   * wakes nobody. The next ask puts it back.
    */
   private agenda(board: Board, now: number): Due[] {
     const address = this.store.getNoticeAddress();
@@ -590,14 +632,14 @@ export class Waits {
         // Tried again only while it is still true of someone: the wait that opened it may be over, or its agent gone.
         for (const w of board.members(n)) {
           const at = Math.max(n.ping.nextAt, pause, this.pingAt(w, policy));
-          if (Math.max(at, now) < freshUntil(w) && board.blockers(w).length > 0) out.push({ at, act: "send", notice: n });
+          if (Math.max(at, now) < freshUntil(w) && board.reasons(w).length > 0) out.push({ at, act: "send", notice: n });
         }
       }
     }
 
-    const opened = board.notices.filter((n) => n.closedAt === undefined).map((n) => ({ n, leases: board.leasesOf(n) }));
-    const coolUntil = (leaseId: string) =>
-      board.notices.reduce((until, n) => (n.closedAt !== undefined && n.leases.includes(leaseId) ? Math.max(until, n.closedAt + WAIT_LIMITS.cooldownMs) : until), 0);
+    let opened: { n: NoticeRecord; about: Set<string> }[] | undefined; // only once a wait needs it, because it can take reading the line
+    const coolUntil = (id: string) =>
+      board.notices.reduce((until, n) => (n.closedAt !== undefined && n.leases.includes(id) ? Math.max(until, n.closedAt + WAIT_LIMITS.cooldownMs) : until), 0);
     const lastHour = board.notices.map((n) => n.openedAt).filter((at) => at > now - HOUR);
     const roomAt = lastHour.length < WAIT_LIMITS.noticesPerHour ? 0 : lastHour[lastHour.length - WAIT_LIMITS.noticesPerHour] + HOUR;
     for (const w of board.waits) {
@@ -608,11 +650,12 @@ export class Waits {
         open(at); // what is in the way is looked at then
         continue;
       }
-      const blockers = board.blockers(w);
-      if (blockers.length === 0) continue;
-      const known = opened.find(({ leases }) => blockers.some((l) => leases.has(l.id)));
+      const reasons = board.reasons(w);
+      if (reasons.length === 0) continue;
+      opened ??= board.notices.filter((n) => n.closedAt === undefined).map((n) => ({ n, about: board.subjectOf(n) }));
+      const known = opened.find(({ about }) => reasons.some((id) => about.has(id)));
       if (known) out.push({ at, act: "join", wait: w, notice: known.n });
-      else open(Math.max(at, pause, roomAt, Math.min(...blockers.map((l) => coolUntil(l.id)))));
+      else open(Math.max(at, pause, roomAt, Math.min(...reasons.map(coolUntil))));
     }
     return out;
   }
@@ -645,12 +688,12 @@ export class Waits {
     if (m.state === "sending") next.maybe = true; // the last attempt never reported back
     this.store.putNotice({ ...n, [kind]: next });
     const { kind: to, url, dashboardUrl } = this.store.getNoticeAddress()!;
-    const notice: WaitNotice = { id: n.id, kind, at: now, key: n.key, openedAt: n.openedAt, ...this.people(n, kind, now), ...(dashboardUrl ? { dashboardUrl } : {}) };
+    const notice: WaitNotice = { id: n.id, kind, at: now, key: n.key, openedAt: n.openedAt, ...this.people(n, kind, now, board), ...(dashboardUrl ? { dashboardUrl } : {}) };
     return { notice, address: { kind: to, url }, attempt: attempts };
   }
 
-  /** Who a message names, as things are now. */
-  private people(n: NoticeRecord, kind: NoticeKind, now: number): Pick<WaitNotice, "holders" | "moreHolders" | "waiters" | "moreWaiters"> {
+  /** Who a message names, as things are now. `before`: a board from the same step. */
+  private people(n: NoticeRecord, kind: NoticeKind, now: number, before: Board): Pick<WaitNotice, "holders" | "moreHolders" | "waiters" | "moreWaiters"> {
     const called = (agentId: string) => {
       const name = this.host.agentName(agentId);
       return { agentId, ...(name !== undefined ? { name } : {}) };
@@ -659,9 +702,9 @@ export class Waits {
       const waiters = n.ended.map(({ agentId, ...w }): NoticeWaiter => ({ ...called(agentId), ...w, waitedMs: Math.max(0, w.ended!.at - w.since) }));
       return { holders: [], moreHolders: 0, waiters, moreWaiters: n.endedMore };
     }
-    const board = new Board(this.store, this.host);
+    const board = new Board(this.store, this.host, before);
     const waits = board.members(n);
-    const leases = new Map(waits.flatMap((w) => board.blockers(w)).map((l) => [l.id, l]));
+    const leases = new Map(waits.flatMap((w) => board.leasesFor(w)).map((l) => [l.id, l]));
     const holders = [...leases.values()].map((l): NoticeHolder => {
       const { state, lastContactAt } = this.host.contact(l.agentId);
       return {
@@ -669,10 +712,14 @@ export class Waits {
         leaseEndsAt: this.host.leaseEndsAt(l), ...(l.etaAt !== undefined ? { etaAt: l.etaAt } : {}), reachability: state, ...(lastContactAt !== undefined ? { lastContactAt } : {}), silent: state === "dark",
       };
     });
-    const waiters = waits.map((w): NoticeWaiter => ({
-      ...called(w.agentId), ...named(w), mode: w.mode, ...(w.purpose !== undefined ? { purpose: w.purpose } : {}),
-      since: w.since, askedAt: w.askedAt, waitedMs: Math.max(0, now - w.since),
-    }));
+    const waiters = waits.map((w): NoticeWaiter => {
+      const behind = board.behind(w);
+      return {
+        ...called(w.agentId), ...named(w), mode: w.mode, ...(w.purpose !== undefined ? { purpose: w.purpose } : {}),
+        since: w.since, askedAt: w.askedAt, waitedMs: Math.max(0, now - w.since),
+        ...(behind ? { keptFor: { ...called(behind.first.agentId), key: behind.key, waitedMs: Math.max(0, now - behind.first.since) } } : {}),
+      };
+    });
     const { listed } = WAIT_LIMITS;
     return {
       holders: holders.slice(0, listed), moreHolders: Math.max(0, holders.length - listed),
