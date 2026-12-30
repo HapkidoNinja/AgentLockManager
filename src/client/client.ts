@@ -14,9 +14,9 @@
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitNotRecorded, WaitReply, WaitView } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitReply, WaitView };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitNotRecorded, WaitReply, WaitView };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -142,17 +142,17 @@ export interface ClaimOptions {
   nonce?: string;
 }
 
-/** One claim of one key. A batch claim cannot declare a wait. */
+/** One attempt, for one key or a batch. */
 export interface SingleClaimOptions extends ClaimOptions {
   /**
-   * Say that you will ask again until you get the key (docs/design.md "Waiting agents"). A `conflict` then
-   * carries `wait`. Ask again about once a minute, and call `withdrawWait` if you stop. A service without the
+   * Say that you will ask again until you get the key, or all keys of the batch (docs/design.md "Waiting agents"). A
+   * `conflict` then carries `wait`. Ask again about once a minute, and call `withdrawWait` if you stop. A service without the
    * feature ignores it.
    */
   wait?: WaitAsk;
 }
 
-/** How `claimAndWait` and `withLease` wait for a held key. */
+/** How `claimAndWait`, `claimBatchAndWait` and `withLease` wait for a held key. */
 export interface WaitOptions extends ClaimOptions {
   /** When the resource is held: keep trying for this long before giving up. Default 0 (one attempt, no wait declared). */
   waitMs?: number;
@@ -164,6 +164,8 @@ export interface WaitOptions extends ClaimOptions {
   signal?: AbortSignal;
   /** Called once, when the service says a person was notified about what blocks this wait. */
   onNotified?: () => void;
+  /** Called once, when the service says that this wait is not on record, and why: nobody sees it or will be told. Asking goes on. */
+  onNotRecorded?: (reason: WaitNotRecorded) => void;
 }
 
 export interface TakeoverOptions {
@@ -296,28 +298,46 @@ export class AlmClient {
    * answer. With `waitMs` every attempt declares a wait, so that others can see it and a person may be told.
    * The wait is withdrawn on every way out but a grant, which ends it by itself: time up, another refusal,
    * an error, or an abort. A withdrawal that fails is ignored, because the wait then lapses by itself. A grant
-   * that arrives after an abort is released. Without `waitMs` this is one `claim`.
+   * that arrives after an abort is released, but not a lease that this agent held before. Without `waitMs` this is
+   * one `claim`.
    */
-  async claimAndWait(key: string, options: WaitOptions = {}): Promise<ClaimResult> {
-    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, nonce, mode, ttlMs, purpose, etaMs } = options;
+  claimAndWait(key: string, options: WaitOptions = {}): Promise<ClaimResult> {
+    return this.askUntil((attempt, signal) => this.claim(key, attempt, signal), options);
+  }
+
+  /** As `claimAndWait`, for several keys, all or none: every attempt is one `claimBatch`, and there is one wait for them all. */
+  claimBatchAndWait(keys: string[], options: WaitOptions = {}): Promise<BatchClaimResult> {
+    return this.askUntil((attempt, signal) => this.claimBatch(keys, attempt, signal), options);
+  }
+
+  private async askUntil<R extends ClaimResult | BatchClaimResult>(ask: (attempt: SingleClaimOptions, signal?: AbortSignal) => Promise<R>, options: WaitOptions): Promise<R> {
+    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, onNotRecorded, nonce, mode, ttlMs, purpose, etaMs } = options;
     const claimOptions = { mode, ttlMs, purpose, etaMs };
-    if (waitMs <= 0) return this.claim(key, { ...claimOptions, nonce }, signal);
+    if (waitMs <= 0) return ask({ ...claimOptions, nonce }, signal);
 
     // Every attempt carries the limit: one that leaves it out goes back to the workspace's setting.
     const wait: WaitAsk = pingAfterMs === undefined ? {} : { pingAfterMs };
     const deadline = Date.now() + waitMs;
     let waitId: string | undefined;
     let notified = false;
+    let unrecorded = false;
     const attemptSignal = abortedLater(signal, ABORTED_ATTEMPT_GRACE_MS);
     try {
       for (let attempt = 0; ; attempt++) {
         signal?.throwIfAborted();
         // The first attempt may use a caller-supplied nonce. A conflict is remembered under its nonce,
         // so each later attempt needs a new one.
-        const result = await this.claim(key, { ...claimOptions, wait, nonce: attempt === 0 ? nonce : undefined }, attemptSignal.signal);
+        const result = await ask({ ...claimOptions, wait, nonce: attempt === 0 ? nonce : undefined }, attemptSignal.signal);
         if (result.status === "granted") {
           waitId = undefined;
-          if (signal?.aborted) await this.release(result.lease.id, AbortSignal.timeout(WITHDRAW_TIMEOUT_MS)).catch(() => false);
+          if (signal?.aborted) {
+            // Only what this claim newly got: the agent may be working under a lease that it only refreshed. An older
+            // service does not say which those are. Then none is released, and a new one lapses by itself.
+            const { alreadyHeld } = result;
+            const leases = "lease" in result ? [result.lease] : result.leases;
+            const until = AbortSignal.timeout(WITHDRAW_TIMEOUT_MS);
+            await Promise.all(leases.filter((l) => alreadyHeld && !alreadyHeld.includes(l.id)).map((l) => this.release(l.id, until).catch(() => false)));
+          }
           signal?.throwIfAborted();
           return result;
         }
@@ -327,6 +347,10 @@ export class AlmClient {
             notified = true;
             onNotified?.();
           }
+        }
+        if (result.status === "conflict" && result.wait && "notRecorded" in result.wait && !unrecorded) {
+          unrecorded = true;
+          onNotRecorded?.(result.wait.notRecorded);
         }
         signal?.throwIfAborted();
         if (result.status !== "conflict" || Date.now() + pollMs > deadline) return result;
@@ -352,7 +376,7 @@ export class AlmClient {
    * service sorts them into its acquisition order and grants all or none. A refusal is a result: the
    * first refused key's claim result plus `failedKey` and `order`, with nothing new held.
    */
-  claimBatch(keys: string[], options: ClaimOptions = {}, signal?: AbortSignal): Promise<BatchClaimResult> {
+  claimBatch(keys: string[], options: SingleClaimOptions = {}, signal?: AbortSignal): Promise<BatchClaimResult> {
     const { nonce, ...rest } = options;
     return this.request<BatchClaimResult>("POST", "claim/batch", { keys, ...rest, nonce: nonce ?? this.nonce() }, signal);
   }

@@ -166,6 +166,7 @@ import {
   type TokenRole,
   type WaitAsk,
   type WaitingPolicy,
+  type WaitReply,
   type WaitView,
 } from "./types";
 
@@ -194,6 +195,8 @@ export interface BatchClaimRequest extends EtaAsk {
   purpose?: string;
   /** Required. A retry with the same nonce returns the original result. */
   nonce: string;
+  /** The agent will ask again until it gets them all: one wait for the whole set. Information only, as in a ClaimRequest. */
+  wait?: WaitAsk;
 }
 
 /** Most keys in one batch claim or one sort (issue 096). */
@@ -213,7 +216,7 @@ function checkBatchKeys(keys: unknown): string[] {
  */
 class BatchRefused extends Error {
   constructor(
-    readonly result: BatchClaimResult,
+    readonly result: Extract<BatchClaimResult, { failedKey: string }>,
     readonly denial: Omit<LedgerEvent, "ts">,
   ) {
     super("batch claim refused");
@@ -1198,28 +1201,45 @@ export class CoordinationEngine {
       // Lapsed leases are logged as expired before the decision, so a re-claim after a lapse
       // is a new lease (new id) and the old one still gets its single `expire` row.
       this.sweepLapsed(this.now());
-      const result = this.noteWait(req, ask, this.decideClaim(req));
+      const before = this.leaseIds(req.agentId);
+      const result = this.noteWait(req, [req.key], ask, this.decideClaim(req), before);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
   }
 
   /**
-   * After a claim is decided: what it means for the agent's waits (docs/design.md "Waiting agents"). Adds `wait` to a
-   * `conflict` reply if the claim declared one, and changes nothing else about the result.
+   * After a claim, single or batch, is decided: what it means for the agent's waits (docs/design.md "Waiting agents"). If the
+   * claim declared one, adds `wait` to a `conflict` and `alreadyHeld` to a grant, and changes nothing else about the result.
+   * `keys`: those it asked for, in acquisition order. `before`: the ids of the leases the agent held until then.
    */
-  private noteWait(req: ClaimRequest, ask: WaitAsk | undefined, result: ClaimResult): ClaimResult {
-    if (result.status === "granted") this.endWaits([result.lease]);
+  private noteWait<R extends ClaimResult | BatchClaimResult>(req: Omit<ClaimRequest, "key">, keys: string[], ask: WaitAsk | undefined, result: R, before: string[] = []): R {
+    if (result.status === "granted") this.endWaits(req.agentId);
     if (ask === undefined) return result;
+    if (result.status === "granted") {
+      const leases = "lease" in result ? [result.lease] : result.leases;
+      return { ...result, alreadyHeld: leases.map((l) => l.id).filter((id) => before.includes(id)) };
+    }
+    if (result.status !== "conflict" && result.status !== "escalated") return result;
+    const held = this.liveLeases(this.store.leasesForAgent(req.agentId));
+    const { agentId, mode, purpose } = req;
+    const wanted = { agentId, mode, purpose, keys: keys.filter((k) => !held.some((l) => this.sameKey(l.key, k))) };
+    if (result.status === "conflict") {
+      const refused = "failedKey" in result ? result.failedKey : keys[0];
+      return { ...result, wait: this.waiting<WaitReply>({ notRecorded: "error" }, (w) => w.ask({ ...wanted, refused }, ask)) };
+    }
     // A workspace escalation holds the agent up for now. It is still asking, so a wait it has goes on.
-    if (result.status === "escalated") this.waiting(undefined, (w) => void w.refresh(req, ask));
-    if (result.status !== "conflict") return result;
-    return { ...result, wait: this.waiting({ notRecorded: "error" }, (w) => w.ask(req, ask)) };
+    this.waiting(undefined, (w) => void w.refresh(wanted, ask));
+    return result;
   }
 
-  /** The agent holds these now: a wait that one of them covers is over. */
-  private endWaits(leases: Lease[]): void {
-    this.waiting(undefined, (w) => leases.forEach((l) => w.granted(l)));
+  private leaseIds(agentId: string): string[] {
+    return this.store.leasesForAgent(agentId).map((l) => l.id);
+  }
+
+  /** The agent has a new lease: a wait for what it now holds is over. */
+  private endWaits(agentId: string): void {
+    this.waiting(undefined, (w) => w.granted(agentId));
   }
 
   /**
@@ -1227,7 +1247,8 @@ export class CoordinationEngine {
    * the comparator the ranked check uses, then claims each in turn by the single-claim rules, in
    * one transaction. If any key is refused, the transaction rolls back, so nothing new is held and
    * leases the agent already held are as they were; the reply is that key's refusal. Each granted
-   * key gets its own lease, fencing token and `claim_granted` row, as a single claim does.
+   * key gets its own lease, fencing token and `claim_granted` row, as a single claim does. With
+   * `wait`, a `conflict` records one wait, for every key that the agent does not hold.
    */
   claimBatch(input: BatchClaimRequest): BatchClaimResult {
     // Validated before the transaction, so text that breaks a limit never reaches the ledger.
@@ -1240,13 +1261,14 @@ export class CoordinationEngine {
       purpose: checkPurpose(input.purpose),
       nonce: checkNonce(input.nonce),
     };
+    const ask = checkWaitAsk(input.wait);
     try {
       return this.store.transaction(() => {
         const prior = this.store.getNonceResult(base.agentId, base.nonce);
         if (prior) return JSON.parse(prior) as BatchClaimResult;
         this.sweepLapsed(this.now());
-        const result = this.decideBatch(base, keys);
-        if (result.status === "granted") this.endWaits(result.leases);
+        const before = this.leaseIds(base.agentId);
+        const result = this.noteWait(base, keys, ask, this.decideBatch(base, keys), before);
         this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(result), this.now());
         return result;
       });
@@ -1257,8 +1279,9 @@ export class CoordinationEngine {
       return this.store.transaction(() => {
         this.sweepLapsed(this.now());
         this.log(err.denial);
-        this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(err.result), this.now());
-        return err.result;
+        const result = this.noteWait(base, err.result.order, ask, err.result);
+        this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(result), this.now());
+        return result;
       });
     }
   }
@@ -1489,7 +1512,7 @@ export class CoordinationEngine {
       if (prior) return JSON.parse(prior) as EscalationResult;
       this.sweepLapsed(this.now());
       const result = this.decideEscalation(req);
-      if (result.status === "granted") this.endWaits([result.lease]);
+      if (result.status === "granted") this.endWaits(req.agentId);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
@@ -1623,7 +1646,7 @@ export class CoordinationEngine {
       if (prior) return JSON.parse(prior) as TakeoverResult;
 
       const result = this.decideTakeover(req, probes);
-      if (result.status === "granted") this.endWaits([result.lease]);
+      if (result.status === "granted") this.endWaits(req.agentId);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
@@ -1878,12 +1901,13 @@ export class CoordinationEngine {
       log: (event) => this.log(event),
       policy: () => this.waitingPolicy(),
       allowLocal: this.config.allowLocalProbes,
-      sameKey: (a, b) => this.sameKey(a, b),
-      covers: (lease, wait) => {
+      spelling: (key) => (isPathKey(key) ? canonicalPath(key, this.pathOptions()) : key),
+      heldBy: (agentId) => this.liveLeases(this.store.leasesForAgent(agentId)),
+      covers: (lease, key, mode) => {
         if (isEscalation(lease)) return lease.escalation?.state === "active"; // it covers every key
-        if (lease.mode === "shared" && wait.mode === "exclusive") return false;
-        if (this.sameKey(lease.key, wait.key)) return true;
-        return isPathKey(lease.key) && isPathKey(wait.key) && patternCovers(this.pathPattern(lease.key), this.pathPattern(wait.key));
+        if (lease.mode === "shared" && mode === "exclusive") return false;
+        if (this.sameKey(lease.key, key)) return true;
+        return isPathKey(lease.key) && isPathKey(key) && patternCovers(this.pathPattern(lease.key), this.pathPattern(key));
       },
       blockerFinder: () => {
         // The overlap and mode rules of evaluateClaim, with the leases read once, and each key that is waited for looked up once.
@@ -1892,12 +1916,14 @@ export class CoordinationEngine {
           .sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken);
         const area = (key: string) => (isPathKey(key) ? this.pathPattern(key) : key);
         const find = overlapFinder(live.map((l) => area(l.key)));
-        const found = new Map<string, Lease[]>();
-        return (wait) => {
-          let over = found.get(wait.key);
-          if (!over) found.set(wait.key, (over = find(area(wait.key)).map((i) => live[i])));
-          return over.filter((l) => l.agentId !== wait.agentId && modesConflict(l.mode, wait.mode));
+        const found = new Map<string, number[]>();
+        const over = (key: string) => {
+          let at = found.get(key);
+          if (!at) found.set(key, (at = find(area(key))));
+          return at;
         };
+        return ({ agentId, keys, mode }) =>
+          [...new Set(keys.flatMap(over))].sort((a, b) => a - b).map((i) => live[i]).filter((l) => l.agentId !== agentId && modesConflict(l.mode, mode));
       },
       liveLeaseIds: () => new Set(this.liveLeases(this.store.allLeases()).map((l) => l.id)),
       leaseEndsAt: (lease) => leaseDueAt(lease),

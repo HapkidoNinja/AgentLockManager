@@ -261,7 +261,7 @@ Keys under `path:` name files and directories. Two path leases conflict when som
 - **Ranking.** Every path resource has rank `pathRank` (default 0). Within that rank, path keys compare segment by segment, in normalized form, so a directory sorts just before its contents and before its look-alike siblings (`src/` < `src/a.ts` < `src-old/`). A path key spans the subtree of its literal prefix: the leading segments with no wildcard (`src/**/*.test.ts` spans `src/`). A claim is ranked after a held lease only if its span lies entirely after that lease's span. A claim refused for ranking carries a `message` naming the key that should have come first, or saying that the two keys overlap and cannot both be held.
 - **Why spans.** Overlapping keys always have overlapping spans. So if A waits on B, the start of what A wants is at or before the end of something B holds, and that is strictly before whatever B is waiting for. The starting points of the claims along any chain of waiters strictly increase, so the chain cannot loop back. Ranking by depth, then key, would not be enough: A holding `a/` and waiting for `b/c`, while B holds `b/` and waits for `a/x`, is a cycle that order permits.
 - **Consequences.** An agent holding `path:src/` cannot also claim `path:src/a.ts` (it already covers it), and an agent holding `path:src/a.ts` must release it before claiming `path:src/`. A glob's span is its literal prefix, so holding `path:src/**/*.test.ts` rules out claiming another key under `src/`. Claiming keys sorted by `compareOrder` always passes the ranking check when no two of them overlap.
-- **Batch claims (issue 096).** `POST claim/batch` (MCP `claim_batch`, `alm claim` with several keys) takes up to 100 keys in any order. The engine sorts them with `compareOrder`, the comparator of the ranked check, then claims each by the single-claim rules in one transaction. If one is refused, the transaction rolls back, so nothing new is held and leases the agent already held are unchanged; the refusal's `claim_denied` row (its detail ends `; batch of N: nothing granted`) and the nonce result then commit in a transaction of their own. Each granted key has its own lease, fencing token and `claim_granted` row. Keys already held are refreshed, as a single claim refreshes them; everything else the agent holds must sort before the batch. Keys that overlap each other cannot all be held, as with single claims (`rank_violation`). `POST sort` (MCP `sort_keys`, `alm sort`) returns the same order without claiming, so no client needs a comparator of its own.
+- **Batch claims (issue 096).** `POST claim/batch` (MCP `claim_batch`, `alm claim` with several keys) takes up to 100 keys in any order. The engine sorts them with `compareOrder`, the comparator of the ranked check, then claims each by the single-claim rules in one transaction. If one is refused, the transaction rolls back, so nothing new is held and leases the agent already held are unchanged; the refusal's `claim_denied` row (its detail ends `; batch of N: nothing granted`) and the nonce result then commit in a transaction of their own. Each granted key has its own lease, fencing token and `claim_granted` row. Keys already held are refreshed, as a single claim refreshes them; everything else the agent holds must sort before the batch. Keys that overlap each other cannot all be held, as with single claims (`rank_violation`). With `wait`, a `conflict` records [one wait for the whole set](#waits). `POST sort` (MCP `sort_keys`, `alm sort`) returns the same order without claiming, so no client needs a comparator of its own.
 - **Definitions are optional.** Claiming a path key is an ordinary agent operation and needs no prior definition. Defining one (`POST resources`, an admin operation like any definition) only sets modes or a description, and its rank must be omitted or equal `pathRank`.
 - **Who holds.** `holders(key)` (`GET holders?key=`, the MCP tool `who_holds`) lists the live leases that overlap a key, in acquisition order: for a path key, every lease on an overlapping path key; for any other key, leases on exactly that key.
 
@@ -577,7 +577,7 @@ Issue 143: who is waiting for what, and when a person should be told. The rules 
 
 ### Waits
 
-**Declaring one.** `POST claim` takes an optional `wait`: the agent will ask again until it gets the key.
+**Declaring one.** `POST claim` and `POST claim/batch` take an optional `wait`: the agent will ask again until it gets the key, or all the keys of the batch.
 
 ```
 POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new>", "wait": {"pingAfterMs": 120000}}
@@ -587,14 +587,19 @@ POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new
 ```
 
 - **`wait`** is `{}` or `{pingAfterMs}`, and `null` means none. Any other field, or a value out of bounds, is 400 `invalid_input`, and nothing happens. Without `wait` the claim and its reply are what they always were.
-- **Only `conflict` records a wait.** `granted` and every other refusal have no `wait` in the reply. While a workspace [escalation](#escalation) is live the claim gets `escalated`: that keeps a wait the agent has, but starts none. A refused upgrade is `upgrade_conflict`, so it records none. `POST claim/batch`, escalations and takeovers ignore `wait`.
+- **Only `conflict` records a wait.** `granted` and every other refusal have no `wait` in the reply. `granted` has `alreadyHeld` instead: the ids of the leases in it that the agent held before and the claim only refreshed. An agent that gives up while a claim is on its way releases the others, and keeps those. While a workspace [escalation](#escalation) is live the claim gets `escalated`: that keeps a wait the agent has, but starts none. A refused upgrade is `upgrade_conflict`, so it records none. Escalations and takeovers ignore `wait`.
 - **The reply.** `since` is when the agent first asked, and `lapsesAt` when the wait ends unless it asks again. `pingAt` is the earliest a message about it can fall due, and is absent when the workspace has no address, so that nobody will be told. `notifiedAt` is there only once a message was delivered. It can be earlier than `since`: the wait joined a notice that was already out.
-- **`notRecorded`** means that the claim was answered as usual but the wait is not on record, so nobody will be told about it. The agent goes on asking, and is recorded once there is room.
-- **A service without this feature** ignores the field, and its `conflict` has no `wait`.
+- **`notRecorded`** means that the claim was answered as usual but the wait is not on record, so nobody sees it or will be told about it: the agent or the workspace has too many open waits or keys in them ([limits](#waiting-limits)), or the waiting code had a fault. The agent goes on asking, and is recorded once there is room.
+- **A service without this feature** ignores the field, and its `conflict` has no `wait`. One from before batches could wait ignores it in a batch claim.
 
-**A wait is one agent, key and mode.** The same key in another spelling is the same wait; another mode is another wait. An agent can have several, and can wait while it holds leases.
+**A wait is one agent, one mode, and one key or several.** Another mode is another wait. An agent can have several, and can wait while it holds leases.
 
-- **Asking again** is the same claim with a new nonce. It keeps `id` and `since` and moves `lapsesAt`. The purpose and `pingAfterMs` are those of the last ask, so one that leaves `pingAfterMs` out goes back to the workspace's setting. It writes no `wait_*` row.
+**A batch has one wait for the whole set** (issue 013), because it is granted all or none. It holds the keys that the agent does not hold yet, so if that is only one, it is the same as the wait of a single claim. Nothing is held meanwhile. `key` is the one that was refused at the last ask, the first in acquisition order that was held, and `keys` has them all. The reply's `holders` are those of that key; the wait's `blockedBy` has every lease in the way of any of them.
+
+- **Asking again** is the same claim with a new nonce. It keeps `id` and `since` and moves `lapsesAt`. The keys can be in any order and spelling.
+- **Fewer of the keys keep the wait too,** also in a single claim, and it then holds only those. A key that it does not have starts a new wait; the old one stays until it is withdrawn or lapses. If several waits have all the keys asked for, the oldest goes on.
+- **A batch gets one refusal at a time.** One with a `conflict` can turn out later to be refused for good, for example because two of its keys overlap. Then the agent stops, and withdraws the wait.
+- **It follows the last ask.** The keys, purpose and `pingAfterMs` are those of the last ask, so one that leaves `pingAfterMs` out goes back to the workspace's setting. It writes no `wait_*` row.
 - **Replaying a nonce** returns the stored reply, with the times of then, and changes nothing (invariant 8). It does not keep a wait alive.
 - **It lapses 7 minutes after the last ask.** A heartbeat does not count: a live agent may have moved on. Ask about once a minute all the same, because a wait opens a [notice](#notices) only soon after an ask. The 7 minutes are for an agent that goes quiet, during a build say. One that is quiet for longer starts a new wait when it asks again.
 
@@ -602,7 +607,7 @@ POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new
 
 | How | When |
 |---|---|
-| `granted` | The agent holds a lease that covers the key and mode, however it got it: a claim, a batch, a takeover or an active escalation. A shared lease does not end an exclusive wait. |
+| `granted` | The agent holds leases that cover all its keys in its mode, however it got them: claims, a batch, a takeover or an active escalation. A shared lease does not end an exclusive wait, and a part of the keys does not end a batch's. |
 | `withdrawn` | `POST wait/withdraw {"waitId"}` (agent token). The reply is `{"withdrawn": true}`, or `false` if the agent has no such wait: it is over, unknown, or another agent's. Repeating it is no error. |
 | `lapsed` | The agent stopped asking. Whatever ends it after `lapsesAt`, it counts as lapsed. |
 | `revoked` | The agent or its last token was revoked, or the workspace was [restored](#restore). |
@@ -610,11 +615,11 @@ POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new
 **Reading them.** `GET state` returns `waits`, oldest first, to any credential that can read the state (`WaitView`):
 
 ```
-{"id", "agentId", "key", "mode", "purpose"?, "since", "askedAt", "lapsesAt", "pingAt"?, "notifiedAt"?,
+{"id", "agentId", "key", "keys"?, "mode", "purpose"?, "since", "askedAt", "lapsesAt", "pingAt"?, "notifiedAt"?,
  "blockedBy": [{"leaseId", "agentId", "key", "mode"}]}
 ```
 
-`blockedBy` is worked out at each read: the live leases of other agents that a claim would name as `holders`. It is empty when the way is free and the agent has not asked again yet, and it leaves out an escalation, which `state` shows by itself. A wait past `lapsesAt` is not listed, even before the sweep. `purpose` is the agent's own text and is wrapped like any other ([Untrusted text](#untrusted-text-and-limits)).
+`keys` is there only if there are several: all of them, `key` included, in acquisition order. `blockedBy` is worked out at each read: the live leases of other agents that a claim of any of the keys would name as `holders`. It is empty when the way is free and the agent has not asked again yet, and it leaves out an escalation, which `state` shows by itself. A wait past `lapsesAt` is not listed, even before the sweep. `purpose` is the agent's own text and is wrapped like any other ([Untrusted text](#untrusted-text-and-limits)).
 
 ### Notices
 
@@ -632,10 +637,10 @@ A notice is one blockage that a person is told about. It has at most two message
 ```
 {"id", "kind": "ping" | "resolved", "at", "key", "openedAt", "dashboardUrl"?,
  "holders": [{"agentId", "name"?, "key", "mode", "purpose"?, "leaseEndsAt", "etaAt"?, "reachability", "lastContactAt"?, "silent"}], "moreHolders",
- "waiters": [{"agentId", "name"?, "key", "mode", "purpose"?, "since", "askedAt", "waitedMs", "ended"?: {"at", "how"}}], "moreWaiters"}
+ "waiters": [{"agentId", "name"?, "key", "moreKeys"?, "mode", "purpose"?, "since", "askedAt", "waitedMs", "ended"?: {"at", "how"}}], "moreWaiters"}
 ```
 
-- `key` is what the wait that opened the notice asked for. `at` is when the message was put together, and `waitedMs` runs until then, or in a `resolved` message until the wait ended.
+- `key` is what the wait that opened the notice asked for. For a batch it is the key that was refused, and a waiter's `moreKeys` says how many others it waits for with it. They are not listed: a wait can have a hundred. `at` is when the message was put together, and `waitedMs` runs until then, or in a `resolved` message until the wait ended.
 - `holders` are the leases in the way now, in acquisition order, and empty in a `resolved` message. `leaseEndsAt` is when the lease ends if its holder is not heard from again, and `etaAt` when the holder expects to be done ([Finish times](#finish-times)). `silent` is true when the holder is `dark` ([Reachability](#reachability)): it may be gone, but it keeps the lease until that ends.
 - `waiters` are those waiting now, longest first. `askedAt` can be up to 7 minutes ago, and one that has been quiet for minutes may be gone. In a `resolved` message they are those who were, in the order they stopped, each with `ended` and without a purpose.
 - Lists stop at 20, and `moreHolders` and `moreWaiters` count the rest.
@@ -687,6 +692,7 @@ All in `WAIT_LIMITS`.
 | A wait lapses after the last ask (`lapseMs`) | 7 minutes |
 | A wait can open a notice after the last ask (`freshMs`) | for 2 minutes |
 | Open waits | 20 per agent, 200 per workspace |
+| Keys in them | 200 per agent, 1,000 per workspace. Past either, `wait` is `notRecorded`. Every commit can look them all up |
 | `pingAfterMs` | 5 minutes by default, from 30 seconds to 24 hours |
 | Cooldown of a lease after a notice | 30 minutes |
 | Notices opened in any hour | 10 per workspace |
@@ -700,7 +706,7 @@ Each is written in the transaction of the change it records (invariant 7). `wait
 
 | Event | Fields | `detail` |
 |---|---|---|
-| `wait_started` | agent, key, mode, `waitId` | the purpose |
+| `wait_started` | agent, key, mode, `waitId`. For a batch, the key that was refused, as in the `claim_denied` row before it | the purpose |
 | `wait_ended` | the same, and `noticeId` if it was in one; `actor` for a revocation or restore | `granted after 42s`, or another of the four ways |
 | `notice_opened` | agent, key, mode, `waitId` of the wait that opened it, `noticeId` | `waited 300s; leases in the way: 1` |
 | `notice_joined` | the same, of the wait that joined | |
@@ -753,7 +759,7 @@ POST notice-address/remove                        {"removed": true | false}
 
 **What the message shows**
 
-- **A ping** starts with the longest wait: who has waited, how long, and for what. Then come who has it, when that agent was last active or how long it has been silent (and when its lease ends), and what each agent says it is doing or needs it for. With several holders or waiters, each has one line. **A resolved message** says who got it or stopped waiting, and how long that agent waited. A line with nothing to say is left out. There are no buttons.
+- **A ping** starts with the longest wait: who has waited, how long, and for what (for a batch, the key that was refused "and 2 more keys"). Then come who has it, when that agent was last active or how long it has been silent (and when its lease ends), and what each agent says it is doing or needs it for. With several holders or waiters, each has one line. **A resolved message** says who got it or stopped waiting, and how long that agent waited. A line with nothing to say is left out. There are no buttons.
 - Both end with a link to the dashboard, if the address was set with one, and the workspace's name in small print.
 - Keys are shown without `path:`. The start of an agent's id is shown only if two agents in the message have names that look the same (characters that may be shown as nothing are ignored), or an agent has none. An agent whose name shows as a blank is called by its id. A hidden character in a key shows as a code, such as `<U+00AD>`, and our own words beside it say so.
 - At most 5 leases and 5 waits are listed and the rest counted. The first line counts agents, since one can have several waits: "at least" so many when the notice left some waits out. The key in the first line is never cut. Other keys and purposes are cut at 200 characters and names at 64, and it says so.
@@ -771,9 +777,9 @@ POST notice-address/remove                        {"removed": true | false}
 
 Issue 145. The client, the CLI and MCP only carry these calls: which claim records a wait, and when it ends, is decided as above.
 
-- **Client and CLI.** `claimAndWait` and `withLease` with `waitMs`, and `alm claim <key> --wait`, send `wait` on every attempt, with `pingAfterMs` when the caller gave one (`--ping-after`). Otherwise no wait is declared. The wait is withdrawn on every way out but a grant: time up, another refusal, an error, or an abort (Ctrl-C or SIGTERM). A withdrawal has 3 seconds and its failure is ignored: the wait then lapses by itself, and the result and the exit code stay what they were. After an abort, an attempt already sent has 2 seconds to answer, so that its wait can be withdrawn, and a lease it grants is released.
+- **Client and CLI.** `claimAndWait`, `claimBatchAndWait` and `withLease` with `waitMs`, and `alm claim` with one key or several and `--wait`, send `wait` on every attempt, with `pingAfterMs` when the caller gave one (`--ping-after`). Otherwise no wait is declared. The wait is withdrawn on every way out but a grant: time up, another refusal, an error, or an abort (Ctrl-C or SIGTERM). A withdrawal has 3 seconds and its failure is ignored: the wait then lapses by itself, and the result and the exit code stay what they were. After an abort, an attempt already sent has 2 seconds to answer, so that its wait can be withdrawn, and every lease it grants is released.
 - **Being told.** When a `conflict` carries `notifiedAt`, `alm` says so once on stderr (`onNotified` in the library). stdout and exit codes are as without a wait.
-- **MCP.** `claim` takes `wait` (`{}` or `{pingAfterSeconds}`), and `withdraw_wait` withdraws it. The tool text tells an agent to ask again about once a minute, to withdraw when it stops, and that a heartbeat does not keep a wait alive. `claim_batch` takes no `wait`.
+- **MCP.** `claim` and `claim_batch` take `wait` (`{}` or `{pingAfterSeconds}`), and `withdraw_wait` withdraws it. The tool text tells an agent to ask again about once a minute, to withdraw when it stops, and that a heartbeat does not keep a wait alive.
 - **An older service** ignores `wait`: its `conflict` carries none, so the client waits as before and has nothing to withdraw.
 
 ### Dashboard
@@ -781,7 +787,7 @@ Issue 145. The client, the CLI and MCP only carry these calls: which claim recor
 Issue 114. The page shows the waiting agents under each held lease, in the resources table. It only shows them, and decides nothing about them.
 
 - **Frames.** `snapshot` and `events` frames carry `waits`, the list `GET state` returns, with agent text wrapped ([Untrusted text](#untrusted-text-and-limits)).
-- **Where a wait is shown.** Under every lease in its `blockedBy`, so one wait can appear several times. Each line has the agent, the key and mode it asked for (which can differ from the holder's key), its purpose, how long it has waited since `since`, and whether a person was notified (`notifiedAt`). Oldest first. A wait with nothing in its way is under no lease.
+- **Where a wait is shown.** Under every lease in its `blockedBy`, so one wait can appear several times. Each line has the agent, the key or keys (the first five) and mode it asked for (which can differ from the holder's key), its purpose, how long it has waited since `since`, and whether a person was notified (`notifiedAt`). Oldest first. A wait with nothing in its way is under no lease.
 - **Rows for leases.** A path key can be leased without being defined, so a frame's `resources` also has one entry, with only `key` and `rank`, for each such leased key, in acquisition order. The escalation is not one: it has its banner.
 - **Live updates.** A frame follows each commit that writes a ledger row: a claim that declares or repeats a wait, a withdrawal, a grant, a release, and the alarm that lapses a wait. Delivering a notice must also be followed by one, or `notifiedAt` reaches an open page only with the next change.
 - **Between frames** the page hides a wait past `lapsesAt`, and shows no waiters under a lapsed lease, both on the service clock.

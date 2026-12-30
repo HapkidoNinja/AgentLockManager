@@ -337,7 +337,7 @@ Run `/mcp` in Claude Code: `agent-locks` should be connected. Then add this to t
 
 - Before editing, claim with the agent-locks MCP tools: `claim` for one key, `claim_batch` for several. A key is `path:` plus a path from the repository root with forward slashes, such as `path:src/api/` or `path:README.md`.
 - Edit only if the result is `granted`. Otherwise do not edit that file; say who holds it.
-- If you will keep trying after a `conflict`, claim the key again with `wait: {}` about once a minute, so that the holder, and perhaps a person, can see that you are waiting. A heartbeat does not keep a wait alive. If you stop, call `withdraw_wait`. `claim_batch` records no wait: claim its `failedKey` alone with `wait`, and once granted, `release` it and claim the whole set again.
+- If you will keep trying after a `conflict`, make the same claim again (`claim` or `claim_batch`, the same keys) with `wait: {}` about once a minute, so that the holder, and perhaps a person, can see that you are waiting. A heartbeat does not keep a wait alive. If you stop, call `withdraw_wait`.
 - `state` lists `waits`. If one is `blockedBy` a lease of yours, another agent needs it: release it as soon as your work allows.
 - While you hold leases, call `heartbeat` about once a minute, and set `ttlSeconds` to cover the task.
 - When you claim, give `etaMinutes`, how long you expect to need. If that changes, give a new one with `heartbeat`. It is only an estimate and ends nothing, but whoever waits for you sees it. In a `conflict`, `etaInMs` is the holder's: negative means overdue, which does not free the file.

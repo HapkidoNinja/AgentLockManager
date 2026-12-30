@@ -84,6 +84,20 @@ describe("a ping", () => {
     expect(lines).toContain("north has waited 3 min for db:schema.");
   });
 
+  it("counts the other keys that an agent waits for at once (docs/issues/013)", () => {
+    const lines = read({ ...PING, holders: [{ ...HOLDER, key: PING.key }], waiters: [{ ...WAITER, moreKeys: 2 }, { ...third, moreKeys: 1 }, { ...third, agentId: "w3", name: "up", key: "db", moreKeys: 1, purpose: undefined }] });
+    expect(lines).toEqual([
+      "east and 2 others have waited up to 5 min for src/api/ and 2 more keys",
+      "west has it and was active 10 s ago.",
+      "west is doing: rename the API",
+      "east needs them for: add an endpoint",
+      "north has waited 3 min for src/api/ and 1 more key and needs them for: fix a typo",
+      "up has waited 3 min for db and 1 more key.",
+    ]);
+    const ended = { at: T, how: "granted" as const };
+    expect(read({ ...PING, kind: "resolved", holders: [], waiters: [{ ...WAITER, moreKeys: 2, ended }, { ...third, moreKeys: 1, ended }] })).toEqual(["east got src/api/ and 2 more keys after 5 min.", "north got it and 1 more key after 3 min."]);
+  });
+
   it("starts with the longest wait, and has one line for each of several", () => {
     const lines = read({ ...PING, holders: [{ ...HOLDER, key: PING.key }, { ...HOLDER, agentId: "h2", name: "south", purpose: undefined }], waiters: [WAITER, third, { ...third, agentId: "w3", name: "up", purpose: undefined, waitedMs: MIN }] });
     expect(lines).toEqual([

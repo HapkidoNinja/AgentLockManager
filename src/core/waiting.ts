@@ -3,8 +3,9 @@
 // Information only. Nothing here grants, orders, delays, refuses or ends a lease, and nothing that decides one reads it.
 // The engine runs every call in here so that a fault undoes only what this file did (CoordinationEngine.waiting).
 //
-// Two records. A wait is one agent asking for one key in one mode. A notice is one blockage a person is told about: it
-// exists from the moment its ping is first handed out, so a wait that ends before that leaves nothing to call off.
+// Two records. A wait is one agent asking for one key, or for several at once, in one mode. A notice is one blockage a
+// person is told about: it exists from the moment its ping is first handed out, so a wait that ends before that leaves
+// nothing to call off.
 // Sending is the adapter's: it takes the next message (take) and says how that went (settle).
 //
 // No Cloudflare imports: unit tests run this in Node.
@@ -52,6 +53,9 @@ export const WAIT_LIMITS = {
   /** Open waits of one agent, and of the workspace. */
   perAgent: 20,
   perWorkspace: 200,
+  /** Keys in those waits. Each is looked up on every commit while a message is due, and `state` lists them all. */
+  keysPerAgent: 200,
+  keysPerWorkspace: 1_000,
   /** Bounds on `pingAfterMs`, in the settings and in a claim. */
   minPingAfterMs: 30 * SECOND,
   maxPingAfterMs: 24 * HOUR,
@@ -114,7 +118,10 @@ export function readWaiting(stored: string | undefined): WaitingPolicy {
 export interface WaitRecord {
   id: string;
   agentId: string;
+  /** What it waits for. If that is several keys, the one that was refused when it last asked: the one to name to a person. */
   key: string;
+  /** Only if there are several: all of them, `key` included, in acquisition order. */
+  keys?: string[];
   mode: LeaseMode;
   purpose?: string;
   /** Only if the last ask gave one. */
@@ -197,19 +204,29 @@ export interface WaitHost {
   log(event: Omit<LedgerEvent, "ts">): void;
   policy(): WaitingPolicy;
   allowLocal: boolean;
-  sameKey(a: string, b: string): boolean;
-  /** Whether holding `lease` is what the wait was for. */
-  covers(lease: Lease, wait: Pick<WaitRecord, "key" | "mode">): boolean;
-  /** Reads the live leases once, and finds those of other agents in a wait's way, in acquisition order: what a claim's `conflict` is about. */
-  blockerFinder(): (wait: Pick<WaitRecord, "agentId" | "key" | "mode">) => Lease[];
+  /** The same for every spelling of a key. */
+  spelling(key: string): string;
+  /** The agent's live leases. */
+  heldBy(agentId: string): Lease[];
+  /** Whether holding `lease` is as good as holding `key` in `mode`. */
+  covers(lease: Lease, key: string, mode: LeaseMode): boolean;
+  /** Reads the live leases once, and finds those of other agents in the way of any of these keys, in acquisition order: what a claim's `conflict` is about. */
+  blockerFinder(): (wanted: { agentId: string; keys: string[]; mode: LeaseMode }) => Lease[];
   liveLeaseIds(): ReadonlySet<string>;
   leaseEndsAt(lease: Lease): number;
   contact(agentId: string): { state: ReachabilityState; lastContactAt?: number };
   agentName(agentId: string): string | undefined;
 }
 
-/** What was asked for, by whom. */
-type Asker = Pick<WaitRecord, "agentId" | "key" | "purpose"> & { mode?: LeaseMode };
+/** What was asked for, by whom: the keys that the agent does not hold yet, at least one, in acquisition order. */
+interface Asker {
+  agentId: string;
+  keys: string[];
+  /** The one that a `conflict` was about. */
+  refused?: string;
+  mode?: LeaseMode;
+  purpose?: string;
+}
 
 /** Something that is, or will be, due. */
 interface Due {
@@ -220,6 +237,7 @@ interface Due {
   notice?: NoticeRecord;
 }
 
+const keysOf = (w: Pick<WaitRecord, "key" | "keys">): string[] => w.keys ?? [w.key];
 const lapsesAt = (w: WaitRecord): number => w.askedAt + WAIT_LIMITS.lapseMs;
 const freshUntil = (w: WaitRecord): number => w.askedAt + WAIT_LIMITS.freshMs;
 const byAge = (a: WaitRecord, b: WaitRecord): number => a.since - b.since || (a.id < b.id ? -1 : 1);
@@ -246,7 +264,7 @@ class Board {
 
   blockers(w: WaitRecord): Lease[] {
     let leases = this.found.get(w.id);
-    if (!leases) this.found.set(w.id, (leases = (this.find ??= this.host.blockerFinder())(w)));
+    if (!leases) this.found.set(w.id, (leases = (this.find ??= this.host.blockerFinder())({ agentId: w.agentId, keys: keysOf(w), mode: w.mode })));
     return leases;
   }
   members(n: NoticeRecord): WaitRecord[] {
@@ -283,29 +301,44 @@ export class Waits {
     const known = this.refresh(req, ask);
     if (known) return this.replyTo(known);
     for (const w of this.store.listWaits()) if (lapsesAt(w) <= now) this.end(w, "lapsed");
-    if (this.store.waitsForAgent(req.agentId).length >= WAIT_LIMITS.perAgent) return { notRecorded: "agent_limit" };
-    if (this.store.listWaits().length >= WAIT_LIMITS.perWorkspace) return { notRecorded: "workspace_limit" };
-    const wait: WaitRecord = { id: this.host.newId(), agentId: req.agentId, key: req.key, mode: req.mode ?? "exclusive", since: now, askedAt: now, ...asked(req, ask) };
+    const full = (waits: WaitRecord[], most: number, mostKeys: number) =>
+      waits.length >= most || waits.reduce((n, w) => n + keysOf(w).length, req.keys.length) > mostKeys;
+    if (full(this.store.waitsForAgent(req.agentId), WAIT_LIMITS.perAgent, WAIT_LIMITS.keysPerAgent)) return { notRecorded: "agent_limit" };
+    if (full(this.store.listWaits(), WAIT_LIMITS.perWorkspace, WAIT_LIMITS.keysPerWorkspace)) return { notRecorded: "workspace_limit" };
+    const wait: WaitRecord = { id: this.host.newId(), agentId: req.agentId, mode: req.mode ?? "exclusive", since: now, askedAt: now, ...asked(req, ask) };
     this.store.putWait(wait);
     this.host.log({ event: "wait_started", agentId: wait.agentId, key: wait.key, mode: wait.mode, waitId: wait.id, detail: wait.purpose });
     return this.replyTo(wait);
   }
 
-  /** Notes that the agent asked again, if it has this wait. Writes no ledger row. Its purpose and limit are those of the last ask. */
+  /**
+   * Notes that the agent asked again, if it has a wait for these keys: the same ones, or some of them. The oldest such wait,
+   * if there are several. Its keys, purpose and limit become those of this ask. Writes no ledger row.
+   */
   refresh(req: Asker, ask: WaitAsk): WaitRecord | undefined {
     const now = this.host.now();
     const mode = req.mode ?? "exclusive";
-    const known = this.store.waitsForAgent(req.agentId).find((w) => w.mode === mode && lapsesAt(w) > now && this.host.sameKey(w.key, req.key));
+    const { spelling } = this.host;
+    const wanted = req.keys.map(spelling);
+    const known = this.store.waitsForAgent(req.agentId).sort(byAge).find((w) => {
+      if (w.mode !== mode || lapsesAt(w) <= now) return false;
+      const keys = new Set(keysOf(w).map(spelling));
+      return wanted.every((k) => keys.has(k));
+    });
     if (!known) return undefined;
-    const { purpose: _purpose, pingAfterMs: _limit, ...rest } = known;
-    const wait: WaitRecord = { ...rest, askedAt: now, ...asked(req, ask) };
+    const { key, keys: _keys, purpose: _purpose, pingAfterMs: _limit, ...rest } = known;
+    const refused = req.refused ?? req.keys.find((k) => spelling(k) === spelling(key));
+    const wait: WaitRecord = { ...rest, askedAt: now, ...asked({ ...req, refused }, ask) };
     this.store.putWait(wait);
     return wait;
   }
 
-  /** An agent got a lease, however that came about: ends the waits it covers. */
-  granted(lease: Lease): void {
-    for (const w of this.store.waitsForAgent(lease.agentId)) if (this.host.covers(lease, w)) this.end(w, "granted");
+  /** An agent got a lease, however that came about: ends its waits for which it now holds everything. */
+  granted(agentId: string): void {
+    const waits = this.store.waitsForAgent(agentId);
+    if (waits.length === 0) return;
+    const held = this.host.heldBy(agentId);
+    for (const w of waits) if (keysOf(w).every((key) => held.some((l) => this.host.covers(l, key, w.mode)))) this.end(w, "granted");
   }
 
   /** False if the agent has no such wait, or no longer. Another agent's wait is no such wait. */
@@ -343,7 +376,7 @@ export class Waits {
     return board.waits.filter((w) => lapsesAt(w) > now).map((w) => {
       const { id: _id, since: _since, ...times } = this.replyTo(w);
       return {
-        id: w.id, agentId: w.agentId, key: w.key, mode: w.mode,
+        id: w.id, agentId: w.agentId, key: w.key, ...(w.keys ? { keys: w.keys } : {}), mode: w.mode,
         ...(w.purpose !== undefined ? { purpose: w.purpose } : {}),
         since: w.since, askedAt: w.askedAt, ...times,
         blockedBy: board.blockers(w).map((l) => ({ leaseId: l.id, agentId: l.agentId, key: l.key, mode: l.mode })),
@@ -380,7 +413,7 @@ export class Waits {
     const full = n.ended.length >= WAIT_LIMITS.listed;
     const next: NoticeRecord = {
       ...n,
-      ended: full ? n.ended : [...n.ended, { agentId: w.agentId, key: w.key, mode: w.mode, since: w.since, askedAt: w.askedAt, ended: { at, how } }],
+      ended: full ? n.ended : [...n.ended, { agentId: w.agentId, ...named(w), mode: w.mode, since: w.since, askedAt: w.askedAt, ended: { at, how } }],
       endedMore: n.endedMore + (full ? 1 : 0),
     };
     if (this.store.listWaits().some((other) => other.noticeId === n.id)) this.store.putNotice(next);
@@ -560,12 +593,12 @@ export class Waits {
 
   /** Who a message names, as things are now. */
   private people(n: NoticeRecord, kind: NoticeKind, now: number): Pick<WaitNotice, "holders" | "moreHolders" | "waiters" | "moreWaiters"> {
-    const named = (agentId: string) => {
+    const called = (agentId: string) => {
       const name = this.host.agentName(agentId);
       return { agentId, ...(name !== undefined ? { name } : {}) };
     };
     if (kind === "resolved") {
-      const waiters = n.ended.map(({ agentId, ...w }): NoticeWaiter => ({ ...named(agentId), ...w, waitedMs: Math.max(0, w.ended!.at - w.since) }));
+      const waiters = n.ended.map(({ agentId, ...w }): NoticeWaiter => ({ ...called(agentId), ...w, waitedMs: Math.max(0, w.ended!.at - w.since) }));
       return { holders: [], moreHolders: 0, waiters, moreWaiters: n.endedMore };
     }
     const board = new Board(this.store, this.host);
@@ -574,12 +607,12 @@ export class Waits {
     const holders = [...leases.values()].map((l): NoticeHolder => {
       const { state, lastContactAt } = this.host.contact(l.agentId);
       return {
-        ...named(l.agentId), key: l.key, mode: l.mode, ...(l.purpose !== undefined ? { purpose: l.purpose } : {}),
+        ...called(l.agentId), key: l.key, mode: l.mode, ...(l.purpose !== undefined ? { purpose: l.purpose } : {}),
         leaseEndsAt: this.host.leaseEndsAt(l), ...(l.etaAt !== undefined ? { etaAt: l.etaAt } : {}), reachability: state, ...(lastContactAt !== undefined ? { lastContactAt } : {}), silent: state === "dark",
       };
     });
     const waiters = waits.map((w): NoticeWaiter => ({
-      ...named(w.agentId), key: w.key, mode: w.mode, ...(w.purpose !== undefined ? { purpose: w.purpose } : {}),
+      ...called(w.agentId), ...named(w), mode: w.mode, ...(w.purpose !== undefined ? { purpose: w.purpose } : {}),
       since: w.since, askedAt: w.askedAt, waitedMs: Math.max(0, now - w.since),
     }));
     const { listed } = WAIT_LIMITS;
@@ -707,13 +740,25 @@ export function overlapFinder(areas: (PathPattern | string)[]): (wanted: PathPat
     if (typeof wanted === "string") return plain.get(wanted) ?? [];
     const near = [...(below.get(start(wanted)) ?? [])];
     for (let d = 0; d <= depth(wanted); d++) near.push(...(at.get(start(wanted, d)) ?? []));
-    return near.filter((i) => pathsOverlap(areas[i] as PathPattern, wanted)).sort((a, b) => a - b);
+    return near.filter((i) => sameStart(areas[i] as PathPattern, wanted) && pathsOverlap(areas[i] as PathPattern, wanted)).sort((a, b) => a - b);
   };
 }
 
+/** Whether the literal start of one path is the start of the other's. Cheap, and without it they cannot overlap. */
+function sameStart(a: PathPattern, b: PathPattern): boolean {
+  const [short, long] = a.literalPrefix.length < b.literalPrefix.length ? [a.literalPrefix, b.literalPrefix] : [b.literalPrefix, a.literalPrefix];
+  for (let i = short.length - 1; i >= 0; i--) if (short[i] !== long[i]) return false; // names differ at the end more often
+  return true;
+}
+
+/** What a notice says that a wait is for: one key, and how many more. A notice can have many waits, and a wait many keys. */
+function named(w: WaitRecord): Pick<NoticeWaiter, "key" | "moreKeys"> {
+  return { key: w.key, ...(w.keys ? { moreKeys: w.keys.length - 1 } : {}) };
+}
+
 /** The parts of a wait that follow the last ask. */
-function asked(req: Asker, ask: WaitAsk): Pick<WaitRecord, "purpose" | "pingAfterMs"> {
-  return { ...(req.purpose !== undefined ? { purpose: req.purpose } : {}), ...(ask.pingAfterMs !== undefined ? { pingAfterMs: ask.pingAfterMs } : {}) };
+function asked(req: Asker, ask: WaitAsk): Pick<WaitRecord, "key" | "keys" | "purpose" | "pingAfterMs"> {
+  return { key: req.refused ?? req.keys[0], ...(req.keys.length > 1 ? { keys: req.keys } : {}), ...(req.purpose !== undefined ? { purpose: req.purpose } : {}), ...(ask.pingAfterMs !== undefined ? { pingAfterMs: ask.pingAfterMs } : {}) };
 }
 
 /** What became of a ping, for the ledger. */

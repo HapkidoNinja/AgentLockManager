@@ -4,7 +4,7 @@
 //   alm claim migrations --ttl 10m -- npm run migrate    hold a lease while a command runs
 //   alm claim path:src/api/ --purpose "refactor"          one claim, no command (prints the lease)
 //   alm claim migrations --wait 20m --ping-after 2m       keeps asking while it is held, and says it is waiting
-//   alm claim path:README.md path:docs/design.md          several keys: one batch claim, all or none
+//   alm claim path:README.md path:docs/design.md          several keys: one batch claim, all or none (--wait works too)
 //   alm sort path:README.md path:docs/design.md           the keys in the service's acquisition order
 //   alm heartbeat [--eta 10m] | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
@@ -29,7 +29,7 @@
 import { DOCTOR_CHECKS, formatDoctor, runDoctor } from "./doctor.ts";
 import { runPreToolUseHook, runSessionEndHook } from "./hook.ts";
 import { markedKey, visibleJson } from "../core/visible.ts";
-import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseHolder, type LeaseMode, type RefusalReason, type TakeoverResult } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type BatchClaimResult, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseHolder, type LeaseMode, type RefusalReason, type TakeoverResult, type WaitNotRecorded } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -54,7 +54,7 @@ export const USAGE = `alm: client for Agent Lock Manager
 Usage:
   alm --version
   alm claim <key> [--ttl 10m] [--eta 25m] [--mode exclusive|shared] [--purpose text] [--wait 30s [--ping-after 2m]] [--heartbeat 30s] [-- command args...]
-  alm claim <key> <key>... [--ttl 10m] [--eta 25m] [--mode exclusive|shared] [--purpose text]
+  alm claim <key> <key>... [--ttl 10m] [--eta 25m] [--mode exclusive|shared] [--purpose text] [--wait 30s [--ping-after 2m]]
   alm sort <key>...
   alm heartbeat [--eta 10m]
   alm release <leaseId>
@@ -80,7 +80,7 @@ is how long you may be kept waiting before that (the workspace's setting when le
 it never ends a lease. heartbeat --eta changes it, for all your leases; one that cannot be used
 is ignored, with a note on stderr, and the leases are refreshed all the same.
 claim with several keys (and no command) is one batch claim: the service sorts the keys into its
-acquisition order and grants all or none. sort prints keys in that order, one per line.
+acquisition order and grants all or none, also with --wait: one wait for all of them. sort prints keys in that order, one per line.
 fence asks the service whether a write to <key> may go ahead under <token>. Inside such a
 command, the key defaults to ALM_RESOURCE_KEY and the token to ALM_FENCING_TOKEN.
 report-refused is for a resource that refused a write: it reports the token the writer presented, for
@@ -154,7 +154,10 @@ function parseArgs(argv: string[]): Parsed {
       const [name, inline] = arg.slice(2).split(/=(.*)/s, 2);
       if (BOOLEAN_FLAGS.has(name)) flags.set(name, true);
       else if (VALUE_FLAGS.has(name)) {
-        const value = inline ?? argv[++i];
+        // An estimate is never worth more than the leases, so "--eta $X" with an empty X must not stop a heartbeat, nor take
+        // the next option for its value. Each command says what a missing one means (duration).
+        const missing = name === "eta" && inline === undefined && (argv[i + 1] ?? "--").startsWith("--");
+        const value = missing ? true : (inline ?? argv[++i]);
         if (value === undefined) throw new UsageError(`--${name} needs a value.`);
         flags.set(name, value);
       } else throw new UsageError(`Unknown option --${name}.`);
@@ -216,14 +219,10 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
       case "claim": {
         const key = need(p.positional[0], "a resource key");
         const options = claimOptions(p.flags);
-        if (p.positional.length > 1) {
+        const batch = p.positional.length > 1;
+        if (batch) {
           if (p.rest !== undefined) throw new UsageError("With -- command, claim one key. To hold several keys, claim them without a command (all or none) and release each lease when done.");
-          if (p.flags.has("wait") || p.flags.has("ping-after") || p.flags.has("heartbeat")) throw new UsageError("--wait, --ping-after and --heartbeat are for one key; a batch claim is one attempt.");
-          const result = await client.claimBatch(p.positional, options, io.signal);
-          out(result);
-          if (result.status === "granted") return 0;
-          if (result.status !== "unknown_agent") io.stderr(`alm: nothing claimed: ${result.failedKey}: ${describeRefusal(result)}\n`);
-          return 3;
+          if (p.flags.has("heartbeat")) throw new UsageError("--heartbeat is for one key, held while a command runs.");
         }
         const wait = str(p.flags.get("wait"));
         const waitMs = wait ? parseDuration(wait) : undefined;
@@ -234,12 +233,22 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
           waitMs,
           pingAfterMs: pingAfter === undefined ? undefined : parseDuration(pingAfter),
           signal: io.signal,
-          onNotified: () => io.stderr(`alm: a person was notified about what is blocking ${key}\n`),
+          onNotified: () => io.stderr(`alm: a person was notified about what is blocking ${batch ? "these keys" : key}\n`),
+          onNotRecorded: (reason: WaitNotRecorded) =>
+            io.stderr(`alm: your wait for ${batch ? "these keys" : key} is not on record, so nobody sees it or is told: ${NOT_RECORDED[reason] ?? "the service gave no known reason"}. alm keeps asking until the time is up.\n`),
         };
+        // The wait is over once there is an answer to print, so what is printed is the same as without one.
+        const print = (result: ClaimResult | BatchClaimResult) => out({ ...result, wait: undefined, alreadyHeld: undefined });
+        if (batch) {
+          const result = await client.claimBatchAndWait(p.positional, { ...options, ...waiting });
+          print(result);
+          if (result.status === "granted") return 0;
+          if (result.status !== "unknown_agent") io.stderr(`alm: nothing claimed: ${result.failedKey}: ${describeRefusal(result)}\n`);
+          return 3;
+        }
         if (p.rest === undefined) {
           const result = await client.claimAndWait(key, { ...options, ...waiting });
-          // The wait is over by now, so it is not part of what is printed.
-          out(result.status === "conflict" ? { ...result, wait: undefined } : result);
+          print(result);
           return result.status === "granted" ? 0 : 3;
         }
         if (p.rest.length === 0) throw new UsageError("Give a command after --.");
@@ -433,7 +442,8 @@ function claimOptions(flags: Map<string, string | true>): ClaimOptions {
 }
 
 function duration(flags: Map<string, string | true>, name: string): number | undefined {
-  const text = str(flags.get(name));
+  const text = flags.get(name);
+  if (text === true || text === "") throw new UsageError(`--${name} needs a value.`);
   return text === undefined ? undefined : parseDuration(text);
 }
 
@@ -486,6 +496,13 @@ function finish({ etaInMs }: LeaseHolder): string {
   const time = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
   return etaInMs >= 0 ? ` (expects to be done in ${time})` : ` (overdue: expected to be done ${time} ago)`;
 }
+
+/** Why a wait is not on record. The numbers are the service's (docs/design.md "Waiting limits"), and may change there. */
+const NOT_RECORDED: Record<WaitNotRecorded, string> = {
+  agent_limit: "this agent has too many open waits, or too many keys in them",
+  workspace_limit: "the workspace has too many open waits, or too many keys in them",
+  error: "the service had a fault with it",
+};
 
 /** One line on why a claim (single or batch) was refused, from fields the service controls. */
 function describeRefusal(r: Exclude<ClaimResult, { status: "granted" }>): string {

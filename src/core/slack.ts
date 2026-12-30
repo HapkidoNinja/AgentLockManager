@@ -74,7 +74,7 @@ function ping(n: WaitNotice): Line[] {
   const waited = lasted(first.waitedMs);
   const alone = n.holders.length + n.moreHolders === 1;
   return [
-    [...call(first), bold(besides > 0 ? ` and ${n.moreWaiters > 0 ? "at least " : ""}${besides} ${besides > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quoteKey(first.key)],
+    [...call(first), bold(besides > 0 ? ` and ${n.moreWaiters > 0 ? "at least " : ""}${besides} ${besides > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quoteKey(first.key), ...more(first, bold)],
     ...holders.flatMap((h): Line[] => {
       const state = [...call(h), say(" has "), ...it(h.key, first.key), say(contact(h, n.at, alone))];
       if (h.purpose === undefined) return [state];
@@ -82,10 +82,10 @@ function ping(n: WaitNotice): Line[] {
       return alone ? [state, [...call(h), say(" is doing: "), ...doing]] : [[...state, say(" Doing: "), ...doing]];
     }),
     ...rest(n.holders.length + n.moreHolders, "lease"),
-    ...(first.purpose === undefined ? [] : [[...call(first), say(" needs it for: "), ...quote(first.purpose, SLACK_LIMITS.text)]]),
+    ...(first.purpose === undefined ? [] : [[...call(first), say(` needs ${first.moreKeys ? "them" : "it"} for: `), ...quote(first.purpose, SLACK_LIMITS.text)]]),
     ...others.map((w): Line => [
-      ...call(w), say(` has waited ${lasted(w.waitedMs)}`), ...(w.key === first.key ? [] : [say(" for "), ...quoteKey(w.key, SLACK_LIMITS.text)]),
-      ...(w.purpose === undefined ? [say(".")] : [say(" and needs it for: "), ...quote(w.purpose, SLACK_LIMITS.text)]),
+      ...call(w), say(` has waited ${lasted(w.waitedMs)}`), ...(w.key === first.key && !w.moreKeys ? [] : [say(" for "), ...quoteKey(w.key, SLACK_LIMITS.text), ...more(w)]),
+      ...(w.purpose === undefined ? [say(".")] : [say(` and needs ${w.moreKeys ? "them" : "it"} for: `), ...quote(w.purpose, SLACK_LIMITS.text)]),
     ]),
     ...rest(n.waiters.length + n.moreWaiters, "wait"),
   ];
@@ -113,8 +113,8 @@ function resolved(n: WaitNotice): Line[] {
   const how = (w: NoticeWaiter) => (w.ended?.how === "granted" ? " got " : " stopped waiting for ");
   const after = (w: NoticeWaiter) => say(` after ${lasted(w.waitedMs)}.`);
   return [
-    [...call(first), bold(how(first)), ...quoteKey(first.key), after(first)],
-    ...others.map((w): Line => [...call(w), say(how(w)), ...it(w.key, first.key), after(w)]),
+    [...call(first), bold(how(first)), ...quoteKey(first.key), ...more(first, bold), after(first)],
+    ...others.map((w): Line => [...call(w), say(how(w)), ...it(w.key, first.key), ...more(w), after(w)]),
     ...rest(n.waiters.length + n.moreWaiters, "wait"),
   ];
 }
@@ -127,6 +127,9 @@ function rest(all: number, what: "lease" | "wait"): Line[] {
 
 /** "it" is what the first line names. Another key, such as a directory that holds the file, is written out. */
 const it = (key: string, first: string): Inline[] => (key === first ? [say("it")] : quoteKey(key, SLACK_LIMITS.text));
+
+/** What else a wait is for. All of it or nothing, so one count will do: the key that is named is the one that was refused. */
+const more = (w: NoticeWaiter, as = say): Inline[] => (w.moreKeys ? [as(` and ${w.moreKeys} more ${w.moreKeys > 1 ? "keys" : "key"}`)] : []);
 
 const say = (text: string): SlackText => ({ type: "text", text });
 const bold = (text: string): SlackText => ({ type: "text", text, style: { bold: true } });

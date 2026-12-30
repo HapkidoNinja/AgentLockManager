@@ -1,8 +1,8 @@
 import { describe, expect, it as vitestIt } from "vitest";
-import { CoordinationEngine, EXPIRY_RETRY_MS, WAIT_RETRY_MS, type ClaimRequest } from "../src/core/engine";
+import { CoordinationEngine, EXPIRY_RETRY_MS, WAIT_RETRY_MS, type BatchClaimRequest, type ClaimRequest } from "../src/core/engine";
 import { InputError } from "../src/core/limits";
 import type { Store } from "../src/core/store";
-import type { ClaimResult, Lease, LeaseMode, NoticeKind, NoticeMessage, NoticeOutcome, WaitAsk, WaitReply } from "../src/core/types";
+import type { BatchClaimResult, ClaimResult, Lease, LeaseMode, NoticeKind, NoticeMessage, NoticeOutcome, WaitAsk, WaitReply } from "../src/core/types";
 import { DEFAULT_WAITING, WAIT_LIMITS, type WaitStore } from "../src/core/waiting";
 
 /**
@@ -71,6 +71,17 @@ export function waitingSuite(
     const w = reply(agentId, key, ask, more);
     if ("notRecorded" in w) throw new Error(`not recorded: ${w.notRecorded}`);
     return w;
+  };
+  const claimAll = (agentId: string, keys: string[], more: Partial<BatchClaimRequest> = {}): BatchClaimResult => {
+    const r = engine.claimBatch({ agentId, keys, nonce: nonce(), ...more });
+    engine.expireStale();
+    return r;
+  };
+  /** As `wait`, for several keys at once. */
+  const waitAll = (agentId: string, keys: string[], ask: WaitAsk = {}, more: Partial<BatchClaimRequest> = {}): Recorded => {
+    const r = claimAll(agentId, keys, { wait: ask, ...more });
+    if (r.status !== "conflict" || !r.wait || "notRecorded" in r.wait) throw new Error(`no wait: ${JSON.stringify(r)}`);
+    return r.wait;
   };
   /** Lets time pass while these agents keep asking, about once a minute. */
   const keepAsking = (ms: number, ...asks: [agentId: string, key: string, ask?: WaitAsk, more?: Partial<ClaimRequest>][]) => {
@@ -165,9 +176,8 @@ export function waitingSuite(
       expect(events("wait_started")).toEqual([]);
     });
 
-    itClean("is not created by a batch claim, an escalation or a takeover", () => {
+    itClean("is not created by an escalation or a takeover", () => {
       const lease = hold(a, "db");
-      expect(engine.claimBatch({ agentId: b, keys: ["db"], nonce: nonce(), wait: {} } as any)).toMatchObject({ status: "conflict" });
       expect(engine.takeover({ agentId: b, leaseId: lease.id, nonce: nonce() })).toMatchObject({ status: "denied" });
       expect(engine.escalate({ agentId: b, reason: "force-push", nonce: nonce() })).toMatchObject({ status: "pending" });
       expect(waits()).toEqual([]);
@@ -225,6 +235,300 @@ export function waitingSuite(
       expect(r).not.toHaveProperty("wait");
       expect(claim(c, "db", { wait: {} }).status).toBe("escalated");
       expect(waits()).toEqual([expect.objectContaining({ agentId: b, askedAt: clock })]);
+    });
+  });
+
+  // Issue 013, part 2: one wait for the whole set.
+  describe("a batch that waits", () => {
+    const shown = () => waits().map((w) => [w.agentId, w.key, w.keys]);
+
+    itClean("has one wait for all its keys, which names the one that was refused and every lease in the way", () => {
+      const [db, docs] = [hold(a, "db"), hold(c, "docs")];
+      clock += SEC;
+      const r = claimAll(b, ["path:src/", "docs", "deploy", "db"], { wait: {}, purpose: "release" });
+      if (r.status !== "conflict") throw new Error(r.status);
+      const order = ["path:src/", "db", "deploy", "docs"]; // paths have rank 0
+      expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], failedKey: "db", order, wait: { id: expect.any(String), since: clock, lapsesAt: clock + LAPSE } });
+      expect(waits()).toEqual([
+        {
+          id: (r.wait as Recorded).id, agentId: b, key: "db", keys: order, mode: "exclusive", purpose: "release", since: clock, askedAt: clock, lapsesAt: clock + LAPSE,
+          blockedBy: [{ leaseId: db.id, agentId: a, key: "db", mode: "exclusive" }, { leaseId: docs.id, agentId: c, key: "docs", mode: "exclusive" }],
+        },
+      ]);
+      expect(store.leasesForAgent(b)).toEqual([]); // all or none, as before
+      expect(events().slice(-2)).toEqual([
+        expect.objectContaining({ event: "claim_denied", agentId: b, key: "db", detail: "conflict; batch of 4: nothing granted" }),
+        expect.objectContaining({ event: "wait_started", agentId: b, key: "db", mode: "exclusive", waitId: (r.wait as Recorded).id, detail: "release" }),
+      ]);
+    });
+
+    itClean("of one key, or of one key twice, is the wait of a single claim", () => {
+      engine.updateSettings({ pathCase: "insensitive" });
+      hold(a, "path:src/");
+      const w = waitAll(b, ["path:src/a.ts", "path:src/A.ts"]);
+      expect(shown()).toEqual([[b, "path:src/a.ts", undefined]]);
+      expect(wait(b, "path:src/a.ts").id).toBe(w.id);
+      expect(waitAll(b, ["path:SRC/A.ts"]).id).toBe(w.id);
+    });
+
+    itClean("declares nothing without `wait`, and its reply is what it always was", () => {
+      hold(a, "db");
+      expect(claimAll(b, ["db", "docs"])).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a })], failedKey: "db", order: ["db", "docs"] });
+      expect(claimAll(b, ["db", "docs"], { wait: null as any })).not.toHaveProperty("wait");
+      expect(waits()).toEqual([]);
+    });
+
+    itClean("keeps its wait when it asks for the same keys, in any order and spelling, and follows the last ask", () => {
+      engine.updateSettings({ pathCase: "insensitive" });
+      const db = hold(a, "db");
+      hold(c, "docs");
+      const first = waitAll(b, ["path:src/A.ts", "db", "docs"], { pingAfterMs: MIN }, { purpose: "one" });
+      const rows = events("wait_started", "wait_ended").length;
+      clock += 90 * SEC;
+      release(db);
+      const again = waitAll(b, ["docs", "path:SRC/a.ts", "db"], {}, { purpose: "two" });
+      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE });
+      expect(waits()).toEqual([expect.objectContaining({ id: first.id, key: "docs", keys: ["path:SRC/a.ts", "db", "docs"], purpose: "two", since: T0, askedAt: clock })]);
+      expect(events("wait_started", "wait_ended")).toHaveLength(rows);
+    });
+
+    itClean("keeps it for fewer keys, and starts another for a new key or another mode", () => {
+      hold(a, "db");
+      const all = waitAll(b, ["db", "deploy", "docs"]);
+      clock += MIN;
+      expect(waitAll(b, ["db", "docs"])).toMatchObject({ id: all.id, since: T0 });
+      expect(shown()).toEqual([[b, "db", ["db", "docs"]]]);
+      expect(wait(b, "db")).toMatchObject({ id: all.id, since: T0 }); // a single claim, too
+      expect(shown()).toEqual([[b, "db", undefined]]);
+      const more = waitAll(b, ["db", "deploy"]);
+      expect(more).toMatchObject({ since: clock });
+      expect(waitAll(b, ["db", "deploy"], {}, { mode: "shared" }).id).not.toBe(more.id);
+      expect(new Set(waits().map((w) => w.id)).size).toBe(3);
+    });
+
+    itClean("goes on with the oldest wait that has all the keys, whoever has another", () => {
+      hold(a, "db");
+      waitAll(c, ["db", "deploy", "docs"]);
+      clock += SEC;
+      const old = waitAll(b, ["db", "deploy"]);
+      clock += SEC;
+      const young = waitAll(b, ["db", "docs"]);
+      expect(wait(b, "db").id).toBe(old.id);
+      expect(waitAll(b, ["db", "docs"]).id).toBe(young.id);
+      expect(waits()).toHaveLength(3);
+    });
+
+    itClean("waits only for what the agent does not hold", () => {
+      hold(b, "db", { mode: "shared" });
+      hold(a, "docs");
+      const w = waitAll(b, ["db", "deploy", "docs"]); // db is an upgrade, which nobody waits for
+      expect(shown()).toEqual([[b, "docs", ["deploy", "docs"]]]);
+      hold(b, "deploy");
+      expect(shown()).toEqual([[b, "docs", ["deploy", "docs"]]]); // as it was last asked for
+      expect(waitAll(b, ["deploy", "docs"]).id).toBe(w.id);
+      expect(shown()).toEqual([[b, "docs", undefined]]);
+    });
+
+    itClean("is only created by conflict", () => {
+      engine.defineResource({ key: "readonly", rank: 40, modes: ["shared"] });
+      hold(a, "db", { mode: "shared" });
+      hold(b, "db", { mode: "shared" });
+      hold(c, "docs");
+      const results = [
+        claimAll(b, ["db", "docs"], { wait: {} }), // an upgrade
+        claimAll(c, ["db", "deploy"], { wait: {} }), // holds docs, which sorts after them
+        claimAll(d, ["docs", "nothing"], { wait: {} }),
+        claimAll(d, ["docs", "path:../x"], { wait: {} }),
+        claimAll(d, ["readonly"], { wait: {} }),
+        claimAll("nobody", ["db", "docs"], { wait: {} }),
+        claimAll(d, ["path:src/", "deploy"], { wait: {} }),
+      ];
+      expect(results.map((r) => r.status)).toEqual(["upgrade_conflict", "rank_violation", "unknown_resource", "invalid_key", "mode_not_allowed", "unknown_agent", "granted"]);
+      for (const r of results) expect(r).not.toHaveProperty("wait");
+      expect(events("wait_started")).toEqual([]);
+    });
+
+    itClean("goes on, but does not start, while a workspace escalation refuses its claims", () => {
+      hold(a, "docs");
+      const w = waitAll(b, ["db", "deploy", "docs"]);
+      expect(engine.escalate({ agentId: d, reason: "restore", nonce: nonce() })).toMatchObject({ status: "pending" });
+      clock += MIN;
+      const r = claimAll(b, ["db", "docs"], { wait: {} });
+      expect(r).toMatchObject({ status: "escalated", failedKey: "db" });
+      expect(r).not.toHaveProperty("wait");
+      expect(claimAll(c, ["db", "docs"], { wait: {} }).status).toBe("escalated");
+      expect(waits()).toEqual([expect.objectContaining({ id: w.id, agentId: b, key: "docs", keys: ["db", "docs"], askedAt: clock })]); // docs is still what is held
+      claimAll(b, ["db"], { wait: {} });
+      expect(shown()).toEqual([[b, "db", undefined]]);
+    });
+
+    itClean("is not touched by a replayed nonce, which returns the stored reply", () => {
+      const lease = hold(a, "db");
+      const req = { agentId: b, keys: ["db", "docs"], nonce: "same", wait: {} };
+      const first = engine.claimBatch(req);
+      expect(first).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
+      clock += MIN;
+      release(lease);
+      expect(engine.claimBatch(req)).toEqual(first);
+      expect(waits()).toEqual([expect.objectContaining({ askedAt: T0 })]);
+      expect(events("wait_started")).toHaveLength(1);
+    });
+
+    itClean("ends as granted once the agent has all of it, however it came by it", () => {
+      const lease = hold(a, "db");
+      waitAll(b, ["db", "docs"]);
+      clock += 30 * SEC;
+      release(lease);
+      expect(claimAll(b, ["db", "deploy", "docs"]).status).toBe("granted"); // without `wait`
+      expect(events("wait_ended")).toEqual([expect.objectContaining({ agentId: b, key: "db", detail: "granted after 30s" })]);
+
+      const src = hold(a, "path:src/");
+      waitAll(c, ["path:lib/x.ts", "path:src/a.ts"]);
+      hold(c, "path:lib/");
+      expect(waits()).toHaveLength(1);
+      clock += 4 * MIN;
+      expect(engine.takeover({ agentId: c, leaseId: src.id, probeConfirmedFree: true, nonce: nonce() }).status).toBe("granted");
+      expect(waits()).toEqual([]);
+      expect(ends()).toEqual(["granted", "granted"]);
+    });
+
+    itClean("does not end with a part, with a shared lease for an exclusive wait, or with leases it has given back", () => {
+      const lease = hold(a, "docs");
+      waitAll(b, ["db", "docs"]);
+      release(lease);
+      release(hold(b, "db"));
+      const docs = hold(b, "docs");
+      expect(waits()).toHaveLength(1);
+      release(docs);
+      const shared = claimAll(b, ["db", "docs"], { mode: "shared" });
+      expect(waits()).toHaveLength(1);
+      if (shared.status === "granted") shared.leases.forEach(release);
+      hold(b, "db");
+      expect(waits()).toHaveLength(1);
+      hold(b, "docs");
+      expect(waits()).toEqual([]);
+      expect(ends()).toEqual(["granted"]);
+    });
+
+    itClean("ends whole when it is withdrawn, lapses, or its agent signs off or is revoked", () => {
+      hold(a, "db");
+      const keys = ["db", "docs"];
+      expect(engine.withdrawWait(b, waitAll(b, keys).id)).toEqual({ withdrawn: true });
+      waitAll(b, keys);
+      clock += LAPSE;
+      engine.expireStale();
+      waitAll(b, keys);
+      engine.signOff(b);
+      waitAll(c, keys);
+      engine.revokeAgent(c);
+      expect(waits()).toEqual([]);
+      expect(ends()).toEqual(["withdrawn", "lapsed", "withdrawn", "revoked"]);
+    });
+
+    itClean("is blocked by exactly the leases that overlap one of its keys in a conflicting mode, whatever the paths", () => {
+      let x = 11;
+      const random = (max: number) => (x = (Math.imul(x, 1_103_515_245) + 12_345) >>> 0) % 65_536 % max;
+      const word = () => ["a", "b", "ab", "a*", "?", "*", "**"][random(7)];
+      const path = () => `path:${Array.from({ length: 1 + random(9) }, () => (random(3) ? "a" : word())).join("/")}${random(3) ? "" : "/"}`;
+      const sample = hold(a, "path:sample");
+      let [compared, several] = [0, 0];
+      for (let round = 0; round < 8; round++) {
+        const placed = Array.from({ length: 30 }, (_, i): Lease => ({ ...sample, id: `r${round}-${i}`, agentId: random(4) ? a : c, key: path(), mode: random(3) ? "shared" : "exclusive" }));
+        placed.forEach((l) => store.putLease(l));
+        for (let i = 0; i < 10; i++) {
+          const [keys, mode]: [string[], LeaseMode] = [Array.from({ length: 2 + random(3) }, path), random(2) ? "shared" : "exclusive"];
+          const r = claimAll(d, keys, { wait: {}, mode });
+          if (r.status === "granted") r.leases.forEach(release);
+          if (r.status !== "conflict" || !r.wait || "notRecorded" in r.wait) continue;
+          const id = r.wait.id;
+          const expected = new Set(keys.flatMap((key) => engine.holders(key)).filter((l) => mode === "exclusive" || l.mode === "exclusive").map((l) => l.id));
+          const blockedBy = waits().find((w) => w.id === id)!.blockedBy.map((l) => l.leaseId);
+          expect(blockedBy.length).toBe(expected.size); // each once
+          expect(new Set(blockedBy)).toEqual(expected);
+          compared++;
+          if (expected.size > r.holders.length) several++;
+        }
+        placed.forEach((l) => store.deleteLease(l.id));
+        clock += LAPSE;
+        engine.expireStale();
+      }
+      expect(compared).toBeGreaterThan(40);
+      expect(several).toBeGreaterThan(5); // the reply names the holders of one key, the wait those of all
+    });
+
+    itClean("is told to a person once, by the key that was refused and how many more, and called off the same way", () => {
+      address();
+      const [db, docs] = [hold(a, "db"), hold(c, "docs")];
+      const keys = ["db", "deploy", "docs"];
+      waitAll(b, keys, {}, { purpose: "release" });
+      wait(d, "docs");
+      for (let t = 0; t < PING; t += MIN) {
+        clock += MIN;
+        waitAll(b, keys, {}, { purpose: "release" });
+        wait(d, "docs");
+      }
+      const ping = deliver();
+      expect(ping).toMatchObject({ key: "db", holders: [{ agentId: a, key: "db" }, { agentId: c, key: "docs" }] });
+      expect(ping.waiters).toEqual([
+        { agentId: b, name: "b", key: "db", moreKeys: 2, mode: "exclusive", purpose: "release", since: T0, askedAt: clock, waitedMs: PING },
+        { agentId: d, name: "d", key: "docs", mode: "exclusive", since: T0, askedAt: clock, waitedMs: PING },
+      ]);
+      expect(engine.takeNotice()).toBeUndefined(); // one blockage, though two leases are in the way
+      release(db);
+      waitAll(b, keys);
+      release(docs);
+      expect(claimAll(b, keys).status).toBe("granted");
+      engine.withdrawWait(d, waits()[0].id);
+      expect(deliver("resolved").waiters).toEqual([
+        expect.objectContaining({ agentId: b, key: "docs", moreKeys: 2, ended: { at: clock, how: "granted" } }),
+        expect.objectContaining({ agentId: d, key: "docs", ended: { at: clock, how: "withdrawn" } }),
+      ]);
+    });
+
+    itClean("takes the same `wait` as a claim, and nothing happens if it is wrong", () => {
+      hold(a, "db");
+      const before = events().length;
+      for (const bad of [true, "5m", [], { pingAfterMs: 1 }, { since: 1 }, { keys: ["db"] }]) {
+        expect(() => engine.claimBatch({ agentId: b, keys: ["db", "docs"], nonce: nonce(), wait: bad as any }), JSON.stringify(bad)).toThrow(InputError);
+      }
+      expect(events()).toHaveLength(before);
+    });
+  });
+
+  describe("a grant to a claim that waits", () => {
+    itClean("says which of its leases the agent held before", () => {
+      const got = (r: ClaimResult | BatchClaimResult) => {
+        if (r.status !== "granted") throw new Error(r.status);
+        const leases = "lease" in r ? [r.lease] : r.leases;
+        return [leases.map((l) => l.key), r.alreadyHeld?.map((id) => leases.find((l) => l.id === id)!.key)];
+      };
+      expect(got(claim(a, "db", { wait: {} }))).toEqual([["db"], []]);
+      expect(got(claim(a, "db", { wait: {} }))).toEqual([["db"], ["db"]]);
+      expect(got(claimAll(a, ["docs", "db"], { wait: {} }))).toEqual([["db", "docs"], ["db"]]);
+      hold(b, "path:src/a.ts", { mode: "shared" });
+      expect(got(claim(c, "path:src/a.ts", { wait: {}, mode: "shared" }))).toEqual([["path:src/a.ts"], []]); // another agent's does not count
+      engine.release(c, store.leasesForAgent(c)[0].id);
+      expect(got(claim(b, "path:src/a.ts", { wait: {} }))).toEqual([["path:src/a.ts"], ["path:src/a.ts"]]); // an upgrade
+      hold(d, "deploy", { ttlMs: MIN });
+      clock += MIN;
+      expect(got(claim(d, "deploy", { wait: {} }))).toEqual([["deploy"], []]); // the one it had is over
+    });
+
+    itClean("says so also after a refusal, and a repeated nonce gets the same answer", () => {
+      const lease = hold(a, "docs");
+      const mine = hold(b, "db");
+      waitAll(b, ["db", "docs"]);
+      release(lease);
+      const req = { agentId: b, keys: ["db", "docs"], nonce: "n", wait: {} };
+      const r = engine.claimBatch(req);
+      expect(r).toMatchObject({ status: "granted", alreadyHeld: [mine.id] });
+      expect(engine.claimBatch(req)).toEqual(r);
+    });
+
+    itClean("has no more in it than before without `wait`", () => {
+      hold(a, "db");
+      expect(Object.keys(claim(a, "db"))).toEqual(["status", "lease"]);
+      expect(Object.keys(claimAll(a, ["db", "docs"]))).toEqual(["status", "leases"]);
     });
   });
 
@@ -411,6 +715,28 @@ export function waitingSuite(
       clock += LAPSE;
       expect(ask(b, "path:f0")).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
       expect(waits()).toHaveLength(1);
+    });
+
+    itClean(`${WAIT_LIMITS.keysPerAgent} keys in the waits of one agent, and ${WAIT_LIMITS.keysPerWorkspace} in all; past it the claim is answered as usual and says so`, () => {
+      hold(a, "path:**");
+      const batch = (agentId: string, from: number, count: number) => {
+        const r = engine.claimBatch({ agentId, keys: keys(from + count).slice(from), nonce: nonce(), wait: {} });
+        return r.status === "conflict" && r.wait && "notRecorded" in r.wait ? r.wait.notRecorded : r.status;
+      };
+      expect(batch(b, 0, 100)).toBe("conflict");
+      expect(batch(b, 100, 99)).toBe("conflict");
+      expect(batch(b, 200, 2)).toBe("agent_limit");
+      expect(batch(b, 200, 1)).toBe("conflict"); // exactly full
+      expect(reply(b, "path:one-more")).toEqual({ notRecorded: "agent_limit" });
+      expect(batch(b, 0, 100)).toBe("conflict"); // one it has is still refreshed
+      for (let i = 1; i < WAIT_LIMITS.keysPerWorkspace / WAIT_LIMITS.keysPerAgent; i++) {
+        const agent = engine.registerAgent(`w${i}`).id;
+        for (const from of [0, 100]) expect(batch(agent, from, 100)).toBe("conflict");
+      }
+      expect(reply(c, "path:one-more")).toEqual({ notRecorded: "workspace_limit" });
+      expect(batch(b, 0, 50)).toBe("conflict"); // fewer keys make room
+      expect(batch(c, 0, 51)).toBe("workspace_limit");
+      expect(batch(c, 0, 50)).toBe("conflict");
     });
 
     itClean(`${WAIT_LIMITS.listed} waiters and holders listed in a notice, and the rest counted, in both messages`, () => {
@@ -1050,7 +1376,7 @@ export function waitingSuite(
       // Lease ids are random in the service, so they are compared by the order in which they appear.
       const seen = new Map<string, string>();
       const known = (id: string) => seen.get(id) ?? (seen.set(id, `lease${seen.size}`), seen.get(id)!);
-      const shape = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (k, val) => (k === "wait" ? undefined : k === "id" || k === "leaseId" ? known(String(val)) : val)));
+      const shape = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (k, val) => (k === "wait" || k === "alreadyHeld" ? undefined : k === "id" || k === "leaseId" ? known(String(val)) : val)));
       for (let i = 0; i < 250; i++) {
         clock += random(40) * SEC;
         const agentId = pick(agents);
@@ -1062,7 +1388,7 @@ export function waitingSuite(
         const [key, other, ttlMs, limit, victim] = [pick(KEYS), pick(KEYS), pick([MIN, 5 * MIN, HOUR]), pick([30 * SEC, MIN, 5 * MIN]), random(1000)];
         const common = { agentId, mode, ttlMs, nonce: `r${seed}-${i}` };
         if (op < 6) decisions.push(shape(engine.claim({ ...common, key, ...(declare ? { wait: { pingAfterMs: limit } } : {}) })));
-        else if (op === 6) decisions.push(shape(engine.claimBatch({ ...common, keys: [key, other] })));
+        else if (op === 6) decisions.push(shape(engine.claimBatch({ ...common, keys: [key, other], ...(declare ? { wait: { pingAfterMs: limit } } : {}) })));
         else if (op < 9 && mine.length > 0) decisions.push(engine.release(agentId, mine[victim % mine.length].id));
         else if (op === 9 && all.length > 0) decisions.push(shape(engine.takeover({ agentId, leaseId: all[victim % all.length].id, probeConfirmedFree: true, nonce: common.nonce })));
         else if (op === 10) decisions.push(engine.heartbeat(agentId).length);
@@ -1132,6 +1458,8 @@ export function waitingSuite(
       breakStore();
       expect(claim(c, "db", { wait: {} })).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], wait: { notRecorded: "error" } });
       expect(claim(c, "db")).not.toHaveProperty("wait");
+      expect(engine.claimBatch({ agentId: c, keys: ["db", "deploy"], nonce: "batch", wait: {} })).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], failedKey: "db", order: ["db", "deploy"], wait: { notRecorded: "error" } });
+      expect(events("claim_denied").at(-1)).toMatchObject({ agentId: c, key: "db", detail: "conflict; batch of 2: nothing granted" });
       clock += MIN;
       expect(engine.expireStale().expired.map((l) => l.id)).toEqual([short.id]);
       expect(engine.release(a, lease.id)).toBe(true);
@@ -1162,6 +1490,26 @@ export function waitingSuite(
       engine.expireStale();
       expect(ends()).toEqual(["lapsed"]);
       expect(faults).toHaveLength(1);
+    });
+
+    it("undoes only what the waiting code did in a batch: every lease stands, and a wait that was not noted leaves no row", () => {
+      const lease = hold(a, "db");
+      const keys = ["db", "deploy"];
+      let mend = breakStore(["putWait"]);
+      expect(claimAll(b, keys, { wait: {} })).toMatchObject({ status: "conflict", wait: { notRecorded: "error" } });
+      mend();
+      expect([waits(), events("wait_started")]).toEqual([[], []]);
+      const w = waitAll(b, keys);
+      release(lease);
+      mend = breakStore(["deleteWait"]);
+      const r = engine.claimBatch({ agentId: b, keys, nonce: "n" });
+      mend();
+      expect(r.status === "granted" && r.leases.map((l) => l.key)).toEqual(keys);
+      expect(store.leasesForAgent(b).map((l) => l.key).sort()).toEqual(keys);
+      expect(events("claim_granted").slice(-2).map((e) => e.key)).toEqual(keys);
+      expect(engine.claimBatch({ agentId: b, keys, nonce: "n" })).toEqual(r);
+      expect(waits().map((x) => x.id)).toEqual([w.id]);
+      expect(faults).toHaveLength(2);
     });
 
     it("leaves the leases' alarm as it is, and is not tried again at once", () => {

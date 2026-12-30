@@ -11,3 +11,8 @@ Today a conflicting claim is refused and the caller retries. Add an opt-in queue
 - Anti-starvation: a waiter passed over 3 times is promoted to the head.
 - Queued grants still obey ranked acquisition, re-checked at grant time.
 - Waiters learn of grants via the WebSocket or MCP notification; that is a liveness hint, and the lease itself is the truth.
+
+**Scope.** Planned together with issue 014. The approved plan, with its exact rules, is in two comments on the GitHub issue; the second replaces parts of the first. It changes the rules above: there is no automatic grant (a freed key is kept for the first waiter for a short time, and that agent gets it by asking again), there are no priorities, and nothing counts how often a waiter was passed over. It builds on the waits of issue 143, in two parts:
+
+1. **Batch waits.** `claim_batch` takes `wait`, as `claim` does: one wait for the whole set, still granted all or none. It keeps its age while the agent asks for the same or fewer keys. Information only: whoever claims first still gets the keys. The keys in open waits are capped. See `docs/design.md`, "Waits".
+2. **The queue and its setting.** Whose turn it is follows from the leases and the waits at the moment of each claim. On by default; an admin can turn it off.

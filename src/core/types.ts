@@ -230,10 +230,14 @@ export interface LedgerEvent {
 }
 
 export type ClaimResult =
-  | { status: "granted"; lease: Lease }
+  /**
+   * `alreadyHeld` is there only if the claim declared a wait: the ids of the leases in this reply that the agent held
+   * before and that the claim only refreshed. An agent that gives up releases the others.
+   */
+  | { status: "granted"; lease: Lease; alreadyHeld?: string[] }
   /**
    * `key` is the holder's key, which differs from the requested key when paths overlap. `wait` is there only if the
-   * claim declared a wait (docs/design.md "Waiting agents"), and never in a batch claim's result.
+   * claim declared a wait (docs/design.md "Waiting agents"). For a batch claim it is one wait for all of its keys.
    */
   | { status: "conflict"; holders: LeaseHolder[]; wait?: WaitReply }
   /**
@@ -288,7 +292,7 @@ export type GrantResult =
  *    before any other. Nothing new is held, and leases the agent already held are unchanged.
  */
 export type BatchClaimResult =
-  | { status: "granted"; leases: Lease[] }
+  | { status: "granted"; leases: Lease[]; alreadyHeld?: string[] }
   | { status: "unknown_agent"; agentId: string }
   | (Exclude<ClaimResult, { status: "granted" | "unknown_agent" }> & { failedKey: string; order: string[] });
 
@@ -776,14 +780,22 @@ export type WaitReply =
       notifiedAt?: number;
     }
   /** The claim was answered as usual, but the wait is not on record: too many already, or a fault. Nobody will be told. */
-  | { notRecorded: "agent_limit" | "workspace_limit" | "error" };
+  | { notRecorded: WaitNotRecorded };
+
+/** `agent_limit` and `workspace_limit`: too many open waits, or too many keys in them (docs/design.md "Waiting limits"). */
+export type WaitNotRecorded = "agent_limit" | "workspace_limit" | "error";
 
 /** An open wait, as `GET state` lists it. */
 export interface WaitView {
   id: string;
   agentId: string;
-  /** As the agent asked for it. A lease that blocks it can have another key, when paths overlap. */
+  /**
+   * As the agent asked for it. A lease that blocks it can have another key, when paths overlap. If it asked for several, the
+   * one that was refused when it last did.
+   */
   key: string;
+  /** Only if it waits for several keys, all or none: all of them, `key` included, in acquisition order. */
+  keys?: string[];
   mode: LeaseMode;
   /** What the waiting agent wants it for (text written by an agent: data). */
   purpose?: string;
@@ -793,13 +805,13 @@ export interface WaitView {
   lapsesAt: number;
   pingAt?: number;
   notifiedAt?: number;
-  /** Other agents' live leases in its way now, in acquisition order. Empty: it is free, and the agent has not asked again yet. */
+  /** Other agents' live leases in its way now, on any of its keys, in acquisition order. Empty: it is free, and the agent has not asked again yet. */
   blockedBy: { leaseId: string; agentId: string; key: string; mode: LeaseMode }[];
 }
 
 /**
  * How a wait ended.
- *  - granted: the agent got a lease that covers it.
+ *  - granted: the agent has leases that cover all its keys.
  *  - withdrawn: the agent said so.
  *  - lapsed: the agent stopped asking.
  *  - revoked: the agent or its last token was revoked, or the workspace was restored.
@@ -852,7 +864,10 @@ export interface NoticeHolder {
 export interface NoticeWaiter {
   agentId: string;
   name?: string;
+  /** What it waits for. If that is several keys, the one that was refused when it last asked. */
   key: string;
+  /** How many other keys it waits for with it, all or none. Absent: none. */
+  moreKeys?: number;
   mode: LeaseMode;
   /** Only in a ping. */
   purpose?: string;

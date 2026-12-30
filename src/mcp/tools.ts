@@ -94,6 +94,16 @@ const WAIT_RULE =
   `it lapses ${WAIT_LIMITS.lapseMs / 60_000} minutes after your last such claim. If you stop before \`granted\`, call \`withdraw_wait\`. ` +
   "A wait gives no priority. `wait.notifiedAt`: a person has been told. `wait.notRecorded`: nobody will be told.";
 
+/** The same for a batch, for the `claim_batch` description. */
+const BATCH_WAIT_RULE =
+  "If you will keep trying after a `conflict`, pass `wait`, as for `claim`: it is one wait for the whole set, and gives no priority. " +
+  "While you wait, claim the same keys and mode again, with `wait` and no `nonce`, about once a minute. Fewer of the keys keep the wait; another key starts a new one. " +
+  "`holders` are those of `failedKey` only: in `state`, `blockedBy` has every lease in the way. If you stop before `granted`, call `withdraw_wait` with `wait.id`. " +
+  "`wait.notRecorded` instead of an id: the claim was answered as usual, but the wait is not on record, so nobody sees it or will be told. " +
+  `\`agent_limit\`: you have too many open waits (at most ${WAIT_LIMITS.perAgent}) or keys in them (${WAIT_LIMITS.keysPerAgent}): withdraw those you no longer need. ` +
+  `\`workspace_limit\`: all agents together have (${WAIT_LIMITS.perWorkspace} and ${WAIT_LIMITS.keysPerWorkspace}). \`error\`: a fault in the service. ` +
+  "Keep asking: it is recorded once there is room.";
+
 /** A holder's estimate of how much longer it needs (docs/design.md "Finish times"). In minutes: models are poor at absolute times. */
 const etaMinutes = z
   .number()
@@ -133,6 +143,7 @@ const waitAsk = z
   })
   .optional()
   .describe("Pass `{}` to say that you are waiting. Only a `conflict` result records it.");
+const waitBody = (wait: z.infer<typeof waitAsk>) => wait && { pingAfterMs: wait.pingAfterSeconds === undefined ? undefined : wait.pingAfterSeconds * 1000 };
 
 function tool<S extends z.ZodObject>(def: ToolDef<S>): ToolDef<S> {
   return def;
@@ -220,7 +231,7 @@ export const TOOLS = [
         ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000,
         etaMs: etaMs(etaMinutes),
         purpose,
-        wait: wait && { pingAfterMs: wait.pingAfterSeconds === undefined ? undefined : wait.pingAfterSeconds * 1000 },
+        wait: waitBody(wait),
         nonce: given ?? ctx.newNonce(),
       },
     }),
@@ -268,8 +279,7 @@ export const TOOLS = [
       "for the first key that failed (`conflict` with `holders`, `rank_violation`, `upgrade_conflict`, `unknown_resource`, `invalid_key`, `mode_not_allowed`, `escalated`), " +
       "plus `failedKey` and `order` (the keys in acquisition order). On a refusal nothing new is held and leases you already held are unchanged: wait and retry the whole batch. " +
       "Keys you already hold are refreshed, as a single claim would. Everything you already hold must sort before every key in the batch (`rank_violation` otherwise). " +
-      "A batch declares no wait. To be seen waiting, `claim` the `failedKey` alone with `wait`; once granted, release it and claim the batch again. " +
-      `${DATA_RULE}`,
+      `${BATCH_WAIT_RULE} ${DATA_RULE}`,
     inputSchema: z.object({
       keys: z.array(resourceKey).min(1).max(MAX_BATCH).describe(`1 to ${MAX_BATCH} resource keys, in any order.`),
       mode: z.enum(["exclusive", "shared"]).optional().describe("For every key. Defaults to exclusive."),
@@ -286,13 +296,14 @@ export const TOOLS = [
         .optional()
         .describe("What you are doing, shown to other agents as data. One line of plain text; no control or invisible characters."),
       etaMinutes,
+      wait: waitAsk,
       nonce,
     }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    toCall: ({ keys, mode, ttlSeconds, purpose, etaMinutes, nonce: given }, ctx) => ({
+    toCall: ({ keys, mode, ttlSeconds, purpose, etaMinutes, wait, nonce: given }, ctx) => ({
       method: "POST",
       path: "claim/batch",
-      body: { keys, mode, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, etaMs: etaMs(etaMinutes), purpose, nonce: given ?? ctx.newNonce() },
+      body: { keys, mode, ttlMs: ttlSeconds === undefined ? undefined : ttlSeconds * 1000, etaMs: etaMs(etaMinutes), purpose, wait: waitBody(wait), nonce: given ?? ctx.newNonce() },
     }),
   }),
 
@@ -391,7 +402,7 @@ export const TOOLS = [
     title: "Workspace state",
     description:
       "Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose), and `escalation` when a workspace escalation is live. " +
-      "`waits`: agents that said they are waiting. `blockedBy` names the leases in each one's way: if one is yours, others need what you hold. " +
+      "`waits`: agents that said they are waiting, for `key`, or for all of `keys` if it is there. `blockedBy` names the leases in each one's way: if one is yours, others need what you hold. " +
       "`etaAt`: when a holder expects to be done, by its own estimate; compare it with `serverTime`. " +
       `${DATA_RULE}`,
     inputSchema: z.object({}),
