@@ -14,6 +14,9 @@ export interface Grant {
   expires: number;
   /** The resource's epoch when the agent asked (`SELECT alm.epoch()`). ALM signs it as it is. */
   epoch: string;
+  /** Which approval, and of what. Only for a key that needs approval. ALM does not sign these yet. */
+  approvalVersion?: number;
+  release?: string;
 }
 
 /** `alm1.<key id>.<payload, hex>.<HMAC-SHA256 over what precedes it, hex>`. Hex, because PostgreSQL decodes it natively. */
