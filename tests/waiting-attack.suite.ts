@@ -322,8 +322,11 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
         // And the other way round: a Slack that works, an agent that asks often enough, and still nobody was told?
         const cold = cooling();
         const { blockedBy } = w.engine.state().waits.find((x) => x.id === id)!;
+        // Only behind others in the queue: no lease is in its way, so there is no holder to name. Their own waits tell of theirs.
+        const queued = blockedBy.length === 0 && r.ahead !== undefined;
+        if (blockedBy.length === 0 && !queued) wrong.push("a claim refused for nothing");
         const full = [...opened.values()].filter((o) => o.at > clock.now - HOUR).length >= WAIT_LIMITS.noticesPerHour;
-        const excused = broken || full || notifiedAt !== undefined || clock.now < since + want.limit || blockedBy.some((b) => cold.has(b.leaseId));
+        const excused = broken || full || queued || notifiedAt !== undefined || clock.now < since + want.limit || blockedBy.some((b) => cold.has(b.leaseId));
         want.untold = excused ? 0 : want.untold + 1;
         if (want.untold > 1) wrong.push(`nobody was told of a wait past its limit (${(clock.now - T0) / SEC} s)`);
       };
@@ -560,7 +563,7 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
     });
   });
 
-  describe("the lock", () => {
+  describe("the lock, with the queue off", () => {
     /** Random operations. `declare`: the agents say that they wait. `fault`: and storage fails under the waiting code, at random. */
     function replay(base: Store, seed: number, declare: boolean, fault: boolean) {
       const { random, pick } = randomFrom(seed);
@@ -579,6 +582,7 @@ export function waitingAttackSuite(withStore: <T>(fn: (store: Store) => T) => Pr
         },
       });
       const w = world(store);
+      w.engine.updateSettings({ waitQueue: "off" }); // what it does while it is on: tests/queue.suite.ts
       const agents = ["a", "b", "c", "d"].map(w.agent);
       if (declare) w.address();
       armed = fault;

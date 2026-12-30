@@ -235,7 +235,7 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
           signal: io.signal,
           onNotified: () => io.stderr(`alm: a person was notified about what is blocking ${batch ? "these keys" : key}\n`),
           onNotRecorded: (reason: WaitNotRecorded) =>
-            io.stderr(`alm: your wait for ${batch ? "these keys" : key} is not on record, so nobody sees it or is told: ${NOT_RECORDED[reason] ?? "the service gave no known reason"}. alm keeps asking until the time is up.\n`),
+            io.stderr(`alm: your wait for ${batch ? "these keys" : key} is not on record, so it has no place in line, and nobody sees it or is told: ${NOT_RECORDED[reason] ?? "the service gave no known reason"}. alm keeps asking until the time is up.\n`),
         };
         // The wait is over once there is an answer to print, so what is printed is the same as without one.
         const print = (result: ClaimResult | BatchClaimResult) => out({ ...result, wait: undefined, alreadyHeld: undefined });
@@ -492,9 +492,23 @@ function describeDenied(error: LeaseDeniedError): string {
 /** What a holder said about when it will be done, as of the reply. Empty if it said nothing, or the service is older. */
 function finish({ etaInMs }: LeaseHolder): string {
   if (typeof etaInMs !== "number") return "";
-  const s = Math.round(Math.abs(etaInMs) / 1000);
-  const time = s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  const time = timeOf(etaInMs);
   return etaInMs >= 0 ? ` (expects to be done in ${time})` : ` (overdue: expected to be done ${time} ago)`;
+}
+
+function timeOf(ms: number): string {
+  const s = Math.round(Math.abs(ms) / 1000);
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+/** Who has the key, or, if nobody has it, for whom it is kept (docs/design.md "The queue"). A service without the queue sends no `ahead`. */
+function describeConflict({ holders, ahead = [], moreAhead = 0 }: Extract<ClaimResult, { status: "conflict" }>): string {
+  const count = ahead.length + moreAhead;
+  const others = (n: number) => `${n} other waiting ${n === 1 ? "agent goes" : "agents go"} first`;
+  if (holders.length > 0) return `held by ${holders.map((h) => `${h.agentId} on ${h.key}${finish(h)}`).join(", ")}${count > 0 ? `; ${others(count)}` : ""}`;
+  if (count === 0) return "conflict";
+  const [first] = ahead;
+  return `free, but kept for ${first.agentId}, which has waited ${timeOf(first.waitedMs)} for ${first.key}${count > 1 ? `; then ${others(count - 1)}` : ""}`;
 }
 
 /** Why a wait is not on record. The numbers are the service's (docs/design.md "Waiting limits"), and may change there. */
@@ -506,7 +520,7 @@ const NOT_RECORDED: Record<WaitNotRecorded, string> = {
 
 /** One line on why a claim (single or batch) was refused, from fields the service controls. */
 function describeRefusal(r: Exclude<ClaimResult, { status: "granted" }>): string {
-  if (r.status === "conflict") return `held by ${r.holders.map((h) => `${h.agentId} on ${h.key}${finish(h)}`).join(", ")}`;
+  if (r.status === "conflict") return describeConflict(r);
   if (r.status === "upgrade_conflict") return `cannot upgrade ${r.key} to exclusive while ${r.holders.map((h) => h.agentId).join(", ")} also hold it. Release your shared lease, then claim exclusive.`;
   // The service's message names the key that should have come first (docs/issues/096); older services send none.
   if (r.status === "rank_violation") return `rank violation: ${r.message ?? `${r.requested.key} sorts before ${r.highestHeld.key}, which you hold. Release first.`}`;

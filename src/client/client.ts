@@ -146,17 +146,20 @@ export interface ClaimOptions {
 export interface SingleClaimOptions extends ClaimOptions {
   /**
    * Say that you will ask again until you get the key, or all keys of the batch (docs/design.md "Waiting agents"). A
-   * `conflict` then carries `wait`. Ask again about once a minute, and call `withdrawWait` if you stop. A service without the
-   * feature ignores it.
+   * `conflict` then carries `wait`, with your place in line. Ask again about once a minute: your turn passes to others when
+   * you have not asked for two minutes. Call `withdrawWait` if you stop. A service without the feature ignores it.
    */
   wait?: WaitAsk;
 }
 
 /** How `claimAndWait`, `claimBatchAndWait` and `withLease` wait for a held key. */
 export interface WaitOptions extends ClaimOptions {
-  /** When the resource is held: keep trying for this long before giving up. Default 0 (one attempt, no wait declared). */
+  /**
+   * When the resource is held, or kept for an agent that has waited longer: keep trying for this long before giving up.
+   * Default 0: one attempt, no wait declared, and so no place in line.
+   */
   waitMs?: number;
-  /** Pause between attempts while waiting. Default 2000. */
+  /** Pause between attempts while waiting. Default 2000. With two minutes or more, others go first. */
   pollMs?: number;
   /** How long to be kept waiting before a person may be told. The workspace's setting applies when omitted. Needs `waitMs`. */
   pingAfterMs?: number;
@@ -164,7 +167,7 @@ export interface WaitOptions extends ClaimOptions {
   signal?: AbortSignal;
   /** Called once, when the service says a person was notified about what blocks this wait. */
   onNotified?: () => void;
-  /** Called once, when the service says that this wait is not on record, and why: nobody sees it or will be told. Asking goes on. */
+  /** Called once, when the service says that this wait is not on record, and why: it gives no place in line, and nobody sees it or will be told. Asking goes on. */
   onNotRecorded?: (reason: WaitNotRecorded) => void;
 }
 
@@ -295,7 +298,8 @@ export class AlmClient {
 
   /**
    * Claims `key`, asking again while it is held until it is granted or `waitMs` is up, and returns the last
-   * answer. With `waitMs` every attempt declares a wait, so that others can see it and a person may be told.
+   * answer. With `waitMs` every attempt declares a wait, which gives this agent a place in line, and lets others see it and
+   * a person be told.
    * The wait is withdrawn on every way out but a grant, which ends it by itself: time up, another refusal,
    * an error, or an abort. A withdrawal that fails is ignored, because the wait then lapses by itself. A grant
    * that arrives after an abort is released, but not a lease that this agent held before. Without `waitMs` this is

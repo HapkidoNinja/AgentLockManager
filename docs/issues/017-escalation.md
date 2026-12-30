@@ -15,4 +15,4 @@ Some operations (a force-push to main, dropping a table, a production deploy) ne
 - Required reason (stored as the lease's purpose, untrusted text). TTL at most 10 minutes, default 5; heartbeats keep it, release or expiry ends it, and it is never taken over (`escalation_lease`).
 - One at a time, never queued: a second is refused with `escalation_conflict`.
 - Ledger: `escalation_requested`, `escalation_granted`, `escalation_denied`, `escalation_ended`. The dashboard shows a banner.
-- The queue (issue 013) is not built yet. When it is, a pending escalation is a queued claim on a lowest-ranked gate: agents holding nothing queue behind it, holders never wait on it. See docs/design.md, "Escalation".
+- With the queue (issue 013), a pending escalation is like a waiting claim on a lowest-ranked gate: agents holding nothing wait behind it, holders never do. The waits of agents that it stops, and of the escalator, do not count meanwhile. See docs/design.md, "Escalation" and "The queue".

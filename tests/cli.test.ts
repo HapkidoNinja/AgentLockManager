@@ -486,6 +486,32 @@ describe("finish times (docs/issues/014)", () => {
   });
 });
 
+describe("who goes first (docs/issues/013)", () => {
+  const refused = async (result: object) => {
+    const h = harness(() => reply({ status: "conflict", ...result }));
+    expect(await runCli(["claim", "db", "--", "x"], h.io)).toBe(3);
+    return h.err.join("").replace("alm: lease not granted: ", "").trimEnd();
+  };
+  const first = { agentId: "a3", key: "path:src/", mode: "exclusive", waitedMs: 200_000, next: true, expiresInMs: 60_000 };
+  const holder = { agentId: "a2", key: "db", mode: "exclusive", heartbeatAt: 1, heldMs: 5 };
+
+  it("says for whom a free key is kept, how long that agent has waited, and how many come after it", async () => {
+    const kept = "free, but kept for a3, which has waited 3m for path:src/";
+    expect(await refused({ holders: [], ahead: [first] })).toBe(kept);
+    expect(await refused({ holders: [], ahead: [first, first] })).toBe(`${kept}; then 1 other waiting agent goes first`);
+    expect(await refused({ holders: [], ahead: [first, first], moreAhead: 30 })).toBe(`${kept}; then 31 other waiting agents go first`);
+  });
+
+  it("names the holder of a held key, and how many go first", async () => {
+    expect(await refused({ holders: [holder], ahead: [first] })).toBe("held by a2 on db; 1 other waiting agent goes first");
+    expect(await refused({ holders: [holder], ahead: [first, first] })).toBe("held by a2 on db; 2 other waiting agents go first");
+  });
+
+  it("says no more than that it was a conflict when a service names nobody", async () => {
+    expect(await refused({ holders: [] })).toBe("conflict");
+  });
+});
+
 describe("alm escalate (docs/issues/017)", () => {
   const esc: Lease = { id: "E1", key: "alm:escalation", agentId: "a1", mode: "exclusive", rank: Number.MIN_SAFE_INTEGER, fencingToken: 77, grantedAt: 0, heartbeatAt: 0, ttlMs: 300_000, purpose: "drop", escalation: { state: "active", requestedAt: 0 } };
 

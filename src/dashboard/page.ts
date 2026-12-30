@@ -191,7 +191,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   </section>
   <section>
     <h2>Resources in acquisition order</h2>
-    <p class="hint">Agents must claim top to bottom: a claim is refused unless the resource comes after everything the agent already holds. Under a holder are the agents that said they are waiting for it, oldest first. Waiting gives no place in a queue. "Recent contenders" are agents refused for a conflict who have not since got the lease, waiting or not.</p>
+    <p class="hint">Agents must claim top to bottom: a claim is refused unless the resource comes after everything the agent already holds. Under a holder are the agents that said they are waiting for it, oldest first. The first to wait goes first, unless an administrator has turned the queue off, so a free resource can be kept for a while. "Recent contenders" are agents refused for a conflict who have not since got the lease, waiting or not.</p>
     <div class="scroll"><table class="resources">
       <thead><tr><th class="num">Order</th><th class="num">Rank</th><th>Resource</th><th>Holders</th><th>Recent contenders</th></tr></thead>
       <tbody id="resources"><tr><td colspan="5" class="empty">No data yet.</td></tr></tbody>
@@ -918,7 +918,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   function contenders(key, holders, grants) {
     var latest = new Map();
     events.forEach(function (e) {
-      if (e.event !== "claim_denied" || e.key !== key || e.detail !== "conflict" || !e.agentId) return;
+      if (e.event !== "claim_denied" || e.key !== key || String(e.detail).split(";")[0] !== "conflict" || !e.agentId) return;
       if (holders.some(function (l) { return l.agentId === e.agentId; })) return;
       if ((grants.get(e.agentId + "\\u0000" + key) || 0) > (e.seq || 0)) return;
       if (serverNow() - e.ts > CONTENDER_WINDOW_MS) return;

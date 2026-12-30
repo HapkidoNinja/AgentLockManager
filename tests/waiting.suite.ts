@@ -123,7 +123,7 @@ export function waitingSuite(
       const lease = hold(a, "db");
       clock += SEC;
       const w = wait(b, "db", {}, { purpose: "add a column" });
-      expect(w).toEqual({ id: w.id, since: clock, lapsesAt: clock + LAPSE });
+      expect(w).toEqual({ id: w.id, since: clock, lapsesAt: clock + LAPSE, place: 1 });
       expect(waits()).toEqual([
         { id: w.id, agentId: b, key: "db", mode: "exclusive", purpose: "add a column", since: clock, askedAt: clock, lapsesAt: clock + LAPSE, blockedBy: [{ leaseId: lease.id, agentId: a, key: "db", mode: "exclusive" }] },
       ]);
@@ -137,7 +137,7 @@ export function waitingSuite(
       const rows = events("wait_started", "wait_ended").length;
       clock += 90 * SEC;
       const again = wait(b, "db", {}, { purpose: "two" });
-      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE });
+      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE, place: 1 });
       expect(waits()).toEqual([expect.objectContaining({ id: first.id, purpose: "two", since: first.since, askedAt: clock })]);
       expect(events("wait_started", "wait_ended")).toHaveLength(rows);
     });
@@ -248,7 +248,7 @@ export function waitingSuite(
       const r = claimAll(b, ["path:src/", "docs", "deploy", "db"], { wait: {}, purpose: "release" });
       if (r.status !== "conflict") throw new Error(r.status);
       const order = ["path:src/", "db", "deploy", "docs"]; // paths have rank 0
-      expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], failedKey: "db", order, wait: { id: expect.any(String), since: clock, lapsesAt: clock + LAPSE } });
+      expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], failedKey: "db", order, wait: { id: expect.any(String), since: clock, lapsesAt: clock + LAPSE, place: 1 } });
       expect(waits()).toEqual([
         {
           id: (r.wait as Recorded).id, agentId: b, key: "db", keys: order, mode: "exclusive", purpose: "release", since: clock, askedAt: clock, lapsesAt: clock + LAPSE,
@@ -287,7 +287,7 @@ export function waitingSuite(
       clock += 90 * SEC;
       release(db);
       const again = waitAll(b, ["docs", "path:SRC/a.ts", "db"], {}, { purpose: "two" });
-      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE });
+      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE, place: 1 });
       expect(waits()).toEqual([expect.objectContaining({ id: first.id, key: "docs", keys: ["path:SRC/a.ts", "db", "docs"], purpose: "two", since: T0, askedAt: clock })]);
       expect(events("wait_started", "wait_ended")).toHaveLength(rows);
     });
@@ -323,7 +323,7 @@ export function waitingSuite(
       hold(a, "docs");
       const w = waitAll(b, ["db", "deploy", "docs"]); // db is an upgrade, which nobody waits for
       expect(shown()).toEqual([[b, "docs", ["deploy", "docs"]]]);
-      hold(b, "deploy");
+      hold(b, "deploy", { mode: "shared" }); // another mode, so not with this wait's place
       expect(shown()).toEqual([[b, "docs", ["deploy", "docs"]]]); // as it was last asked for
       expect(waitAll(b, ["deploy", "docs"]).id).toBe(w.id);
       expect(shown()).toEqual([[b, "docs", undefined]]);
@@ -392,22 +392,33 @@ export function waitingSuite(
       expect(ends()).toEqual(["granted", "granted"]);
     });
 
-    itClean("does not end with a part, with a shared lease for an exclusive wait, or with leases it has given back", () => {
+    itClean("does not end with a shared lease for an exclusive wait, with a part taken over, or with leases it has given back", () => {
+      const file = hold(a, "path:x");
       const lease = hold(a, "docs");
-      waitAll(b, ["db", "docs"]);
+      waitAll(b, ["path:x", "docs"]);
       release(lease);
-      release(hold(b, "db"));
-      const docs = hold(b, "docs");
-      expect(waits()).toHaveLength(1);
-      release(docs);
-      const shared = claimAll(b, ["db", "docs"], { mode: "shared" });
+      const shared = claimAll(b, ["docs"], { mode: "shared" });
       expect(waits()).toHaveLength(1);
       if (shared.status === "granted") shared.leases.forEach(release);
-      hold(b, "db");
+      clock += 4 * MIN;
+      const taken = engine.takeover({ agentId: b, leaseId: file.id, probeConfirmedFree: true, nonce: nonce() }); // which has no place in line
+      if (taken.status !== "granted") throw new Error(taken.status);
       expect(waits()).toHaveLength(1);
-      hold(b, "docs");
+      release(taken.lease);
+      expect(waits()).toHaveLength(1);
+      expect(claimAll(b, ["path:x", "docs"]).status).toBe("granted");
       expect(waits()).toEqual([]);
       expect(ends()).toEqual(["granted"]);
+    });
+
+    itClean("ends when some of its keys are granted with its place, and says how many (docs/issues/013)", () => {
+      const lease = hold(a, "docs");
+      waitAll(b, ["db", "deploy", "docs"]);
+      clock += 30 * SEC;
+      release(lease);
+      hold(b, "docs");
+      expect(waits()).toEqual([]);
+      expect(events("wait_ended")).toEqual([expect.objectContaining({ agentId: b, key: "docs", detail: "granted after 30s; 1 of 3 keys" })]);
     });
 
     itClean("ends whole when it is withdrawn, lapses, or its agent signs off or is revoked", () => {
@@ -435,7 +446,7 @@ export function waitingSuite(
       for (let round = 0; round < 8; round++) {
         const placed = Array.from({ length: 30 }, (_, i): Lease => ({ ...sample, id: `r${round}-${i}`, agentId: random(4) ? a : c, key: path(), mode: random(3) ? "shared" : "exclusive" }));
         placed.forEach((l) => store.putLease(l));
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 80; i++) { // most of them cannot be held together, and are refused for that
           const [keys, mode]: [string[], LeaseMode] = [Array.from({ length: 2 + random(3) }, path), random(2) ? "shared" : "exclusive"];
           const r = claimAll(d, keys, { wait: {}, mode });
           if (r.status === "granted") r.leases.forEach(release);
@@ -711,9 +722,14 @@ export function waitingSuite(
       const ask = (agentId: string, key: string) => engine.claim({ agentId, key, nonce: nonce(), wait: {} });
       for (const agent of agents) for (const k of keys(WAIT_LIMITS.perAgent)) ask(agent, k);
       expect(waits()).toHaveLength(WAIT_LIMITS.perWorkspace);
-      expect(ask(b, "path:f0")).toMatchObject({ status: "conflict", wait: { notRecorded: "workspace_limit" } });
-      clock += LAPSE;
+      // Everyone can still have one wait for one key, so that nobody is shut out of the line (docs/issues/013).
+      expect(claimAll(b, ["path:f0", "path:f1"], { wait: {} })).toMatchObject({ status: "conflict", wait: { notRecorded: "workspace_limit" } });
       expect(ask(b, "path:f0")).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
+      expect(ask(b, "path:f1")).toMatchObject({ status: "conflict", wait: { notRecorded: "workspace_limit" } });
+      expect(ask(c, "path:f1")).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
+      expect(waits()).toHaveLength(WAIT_LIMITS.perWorkspace + 2);
+      clock += LAPSE;
+      expect(ask(b, "path:f1")).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
       expect(waits()).toHaveLength(1);
     });
 
@@ -727,13 +743,15 @@ export function waitingSuite(
       expect(batch(b, 100, 99)).toBe("conflict");
       expect(batch(b, 200, 2)).toBe("agent_limit");
       expect(batch(b, 200, 1)).toBe("conflict"); // exactly full
-      expect(reply(b, "path:one-more")).toEqual({ notRecorded: "agent_limit" });
+      expect(reply(b, "path:one-more")).toEqual({ notRecorded: "agent_limit" }); // it has a wait for one key already
       expect(batch(b, 0, 100)).toBe("conflict"); // one it has is still refreshed
       for (let i = 1; i < WAIT_LIMITS.keysPerWorkspace / WAIT_LIMITS.keysPerAgent; i++) {
         const agent = engine.registerAgent(`w${i}`).id;
         for (const from of [0, 100]) expect(batch(agent, from, 100)).toBe("conflict");
       }
-      expect(reply(c, "path:one-more")).toEqual({ notRecorded: "workspace_limit" });
+      const another = wait(c, "path:one-more"); // the first for one key, for which there is always room
+      expect(reply(c, "path:two-more")).toEqual({ notRecorded: "workspace_limit" });
+      expect(engine.withdrawWait(c, another.id)).toEqual({ withdrawn: true });
       expect(batch(b, 0, 50)).toBe("conflict"); // fewer keys make room
       expect(batch(c, 0, 51)).toBe("workspace_limit");
       expect(batch(c, 0, 50)).toBe("conflict");
@@ -870,6 +888,7 @@ export function waitingSuite(
 
     itClean("is not repeated when the resource passes to another holder", () => {
       const { lease, notice } = pinged();
+      engine.updateSettings({ waitQueue: "off" }); // or it would be kept for b
       release(lease);
       hold(d, "db");
       keepAsking(PING, [b, "db"]);
@@ -1231,6 +1250,7 @@ export function waitingSuite(
     });
 
     itClean("a retry reports things as they are by then", () => {
+      engine.updateSettings({ waitQueue: "off" }); // so that d can have it before b
       due();
       settle(take(), fail("http_status", { status: 500 }));
       release(store.allLeases()[0]);
@@ -1348,7 +1368,7 @@ export function waitingSuite(
     });
   });
 
-  describe("never part of the lock", () => {
+  describe("never part of the lock while the queue is off", () => {
     /** The same random operations, decided by an engine whose agents declare waits and by one whose agents do not. */
     itClean("the same operations give the same grants, refusals and fencing tokens with and without waits", async () => {
       for (const seed of [1, 2, 3]) {
@@ -1417,6 +1437,7 @@ export function waitingSuite(
       clock = T0;
       ids = 0;
       engine = newEngine(store);
+      engine.updateSettings({ waitQueue: "off" }); // what it does while it is on: tests/queue.suite.ts
       engine.defineResource({ key: "db", rank: 10 });
       engine.defineResource({ key: "deploy", rank: 20 });
       engine.defineResource({ key: "docs", rank: 30 });

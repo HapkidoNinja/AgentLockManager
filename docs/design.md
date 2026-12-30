@@ -14,12 +14,12 @@
 - **Probe**: an https endpoint a workspace admin configures for a key prefix. Before a takeover of a lease under that prefix, the service calls it, signed, to ask whether the resource is free. See [Probes](#probes).
 - **Escalation**: one exclusive hold over the whole workspace, for a destructive operation such as a force-push to `main`, a destructive migration or a production deploy. It waits for other agents' leases to drain while new work is stopped, then stops everyone else. See [Escalation](#escalation).
 - **Reachability**: whether an agent is `active`, `quiet`, `dark` or `unseen`, from its last authenticated request, or `signed_off`, because it said that it has finished. Information only: it never ends a lease. See [Reachability](#reachability).
-- **Wait**: an agent's statement that it will keep asking for a resource another agent holds. When one lasts too long, a **notice** for a person falls due. Information only: it never changes who gets a lease. See [Waiting agents](#waiting-agents).
+- **Wait**: an agent's statement that it will keep asking for a resource another agent holds. It gives the agent a place in [the queue](#the-queue), so that the first to wait goes first. When one lasts too long, a **notice** for a person falls due. A wait never grants or ends a lease. See [Waiting agents](#waiting-agents).
 
 ## Invariants
 
 1. **The lock is the safety property.** Messages, notifications and dashboards are liveness hints only. Correctness never depends on a message being delivered or read.
-2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim succeeds only if the requested resource is strictly after every live lease the agent holds. An agent that needs a lower resource must release first. With a total order, no cycle of waiters can form. So that there is only one, the rank of a resource cannot change while it is held (see [Changing a rank](#changing-a-rank)). A path resource takes up a span of the order rather than a point, and a claim must lie entirely after the spans already held (see [Path resources](#path-resources)). **Mode upgrades** (issue 035): re-claiming a key the agent holds is a refresh, and the ranking check leaves that key out. Exclusive to shared, or the same mode again, is always granted. Shared to exclusive is a second acquisition of a resource already held, which ordering cannot rank: two shared holders upgrading would each wait on the other forever. So an upgrade is granted only if no other agent holds an overlapping lease at that moment. Otherwise it is refused with `upgrade_conflict`, the shared lease is kept, and the ledger records `claim_denied` with detail `upgrade_conflict`. The agent must release its shared lease and then claim exclusive, which is ordinary ranked acquisition: it holds nothing on the key while it waits, so no cycle can form, and the first exclusive claim that finds the key free wins. An upgrade is never queued (issue 013 must keep it that way). A granted upgrade keeps the lease id, issues a new fencing token like any grant, and logs `upgrade` (`shared -> exclusive`) after its `claim_granted`. Refusing is preferred over granting one holder by a rule (for example the oldest): either the chosen holder would wait on the others, which needs a queue the service does not have, or the others would lose their shared leases without releasing them, invalidating work done under their fencing tokens. **Takeover** (issue 034): a takeover is an acquisition too, so the same ranking check applies to it. The taken-over lease must lie entirely after every other live lease the taker holds, or the takeover is denied with `rank_violation` and logged as `takeover_denied`. Unlike a re-claim, which leaves its own key out of the check, only the lease being taken over is left out: a taker that already holds the same key in another lease is refused, so a takeover never gives an agent a second lease on a key it holds, and never gets around `upgrade_conflict`. Ranking is checked before the heartbeat, so an out-of-order taker is never told to wait and retry, which would let it wait on a lower resource while holding a higher one. **Escalation** (issue 017): the workspace escalation is first in the order, before every resource, so only an agent holding nothing may ask for it, and a pending escalation stops only agents that hold nothing. See [Escalation](#escalation) for why that keeps the order deadlock-free.
+2. **Deadlock freedom by ordering.** Resources are totally ordered by `(rank, key)`. A claim succeeds only if the requested resource is strictly after every live lease the agent holds. An agent that needs a lower resource must release first. With a total order, no cycle of waiters can form. So that there is only one, the rank of a resource cannot change while it is held (see [Changing a rank](#changing-a-rank)). A path resource takes up a span of the order rather than a point, and a claim must lie entirely after the spans already held (see [Path resources](#path-resources)). **Mode upgrades** (issue 035): re-claiming a key the agent holds is a refresh, and the ranking check leaves that key out. Exclusive to shared, or the same mode again, is always granted. Shared to exclusive is a second acquisition of a resource already held, which ordering cannot rank: two shared holders upgrading would each wait on the other forever. So an upgrade is granted only if no other agent holds an overlapping lease at that moment. Otherwise it is refused with `upgrade_conflict`, the shared lease is kept, and the ledger records `claim_denied` with detail `upgrade_conflict`. The agent must release its shared lease and then claim exclusive, which is ordinary ranked acquisition: it holds nothing on the key while it waits, so no cycle can form, and the first exclusive claim that finds the key free wins. An upgrade is never queued. A granted upgrade keeps the lease id, issues a new fencing token like any grant, and logs `upgrade` (`shared -> exclusive`) after its `claim_granted`. Refusing is preferred over granting one holder by a rule (for example the oldest): either the chosen holder would wait on the others while it keeps its shared lease, which ranking cannot order, or the others would lose their shared leases without releasing them, invalidating work done under their fencing tokens. **Takeover** (issue 034): a takeover is an acquisition too, so the same ranking check applies to it. The taken-over lease must lie entirely after every other live lease the taker holds, or the takeover is denied with `rank_violation` and logged as `takeover_denied`. Unlike a re-claim, which leaves its own key out of the check, only the lease being taken over is left out: a taker that already holds the same key in another lease is refused, so a takeover never gives an agent a second lease on a key it holds, and never gets around `upgrade_conflict`. Ranking is checked before the heartbeat, so an out-of-order taker is never told to wait and retry, which would let it wait on a lower resource while holding a higher one. **The queue** (issue 013): a claim can also have to wait behind older waits, and [the queue](#the-queue) makes only those agents wait for which that cannot close a cycle. **Escalation** (issue 017): the workspace escalation is first in the order, before every resource, so only an agent holding nothing may ask for it, and a pending escalation stops only agents that hold nothing. See [Escalation](#escalation) for why that keeps the order deadlock-free.
 3. **Leases expire.** A lease is live while `heartbeatAt + ttlMs > now`. A lapsed lease never blocks anyone, even before the alarm sweeps it. The sweep removes exactly the leases that are not live, each with one `expire` row (see [Expiry and the alarm](#expiry-and-the-alarm)).
 4. **Takeover requires two independent signals:** the heartbeat is older than `staleFactor × heartbeatInterval` (default 3 × 60 s), *and* a probe confirms the resource is free. A stale heartbeat alone may just mean a slow network; a free-looking resource alone may just mean the holder hasn't written yet. The taker must also pass the ranking check (invariant 2). Where a workspace admin has configured a probe for the key, the service calls it and only its answer counts; the taker's `probeConfirmedFree` is ignored. Where none is configured, `probeConfirmedFree` counts, and the result and ledger label it client-asserted (issue 016, see [Probes](#probes)).
 5. **Fencing.** Every grant or takeover issues a strictly increasing fencing token, and so does an escalation when it becomes active. Downstream systems should check each write's token and reject the write unless a live lease with that token covers what it writes (`fence`, `validateFence`; see [Fencing writes](#fencing-writes)). An active escalation covers every key.
@@ -61,7 +61,7 @@ There is no way to force the change. Defining a second key for the same thing is
 |---|---|---|
 | operator | the deployment secret `API_TOKEN` | **tenant lifecycle**: create, list, suspend, resume and delete tenants, set their limits, bind a GitHub installation to a tenant, each change with a reason (issue 074). It never receives, rotates or resets a tenant's credential (issue 070). In the `default` tenant's workspaces (those that existed before tenants) it is also everything an admin may. In any other tenant's workspace it may do nothing (refused). |
 | tenant administrator | a tenant's credential (`almt_...`), issued when the tenant redeems its enrollment code | in its own tenant only: create and delete workspaces, delete the tenant, mint a workspace's admin token, and do everything an admin may in each of the tenant's workspaces. It cannot act as an agent or open a dashboard socket. See [Tenants](#tenants). |
-| admin | a workspace admin token | define resources, register agents, issue, list and revoke tokens, change workspace settings (path case, merge gate, retention, reachability, [waiting](#waiting-agents)), configure probes, [grant targets](#signed-grants) and the [address for notices](#delivery), read state and ledger, read the pilot metrics |
+| admin | a workspace admin token | define resources, register agents, issue, list and revoke tokens, change workspace settings (path case, merge gate, retention, reachability, [waiting](#waiting-agents), [the queue](#the-queue)), configure probes, [grant targets](#signed-grants) and the [address for notices](#delivery), read state and ledger, read the pilot metrics |
 | agent | an agent token | claim, heartbeat, get signed grants for its own leases, release, take over, escalate, record gate results (as its own agent only), report writes it refused ([Refused writes](#refused-writes)), withdraw its own [waits](#waiting-agents), [sign itself off](#signing-off), read state and ledger |
 | open | none, `API_TOKEN` is unset and `ALLOW_OPEN_MODE=true` | everything; agent routes trust the body's `agentId`. Local development only. |
 
@@ -370,7 +370,7 @@ Some operations need everyone else to stop: a force-push to `main`, a migration 
 - **Why it cannot deadlock.** Think of the escalation as a lowest-ranked gate that every agent's first lease takes in shared mode and the escalation takes in exclusive mode. Ranked acquisition then says what the rules above say: an agent that holds nothing must pass the gate to start, and waits behind a pending escalation; an agent that holds leases already holds the gate and never waits on the escalation; the escalation waits only on agents that hold leases, and holds nothing they wait on. Every chain of waiters still climbs the order, so no cycle forms. Stopping every claim during a drain would deadlock: the escalation would wait for a holder to release, while the holder waited on the escalation to claim the next resource it needs.
 - **Visible to everyone.** `GET state` returns `escalation` (also among `leases`). Claim and takeover refusals carry it. The ledger records `escalation_requested`, `escalation_granted`, `escalation_denied` (with `rank_violation` or `escalation_conflict`), and `escalation_ended` (`released`, `expired` or `revoked`, with the state it ended in) after the `release` or `expire` row. Refused claims and takeovers log `claim_denied` or `takeover_denied` with detail `escalated: <state> by <agent>`. The dashboard shows it in a banner above everything else, with the escalator's reachability when it is quiet or dark (issue 019): an escalation is never taken over, so the banner tells waiting agents that a dark escalator's hold ends when it lapses. Being dark ends nothing by itself.
 - **Merge check.** An active escalation held by another agent fails the check of every pull request, whatever files it changes. A pending one is shown in the check run but blocks nothing: a holder may need its change merged to finish, which is what the escalation waits for. The escalator's own pull requests are not blocked. See [Merge check](#merge-check).
-- **When issue 013 adds a queue,** a pending escalation is a queued claim on the gate: agents holding nothing queue behind it, holders never queue for it, and a second escalation is still refused rather than queued.
+- **With [the queue](#the-queue),** a pending escalation is like a waiting claim on the gate: agents holding nothing wait behind it, holders never do, and a second escalation is still refused rather than queued. The waits of the agents that it stops do not count meanwhile, also not the escalator's own, but they keep their place.
 
 ## Merge check
 
@@ -530,7 +530,7 @@ Issue 087: the numbers the pilot is judged on ([memo](memo.md) section 8). The d
 | Field | Definition | Memo section 8 |
 |---|---|---|
 | `claimsGranted` | `claim_granted` rows. A re-claim that refreshes a lease counts again, and a batch claim counts each key. A takeover is not a claim. | Agents claim reliably |
-| `conflictsRefused` | `claim_denied` for a `conflict`. One per attempt, so a client polling while it waits counts several times. A refused batch claim is one attempt. | Too little contention: evidence of contention, **not** confirmed prevention |
+| `conflictsRefused` | `claim_denied` for a `conflict`: another agent held the resource, or had waited longer ([the queue](#the-queue)). One per attempt, so a client polling while it waits counts several times. A refused batch claim is one attempt. | Too little contention: evidence of contention, **not** confirmed prevention |
 | `upgradeConflicts` | `claim_denied` for an `upgrade_conflict`. | Friction |
 | `rankViolations` | `claim_denied`, `takeover_denied` and `escalation_denied` whose detail starts `rank_violation`. | Friction (refused orders) |
 | `takeovers.serverProbed` / `.clientAsserted` | `takeover` rows, by whose word "the resource is free" was (invariant 4). | Crash recoveries |
@@ -590,13 +590,13 @@ Issue 014: when a holder expects to be done, for the agents and people who wait 
 - **The dashboard** shows it on the lease and on the escalation banner, highlighted once it is overdue. A lapsed lease shows none. A new estimate given with a heartbeat reaches an open page with the next ledger event, as the time of the heartbeat does. While an agent waits, that is its next ask.
 - **The merge check** names it, as a time in UTC. Until the service set the times, a client could store any number from 0 up as `etaAt`. One that is no date counts as none given.
 
-How long a waiting agent has to wait in all is not worked out yet: that needs the queue (issue 013).
+How long a waiting agent has to wait in all, with [those ahead of it](#the-queue), is not worked out yet (issue 014).
 
 ## Waiting agents
 
-Issue 143: who is waiting for what, and when a person should be told. The rules are in `src/core/waiting.ts`, and every type named here is in `src/core/types.ts`. The engine calls the rules, both stores hold the records, and the Durable Object only passes requests on and plans its alarm. How a message reaches a person is in [Delivery](#delivery).
+Issue 143: who is waiting for what, whose turn it is, and when a person should be told. The rules are in `src/core/waiting.ts`, those of [the queue](#the-queue) in `src/core/engine.ts`, and every type named here is in `src/core/types.ts`. The engine calls the rules, both stores hold the records, and the Durable Object only passes requests on and plans its alarm. How a message reaches a person is in [Delivery](#delivery).
 
-- **Information only (invariant 1).** No wait or notice grants, orders, delays, refuses or ends a lease, and no rule that decides about one reads them. A wait is not a place in a queue: when the lease ends, whoever claims first gets it.
+- **A wait can hold a claim back, and nothing more (invariant 1).** It is a place in [the queue](#the-queue), so a claim can be refused because another agent has waited longer. No wait or notice grants, extends, shortens or ends a lease. Notices decide nothing at all.
 - **A fault stays inside.** The waiting code runs in a transaction of its own inside the engine's. If it throws, only its own work is undone, the fault is logged without its text, and the claim, release, expiry, revocation or restore goes on. The alarm leaves waits alone for 5 minutes then (`WAIT_RETRY_MS`). Only `POST wait/withdraw` and changes to the address, which are about nothing else, can fail because of it.
 - **One clock (invariant 6).** The service stamps every time. A client may send one duration, `pingAfterMs`, and never a time.
 
@@ -607,32 +607,32 @@ Issue 143: who is waiting for what, and when a person should be told. The rules 
 ```
 POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new>", "wait": {"pingAfterMs": 120000}}
 
-{"status": "conflict", "holders": [...], "wait": {"id", "since", "lapsesAt", "pingAt"?, "notifiedAt"?}}
+{"status": "conflict", "holders": [...], "ahead"?: [...], "wait": {"id", "since", "lapsesAt", "place"?, "pingAt"?, "notifiedAt"?}}
 {"status": "conflict", "holders": [...], "wait": {"notRecorded": "agent_limit" | "workspace_limit" | "error"}}
 ```
 
-- **`wait`** is `{}` or `{pingAfterMs}`, and `null` means none. Any other field, or a value out of bounds, is 400 `invalid_input`, and nothing happens. Without `wait` the claim and its reply are what they always were.
+- **`wait`** is `{}` or `{pingAfterMs}`, and `null` means none. Any other field, or a value out of bounds, is 400 `invalid_input`, and nothing happens. Without `wait` a claim has no place in line and leaves no wait. It can still be refused for those who wait.
 - **Only `conflict` records a wait.** `granted` and every other refusal have no `wait` in the reply. `granted` has `alreadyHeld` instead: the ids of the leases in it that the agent held before and the claim only refreshed. An agent that gives up while a claim is on its way releases the others, and keeps those. While a workspace [escalation](#escalation) is live the claim gets `escalated`: that keeps a wait the agent has, but starts none. A refused upgrade is `upgrade_conflict`, so it records none. Escalations and takeovers ignore `wait`.
 - **The reply.** `since` is when the agent first asked, and `lapsesAt` when the wait ends unless it asks again. `pingAt` is the earliest a message about it can fall due, and is absent when the workspace has no address, so that nobody will be told. `notifiedAt` is there only once a message was delivered. It can be earlier than `since`: the wait joined a notice that was already out.
-- **`notRecorded`** means that the claim was answered as usual but the wait is not on record, so nobody sees it or will be told about it: the agent or the workspace has too many open waits or keys in them ([limits](#waiting-limits)), or the waiting code had a fault. The agent goes on asking, and is recorded once there is room.
+- **`notRecorded`** means that the claim was answered as usual but the wait is not on record, so it gives no place in line, and nobody sees it or will be told about it: the agent or the workspace has too many open waits or keys in them ([limits](#waiting-limits)), or the waiting code had a fault. The agent goes on asking, and is recorded once there is room. One wait for a single key is always recorded, whatever the workspace has, so that nobody is shut out of the line.
 - **A service without this feature** ignores the field, and its `conflict` has no `wait`. One from before batches could wait ignores it in a batch claim.
 
 **A wait is one agent, one mode, and one key or several.** Another mode is another wait. An agent can have several, and can wait while it holds leases.
 
 **A batch has one wait for the whole set** (issue 013), because it is granted all or none. It holds the keys that the agent does not hold yet, so if that is only one, it is the same as the wait of a single claim. Nothing is held meanwhile. `key` is the one that was refused at the last ask, the first in acquisition order that was held, and `keys` has them all. The reply's `holders` are those of that key; the wait's `blockedBy` has every lease in the way of any of them.
 
-- **Asking again** is the same claim with a new nonce. It keeps `id` and `since` and moves `lapsesAt`. The keys can be in any order and spelling.
+- **Asking again** is the same claim with a new nonce. It keeps `id` and `since`, and so its place, and moves `lapsesAt`. The keys can be in any order and spelling.
 - **Fewer of the keys keep the wait too,** also in a single claim, and it then holds only those. A key that it does not have starts a new wait; the old one stays until it is withdrawn or lapses. If several waits have all the keys asked for, the oldest goes on.
-- **A batch gets one refusal at a time.** One with a `conflict` can turn out later to be refused for good, for example because two of its keys overlap. Then the agent stops, and withdraws the wait.
+- **A batch that can never be granted gets no wait.** One with a key that cannot be claimed, a mode that a key does not allow, or two keys that overlap is refused at once for that reason, also while another of its keys is held. It would otherwise keep keys from others for nothing.
 - **It follows the last ask.** The keys, purpose and `pingAfterMs` are those of the last ask, so one that leaves `pingAfterMs` out goes back to the workspace's setting. It writes no `wait_*` row.
 - **Replaying a nonce** returns the stored reply, with the times of then, and changes nothing (invariant 8). It does not keep a wait alive.
-- **It lapses 7 minutes after the last ask.** A heartbeat does not count: a live agent may have moved on. Ask about once a minute all the same, because a wait opens a [notice](#notices) only soon after an ask. The 7 minutes are for an agent that goes quiet, during a build say. One that is quiet for longer starts a new wait when it asks again.
+- **It lapses 7 minutes after the last ask.** A heartbeat does not count: a live agent may have moved on. Ask about once a minute all the same, because a wait opens a [notice](#notices) only soon after an ask. After 2 minutes without an ask others go first, until it asks again. The 7 minutes are for an agent that goes quiet, during a build say. One that is quiet for longer starts a new wait when it asks again.
 
 **It ends once,** in one of four ways (`WaitEnd`):
 
 | How | When |
 |---|---|
-| `granted` | The agent holds leases that cover all its keys in its mode, however it got them: claims, a batch, a takeover or an active escalation. A shared lease does not end an exclusive wait, and a part of the keys does not end a batch's. |
+| `granted` | The agent holds leases that cover all its keys in its mode, however it got them: claims, a batch, a takeover or an active escalation. A shared lease does not end an exclusive wait. A part of a batch's keys ends its wait if the claim had its place from that wait ([R5](#the-queue)). The detail then says `granted after 42s; 1 of 3 keys`. |
 | `withdrawn` | `POST wait/withdraw {"waitId"}` (agent token). The reply is `{"withdrawn": true}`, or `false` if the agent has no such wait: it is over, unknown, or another agent's. Repeating it is no error. |
 | `lapsed` | The agent stopped asking. Whatever ends it after `lapsesAt`, it counts as lapsed. |
 | `revoked` | The agent or its last token was revoked, or the workspace was [restored](#restore). |
@@ -644,13 +644,103 @@ POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new
  "blockedBy": [{"leaseId", "agentId", "key", "mode"}]}
 ```
 
-`keys` is there only if there are several: all of them, `key` included, in acquisition order. `blockedBy` is worked out at each read: the live leases of other agents that a claim of any of the keys would name as `holders`. It is empty when the way is free and the agent has not asked again yet, and it leaves out an escalation, which `state` shows by itself. A wait past `lapsesAt` is not listed, even before the sweep. `purpose` is the agent's own text and is wrapped like any other ([Untrusted text](#untrusted-text-and-limits)).
+`keys` is there only if there are several: all of them, `key` included, in acquisition order. `blockedBy` is worked out at each read: the live leases of other agents that a claim of any of the keys would name as `holders`. It is empty when nobody holds them: the agent has not asked again yet, or another has waited longer. It leaves out an escalation, which `state` shows by itself. A wait past `lapsesAt` is not listed, even before the sweep. `purpose` is the agent's own text and is wrapped like any other ([Untrusted text](#untrusted-text-and-limits)).
+
+### The queue
+
+Issue 013. Agents that wait stand in line: a resource that is freed is kept for the one that has waited longest, and the others get `conflict` although nobody holds it. Nothing is granted by itself. An agent gets its keys by asking again when it is its turn.
+
+There is no second list, no record of a turn and no timer. Whose turn it is follows from the leases and the open waits at the moment of each claim. The rules are in the engine (`lineFor`, `waitsAhead`), and `tests/queue.suite.ts` repeats them independently.
+
+**Words**
+
+- Two keys **clash** if they overlap and at least one of the two modes is exclusive.
+- `held(A)` is the keys of agent A's live leases, without an escalation.
+- The **wanted keys** of a claim are those that its agent does not hold yet. A refresh and a mode upgrade have none, so the queue never refuses them.
+- **Older** means a smaller `(since, id)`. **Before** is the acquisition order (invariant 2).
+
+**R1. Which waits count.** A wait counts only while all of these are true:
+
+- a. The queue is on in this workspace.
+- b. Its agent asked less than 2 minutes ago.
+- c. Its agent is active, and its keys can still be claimed in its mode, and together.
+- d. Everything its agent holds is before every key of the wait.
+- e. No escalation would refuse its agent. That leaves out a pending escalator's own waits too.
+
+**R2. What is in a wait's way.** For the counting waits, oldest first:
+
+```
+behind(W) = the older counting waits X of other agents with holdsBack(X, held(agent of W), keys(W), mode(W))
+leases(W) = the keys of other agents' live leases that clash with W
+way(W)    = leases(W) + the keys of each X in behind(W) that clash with W
+floor(W)  = leases(W) + floor(X) for each X in behind(W)
+```
+
+It is W's **turn** when `way(W)` is empty.
+
+**R3. When a wait holds a claim back.**
+
+```
+holdsBack(X, held, keys, mode):
+  kept = the keys that clash with a key of X
+  if way(X) is not empty and X is less than 10 minutes old:
+    drop from kept every key that overlaps nothing in way(X)
+  return kept is not empty, and every key in held is before every key in floor(X)
+```
+
+**R4. The decision.** The checks run in this order: key, mode, rank, escalation, leases, then the queue, which refuses with `conflict`. For a batch, `held` is what the agent held before it. Takeover, escalation, heartbeat and release never look at the queue. So it only adds refusals: it never grants, shortens or ends a lease.
+
+**R5. A place is used once.**
+
+- a. The place of a claim is that of its agent's oldest open wait with the same mode and every wanted key. A claim with no such wait is newer than every wait. A claim with no wanted keys has no place and needs none.
+- b. When a claim that has a place is granted, the wait that gave it ends, even if the claim asked for only some of its keys. What is left starts a new wait at the next ask.
+- c. When a claim with `wait` that has a place gets `conflict`, it keeps the place, and the wait then holds only the wanted keys of that claim.
+- d. The agent's other waits end when its leases cover all their keys.
+
+**In words:** first come, first served. But an agent that already holds something waits in line only if all of that sorts before every lease that the one ahead is waiting for, directly or behind others. Otherwise it may go ahead, because making it wait could leave both waiting for ever. A wait that is still blocked keeps only the keys that are being fought over, so that others can use the rest. After 10 minutes it keeps all of them, so that a large batch gets its turn.
+
+**Why it cannot deadlock.** Take any moment. There is one total order, and overlapping keys have nested spans. Let `end(A)` be where the last span that A holds ends.
+
+1. Whoever waits is in order: all it holds is before all it wants. Otherwise the reply is `rank_violation`, which means release, not wait.
+2. A waits for a lease of B. All A holds ends before that lease ends, so `end(A) < end(B)`.
+3. A is held back by a wait, whose agent is held back by another, and so on to one that waits for a lease of B. By R2 that lease is in the `floor` of the first of them. By R3 all A holds is before it. So again `end(A) < end(B)`, however long the line is.
+4. A ring with a lease in it goes from one holder to the next, and `end` grows each time. It cannot come back to its start.
+5. A ring of places in line only goes to an older wait each time. It cannot come back either.
+6. A pending escalation waits for every agent that holds something, and refuses only agents that hold nothing. By R1e nobody stands in line behind those, or behind the escalator.
+
+The argument uses only the leases and waits of the moment. A quiet agent that comes back, a takeover, a lapse, a revocation or a change of the setting changes which there are, not the argument. It assumes that agents that get `rank_violation` release, and that a held resource keeps its rank ([Changing a rank](#changing-a-rank)). R1d is not needed for it: without R1d, agents could wait for up to 2 minutes behind one that has moved on.
+
+**Why nobody is passed for ever.** Take the oldest counting wait W, once it is 10 minutes old. Nothing is ahead of it, so `floor(W)` is `leases(W)`. An agent that passes W holds something that is not before one of those leases, and claims in order, so its new lease starts later than the earliest of them. That earliest point never moves back, and moves on when the lease there ends. With a finite number of keys in use, the passes run out. By R5b, every claim granted ahead of W on an older place ends a wait older than W, and new waits are newer. This holds while W and the waits ahead of it keep counting and leases end, and within the limits below.
+
+**What it does not promise**
+
+- **How soon.** It shows that nobody is stuck, not when anyone is served.
+- **A key held for hours.** While a lease is in the way of a wait, or of a wait ahead of it, agents that hold something which does not sort before that lease can keep passing. Example with `a` < `j` < `k` < `z`: H holds `a` for hours, P waits for `a` and `z`, and Q waits for `z`. Agents that hold `j` or `k` can keep getting `z` before P and Q. Holding them back could deadlock, because H may be waiting for `j` or `k`.
+- **Upgrades.** The queue never refuses one. Agents that claim `z` shared and then upgrade can keep passing an older shared wait for `z`.
+- **Agents that ask seldom.** One that asks less often than every 2 minutes can miss its turn. It keeps its place for 7 minutes after each ask. Others behind it can be passed again each time it stops counting and comes back.
+- **Agents that are gone,** or have moved on without withdrawing their wait. They keep a key for up to 2 minutes after their last ask.
+- **Claims without `wait`.** They can lose to the line for as long as there is one.
+
+**What the refused agent sees.** `holders` has the leases in the way, and is empty when nobody holds the key. `ahead` has the waits that go first, longest wait first, and is absent when there are none. It lists 20, and `moreAhead` counts the rest.
+
+```
+{"status": "conflict", "holders": [], "wait": {"id", "since", "lapsesAt", "place": 2},
+ "ahead": [{"agentId", "key", "mode", "waitedMs", "next": true, "expiresInMs"}]}
+```
+
+- `key` is what that agent waits for that clashes with the claim. `next` says that nothing is in its way: it gets its keys when it asks. `expiresInMs` is how long it still counts unless it asks again.
+- `wait.place` is the number of waits ahead, plus one. It is absent while the queue is off. A place can move back: an agent that was quiet for 2 minutes counts again when it asks.
+- A claim that only the queue refuses writes `claim_denied` with `conflict; behind the wait of <agent>`, and [pilot metrics](#pilot-metrics) count it as a conflict.
+
+**The setting.** `waitQueue` is `"on"` (the default) or `"off"`: `POST settings`, admin or operator, one `settings_changed` row. Off takes effect with the next claim: no wait counts (R1a), so leases alone decide. Waits, messages and finish times go on, and `since` keeps its value, so switching it on again brings the same order back. Neither change ends or alters a lease or a wait. It is stored only once somebody sets it, also to the value that is the default, so another default (`DEFAULT_WAIT_QUEUE`) never changes a workspace that was set.
+
+**A fault** in the queue code means no queue for that claim: leases alone decide, and the fault is logged as in the rest of this section.
 
 ### Notices
 
 A notice is one blockage that a person is told about. It has at most two messages, `ping` and `resolved`, with the same id.
 
-- **A ping falls due** when a wait is older than its `pingAfterMs`, another agent's lease is in its way, and the workspace has an address. The limit is the claim's, or else the workspace setting `waiting: {pingAfterMs}` (`GET settings`, `POST settings`, admin or operator, one `settings_changed` row). A change applies to open waits too.
+- **A ping falls due** when a wait is older than its `pingAfterMs`, another agent's lease is in its way, and the workspace has an address. A wait that is only behind older waits opens none: the holder that they all wait for is named in the message about the wait it blocks. The limit is the claim's, or else the workspace setting `waiting: {pingAfterMs}` (`GET settings`, `POST settings`, admin or operator, one `settings_changed` row). A change applies to open waits too.
 - **Only a fresh wait opens a notice:** one that was asked for less than 2 minutes before. So an agent that crashed before that causes none. A ping whose wait is not fresh stays due, and goes out after the next ask. An agent that asks every minute is reported at its limit; one that asks every 6 minutes, with a limit of 5, at 6 minutes. The others in the notice need not be fresh.
 - **One notice per blockage.** The notice opens when its ping is first taken for sending, so a wait that ends before that leaves nothing to call off. Everyone already waiting on the same leases is in it from the start. A later wait on one of them joins once it is past its own limit, with no second message. There are no reminders. If the resource passes to another holder, the notice stays open and is not repeated.
 - **It closes** when its last wait has ended. If the ping was delivered, or may have been (a timeout, a broken connection, or an attempt that never reported back), a `resolved` message falls due that says how each wait ended. If the ping is still on its way, its outcome decides. Otherwise nobody was told, and nothing more is sent.
@@ -715,9 +805,11 @@ All in `WAIT_LIMITS`.
 | Limit | Value |
 |---|---|
 | A wait lapses after the last ask (`lapseMs`) | 7 minutes |
-| A wait can open a notice after the last ask (`freshMs`) | for 2 minutes |
+| A wait has its turn, and can open a notice, after the last ask (`freshMs`) | for 2 minutes |
+| A blocked wait keeps only the keys that are fought over (`keepsAllAfterMs`) | until it is 10 minutes old |
 | Open waits | 20 per agent, 200 per workspace |
-| Keys in them | 200 per agent, 1,000 per workspace. Past either, `wait` is `notRecorded`. Every commit can look them all up |
+| Keys in them | 200 per agent, 1,000 per workspace. Past any of these, `wait` is `notRecorded`, except that an agent always has one wait for a single key. Every commit can look them all up |
+| Waits listed in `ahead` | 20 |
 | `pingAfterMs` | 5 minutes by default, from 30 seconds to 24 hours |
 | Cooldown of a lease after a notice | 30 minutes |
 | Notices opened in any hour | 10 per workspace |
@@ -804,7 +896,8 @@ Issue 145. The client, the CLI and MCP only carry these calls: which claim recor
 
 - **Client and CLI.** `claimAndWait`, `claimBatchAndWait` and `withLease` with `waitMs`, and `alm claim` with one key or several and `--wait`, send `wait` on every attempt, with `pingAfterMs` when the caller gave one (`--ping-after`). Otherwise no wait is declared. The wait is withdrawn on every way out but a grant: time up, another refusal, an error, or an abort (Ctrl-C or SIGTERM). A withdrawal has 3 seconds and its failure is ignored: the wait then lapses by itself, and the result and the exit code stay what they were. After an abort, an attempt already sent has 2 seconds to answer, so that its wait can be withdrawn, and every lease it grants is released.
 - **Being told.** When a `conflict` carries `notifiedAt`, `alm` says so once on stderr (`onNotified` in the library). stdout and exit codes are as without a wait.
-- **MCP.** `claim` and `claim_batch` take `wait` (`{}` or `{pingAfterSeconds}`), and `withdraw_wait` withdraws it. The tool text tells an agent to ask again about once a minute, to withdraw when it stops, and that a heartbeat does not keep a wait alive.
+- **MCP.** `claim` and `claim_batch` take `wait` (`{}` or `{pingAfterSeconds}`), and `withdraw_wait` withdraws it. The tool text tells an agent what its place means, that a resource nobody holds can be kept for another, to ask again about once a minute, to withdraw when it stops, and that a heartbeat does not keep a wait alive.
+- **For whom a key is kept.** For a claim that only the queue refuses, `alm` writes `free, but kept for <agent>, which has waited 3m for <key>` to stderr, and otherwise adds to the holders how many go first.
 - **An older service** ignores `wait`: its `conflict` carries none, so the client waits as before and has nothing to withdraw.
 
 ### Dashboard
@@ -812,7 +905,7 @@ Issue 145. The client, the CLI and MCP only carry these calls: which claim recor
 Issue 114. The page shows the waiting agents under each held lease, in the resources table. It only shows them, and decides nothing about them.
 
 - **Frames.** `snapshot` and `events` frames carry `waits`, the list `GET state` returns, with agent text wrapped ([Untrusted text](#untrusted-text-and-limits)).
-- **Where a wait is shown.** Under every lease in its `blockedBy`, so one wait can appear several times. Each line has the agent, the key or keys (the first five) and mode it asked for (which can differ from the holder's key), its purpose, how long it has waited since `since`, and whether a person was notified (`notifiedAt`). Oldest first. A wait with nothing in its way is under no lease.
+- **Where a wait is shown.** Under every lease in its `blockedBy`, so one wait can appear several times. Each line has the agent, the key or keys (the first five) and mode it asked for (which can differ from the holder's key), its purpose, how long it has waited since `since`, and whether a person was notified (`notifiedAt`). Oldest first. A wait with no lease in its way is under none. Agents that the queue refused are among the recent contenders. Showing the line is issue 014.
 - **Rows for leases.** A path key can be leased without being defined, so a frame's `resources` also has one entry, with only `key` and `rank`, for each such leased key, in acquisition order. The escalation is not one: it has its banner.
 - **Live updates.** A frame follows each commit that writes a ledger row: a claim that declares or repeats a wait, a withdrawal, a grant, a release, and the alarm that lapses a wait. Delivering a notice must also be followed by one, or `notifiedAt` reaches an open page only with the next change.
 - **Between frames** the page hides a wait past `lapsesAt`, and shows no waiters under a lapsed lease, both on the service clock.
@@ -887,11 +980,14 @@ Issue 149. An administrator ticks agents in the list and revokes them. The page 
 - The ledger's `actor` names a credential and a tenant, not a person: an admin token shared by several people names the token, and `operator` is one secret for the whole deployment (issues 056, 049).
 - The limits per client address and per tenant are approximate and per Cloudflare location, and made-up tokens count against the tenant they are aimed at ([Limits](#limits)). A flood from very many addresses is left to Cloudflare's edge protections (WAF).
 - Text validation is not Unicode normalization: visually similar characters from different scripts (homoglyphs) are accepted.
-- Conflicts are reported, not queued: callers retry. An agent can say that it is waiting ([Waiting agents](#waiting-agents)), which gives it no priority. A fair queue is issue 013.
-- Waits are what agents say. One that crashed is still listed, can be named in a message that another agent's wait opened, and keeps an open notice open, for up to 7 minutes after it last asked. It can open one itself for up to 2 minutes. An agent that asks less often than every 7 minutes is never reported, however long it is blocked. An agent that claims without `wait` is not seen waiting at all. A wait can also be held up by a rule rather than a holder (an escalation, the ranked order), and that opens no notice.
+- The queue grants nothing by itself: a waiting agent gets its turn by asking again, within 2 minutes of its last ask. It has no priorities, and it promises an order, not a time. When others can still go first is in ["What it does not promise"](#the-queue).
+- A batch that has waited 10 minutes for one key that is held keeps its other keys from agents that hold nothing, although nobody uses them, until it is granted, withdrawn or no longer asked for. Without that it might never get them all at once. Claim only the keys that are needed together. When the agent that is next has gone, a freed resource stays unused for up to 2 minutes after its last ask.
+- Waits are what agents say. One that crashed is still listed, can be named in a message that another agent's wait opened, and keeps an open notice open, for up to 7 minutes after it last asked. It can open one itself for up to 2 minutes. An agent that asks less often than every 7 minutes is never reported, however long it is blocked. An agent that claims without `wait` is not seen waiting at all. A wait can also be held up by a rule rather than a holder (an escalation, the ranked order, or only the older waits ahead of it), and that opens no notice.
 - A message about waiting agents can arrive up to five times if Slack takes it but answers late, and a `resolved` message can follow a ping that nobody saw ([Delivery](#delivery)). If every attempt fails, nobody is told: `GET notice-address` counts those and shows the last failure, and the ledger has `notice_failed`.
 - An agent can be left in a notice whose ping never got through, after the one that was due has stopped waiting. If its own limit falls more than an hour after that notice opened, nobody is told about it for as long as it stays in that notice, because retries have ended by then (issue 157).
-- Waits add to the cost of each commit while there are any. At the limits (200 waits, 500 path leases), measured in memory on one development machine, a commit took 5 to 11 ms while none was overdue and 15 to 25 ms when all were, against 2 to 7 ms without waits. With 500 patterns that all have a wildcard near the root (`src/**/x*`) it took 70 to 120 ms. It was not measured on Cloudflare. A pending escalation becomes active only when its agent calls `escalate` again after the drain; the client's `withEscalation` and `alm escalate` poll for it.
+- Waits add to the cost of each commit while there are any. At the limits (200 waits, 500 path leases), measured in memory on one development machine, a commit took 5 to 11 ms while none was overdue and 15 to 25 ms when all were, against 2 to 7 ms without waits. With 500 patterns that all have a wildcard near the root (`src/**/x*`) it took 70 to 120 ms. It was not measured on Cloudflare.
+- The queue adds to the cost of each claim while there are waits. Measured in the Workers runtime on the same machine, with 1,000 waiting agents (1,200 waits, the most that they can have) and 1 to 500 path leases, a claim took 5 to 8 ms, 23 ms if every waiting agent also held a lease, and 52 ms if they all waited for globs, directories and files that overlap. The work after its commit took another 10 to 37 ms, and `GET state` 8 to 22 ms. With 200 waits each took about 2 ms, as without any. A tenant's workspace has at most 1,000 agents. The default tenant has no such limit, so its cost has none either. One Durable Object decides one claim at a time.
+- A pending escalation becomes active only when its agent calls `escalate` again after the drain; the client's `withEscalation` and `alm escalate` poll for it.
 - Any agent may escalate, as any agent may claim `path:**` exclusively. A drain lasts as long as the holders take: agents that hold leases may keep claiming in order while it is pending. An escalation's reason is shown to every agent and is data, never an instruction.
 - Retention (issue 020) bounds the ledger and the nonce table, but the ledger is not archived: pruned rows are gone. Archiving old pages to R2 and paginated ledger reads (a `next` cursor) are not built; `GET ledger` still returns at most 500 events a read.
 - Path keys are case-sensitive by default, so on case-insensitive file systems `src/A.ts` and `src/a.ts` do not conflict until an admin sets `pathCase` to `insensitive`. The insensitive fold is one code point for one, so expansions such as `ß` to `ss` and locale rules such as the Turkish dotted `İ` are not applied, and visually similar characters from different scripts stay distinct. The merge check scans every stored changed-file name for each lease change in an insensitive workspace (a case-sensitive one narrows by prefix).

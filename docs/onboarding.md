@@ -186,6 +186,8 @@ curl $W/settings -H "authorization: Bearer $ACME_CRED"
 curl -X POST $W/settings -H "authorization: Bearer $ACME_CRED" -d '{"pathCase":"insensitive"}'
 # Optional: agents driven by a model heartbeat irregularly; show them quiet or dark later:
 curl -X POST $W/settings -H "authorization: Bearer $ACME_CRED" -d '{"reachability":{"quietAfterMs":300000,"darkAfterMs":900000}}'
+# Optional: turn the queue off, so that whoever claims first gets a freed resource; "on" turns it on again:
+curl -X POST $W/settings -H "authorization: Bearer $ACME_CRED" -d '{"waitQueue":"off"}'   # or "on"
 ```
 
 | Setting | Default | What it does |
@@ -193,6 +195,7 @@ curl -X POST $W/settings -H "authorization: Bearer $ACME_CRED" -d '{"reachabilit
 | `pathCase` | `"sensitive"` | `"insensitive"` makes `src/A.ts` and `src/a.ts` one file. Set it before agents start claiming: switching to `insensitive` is refused (`"status":"refused"`) while two agents' leases would then collide. |
 | `reachability` | `{"quietAfterMs":90000,"darkAfterMs":180000}` | When an agent is shown as quiet or dark. Information only: it never ends a lease, and does not change the 3-minute takeover rule above. |
 | `waiting` | `{"pingAfterMs":300000}` | How long an agent may wait for another's lease before a message to a person falls due ([design.md](design.md#waiting-agents)). A message is sent only once you [set an address](#messages-about-waiting-agents). |
+| `waitQueue` | `"on"` | The agent that has waited longest goes first: a freed resource is kept for it until it asks again, for at most 2 minutes ([design.md](design.md#the-queue)). `"off"`: whoever claims first gets it. Either change takes effect at once, also in the middle of a line, and ends or changes no lease and no wait. |
 | `requireGithubBinding` | `false` | When `true`, a pull request counts as an agent's only if that agent has `meta.github` and the pull request's author is that login. |
 | `mergeGate` | `"off"` | `"required"` also fails the merge check until a passed gate result is recorded for the head commit ([github-app.md](github-app.md)). Leave it off for onboarding. |
 
@@ -337,7 +340,8 @@ Run `/mcp` in Claude Code: `agent-locks` should be connected. Then add this to t
 
 - Before editing, claim with the agent-locks MCP tools: `claim` for one key, `claim_batch` for several. A key is `path:` plus a path from the repository root with forward slashes, such as `path:src/api/` or `path:README.md`.
 - Edit only if the result is `granted`. Otherwise do not edit that file; say who holds it.
-- If you will keep trying after a `conflict`, make the same claim again (`claim` or `claim_batch`, the same keys) with `wait: {}` about once a minute, so that the holder, and perhaps a person, can see that you are waiting. A heartbeat does not keep a wait alive. If you stop, call `withdraw_wait`.
+- If you will keep trying after a `conflict`, make the same claim again (`claim` or `claim_batch`, the same keys) with `wait: {}` about once a minute. That gives you a place in line, and the holder, and perhaps a person, can see that you are waiting. Nobody calls you: you get the file by asking when it is your turn. A heartbeat does not keep a wait alive. If you stop, call `withdraw_wait`, or the file is kept for you for nothing.
+- A `conflict` with no `holders` means that the file is free but kept for an agent that has waited longer (`ahead`). Do not edit it.
 - `state` lists `waits`. If one is `blockedBy` a lease of yours, another agent needs it: release it as soon as your work allows.
 - While you hold leases, call `heartbeat` about once a minute, and set `ttlSeconds` to cover the task.
 - When you claim, give `etaMinutes`, how long you expect to need. If that changes, give a new one with `heartbeat`. It is only an estimate and ends nothing, but whoever waits for you sees it. In a `conflict`, `etaInMs` is the holder's: negative means overdue, which does not free the file.
@@ -450,6 +454,7 @@ Start with `alm doctor` (step 8).
 | `429 tenant_limit` | The tenant is at one of its [limits](#limits); `limit` names it. For `requestsPerMinute`, wait and retry. For the others, revoke or delete something, or ask the operator to raise it. |
 | GitHub delivery: `429 tenant_limit` | The workspace watches as many open pull requests as it may. Close some or have the limit raised, then redeliver from the App's Recent Deliveries. |
 | Claim returns `conflict` | Someone holds it. `who_holds` and `reachability` show who and whether they are still active. Wait; a lease nobody heartbeats expires. |
+| Claim returns `conflict`, but nobody holds it (`holders` is empty) | It is kept for the agents in `ahead`, which have waited longer. Claim with `wait` to get a place in line. If the first of them does not ask within `expiresInMs`, at most 2 minutes, it is passed over. An administrator can turn the queue off (`waitQueue` in the [settings](#5-tenant-administrator-settings-agents-and-tokens)). |
 | `rank_violation` | Release what you hold, then claim in order, or use `claim_batch`. The message names the key that should have come first. |
 | `upgrade_conflict` | Others share it. Release your shared lease, then claim exclusive. |
 | `unknown_resource` | A named key such as `migrations` must be defined first: `POST $W/resources {"key":"migrations","rank":10}`. `path:` keys need no definition. |

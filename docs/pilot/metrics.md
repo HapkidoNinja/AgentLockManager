@@ -27,7 +27,7 @@ Read `coveredFrom` first: if it is later than `window.from`, the window is only 
 | Metric | Meaning | Memo section 8 | Target |
 |---|---|---|---|
 | `claimsGranted` | Claims granted, re-claims included | "Agents don't claim reliably" | Proposed: every agent working on a shared resource shows claims each week |
-| `conflictsRefused` | Claims refused because another agent held the resource | "Too little contention" | Memo: no number. Contention only; see below |
+| `conflictsRefused` | Claims refused because another agent held the resource, or had waited longer for it | "Too little contention" | Memo: no number. Contention only; see below |
 | `upgradeConflicts` | Shared-to-exclusive upgrades refused | "Friction outweighs benefit" | Proposed: near zero after the first week |
 | `rankViolations` | Claims, takeovers or escalations refused for breaking the order | "Friction outweighs benefit" | Proposed: falling week on week |
 | `takeovers.serverProbed` | Stale leases taken over after the service's probe | Operational: crash recoveries | Proposed: every takeover on migrations and deploys |
@@ -45,7 +45,7 @@ The issue's list maps as: claims (`claimsGranted`), conflicts refused (`conflict
 ## What the numbers do not show
 
 - **A refused claim is not a prevented conflict.** The memo counts as value only a *confirmed prevented conflict*: one the team reviews and agrees would have collided. Review `claim_denied` rows (`GET ledger`) and blocked pull requests weekly, while the ledger still holds them (30 days by default).
-- A client that polls while it waits adds one `conflictsRefused` per attempt. A batch claim of several keys that is refused adds one in all, and a granted one adds a `claimsGranted` for each key. Compare partners with care.
+- A client that polls while it waits adds one `conflictsRefused` per attempt. So does each attempt to claim a free resource that is kept for an agent that has waited longer. A batch claim of several keys that is refused adds one in all, and a granted one adds a `claimsGranted` for each key. Compare partners with care.
 - Merge checks need the GitHub App, and are counted only from the version that added them.
 - Not measured here: safety violations (`GET verify`, target zero, memo), uptime (the canary, [operations.md](../operations.md)), claim latency from partners' machines, machines and vendors per team (memo: cross-machine at every partner, cross-vendor at one or more), waiting time, opt-outs and false blocks (ask), whether an internal script covers the need, willingness to pay (memo: at least one concrete paid commitment), and a move to one vendor's coordination.
 
