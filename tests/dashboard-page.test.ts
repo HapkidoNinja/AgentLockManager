@@ -133,6 +133,19 @@ describe("dashboard page script", () => {
     expect(text({ event: "resource_defined" })).toBe("");
   });
 
+  it("lists who was refused for a conflict lately, also one that the queue held back (docs/issues/013)", async () => {
+    const { html } = await servedPage();
+    expect(html).toContain("The first to wait goes first, unless an administrator has turned the queue off, so a free resource can be kept for a while.");
+    const body = inlineScripts(html).map((s) => s.body).join("\n");
+    const script = body.match(/function contenders\(key, holders, grants\) \{[\s\S]*?\n  \}/)![0];
+    const contenders = (events: object[], holders: object[] = []) =>
+      new Function("events", "serverNow", "CONTENDER_WINDOW_MS", `${script}; return contenders;`)(events, () => 1_000, 500)("db", holders, new Map()).map((e: any) => e.agentId);
+    const denied = (agentId: string, detail?: string, more = {}) => ({ event: "claim_denied", key: "db", ts: 900, seq: 1, agentId, detail, ...more });
+    expect(contenders([denied("a", "conflict"), denied("b", "conflict; behind the wait of a"), denied("c", "conflict; batch of 3: nothing granted")])).toEqual(["a", "b", "c"]);
+    expect(contenders([denied("a", "rank_violation: holds x@1"), denied("b", "conflicting"), denied("c"), denied("d", "conflict", { key: "docs" }), denied("e", "conflict", { ts: 400 })])).toEqual([]);
+    expect(contenders([denied("a", "conflict")], [{ agentId: "a" }])).toEqual([]);
+  });
+
   it("has the escalation banner (docs/issues/017), hidden until an escalation lease arrives, and renders it as text", async () => {
     const { html } = await servedPage();
     expect(html).toMatch(/<section id="escalation" class="escalation" hidden>/);

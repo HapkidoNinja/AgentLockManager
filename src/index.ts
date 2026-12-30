@@ -61,7 +61,7 @@ export { Coordinator, TenantRegistry };
 //   POST write-refused { key, fencingToken|null, reason, attemptedBy?, nonce }  a write a resource refused (130)  agent
 //   GET  write-refused?before=<seq>&limit=<n>  those reports, newest first, with the current lease  any
 //   GET  settings                                                   any
-//   POST settings   any of { pathCase, mergeGate, retention, reachability, requireGithubBinding, waiting }  admin, operator
+//   POST settings   any of { pathCase, mergeGate, retention, reachability, requireGithubBinding, waiting, waitQueue }  admin, operator
 //   GET  state                                                      any
 //   GET  ledger?since=<seq>                                         any
 //   GET  holders?key=<key>   live leases overlapping a key          any

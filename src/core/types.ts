@@ -238,8 +238,10 @@ export type ClaimResult =
   /**
    * `key` is the holder's key, which differs from the requested key when paths overlap. `wait` is there only if the
    * claim declared a wait (docs/design.md "Waiting agents"). For a batch claim it is one wait for all of its keys.
+   * `ahead`: the waiting agents that go first, longest wait first, if there are any. With no `holders`, nobody has the key:
+   * it is kept for them. The list stops at 20, and `moreAhead` counts the rest.
    */
-  | { status: "conflict"; holders: LeaseHolder[]; wait?: WaitReply }
+  | { status: "conflict"; holders: LeaseHolder[]; ahead?: WaitAhead[]; moreAhead?: number; wait?: WaitReply }
   /**
    * A shared-to-exclusive upgrade of a lease the agent holds that cannot be granted at once.
    * The shared lease is kept. Release it, then claim exclusive (docs/design.md, invariant 2).
@@ -750,9 +752,29 @@ export interface ReachabilityView {
 }
 
 // ---------------------------------------------------------------------------
-// Waiting agents (docs/design.md "Waiting agents"). The rules are in src/core/waiting.ts.
-// Information only: nothing here grants, orders, delays, refuses or ends a lease.
+// Waiting agents (docs/design.md "Waiting agents"). The rules are in src/core/waiting.ts, and those of the queue in engine.ts.
+// A wait never grants, shortens or ends a lease. While the queue is on, it can hold a claim back.
 // ---------------------------------------------------------------------------
+
+/** `on`: the first to wait goes first. `off`: whoever claims first. A workspace setting. */
+export const WAIT_QUEUE_MODES = ["on", "off"] as const;
+export type WaitQueueMode = (typeof WAIT_QUEUE_MODES)[number];
+
+/**
+ * A waiting agent that goes before a claim, as a `conflict` shows it (docs/design.md "The queue"). Its durations are as of
+ * the reply.
+ */
+export interface WaitAhead {
+  agentId: string;
+  /** What it waits for that clashes with the claim. It differs from the key claimed when paths overlap. */
+  key: string;
+  mode: LeaseMode;
+  waitedMs: number;
+  /** Nothing is in its way: it gets its keys when it next asks. */
+  next: boolean;
+  /** It stops being ahead after this, unless it asks again. */
+  expiresInMs: number;
+}
 
 /** When a person is told about a wait, unless the claim says otherwise. A workspace setting. */
 export interface WaitingPolicy {
@@ -772,6 +794,8 @@ export type WaitReply =
       id: string;
       /** When the agent first asked. Asking again keeps it. */
       since: number;
+      /** Its place in line: 1 goes next. Absent while the queue is off. */
+      place?: number;
       /** The wait ends by itself then, unless the agent asks again. */
       lapsesAt: number;
       /** The earliest a message about it can fall due. Absent: the workspace has no address, so nobody is told. */
@@ -805,13 +829,13 @@ export interface WaitView {
   lapsesAt: number;
   pingAt?: number;
   notifiedAt?: number;
-  /** Other agents' live leases in its way now, on any of its keys, in acquisition order. Empty: it is free, and the agent has not asked again yet. */
+  /** Other agents' live leases in its way now, on any of its keys, in acquisition order. Empty: nobody has them, though an older wait may go first. */
   blockedBy: { leaseId: string; agentId: string; key: string; mode: LeaseMode }[];
 }
 
 /**
  * How a wait ended.
- *  - granted: the agent has leases that cover all its keys.
+ *  - granted: the agent has leases that cover all its keys, or got some of them with this wait's place in line.
  *  - withdrawn: the agent said so.
  *  - lapsed: the agent stopped asking.
  *  - revoked: the agent or its last token was revoked, or the workspace was restored.
@@ -834,7 +858,10 @@ export interface WaitNotice {
   /** The key asked for by the wait that opened it. */
   key: string;
   openedAt: number;
-  /** ping: who holds what is waited for, in acquisition order. resolved: empty. */
+  /**
+   * ping: who holds what is waited for. For a waiter with `keptFor`, what those ahead of it wait for. Empty if nobody holds
+   * any of that, and in a resolved message.
+   */
   holders: NoticeHolder[];
   /** Holders left out because there are more than WAIT_LIMITS.listed. */
   moreHolders: number;
@@ -876,6 +903,8 @@ export interface NoticeWaiter {
   askedAt: number;
   /** ping: until now. resolved: until it ended. */
   waitedMs: number;
+  /** Only in a ping, and if no lease is in its way: `key`, one of those it waits for, is kept for this agent, which has waited longer. */
+  keptFor?: { agentId: string; name?: string; key: string; waitedMs: number };
   /** Only in a resolved message. */
   ended?: { at: number; how: WaitEnd };
 }
@@ -927,8 +956,8 @@ export type NoticeOutcome =
 
 /** The reply to a settings change (POST settings). */
 export type SettingsResult =
-  /** Each setting is present when the request carried it, with the value now in force (`retention`: docs/issues/020, `reachability`: docs/issues/019, `waiting`: "Waiting agents"). */
-  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy; requireGithubBinding?: boolean; waiting?: WaitingPolicy }
+  /** Each setting is present when the request carried it, with the value now in force (`retention`: docs/issues/020, `reachability`: docs/issues/019, `waiting`: "Waiting agents", `waitQueue`: "The queue"). */
+  | { status: "updated" | "unchanged"; pathCase?: "sensitive" | "insensitive"; mergeGate?: MergeGateMode; retention?: RetentionPolicy; reachability?: ReachabilityPolicy; requireGithubBinding?: boolean; waiting?: WaitingPolicy; waitQueue?: WaitQueueMode }
   /** Nothing changed. `keys` are the live leases or definitions the change would merge. */
   | { status: "refused"; reason: "lease_conflict" | "definition_conflict"; pathCase: "sensitive" | "insensitive"; keys: string[] };
 

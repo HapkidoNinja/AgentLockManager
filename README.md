@@ -215,7 +215,7 @@ Secrets are shown once. Only their hashes are stored. Revoking an agent's last t
 This is v0.1. Most of these are tracked on the [roadmap](docs/roadmap.md) and in [design.md](docs/design.md#known-limitations-v01).
 
 - Where no probe is configured for a resource, a takeover still relies on the client's `probeConfirmedFree` (labelled client-asserted). Probes are webhooks you host; there are no built-in checks yet.
-- Conflicts are reported, not queued: callers retry. There is no fair wait queue yet.
+- The wait queue grants nothing by itself: a waiting agent gets its turn by asking again, within 2 minutes of its last ask. It has no priorities, and it promises an order, not a time ([what it does not promise](docs/design.md#the-queue)).
 - Agent tokens expire after 90 days by default, admin tokens only if asked; revoke any token at any time. MCP clients authenticate with workspace bearer tokens, with no OAuth or Cloudflare Access in front yet.
 - Agent tokens can read the whole workspace's state and ledger, including other agents' purposes. On a public repository, the merge check's output is as visible as the repository, so keep secrets out of lease purposes.
 - The merge check does not handle merge queues and can lag lease changes by seconds. Without `meta.github` bindings, the agent a pull request names is asserted, not authenticated.
@@ -236,9 +236,9 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `revoke` | `{ tokenId }` or `{ agentId }` | admin, operator |
 | POST | `resources` | `{ key, rank, modes? }`. Changing the rank of a held resource is refused: `409 resource_held` with `holders` ([Changing a rank](docs/design.md#changing-a-rank)) | admin, operator |
 | POST | `agents` | `{ name, meta?, label? }` | admin, operator |
-| POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? }, requireGithubBinding: true \| false, waiting: { pingAfterMs } }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
-| GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding, waiting }` | any |
-| POST | `claim` | `{ key, mode?, ttlMs?, etaMs?, purpose?, nonce, wait? }`. `etaMs`: how much longer the agent expects to need, an estimate for others ([Finish times](docs/design.md#finish-times)). `wait: { pingAfterMs? }` says that the agent will ask again on a `conflict`, and the reply then has `wait`. Information only ([Waiting agents](docs/design.md#waiting-agents)) | agent |
+| POST | `settings` | any of `{ pathCase: "sensitive" \| "insensitive", mergeGate: "off" \| "required", retention: {...}, reachability: { quietAfterMs?, darkAfterMs? }, requireGithubBinding: true \| false, waiting: { pingAfterMs }, waitQueue: "on" \| "off" }`, all or nothing; returns `updated`, `unchanged` or `refused` | admin, operator |
+| GET | `settings` | returns `{ pathCase, mergeGate, retention, reachability, requireGithubBinding, waiting, waitQueue }` | any |
+| POST | `claim` | `{ key, mode?, ttlMs?, etaMs?, purpose?, nonce, wait? }`. `etaMs`: how much longer the agent expects to need, an estimate for others ([Finish times](docs/design.md#finish-times)). `wait: { pingAfterMs? }` says that the agent will ask again on a `conflict`, and the reply then has `wait`, with its place in line. The first to wait goes first, so a `conflict` can have no `holders`, and names in `ahead` those who go first ([the queue](docs/design.md#the-queue)) | agent |
 | POST | `wait/withdraw` | `{ waitId }`: the agent no longer waits. Returns `{ withdrawn: true \| false }` | agent |
 | POST | `sign-off` | `{ releaseLeaseIds? }`: this agent is done for now ([design](docs/design.md#reachability)). Ends its waits. `signed_off`, or `holding` with `leases`, and nothing changed, if it holds a lease that is not named. Its next request brings it back | agent |
 | POST | `notice-address` | `{ kind: "slack", url, dashboardUrl? }`: the Slack incoming webhook that is told when an agent has waited too long, and when that is over ([Delivery](docs/design.md#delivery)). The URL is a secret and is never shown again | admin, operator |

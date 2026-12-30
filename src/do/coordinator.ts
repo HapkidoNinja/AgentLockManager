@@ -66,7 +66,7 @@ export const ROUTES: Record<string, Operation> = {
   "POST tokens": "manage_tokens",
   "POST revoke": "manage_tokens",
   "GET settings": "read",
-  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018), retention (docs/issues/020), reachability (docs/issues/019), waiting (docs/issues/143): admin or operator
+  "POST settings": "configure", // path case (docs/issues/037), merge gate (docs/issues/018), retention (docs/issues/020), reachability (docs/issues/019), waiting (docs/issues/143), wait queue (docs/issues/013): admin or operator
   "GET reachability": "read", // which agents have gone quiet or dark, or signed off (docs/issues/019, docs/issues/148): information only
   "POST resources": "define_resource",
   "POST agents": "register_agent",
@@ -300,7 +300,7 @@ export class Coordinator extends DurableObject<Env> {
           return read(this.engine.reachability(url.searchParams.get("agentId") ?? undefined));
         case "POST settings":
           result = this.engine.updateSettings(
-            { pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention, reachability: body.reachability, requireGithubBinding: body.requireGithubBinding, waiting: body.waiting },
+            { pathCase: body.pathCase, mergeGate: body.mergeGate, retention: body.retention, reachability: body.reachability, requireGithubBinding: body.requireGithubBinding, waiting: body.waiting, waitQueue: body.waitQueue },
             principal,
           );
           break;

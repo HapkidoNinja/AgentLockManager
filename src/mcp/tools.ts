@@ -89,17 +89,23 @@ const MAX_BATCH = MAX_BATCH_KEYS;
 
 /** What a model must do about a wait (docs/design.md "Waiting agents"). The `claim` description carries it. */
 const WAIT_RULE =
-  "If you will keep trying after a `conflict`, pass `wait`: others then see that you wait, and a person may be told. The `conflict` carries `wait.id`. " +
-  "While you wait, claim the same key and mode again, with `wait` and no `nonce`, about once a minute. `heartbeat` does not keep a wait alive: " +
-  `it lapses ${WAIT_LIMITS.lapseMs / 60_000} minutes after your last such claim. If you stop before \`granted\`, call \`withdraw_wait\`. ` +
-  "A wait gives no priority. `wait.notifiedAt`: a person has been told. `wait.notRecorded`: nobody will be told.";
+  "If you will keep trying after a `conflict`, pass `wait`: you then have a place in line, others see that you wait, and a person may be told. " +
+  "The `conflict` carries `wait.id`, and `wait.place`: at 1 you go next (absent: this workspace has no line, and whoever claims first gets it). " +
+  "While you wait, claim the same key and mode again, with `wait` and no `nonce`, about once a minute. Nobody calls you: you get the resource by asking when it is your turn. " +
+  `After ${WAIT_LIMITS.freshMs / 60_000} minutes without asking, others go first until you ask again. After ${WAIT_LIMITS.lapseMs / 60_000}, the wait lapses and your place is lost. \`heartbeat\` does not keep a wait alive. ` +
+  "If you stop before `granted`, call `withdraw_wait`: the resource is kept from others for you. " +
+  "`wait.notifiedAt`: a person has been told. `wait.notRecorded`: you have no place, and nobody will be told.";
+
+/** What a refusal without a holder means. Both claim tools carry it. */
+const AHEAD_RULE =
+  "`ahead`: agents that have waited longer and go first. If `holders` is empty, nobody has the resource, but it is kept for them: you do not have it either. Without `wait` you have no place, and everyone who waits can go first.";
 
 /** The same for a batch, for the `claim_batch` description. */
 const BATCH_WAIT_RULE =
-  "If you will keep trying after a `conflict`, pass `wait`, as for `claim`: it is one wait for the whole set, and gives no priority. " +
-  "While you wait, claim the same keys and mode again, with `wait` and no `nonce`, about once a minute. Fewer of the keys keep the wait; another key starts a new one. " +
+  "If you will keep trying after a `conflict`, pass `wait`, as for `claim`: it is one wait, with one place in line, for the whole set. " +
+  "While you wait, claim the same keys and mode again, with `wait` and no `nonce`, about once a minute. Fewer of the keys keep the wait and its place, until they are granted: that uses it up. Another key starts a new one. " +
   "`holders` are those of `failedKey` only: in `state`, `blockedBy` has every lease in the way. If you stop before `granted`, call `withdraw_wait` with `wait.id`. " +
-  "`wait.notRecorded` instead of an id: the claim was answered as usual, but the wait is not on record, so nobody sees it or will be told. " +
+  "`wait.notRecorded` instead of an id: the claim was answered as usual, but the wait is not on record, so you have no place, and nobody sees it or will be told. " +
   `\`agent_limit\`: you have too many open waits (at most ${WAIT_LIMITS.perAgent}) or keys in them (${WAIT_LIMITS.keysPerAgent}): withdraw those you no longer need. ` +
   `\`workspace_limit\`: all agents together have (${WAIT_LIMITS.perWorkspace} and ${WAIT_LIMITS.keysPerWorkspace}). \`error\`: a fault in the service. ` +
   "Keep asking: it is recorded once there is room.";
@@ -196,14 +202,14 @@ export const TOOLS = [
     title: "Claim a resource",
     description:
       `Claims a lease on a resource as the agent this connection's token belongs to. ${RANK_RULE} ` +
-      "Results: `granted` (with the lease and its fencing token; heartbeat to keep it), `conflict` (someone holds it; wait and retry, or take over a dead holder), " +
+      "Results: `granted` (with the lease and its fencing token; heartbeat to keep it), `conflict` (someone holds it, or goes first; wait and retry, or take over a dead holder), " +
       "`rank_violation` (release first), `upgrade_conflict`, `unknown_resource`, `mode_not_allowed`, " +
       "`escalated` (another agent is escalating the whole workspace for a destructive operation; `escalation` says who and why: wait until it ends). " +
       "Re-claiming a resource you hold refreshes your lease, and may change its mode. Exclusive to shared always works. " +
       "Shared to exclusive is granted only if nobody else holds it right now; otherwise the result is `upgrade_conflict`: you keep your shared lease, " +
       "and must not retry the upgrade while holding it. Release your shared lease, then claim exclusive (in rank order, waiting on `conflict` as usual). " +
       "To claim several resources, use `claim_batch`, which orders them for you; `rank_violation` carries a `message` naming the key that should have come first. " +
-      `${HOLDER_RULE} ${WAIT_RULE} ${DATA_RULE}`,
+      `${HOLDER_RULE} ${AHEAD_RULE} ${WAIT_RULE} ${DATA_RULE}`,
     inputSchema: z.object({
       key: resourceKey,
       mode: z.enum(["exclusive", "shared"]).optional().describe("Defaults to exclusive. Shared leases coexist with other shared leases."),
@@ -279,9 +285,10 @@ export const TOOLS = [
       `${ORDER_RULE} ` +
       "Results: `granted` with `leases`, one per key in acquisition order, each with its own fencing token; or the refusal a single claim would give " +
       "for the first key that failed (`conflict` with `holders`, `rank_violation`, `upgrade_conflict`, `unknown_resource`, `invalid_key`, `mode_not_allowed`, `escalated`), " +
-      "plus `failedKey` and `order` (the keys in acquisition order). On a refusal nothing new is held and leases you already held are unchanged: wait and retry the whole batch. " +
+      "plus `failedKey` and `order` (the keys in acquisition order). On a refusal nothing new is held and leases you already held are unchanged. " +
+      "On `conflict`, wait and retry the whole batch. On `rank_violation`, `unknown_resource`, `invalid_key` or `mode_not_allowed`, change it first: it can never be granted as it is, for example because two of its keys overlap. " +
       "Keys you already hold are refreshed, as a single claim would. Everything you already hold must sort before every key in the batch (`rank_violation` otherwise). " +
-      `${BATCH_WAIT_RULE} ${DATA_RULE}`,
+      `${AHEAD_RULE} ${BATCH_WAIT_RULE} ${DATA_RULE}`,
     inputSchema: z.object({
       keys: z.array(resourceKey).min(1).max(MAX_BATCH).describe(`1 to ${MAX_BATCH} resource keys, in any order.`),
       mode: z.enum(["exclusive", "shared"]).optional().describe("For every key. Defaults to exclusive."),
@@ -404,7 +411,7 @@ export const TOOLS = [
     title: "Workspace state",
     description:
       "Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose), and `escalation` when a workspace escalation is live. " +
-      "`waits`: agents that said they are waiting, for `key`, or for all of `keys` if it is there. `blockedBy` names the leases in each one's way: if one is yours, others need what you hold. " +
+      "`waits`: agents that said they are waiting, for `key`, or for all of `keys` if it is there. `blockedBy` names the leases in each one's way: if one is yours, others need what you hold. If it is empty, nobody has it, and that agent, or one that has waited longer, goes first. " +
       "`etaAt`: when a holder expects to be done, by its own estimate; compare it with `serverTime`. " +
       `${DATA_RULE}`,
     inputSchema: z.object({}),

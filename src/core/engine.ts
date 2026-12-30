@@ -61,7 +61,7 @@ import {
 } from "./paths";
 import { DEFAULT_TENANT, equalHashes } from "./tenancy";
 import { lasted } from "./slack";
-import { checkWaitAsk, checkWaiting, overlapFinder, readWaiting, Waits } from "./waiting";
+import { byAge, checkWaitAsk, checkWaiting, checkWaitQueue, freshUntil, keysOf, overlapFinder, readWaiting, readWaitQueue, WAIT_LIMITS, Waits, type Behind, type WaitRecord } from "./waiting";
 import {
   applyReachability,
   CONTACT_RESOLUTION_MS,
@@ -165,8 +165,10 @@ import {
   type TokenInfo,
   type TokenRecord,
   type TokenRole,
+  type WaitAhead,
   type WaitAsk,
   type WaitingPolicy,
+  type WaitQueueMode,
   type WaitReply,
   type WaitView,
 } from "./types";
@@ -219,9 +221,65 @@ class BatchRefused extends Error {
   constructor(
     readonly result: Extract<BatchClaimResult, { failedKey: string }>,
     readonly denial: Omit<LedgerEvent, "ts">,
+    readonly line?: LineView,
   ) {
     super("batch claim refused");
   }
+}
+
+/** A claim that was refused, with the ledger row that records it, unwritten. */
+interface Refusal {
+  result: ClaimResult;
+  denial: Omit<LedgerEvent, "ts">;
+}
+
+/** Where a claim is in the line (docs/design.md "The queue"). */
+interface LineView {
+  /** The agent's own wait that the claim belongs to. Without one it is newer than every wait. */
+  place?: WaitRecord;
+  /** The keys that the agent did not hold yet, as claimed. */
+  wanted: string[];
+  /** How many waits hold it back. */
+  ahead: number;
+  /** What a refusal says about them. */
+  shown: Pick<Extract<ClaimResult, { status: "conflict" }>, "ahead" | "moreAhead">;
+  /** If there are any: the refusal by the queue alone, ready to use, and the first of the claim's keys that is kept for one. */
+  heldBack?: Refusal & { key: string };
+  /** Whether the queue is on, and worked. */
+  queued: boolean;
+}
+
+/** A wait that holds a claim back. `key`: its key that clashes. `kept`: the claim's keys that are kept for it. `next`: nothing is in its way. */
+interface Ahead {
+  wait: WaitRecord;
+  key: string;
+  kept: string[];
+  next: boolean;
+}
+
+/**
+ * Waits that count and are in the same situation, with what R2 derives: many agents can wait for one key, and then the same
+ * holds for nearly all of them. Keys are numbers of one decision (`readLine`).
+ */
+interface Waiting {
+  /** Oldest first. */
+  waits: WaitRecord[];
+  keys: number[];
+  mode: LeaseMode;
+  /** The keys of leases and of older waits that are in its way. Empty: it is its turn. */
+  way: NumberSet;
+  /** Of the leases it waits for, directly or behind others, the first in the order. */
+  floor?: OrderSpan;
+  /** What it keeps from others. */
+  kept: NumberSet;
+  /** For notices: the leases that it waits for, or else those that the waits ahead of it do. `turn`: without any, the wait whose turn it is. */
+  leases?: ReadonlySet<Lease>;
+  turn?: string;
+  /** Which keys that others want it keeps, as far as that was asked. */
+  keeps: Map<number, boolean>;
+  /** The last question asked of it, and the answer. */
+  askedBy: number;
+  holdsBack: boolean;
 }
 
 /** A workspace escalation request (issue 017). */
@@ -434,7 +492,13 @@ export function compareOrder(a: { rank: number; key: string }, b: { rank: number
  * or, when the two keys' spans overlap (a directory or glob over the other), that one agent cannot
  * hold both. Composed from keys only, which are validated; never from purposes or other agent text.
  */
-function rankViolationMessage(requested: string, held: string, requestedFirst: boolean): string {
+function rankViolationMessage(requested: string, held: string, requestedFirst: boolean, sameBatch = false): string {
+  if (sameBatch) {
+    return (
+      `${requested} overlaps ${held}, which is in the same batch (a directory or glob spans everything under it), so one agent cannot hold both. ` +
+      `Claim one key that covers both.`
+    );
+  }
   if (requestedFirst) {
     return (
       `${requested} should have come first: it sorts before ${held}, which you hold. ` +
@@ -471,6 +535,68 @@ function wholeBefore(a: OrderSpan, b: OrderSpan): boolean {
   if (a.subtree) return b.key > a.key;
   if (b.subtree) return a.key < b.key;
   return a.key < b.key;
+}
+
+/** Of two spans, the one that starts first: whatever lies wholly before that one lies before both. */
+function earlier(a: OrderSpan | undefined, b: OrderSpan | undefined): OrderSpan | undefined {
+  if (!a || !b || a === b) return a ?? b;
+  if (wholeBefore(a, b)) return a;
+  if (wholeBefore(b, a)) return b;
+  return (b.subtree?.length ?? 0) < (a.subtree?.length ?? 0) ? b : a; // one contains the other
+}
+
+/** Whether every one of these spans, in any order, is wholly before or after each of the others: one agent can hold them all. */
+function canHoldTogether(spans: OrderSpan[]): boolean {
+  const sorted = [...spans].sort((a, b) => (wholeBefore(a, b) ? -1 : wholeBefore(b, a) ? 1 : (a.subtree?.length ?? 0) - (b.subtree?.length ?? 0)));
+  return sorted.every((s, i) => i === 0 || wholeBefore(sorted[i - 1], s));
+}
+
+/** Whether a key is for one file or one named resource, and not for a directory or a glob. Then all that overlaps it has all of it. */
+function isOneThing(area: PathPattern | string): boolean {
+  return typeof area === "string" || area.literalPrefix.length === area.segments.length;
+}
+
+/** A set of the numbers below `limit`, one bit for each: reading a long line compares such sets hundreds of thousands of times. */
+class NumberSet {
+  private readonly words: Uint32Array;
+  constructor(limit: number, numbers: Iterable<number> = []) {
+    this.words = new Uint32Array(Math.ceil(limit / 32));
+    for (const n of numbers) this.add(n);
+  }
+  add(n: number): void {
+    this.words[n >>> 5] |= 1 << (n & 31);
+  }
+  /** Adds what the two have in common. */
+  addCommon(a: NumberSet, b: NumberSet): void {
+    for (let i = 0; i < this.words.length; i++) this.words[i] |= a.words[i] & b.words[i];
+  }
+  has(n: number): boolean {
+    return (this.words[n >>> 5] & (1 << (n & 31))) !== 0;
+  }
+  isEmpty(): boolean {
+    return this.words.every((word) => word === 0);
+  }
+  meets(other: NumberSet): boolean {
+    for (let i = 0; i < this.words.length; i++) if ((this.words[i] & other.words[i]) !== 0) return true;
+    return false;
+  }
+  equals(other: NumberSet): boolean {
+    return this.words.every((word, i) => word === other.words[i]);
+  }
+}
+
+/** All that is in any of these sets: one of them, if it has everything. `known`: the answers for pairs, which come again and again. */
+function union<T>(sets: ReadonlySet<T>[], known: Map<ReadonlySet<T>, Map<ReadonlySet<T>, ReadonlySet<T>>>): ReadonlySet<T> {
+  return [...new Set(sets)].reduce((a, b) => {
+    let answers = known.get(a);
+    if (!answers) known.set(a, (answers = new Map()));
+    let both = answers.get(b);
+    if (!both) {
+      const all = new Set([...a, ...b]);
+      answers.set(b, (both = all.size === a.size ? a : all.size === b.size ? b : all));
+    }
+    return both;
+  });
 }
 
 function modesConflict(a: LeaseMode, b: LeaseMode): boolean {
@@ -532,6 +658,11 @@ function checkMergeGate(input: unknown): MergeGateMode {
 const RETENTION_SETTING = "retention";
 const REACHABILITY_SETTING = "reachability";
 const WAITING_SETTING = "waiting";
+const WAIT_QUEUE_SETTING = "waitQueue";
+/** Waits ahead of a claim that its refusal lists. The rest are counted. */
+const AHEAD_LISTED = 20;
+/** Parsed path keys that are kept in memory. */
+const MAX_PARSED = 5_000;
 /** Issue 077: when "true", the merge check recognises only agents with a matching `meta.github`. */
 const REQUIRE_GITHUB_BINDING_SETTING = "requireGithubBinding";
 
@@ -655,6 +786,10 @@ export class CoordinationEngine {
   readonly config: EngineConfig;
   /** The workspace's path case setting, read once from the store. Only this engine writes it. */
   private pathCaseCache?: PathCase;
+  /** Path keys as they were parsed, under one path case. The same few hundred keys are looked at again on every claim. */
+  private readonly parsed = { case: undefined as PathCase | undefined, keys: new Map<string, PathPattern>() };
+  /** Which of those overlap, as far as that was asked. */
+  private readonly overlaps = new WeakMap<PathPattern, WeakMap<PathPattern, boolean>>();
   /** The tenant that owns this workspace (docs/issues/049). Set once by the service; unset only when the engine is used directly. */
   private tenantId?: string;
   /** Who is waiting (docs/design.md "Waiting agents"). Reached only through `waiting`, or by a call that is about nothing else. */
@@ -1246,7 +1381,9 @@ export class CoordinationEngine {
       // is a new lease (new id) and the old one still gets its single `expire` row.
       this.sweepLapsed(this.now());
       const before = this.leaseIds(req.agentId);
-      const result = this.noteWait(req, [req.key], ask, this.decideClaim(req), before);
+      const { result: decided, denial, line } = this.evaluateClaim(req);
+      if (denial) this.log(denial);
+      const result = this.noteWait(req, [req.key], ask, decided, line, before);
       this.store.putNonceResult(req.agentId, req.nonce, JSON.stringify(result), this.now());
       return result;
     });
@@ -1255,10 +1392,11 @@ export class CoordinationEngine {
   /**
    * After a claim, single or batch, is decided: what it means for the agent's waits (docs/design.md "Waiting agents"). If the
    * claim declared one, adds `wait` to a `conflict` and `alreadyHeld` to a grant, and changes nothing else about the result.
-   * `keys`: those it asked for, in acquisition order. `before`: the ids of the leases the agent held until then.
+   * `keys`: those it asked for, in acquisition order. `line`: its place, if it was looked up. `before`: the ids of the leases
+   * the agent held until then.
    */
-  private noteWait<R extends ClaimResult | BatchClaimResult>(req: Omit<ClaimRequest, "key">, keys: string[], ask: WaitAsk | undefined, result: R, before: string[] = []): R {
-    if (result.status === "granted") this.endWaits(req.agentId);
+  private noteWait<R extends ClaimResult | BatchClaimResult>(req: Omit<ClaimRequest, "key">, keys: string[], ask: WaitAsk | undefined, result: R, line?: LineView, before: string[] = []): R {
+    if (result.status === "granted") this.endWaits(req.agentId, line);
     if (ask === undefined) return result;
     if (result.status === "granted") {
       const leases = "lease" in result ? [result.lease] : result.leases;
@@ -1270,7 +1408,8 @@ export class CoordinationEngine {
     const wanted = { agentId, mode, purpose, keys: keys.filter((k) => !held.some((l) => this.sameKey(l.key, k))) };
     if (result.status === "conflict") {
       const refused = "failedKey" in result ? result.failedKey : keys[0];
-      return { ...result, wait: this.waiting<WaitReply>({ notRecorded: "error" }, (w) => w.ask({ ...wanted, refused }, ask)) };
+      const wait = this.waiting<WaitReply>({ notRecorded: "error" }, (w) => w.ask({ ...wanted, refused }, ask));
+      return { ...result, wait: "id" in wait && line?.queued ? { ...wait, place: line.ahead + 1 } : wait };
     }
     // A workspace escalation holds the agent up for now. It is still asking, so a wait it has goes on.
     this.waiting(undefined, (w) => void w.refresh(wanted, ask));
@@ -1281,9 +1420,9 @@ export class CoordinationEngine {
     return this.store.leasesForAgent(agentId).map((l) => l.id);
   }
 
-  /** The agent has a new lease: a wait for what it now holds is over. */
-  private endWaits(agentId: string): void {
-    this.waiting(undefined, (w) => w.granted(agentId));
+  /** The agent has a new lease: a wait for what it now holds is over, and so is the one whose place the claim used. */
+  private endWaits(agentId: string, line?: LineView): void {
+    this.waiting(undefined, (w) => w.granted(agentId, line?.place && { place: line.place, keys: line.wanted }));
   }
 
   /**
@@ -1312,7 +1451,8 @@ export class CoordinationEngine {
         if (prior) return JSON.parse(prior) as BatchClaimResult;
         this.sweepLapsed(this.now());
         const before = this.leaseIds(base.agentId);
-        const result = this.noteWait(base, keys, ask, this.decideBatch(base, keys), before);
+        const { result: decided, line } = this.decideBatch(base, keys);
+        const result = this.noteWait(base, keys, ask, decided, line, before);
         this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(result), this.now());
         return result;
       });
@@ -1323,31 +1463,41 @@ export class CoordinationEngine {
       return this.store.transaction(() => {
         this.sweepLapsed(this.now());
         this.log(err.denial);
-        const result = this.noteWait(base, err.result.order, ask, err.result);
+        const result = this.noteWait(base, err.result.order, ask, err.result, err.line);
         this.store.putNonceResult(base.agentId, base.nonce, JSON.stringify(result), this.now());
         return result;
       });
     }
   }
 
-  private decideBatch(base: Omit<ClaimRequest, "key">, keys: string[]): BatchClaimResult {
-    if (!this.isActiveAgent(base.agentId)) return { status: "unknown_agent", agentId: base.agentId };
+  private decideBatch(base: Omit<ClaimRequest, "key">, keys: string[]): { result: BatchClaimResult; line?: LineView } {
+    if (!this.isActiveAgent(base.agentId)) return { result: { status: "unknown_agent", agentId: base.agentId } };
     const { order, invalid } = this.keyOrder(keys);
     const ordered = order.map((o) => o.key);
-    // Keys that cannot be claimed at all are refused first, before anything is granted.
     const sequence = [...invalid.map((i) => i.key), ...ordered];
-    const leases: Lease[] = [];
-    for (const key of sequence) {
-      const { result, denial } = this.evaluateClaim({ ...base, key });
-      if (result.status === "granted") {
-        leases.push(result.lease);
-        continue;
-      }
-      if (result.status === "unknown_agent" || !denial) throw new Error("unreachable: the agent was checked above");
+    const refuse = (key: string, { result, denial }: Refusal, line?: LineView): never => {
+      if (result.status === "granted" || result.status === "unknown_agent") throw new Error("unreachable: the agent was checked above");
       const detail = `${denial.detail}; batch of ${sequence.length}: nothing granted`;
-      throw new BatchRefused({ ...result, failedKey: key, order: ordered }, { ...denial, detail });
+      throw new BatchRefused({ ...result, failedKey: key, order: ordered }, { ...denial, detail }, line);
+    };
+    // First whatever refuses the batch until it is changed: keys that cannot be claimed at all, then the mode and the order. It
+    // must not get a `conflict` and wait, because it could hold keys back from others and never be granted.
+    const together: ResourceSpec[] = [];
+    for (const key of sequence) {
+      const checked = this.checkClaim({ ...base, key }, together);
+      if ("refusal" in checked) return refuse(key, checked.refusal);
+      together.push(checked.resource);
     }
-    return { status: "granted", leases };
+    // Read before any grant: the queue decides about the whole batch, by what the agent held until now.
+    const line = this.lineFor(base.agentId, ordered, base.mode);
+    const leases: Lease[] = [];
+    for (const key of ordered) {
+      const { result, denial } = this.evaluateClaim({ ...base, key }, line);
+      if (result.status !== "granted") return refuse(key, { result, denial: denial! }, line);
+      leases.push(result.lease);
+    }
+    if (line.heldBack) return refuse(line.heldBack.key, line.heldBack, line);
+    return { result: { status: "granted", leases }, line };
   }
 
   /**
@@ -1378,6 +1528,7 @@ export class CoordinationEngine {
   /** The resource a claim names, or why it cannot be claimed. Shared by claims and the key order. */
   private resolveClaimKey(
     key: string,
+    defined = (key: string) => this.definitionOf(key),
   ):
     | { ok: true; resource: ResourceSpec; path: PathPattern | undefined }
     | { ok: false; result: Extract<ClaimResult, { status: "invalid_key" | "unknown_resource" }>; detail: string } {
@@ -1391,59 +1542,72 @@ export class CoordinationEngine {
       if (!parsed.ok) return { ok: false, result: { status: "invalid_key", key, reason: parsed.reason }, detail: `invalid_key: ${parsed.reason}` };
       path = parsed.pattern;
     }
-    const resource = this.resolveResource(key);
+    const resource = this.resolveResource(key, defined);
     if (!resource) return { ok: false, result: { status: "unknown_resource", key }, detail: "unknown_resource" };
     return { ok: true, resource, path };
   }
 
-  private decideClaim(req: ClaimRequest): ClaimResult {
-    const { result, denial } = this.evaluateClaim(req);
-    if (denial) this.log(denial);
-    return result;
+  /** A refused claim, with the `claim_denied` row that records it, unwritten. */
+  private refusal({ agentId, key, mode }: Pick<ClaimRequest, "agentId" | "key" | "mode">, result: ClaimResult, detail: string, leaseId?: string): Refusal {
+    return { result, denial: { event: "claim_denied", agentId, key, mode: mode ?? "exclusive", ...(leaseId !== undefined ? { leaseId } : {}), detail } };
   }
 
   /**
-   * Decides one claim. A grant is applied, with its ledger rows. A refusal changes nothing and comes
-   * back with the `claim_denied` row that records it, unwritten: a single claim writes it at once,
-   * a batch claim after rolling back the batch (issue 096).
+   * What refuses a claim whatever other agents hold: the key, the mode, and the order. `together`: the resources that the
+   * same batch claims before this one, which it would hold by then.
    */
-  private evaluateClaim(req: ClaimRequest): { result: ClaimResult; denial?: Omit<LedgerEvent, "ts"> } {
+  private checkClaim(req: ClaimRequest, together: ResourceSpec[] = []): { resource: ResourceSpec; path: PathPattern | undefined } | { refusal: Refusal } {
     const mode = req.mode ?? "exclusive";
-    if (!this.isActiveAgent(req.agentId)) return { result: { status: "unknown_agent", agentId: req.agentId } };
-    const deny = (result: ClaimResult, detail: string, leaseId?: string) => ({
-      result,
-      denial: { event: "claim_denied" as const, agentId: req.agentId, key: req.key, mode, ...(leaseId !== undefined ? { leaseId } : {}), detail },
-    });
-
     const resolved = this.resolveClaimKey(req.key);
-    if (!resolved.ok) return deny(resolved.result, resolved.detail);
+    if (!resolved.ok) return { refusal: this.refusal(req, resolved.result, resolved.detail) };
     const { resource, path } = resolved;
     if (resource.modes && !resource.modes.includes(mode)) {
-      return deny({ status: "mode_not_allowed", key: req.key, mode }, `mode_not_allowed:${mode}`);
+      return { refusal: this.refusal(req, { status: "mode_not_allowed", key: req.key, mode }, `mode_not_allowed:${mode}`) };
     }
 
     // Ranked acquisition: the requested resource must lie entirely after everything held.
     // For path keys that means after the whole span, so a waiter only ever waits on a
     // resource that sorts after everything it holds, even when resources overlap.
     const requested = this.span(resource.key, resource.rank);
+    const offends = (l: { key: string; rank: number }) => !wholeBefore(this.span(l.key, l.rank), requested);
     const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => !this.sameKey(l.key, req.key));
-    const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
-    const highest = this.highestOf(offending);
-    if (highest) {
-      return deny(
-        {
-          status: "rank_violation",
-          requested: { key: resource.key, rank: resource.rank },
-          highestHeld: { key: highest.key, rank: highest.rank },
-          message: rankViolationMessage(resource.key, highest.key, wholeBefore(requested, this.span(highest.key, highest.rank))),
-        },
-        `rank_violation: holds ${highest.key}@${highest.rank}`,
-      );
+    const highest = this.highestOf(held.filter(offends));
+    const other = highest ?? this.highestOf(together.filter(offends));
+    if (other) {
+      return {
+        refusal: this.refusal(
+          req,
+          {
+            status: "rank_violation",
+            requested: { key: resource.key, rank: resource.rank },
+            highestHeld: { key: other.key, rank: other.rank },
+            message: rankViolationMessage(resource.key, other.key, wholeBefore(requested, this.span(other.key, other.rank)), !highest),
+          },
+          `rank_violation: ${highest ? "holds" : "in one batch with"} ${other.key}@${other.rank}`,
+        ),
+      };
     }
+    return { resource, path };
+  }
+
+  /**
+   * Decides one claim. A grant is applied, with its ledger rows. A refusal changes nothing and comes
+   * back with the `claim_denied` row that records it, unwritten: a single claim writes it at once,
+   * a batch claim after rolling back the batch (issue 096). `batch`: the line of the batch it is part
+   * of. The queue decides about that as a whole, so it refuses nothing here.
+   */
+  private evaluateClaim(req: ClaimRequest, batch?: LineView): { result: ClaimResult; denial?: Omit<LedgerEvent, "ts">; line?: LineView } {
+    const mode = req.mode ?? "exclusive";
+    if (!this.isActiveAgent(req.agentId)) return { result: { status: "unknown_agent", agentId: req.agentId } };
+    const checked = this.checkClaim(req);
+    if ("refusal" in checked) return checked.refusal;
+    const { resource, path } = checked;
 
     // A workspace escalation stops new work (issue 017). Checked after ranking, before conflicts.
     const escalation = this.escalationBlocking(req.agentId);
-    if (escalation) return deny({ status: "escalated", escalation }, escalatedDetail(escalation));
+    if (escalation) return this.refusal(req, { status: "escalated", escalation }, escalatedDetail(escalation));
+
+    const line = batch ?? this.lineFor(req.agentId, [req.key], mode);
 
     // Re-claiming a resource the agent already holds refreshes that lease instead of duplicating it.
     // The sweep above has run, so an existing lease is live.
@@ -1460,9 +1624,11 @@ export class CoordinationEngine {
       // it: two shared holders upgrading would each wait on the other forever. It is granted
       // only at once, never waited for. The agent keeps its shared lease and is told to release
       // it and claim exclusive, which is ordinary ranked acquisition (docs/issues/035).
-      if (upgrade) return deny({ status: "upgrade_conflict", key: req.key, holders }, "upgrade_conflict", existing.id);
-      return deny({ status: "conflict", holders }, "conflict");
+      if (upgrade) return this.refusal(req, { status: "upgrade_conflict", key: req.key, holders }, "upgrade_conflict", existing.id);
+      return { ...this.refusal(req, { status: "conflict", holders, ...line.shown }, "conflict"), line };
     }
+    // Free, but an older wait goes first (issue 013). Asked last: the queue only ever adds a refusal.
+    if (!batch && line.heldBack) return { result: line.heldBack.result, denial: line.heldBack.denial, line };
 
     const t = this.now();
     const lease: Lease = {
@@ -1481,7 +1647,240 @@ export class CoordinationEngine {
     this.store.putLease(lease);
     this.log({ event: "claim_granted", agentId: req.agentId, key: lease.key, mode: lease.mode, leaseId: lease.id, fencingToken: lease.fencingToken, detail: req.purpose });
     if (upgrade) this.log({ event: "upgrade", agentId: req.agentId, key: lease.key, mode: lease.mode, leaseId: lease.id, fencingToken: lease.fencingToken, detail: "shared -> exclusive" });
-    return { result: { status: "granted", lease } };
+    return { result: { status: "granted", lease }, line };
+  }
+
+  // ----- The queue (docs/issues/013, docs/design.md "The queue"). R1 to R5 are its rules there. -----
+
+  /** The `waitQueue` setting in force. Off: leases alone decide. */
+  get waitQueue(): WaitQueueMode {
+    return readWaitQueue(this.store.getSetting(WAIT_QUEUE_SETTING));
+  }
+
+  /**
+   * Where a claim is in the line: its place, the waits that hold it back, and the refusal if there are any. Read it before
+   * the claim changes anything. It grants nothing and stores nothing. A fault in here means no queue for this claim: leases
+   * alone decide. So all that the queue adds to a reply is made in here, and what uses it only passes it on.
+   */
+  private lineFor(agentId: string, keys: string[], mode: LeaseMode = "exclusive"): LineView {
+    const none: LineView = { wanted: [], ahead: 0, shown: {}, queued: false };
+    return this.faultless(none, () => {
+      const waits = this.waits.openWaits();
+      const queued = this.waitQueue === "on";
+      if (waits.length === 0) return { ...none, queued };
+      const held = this.liveLeases(this.store.leasesForAgent(agentId));
+      const wanted = keys.filter((k) => !held.some((l) => this.sameKey(l.key, k)));
+      if (wanted.length === 0) return { ...none, queued }; // a refresh or an upgrade, which the queue never refuses
+      const place = this.waits.placeOf({ agentId, keys: wanted, mode }, waits);
+      const older = place ? waits.slice(0, waits.indexOf(place)) : waits;
+      const ahead = queued ? this.waitsAhead(older, { agentId, keys: wanted, mode }) : [];
+      if (ahead.length === 0) return { ...none, place, wanted, queued };
+      const shown = this.showAhead(ahead);
+      return { place, wanted, queued, ahead: ahead.length, shown, heldBack: this.heldBack({ agentId, keys: wanted, mode }, ahead, shown) };
+    });
+  }
+
+  /** The refusal of a claim that only the queue refuses: nobody has the key, or the modes agree, but an older wait goes first. */
+  private heldBack({ agentId, keys, mode }: { agentId: string; keys: string[]; mode: LeaseMode }, ahead: Ahead[], shown: LineView["shown"]): LineView["heldBack"] {
+    const key = keys.find((k) => ahead.some((x) => x.kept.includes(k)))!;
+    return { key, ...this.refusal({ agentId, key, mode }, { status: "conflict", holders: [], ...shown }, `conflict; behind the wait of ${ahead[0].wait.agentId}`) };
+  }
+
+  /** What a refusal says about the line. */
+  private showAhead(ahead: Ahead[]): LineView["shown"] {
+    const now = this.now();
+    const listed = ahead.slice(0, AHEAD_LISTED).map(({ wait, key, next }): WaitAhead => (
+      { agentId: wait.agentId, key, mode: wait.mode, waitedMs: Math.max(0, now - wait.since), next, expiresInMs: freshUntil(wait) - now }
+    ));
+    return { ahead: listed, ...(ahead.length > listed.length ? { moreAhead: ahead.length - listed.length } : {}) };
+  }
+
+  /** The waits among `older`, oldest first, that hold this claim back (R1 to R4). */
+  private waitsAhead(older: WaitRecord[], claim: { agentId: string; keys: string[]; mode: LeaseMode }): Ahead[] {
+    const t = this.now();
+    const fresh = older.filter((w) => freshUntil(w) > t); // R1b
+    if (fresh.every((w) => w.agentId === claim.agentId)) return [];
+    const { claimed, heldBy, near, keeps, inTheWay } = this.readLine(fresh, claim.keys);
+    const age = new Map(fresh.map((w, i) => [w, i]));
+    return inTheWay({ ...claim, keys: claimed, held: heldBy.get(claim.agentId) ?? [] })
+      .behind.flatMap((x) => {
+        const kept = claim.keys.filter((_, i) => keeps(x, claimed[i]));
+        const clashes = x.keys.findIndex((o) => claimed.some((k) => near(k).has(o)));
+        return x.waits.filter((w) => w.agentId !== claim.agentId).map((wait) => ({ wait, key: keysOf(wait)[clashes], kept, next: x.way.isEmpty() }));
+      })
+      .sort((a, b) => age.get(a.wait)! - age.get(b.wait)!);
+  }
+
+  /**
+   * Puts these waits, oldest first, in line (R1 to R3), for one of two questions. Everything is read once. A key, of a wait, a
+   * lease or a claim, is known by a number here, the same for every spelling.
+   *  - With `claimedKeys`: what is ahead of a claim for them? The waits must all be fresh, and only those that overlap the claim,
+   *    directly or through others, are looked at.
+   *  - Without, for notices: which waits have no lease in their way, but others ahead of them? They are in `behind`. A wait that
+   *    is not fresh is ahead of nobody, but can be behind others.
+   */
+  private readLine(waits: WaitRecord[], claimedKeys?: string[]) {
+    const t = this.now();
+    const [numbers, areas] = [new Map<string, number>(), [] as (PathPattern | string)[]];
+    const numberOf = (key: string): number => {
+      const name = isPathKey(key) ? canonicalPath(key, this.pathOptions()) : key;
+      let n = numbers.get(name);
+      if (n === undefined) numbers.set(name, (n = areas.push(isPathKey(key) ? this.pathPattern(key) : key) - 1));
+      return n;
+    };
+    const listed = <T>(lists: T[][], at: number, item: T) => void (lists[at] ??= []).push(item);
+    const [waitsOn, leasesOn, heldBy] = [[] as number[][], [] as { lease: Lease; span: OrderSpan }[][], new Map<string, OrderSpan[]>()];
+    const keysOfWait = waits.map((w) => (w.keys ? [...new Set(w.keys.map(numberOf))] : [numberOf(w.key)]));
+    keysOfWait.forEach((keys, i) => keys.forEach((k) => listed(waitsOn, k, i)));
+    const claimed = (claimedKeys ?? []).map(numberOf);
+    const leases = this.liveLeases(this.store.allLeases()).filter((l) => !isEscalation(l));
+    for (const lease of leases) {
+      const span = this.span(lease.key, lease.rank);
+      listed(leasesOn, numberOf(lease.key), { lease, span });
+      const held = heldBy.get(lease.agentId);
+      if (held) held.push(span);
+      else heldBy.set(lease.agentId, [span]);
+    }
+    const [find, found, sets] = [overlapFinder(areas, this.patternsOverlap), [] as number[][], [] as NumberSet[]];
+    /** The keys that overlap this one, itself among them: to go through, and as a set. */
+    const overlapping = (k: number): number[] => (found[k] ??= find(areas[k]));
+    const near = (k: number): NumberSet => (sets[k] ??= new NumberSet(areas.length, overlapping(k)));
+
+    // The waits that matter: those that overlap the claim, those that overlap them, and so on. Or all that overlap another.
+    const overlapsAnother = (i: number): boolean => keysOfWait[i].some((k) => overlapping(k).some((o) => waitsOn[o]?.some((other) => other !== i)));
+    const [matter, keys] = [new Set(claimedKeys ? [] : [...waits.keys()].filter(overlapsAnother)), new Set(claimed)];
+    for (const k of keys) {
+      for (const o of overlapping(k)) {
+        for (const i of waitsOn[o] ?? []) {
+          matter.add(i);
+          for (const own of keysOfWait[i]) keys.add(own);
+        }
+      }
+    }
+
+    /** R3: whether these waits keep a key that others want. */
+    const keeps = (x: Waiting, k: number): boolean => {
+      let answer = x.keeps.get(k);
+      if (answer === undefined) {
+        const over = near(k);
+        answer = x.keys.some((o) => over.has(o)) && over.meets(x.kept);
+        x.keeps.set(k, answer);
+      }
+      return answer;
+    };
+    /**
+     * R2: what a wait keeps from others. All of its keys in its turn, and always if it is for one file or one named resource.
+     * Any other wait that something is in the way of keeps only what is in its way, at a certain age all, and after that nothing.
+     */
+    const keptBy = (wait: WaitRecord, own: number[], way: NumberSet): NumberSet => {
+      const age = t - wait.since;
+      if (way.isEmpty() || (own.length === 1 && isOneThing(areas[own[0]]))) return new NumberSet(areas.length, own);
+      if (age < WAIT_LIMITS.keepsAllAfterMs) return way;
+      return new NumberSet(areas.length, age < WAIT_LIMITS.keepsAllUntilMs ? own : []);
+    };
+    const inLine: Waiting[][] = []; // by key, the waits that count, oldest first
+    let asked = 0;
+    /** R2: what is in the way of someone who wants these keys, behind everyone in line so far. */
+    const inTheWay = (who: { agentId: string; keys: number[]; mode: LeaseMode; held: OrderSpan[] }) => {
+      const [way, behind] = [new NumberSet(areas.length), [] as Waiting[]];
+      let floor: OrderSpan | undefined;
+      asked++;
+      for (const k of who.keys) {
+        for (const o of overlapping(k)) {
+          for (const { lease, span } of leasesOn[o] ?? []) {
+            if (lease.agentId === who.agentId || !modesConflict(lease.mode, who.mode)) continue;
+            way.add(o);
+            floor = earlier(floor, span);
+          }
+          for (const x of inLine[o] ?? []) {
+            if (x.askedBy !== asked) {
+              x.askedBy = asked;
+              const { floor: from } = x;
+              x.holdsBack = // R3
+                modesConflict(x.mode, who.mode) &&
+                x.waits.some((w) => w.agentId !== who.agentId) &&
+                who.keys.some((q) => keeps(x, q)) &&
+                (!from || who.held.every((h) => wholeBefore(h, from)));
+              if (x.holdsBack) {
+                behind.push(x);
+                floor = earlier(floor, from);
+              }
+            }
+          }
+        }
+      }
+      for (const x of behind) for (const k of who.keys) if (keeps(x, k)) way.addCommon(near(k), x.kept);
+      return { way, floor, behind };
+    };
+
+    const direct = new Map<string, ReadonlySet<Lease>>();
+    /** The leases in the way of a wait that counts. None is its own agent's: those come before all of its keys (R1d). */
+    const leasesOf = (kind: string, keys: number[], mode: LeaseMode): ReadonlySet<Lease> => {
+      let found = direct.get(kind);
+      if (!found) direct.set(kind, (found = new Set(keys.flatMap((k) => overlapping(k).flatMap((o) => (leasesOn[o] ?? []).map((l) => l.lease))).filter((l) => modesConflict(l.mode, mode)))));
+      return found;
+    };
+    const [behind, unions] = [new Map<string, Behind>(), new Map<ReadonlySet<Lease>, Map<ReadonlySet<Lease>, ReadonlySet<Lease>>>()];
+
+    const counts = this.waitCounter(heldBy, matter.size);
+    const alike = new Map<string, Waiting>(); // the last of those with the same keys and mode
+    for (const i of [...matter].sort((a, b) => a - b)) {
+      const [wait, own] = [waits[i], keysOfWait[i]];
+      const held = heldBy.get(wait.agentId) ?? [];
+      if (!counts(wait, held)) continue;
+      const { way, floor, behind: ahead } = inTheWay({ agentId: wait.agentId, keys: own, mode: wait.mode, held });
+      const kind = `${wait.mode} ${own.join()}`;
+      let [waitsFor, turn]: [Waiting["leases"], Waiting["turn"]] = [undefined, undefined];
+      if (!claimedKeys) {
+        waitsFor = leasesOf(kind, own, wait.mode);
+        if (waitsFor.size === 0 && ahead.length > 0) {
+          waitsFor = union(ahead.map((x) => x.leases!), unions);
+          const [x, first] = ahead.map((x) => [x, x.waits.find((w) => w.agentId !== wait.agentId)!] as const).reduce((a, b) => (byAge(a[1], b[1]) < 0 ? a : b));
+          turn = x.way.isEmpty() ? first.id : x.turn;
+          behind.set(wait.id, { first, key: keysOf(wait)[own.findIndex((k) => keeps(x, k))], leases: waitsFor, turn: turn! });
+        }
+        if (freshUntil(wait) <= t) continue; // R1b
+      }
+      const kept = keptBy(wait, own, way);
+      if (kept.isEmpty()) continue;
+      const last = alike.get(kind);
+      if (last && last.kept.equals(kept) && last.floor === floor && last.leases === waitsFor && last.way.equals(way)) {
+        last.waits.push(wait);
+        continue;
+      }
+      const x: Waiting = { waits: [wait], keys: own, mode: wait.mode, way, floor, kept, leases: waitsFor, turn, keeps: new Map(), askedBy: 0, holdsBack: false };
+      alike.set(kind, x);
+      for (const k of own) listed(inLine, k, x);
+    }
+
+    return { claimed, heldBy, near, keeps, inTheWay, behind };
+  }
+
+  /** R1 c to e: whether a wait counts, given what its agent holds. One that could not be granted now holds nobody back. `many`: how many it will be asked about. */
+  private waitCounter(heldBy: Map<string, OrderSpan[]>, many: number): (wait: WaitRecord, held: OrderSpan[]) => boolean {
+    const escalation = this.liveEscalation();
+    const [agents, defined] = many > 50 ? [new Set(this.store.listAgents().filter((a) => a.revokedAt === undefined).map((a) => a.id)), this.definitions()] : [];
+    const active = (id: string) => (agents ? agents.has(id) : this.isActiveAgent(id));
+    const known = new Map<string, { span: OrderSpan; modes?: LeaseMode[] } | undefined>();
+    const claimable = (key: string) => {
+      if (!known.has(key)) {
+        const r = this.resolveClaimKey(key, defined);
+        known.set(key, r.ok ? { span: this.span(r.resource.key, r.resource.rank), modes: r.resource.modes } : undefined);
+      }
+      return known.get(key);
+    };
+    return (wait, held) => {
+      if (escalation && this.refusesNewWork(escalation, wait.agentId, heldBy.has(wait.agentId))) return false;
+      if (!active(wait.agentId)) return false;
+      const spans: OrderSpan[] = [];
+      for (const key of keysOf(wait)) {
+        const resource = claimable(key);
+        if (!resource || (resource.modes && !resource.modes.includes(wait.mode))) return false;
+        spans.push(resource.span);
+      }
+      const first = spans.reduce((a, b) => earlier(a, b)!);
+      return held.every((h) => wholeBefore(h, first)) && (spans.length === 1 || canHoldTogether(spans));
+    };
   }
 
   /**
@@ -1644,11 +2043,13 @@ export class CoordinationEngine {
   private escalationBlocking(agentId: string): Lease | undefined {
     const escalation = this.liveEscalation();
     if (!escalation) return undefined;
-    if (escalation.escalation?.state === "pending") {
-      const holds = this.liveLeases(this.store.leasesForAgent(agentId)).some((l) => !isEscalation(l));
-      return holds ? undefined : escalation;
-    }
-    return escalation.agentId === agentId ? undefined : escalation;
+    const holds = this.liveLeases(this.store.leasesForAgent(agentId)).some((l) => !isEscalation(l));
+    return this.refusesNewWork(escalation, agentId, holds) ? escalation : undefined;
+  }
+
+  /** `holds`: whether the agent has a live lease, the escalation aside. */
+  private refusesNewWork(escalation: Lease, agentId: string, holds: boolean): boolean {
+    return escalation.escalation?.state === "pending" ? !holds : escalation.agentId !== agentId;
   }
 
   private logEscalationEnd(lease: Lease, how: "released" | "expired" | "revoked" | "workspace restored", actor?: Actor): void {
@@ -1725,8 +2126,11 @@ export class CoordinationEngine {
   /** Everything a takeover needs besides the probe, in order. A refusal carries its ledger row. */
   private takeoverPreconditions(req: Required<TakeoverRequest>): { ok: true; lease: Lease } | { ok: false; result: TakeoverResult; event?: Omit<LedgerEvent, "ts"> } {
     if (!this.isActiveAgent(req.agentId)) return { ok: false, result: { status: "denied", reason: "unknown_agent" } };
-    const lease = this.store.getLease(req.leaseId);
-    if (!lease) return { ok: false, result: { status: "denied", reason: "no_such_lease" } };
+    const stored = this.store.getLease(req.leaseId);
+    if (!stored) return { ok: false, result: { status: "denied", reason: "no_such_lease" } };
+    // The taker gets the rank that the resource has now. A lease from before a rank could no longer change while it is held
+    // (issue 168) may have another, and that must not live on: two agents could each wait for what the other holds.
+    const lease = { ...stored, rank: this.resolveResource(stored.key)?.rank ?? stored.rank };
     // The escalation has a short TTL and covers the whole workspace: it lapses, it is never taken over.
     if (isEscalation(lease)) {
       return {
@@ -1738,11 +2142,11 @@ export class CoordinationEngine {
 
     // Ranked acquisition covers takeover too: the taken-over lease must lie entirely after
     // every other live lease the taker holds, the same span check as a claim. Only the lease
-    // being taken over is left out, so a taker already holding the key is refused as well.
+    // being taken over is left out, so a taker already holding the key is refused as well, also if that lease has an old rank.
     // Checked before the heartbeat, so an out-of-order taker is never told to wait and retry.
     const requested = this.span(lease.key, lease.rank);
     const held = this.liveLeases(this.store.leasesForAgent(req.agentId)).filter((l) => l.id !== lease.id);
-    const offending = held.filter((l) => !wholeBefore(this.span(l.key, l.rank), requested));
+    const offending = held.filter((l) => this.sameKey(l.key, lease.key) || !wholeBefore(this.span(l.key, l.rank), requested));
     const highest = this.highestOf(offending);
     if (highest) {
       return {
@@ -1955,20 +2359,22 @@ export class CoordinationEngine {
       },
       blockerFinder: () => {
         // The overlap and mode rules of evaluateClaim, with the leases read once, and each key that is waited for looked up once.
-        const live = this.liveLeases(this.store.allLeases())
-          .filter((l) => !isEscalation(l))
-          .sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken);
+        const live = this.liveLeases(this.store.allLeases()).filter((l) => !isEscalation(l));
+        const inOrder = (leases: Lease[]) => (leases.length > 1 ? leases.sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken) : leases);
         const area = (key: string) => (isPathKey(key) ? this.pathPattern(key) : key);
-        const find = overlapFinder(live.map((l) => area(l.key)));
-        const found = new Map<string, number[]>();
+        const find = overlapFinder(live.map((l) => area(l.key)), this.patternsOverlap);
+        const found = new Map<string, Lease[]>();
         const over = (key: string) => {
-          let at = found.get(key);
-          if (!at) found.set(key, (at = find(area(key))));
-          return at;
+          let leases = found.get(key);
+          if (!leases) found.set(key, (leases = inOrder(find(area(key)).map((i) => live[i]))));
+          return leases;
         };
-        return ({ agentId, keys, mode }) =>
-          [...new Set(keys.flatMap(over))].sort((a, b) => a - b).map((i) => live[i]).filter((l) => l.agentId !== agentId && modesConflict(l.mode, mode));
+        return ({ agentId, keys, mode }) => {
+          const leases = (keys.length === 1 ? over(keys[0]) : [...new Set(keys.flatMap(over))]).filter((l) => l.agentId !== agentId && modesConflict(l.mode, mode));
+          return keys.length === 1 ? leases : inOrder(leases);
+        };
       },
+      behind: (waits) => (this.waitQueue === "on" ? this.readLine(waits).behind : new Map()),
       liveLeaseIds: () => new Set(this.liveLeases(this.store.allLeases()).map((l) => l.id)),
       leaseEndsAt: (lease) => leaseDueAt(lease),
       contact: (agentId) => {
@@ -1987,7 +2393,8 @@ export class CoordinationEngine {
   /** Lapses waits and tends notices (Waits.sweep). Part of expireStale, so it runs after every commit and in every alarm. Never throws. */
   private sweepWaits(): void {
     this.faultless(undefined, () => {
-      if (!this.waits.idle()) this.store.transaction(() => this.waits.sweep());
+      const board = this.waits.look();
+      if (board) this.store.transaction(() => this.waits.sweep(board));
       this.waitRetryAt = 0;
     });
   }
@@ -2442,7 +2849,7 @@ export class CoordinationEngine {
   }
 
   /** The workspace's settings (docs/design.md, Path resources, Merge check and Retention). */
-  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy; reachability: ReachabilityPolicy; requireGithubBinding: boolean; waiting: WaitingPolicy } {
+  settings(): { pathCase: PathCase; mergeGate: MergeGateMode; retention: RetentionPolicy; reachability: ReachabilityPolicy; requireGithubBinding: boolean; waiting: WaitingPolicy; waitQueue: WaitQueueMode } {
     return {
       pathCase: this.pathCase,
       mergeGate: this.mergeGate,
@@ -2450,6 +2857,7 @@ export class CoordinationEngine {
       reachability: this.reachabilityPolicy(),
       requireGithubBinding: this.requireGithubBinding,
       waiting: this.waitingPolicy(),
+      waitQueue: this.waitQueue,
     };
   }
 
@@ -2459,9 +2867,11 @@ export class CoordinationEngine {
    * a refused path case changes nothing, and one that is not valid changes nothing. The reply names
    * the settings that were in the request, with their values now in force. Retention takes effect
    * at the next alarm. `requireGithubBinding` (issue 077) is a boolean. `waiting` holds for waits already open too.
+   * `waitQueue` takes effect at the next claim, and changes no lease and no wait. It is stored once it is set, also to what is
+   * the default anyway, so that a workspace that chose keeps its choice if the default changes.
    */
   updateSettings(
-    input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown; reachability?: unknown; requireGithubBinding?: unknown; waiting?: unknown },
+    input: { pathCase?: unknown; mergeGate?: unknown; retention?: unknown; reachability?: unknown; requireGithubBinding?: unknown; waiting?: unknown; waitQueue?: unknown },
     by?: Principal,
   ): SettingsResult {
     if (
@@ -2470,7 +2880,8 @@ export class CoordinationEngine {
       input.retention === undefined &&
       input.reachability === undefined &&
       input.requireGithubBinding === undefined &&
-      input.waiting === undefined
+      input.waiting === undefined &&
+      input.waitQueue === undefined
     ) {
       this.setPathCase(undefined); // as before: names the field that is missing
     }
@@ -2483,6 +2894,7 @@ export class CoordinationEngine {
     const reachBefore = this.reachabilityPolicy();
     const nextReach = input.reachability === undefined ? undefined : applyReachability(reachBefore, input.reachability);
     const nextWaiting = input.waiting === undefined ? undefined : checkWaiting(input.waiting);
+    const nextQueue = input.waitQueue === undefined ? undefined : checkWaitQueue(input.waitQueue);
     try {
       return this.store.transaction((): SettingsResult => {
         const reply: Extract<SettingsResult, { status: "updated" | "unchanged" }> = { status: "unchanged" };
@@ -2535,6 +2947,16 @@ export class CoordinationEngine {
             note("updated");
           }
           reply.waiting = nextWaiting;
+        }
+        if (nextQueue !== undefined) {
+          const stored = this.store.getSetting(WAIT_QUEUE_SETTING);
+          if (nextQueue !== stored) {
+            const from = stored === undefined ? `${this.waitQueue} (default)` : this.waitQueue;
+            this.store.putSetting(WAIT_QUEUE_SETTING, nextQueue);
+            this.log({ event: "settings_changed", detail: `waitQueue: ${from} -> ${nextQueue}`, actor: this.actorFor(by) });
+            note("updated");
+          }
+          reply.waitQueue = nextQueue;
         }
         return reply;
       });
@@ -2947,10 +3369,24 @@ export class CoordinationEngine {
    * A defined resource, or for a `path:` key an implicit one. Path resources always take
    * `config.pathRank`, whatever rank was stored, so they stay in one block of the order.
    */
-  private resolveResource(key: string): ResourceSpec | undefined {
-    if (!isPathKey(key)) return this.store.getResource(key);
-    const stored = this.findPathResource(key);
-    return { modes: ["exclusive", "shared"], ...stored, key, rank: this.config.pathRank };
+  private resolveResource(key: string, defined = (key: string) => this.definitionOf(key)): ResourceSpec | undefined {
+    const stored = defined(key);
+    return isPathKey(key) ? { modes: ["exclusive", "shared"], ...stored, key, rank: this.config.pathRank } : stored;
+  }
+
+  private definitionOf(key: string): ResourceSpec | undefined {
+    return isPathKey(key) ? this.findPathResource(key) : this.store.getResource(key);
+  }
+
+  /** `definitionOf`, for many keys: the definitions are read once. */
+  private definitions(): (key: string) => ResourceSpec | undefined {
+    const [exact, paths] = [new Map<string, ResourceSpec>(), new Map<string, ResourceSpec>()];
+    const name = (key: string) => canonicalPath(key, this.pathOptions());
+    for (const r of this.store.listResources()) {
+      exact.set(r.key, r);
+      if (isPathKey(r.key) && !paths.has(name(r.key))) paths.set(name(r.key), r);
+    }
+    return (key) => exact.get(key) ?? (isPathKey(key) ? paths.get(name(key)) : undefined);
   }
 
   /** The definition of a path key under any spelling of it (NFC, and case in an insensitive workspace). */
@@ -2986,17 +3422,33 @@ export class CoordinationEngine {
     return compareOrder(a, b, this.pathOptions());
   }
 
-  private highestOf(leases: Lease[]): Lease | undefined {
-    return leases.reduce<Lease | undefined>((max, l) => (!max || this.compare(l, max) > 0 ? l : max), undefined);
+  private highestOf<T extends { key: string; rank: number }>(leases: T[]): T | undefined {
+    return leases.reduce<T | undefined>((max, l) => (!max || this.compare(l, max) > 0 ? l : max), undefined);
   }
 
   private parsePath(key: string) {
     return parsePathKey(key, this.pathOptions());
   }
 
+  /** pathsOverlap, for patterns from pathPattern, which are the same objects each time. */
+  private readonly patternsOverlap = (a: PathPattern, b: PathPattern): boolean => {
+    let known = this.overlaps.get(a);
+    if (!known) this.overlaps.set(a, (known = new WeakMap()));
+    let answer = known.get(b);
+    if (answer === undefined) known.set(b, (answer = pathsOverlap(a, b)));
+    return answer;
+  };
+
   /** A stored path key that does not parse (it predates validation) is treated as covering every path. */
   private pathPattern(key: string): PathPattern {
-    const parsed = this.parsePath(key);
-    return parsed.ok ? parsed.pattern : ALL_PATHS;
+    const memo = this.parsed;
+    if (memo.case !== this.pathCase || memo.keys.size >= MAX_PARSED) memo.keys.clear();
+    memo.case = this.pathCase;
+    let pattern = memo.keys.get(key);
+    if (!pattern) {
+      const parsed = this.parsePath(key);
+      memo.keys.set(key, (pattern = parsed.ok ? parsed.pattern : ALL_PATHS));
+    }
+    return pattern;
   }
 }

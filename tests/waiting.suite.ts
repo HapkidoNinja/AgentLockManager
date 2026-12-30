@@ -2,7 +2,7 @@ import { describe, expect, it as vitestIt } from "vitest";
 import { CoordinationEngine, EXPIRY_RETRY_MS, WAIT_RETRY_MS, type BatchClaimRequest, type ClaimRequest } from "../src/core/engine";
 import { InputError } from "../src/core/limits";
 import type { Store } from "../src/core/store";
-import type { BatchClaimResult, ClaimResult, Lease, LeaseMode, NoticeKind, NoticeMessage, NoticeOutcome, WaitAsk, WaitReply } from "../src/core/types";
+import type { BatchClaimResult, ClaimResult, Lease, LeaseMode, NoticeKind, NoticeMessage, NoticeOutcome, WaitAsk, WaitNotice, WaitReply } from "../src/core/types";
 import { DEFAULT_WAITING, WAIT_LIMITS, type WaitStore } from "../src/core/waiting";
 
 /**
@@ -123,7 +123,7 @@ export function waitingSuite(
       const lease = hold(a, "db");
       clock += SEC;
       const w = wait(b, "db", {}, { purpose: "add a column" });
-      expect(w).toEqual({ id: w.id, since: clock, lapsesAt: clock + LAPSE });
+      expect(w).toEqual({ id: w.id, since: clock, lapsesAt: clock + LAPSE, place: 1 });
       expect(waits()).toEqual([
         { id: w.id, agentId: b, key: "db", mode: "exclusive", purpose: "add a column", since: clock, askedAt: clock, lapsesAt: clock + LAPSE, blockedBy: [{ leaseId: lease.id, agentId: a, key: "db", mode: "exclusive" }] },
       ]);
@@ -137,7 +137,7 @@ export function waitingSuite(
       const rows = events("wait_started", "wait_ended").length;
       clock += 90 * SEC;
       const again = wait(b, "db", {}, { purpose: "two" });
-      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE });
+      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE, place: 1 });
       expect(waits()).toEqual([expect.objectContaining({ id: first.id, purpose: "two", since: first.since, askedAt: clock })]);
       expect(events("wait_started", "wait_ended")).toHaveLength(rows);
     });
@@ -248,7 +248,7 @@ export function waitingSuite(
       const r = claimAll(b, ["path:src/", "docs", "deploy", "db"], { wait: {}, purpose: "release" });
       if (r.status !== "conflict") throw new Error(r.status);
       const order = ["path:src/", "db", "deploy", "docs"]; // paths have rank 0
-      expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], failedKey: "db", order, wait: { id: expect.any(String), since: clock, lapsesAt: clock + LAPSE } });
+      expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], failedKey: "db", order, wait: { id: expect.any(String), since: clock, lapsesAt: clock + LAPSE, place: 1 } });
       expect(waits()).toEqual([
         {
           id: (r.wait as Recorded).id, agentId: b, key: "db", keys: order, mode: "exclusive", purpose: "release", since: clock, askedAt: clock, lapsesAt: clock + LAPSE,
@@ -287,7 +287,7 @@ export function waitingSuite(
       clock += 90 * SEC;
       release(db);
       const again = waitAll(b, ["docs", "path:SRC/a.ts", "db"], {}, { purpose: "two" });
-      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE });
+      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE, place: 1 });
       expect(waits()).toEqual([expect.objectContaining({ id: first.id, key: "docs", keys: ["path:SRC/a.ts", "db", "docs"], purpose: "two", since: T0, askedAt: clock })]);
       expect(events("wait_started", "wait_ended")).toHaveLength(rows);
     });
@@ -323,7 +323,7 @@ export function waitingSuite(
       hold(a, "docs");
       const w = waitAll(b, ["db", "deploy", "docs"]); // db is an upgrade, which nobody waits for
       expect(shown()).toEqual([[b, "docs", ["deploy", "docs"]]]);
-      hold(b, "deploy");
+      hold(b, "deploy", { mode: "shared" }); // another mode, so not with this wait's place
       expect(shown()).toEqual([[b, "docs", ["deploy", "docs"]]]); // as it was last asked for
       expect(waitAll(b, ["deploy", "docs"]).id).toBe(w.id);
       expect(shown()).toEqual([[b, "docs", undefined]]);
@@ -392,22 +392,33 @@ export function waitingSuite(
       expect(ends()).toEqual(["granted", "granted"]);
     });
 
-    itClean("does not end with a part, with a shared lease for an exclusive wait, or with leases it has given back", () => {
+    itClean("does not end with a shared lease for an exclusive wait, with a part taken over, or with leases it has given back", () => {
+      const file = hold(a, "path:x");
       const lease = hold(a, "docs");
-      waitAll(b, ["db", "docs"]);
+      waitAll(b, ["path:x", "docs"]);
       release(lease);
-      release(hold(b, "db"));
-      const docs = hold(b, "docs");
-      expect(waits()).toHaveLength(1);
-      release(docs);
-      const shared = claimAll(b, ["db", "docs"], { mode: "shared" });
+      const shared = claimAll(b, ["docs"], { mode: "shared" });
       expect(waits()).toHaveLength(1);
       if (shared.status === "granted") shared.leases.forEach(release);
-      hold(b, "db");
+      clock += 4 * MIN;
+      const taken = engine.takeover({ agentId: b, leaseId: file.id, probeConfirmedFree: true, nonce: nonce() }); // which has no place in line
+      if (taken.status !== "granted") throw new Error(taken.status);
       expect(waits()).toHaveLength(1);
-      hold(b, "docs");
+      release(taken.lease);
+      expect(waits()).toHaveLength(1);
+      expect(claimAll(b, ["path:x", "docs"]).status).toBe("granted");
       expect(waits()).toEqual([]);
       expect(ends()).toEqual(["granted"]);
+    });
+
+    itClean("ends when some of its keys are granted with its place, and says how many (docs/issues/013)", () => {
+      const lease = hold(a, "docs");
+      waitAll(b, ["db", "deploy", "docs"]);
+      clock += 30 * SEC;
+      release(lease);
+      hold(b, "docs");
+      expect(waits()).toEqual([]);
+      expect(events("wait_ended")).toEqual([expect.objectContaining({ agentId: b, key: "docs", detail: "granted after 30s; 1 of 3 keys" })]);
     });
 
     itClean("ends whole when it is withdrawn, lapses, or its agent signs off or is revoked", () => {
@@ -435,7 +446,7 @@ export function waitingSuite(
       for (let round = 0; round < 8; round++) {
         const placed = Array.from({ length: 30 }, (_, i): Lease => ({ ...sample, id: `r${round}-${i}`, agentId: random(4) ? a : c, key: path(), mode: random(3) ? "shared" : "exclusive" }));
         placed.forEach((l) => store.putLease(l));
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 80; i++) { // most of them cannot be held together, and are refused for that
           const [keys, mode]: [string[], LeaseMode] = [Array.from({ length: 2 + random(3) }, path), random(2) ? "shared" : "exclusive"];
           const r = claimAll(d, keys, { wait: {}, mode });
           if (r.status === "granted") r.leases.forEach(release);
@@ -711,9 +722,14 @@ export function waitingSuite(
       const ask = (agentId: string, key: string) => engine.claim({ agentId, key, nonce: nonce(), wait: {} });
       for (const agent of agents) for (const k of keys(WAIT_LIMITS.perAgent)) ask(agent, k);
       expect(waits()).toHaveLength(WAIT_LIMITS.perWorkspace);
-      expect(ask(b, "path:f0")).toMatchObject({ status: "conflict", wait: { notRecorded: "workspace_limit" } });
-      clock += LAPSE;
+      // Everyone can still have one wait for one key, so that nobody is shut out of the line (docs/issues/013).
+      expect(claimAll(b, ["path:f0", "path:f1"], { wait: {} })).toMatchObject({ status: "conflict", wait: { notRecorded: "workspace_limit" } });
       expect(ask(b, "path:f0")).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
+      expect(ask(b, "path:f1")).toMatchObject({ status: "conflict", wait: { notRecorded: "workspace_limit" } });
+      expect(ask(c, "path:f1")).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
+      expect(waits()).toHaveLength(WAIT_LIMITS.perWorkspace + 2);
+      clock += LAPSE;
+      expect(ask(b, "path:f1")).toMatchObject({ status: "conflict", wait: { id: expect.any(String) } });
       expect(waits()).toHaveLength(1);
     });
 
@@ -727,13 +743,15 @@ export function waitingSuite(
       expect(batch(b, 100, 99)).toBe("conflict");
       expect(batch(b, 200, 2)).toBe("agent_limit");
       expect(batch(b, 200, 1)).toBe("conflict"); // exactly full
-      expect(reply(b, "path:one-more")).toEqual({ notRecorded: "agent_limit" });
+      expect(reply(b, "path:one-more")).toEqual({ notRecorded: "agent_limit" }); // it has a wait for one key already
       expect(batch(b, 0, 100)).toBe("conflict"); // one it has is still refreshed
       for (let i = 1; i < WAIT_LIMITS.keysPerWorkspace / WAIT_LIMITS.keysPerAgent; i++) {
         const agent = engine.registerAgent(`w${i}`).id;
         for (const from of [0, 100]) expect(batch(agent, from, 100)).toBe("conflict");
       }
-      expect(reply(c, "path:one-more")).toEqual({ notRecorded: "workspace_limit" });
+      const another = wait(c, "path:one-more"); // the first for one key, for which there is always room
+      expect(reply(c, "path:two-more")).toEqual({ notRecorded: "workspace_limit" });
+      expect(engine.withdrawWait(c, another.id)).toEqual({ withdrawn: true });
       expect(batch(b, 0, 50)).toBe("conflict"); // fewer keys make room
       expect(batch(c, 0, 51)).toBe("workspace_limit");
       expect(batch(c, 0, 50)).toBe("conflict");
@@ -870,6 +888,7 @@ export function waitingSuite(
 
     itClean("is not repeated when the resource passes to another holder", () => {
       const { lease, notice } = pinged();
+      engine.updateSettings({ waitQueue: "off" }); // or it would be kept for b
       release(lease);
       hold(d, "db");
       keepAsking(PING, [b, "db"]);
@@ -891,6 +910,298 @@ export function waitingSuite(
       engine.recordContact(c, "heartbeat");
       keepAsking(100 * SEC, [b, "db"]);
       expect(take().notice.holders.map((h) => [h.agentId, h.reachability, h.silent])).toEqual([[a, "dark", true], [c, "quiet", false], [d, "unseen", false]]);
+    });
+  });
+
+  /** docs/design.md "The queue": no lease is in the way of these, but an older wait is. */
+  describe("a ping for an agent that is only behind other waits", () => {
+    const DAY = 24 * HOUR;
+    const all = (agentId: string, keys: string[], ask: WaitAsk = {}) => () => void waitAll(agentId, keys, ask);
+    const one = (agentId: string, key: string, ask: WaitAsk = {}) => () => void wait(agentId, key, ask);
+    /** Lets time pass while these keep asking, each minute. Returns what is sent meanwhile, delivered at once. */
+    const go = (ms: number, ...asks: (() => void)[]): WaitNotice[] => {
+      const sent: WaitNotice[] = [];
+      for (const end = clock + ms; clock < end; ) {
+        clock = Math.min(end, clock + MIN);
+        engine.expireStale();
+        for (const again of asks) again();
+        for (let m = engine.takeNotice(); m; m = engine.takeNotice()) {
+          expect(settle(m, OK)).toBe("delivered");
+          sent.push(m.notice);
+        }
+      }
+      return sent;
+    };
+
+    itClean("names the lease that those ahead of it wait for, at its own limit, and once", () => {
+      address();
+      const lease = hold(a, "db", { purpose: "migrate" });
+      const first = all(b, ["db", "docs"], { pingAfterMs: DAY });
+      const second = one(c, "docs", { pingAfterMs: 5 * MIN });
+      first();
+      expect(go(11 * MIN, first)).toEqual([]);
+      const r = claim(c, "docs", { wait: { pingAfterMs: 5 * MIN } });
+      expect(r).toMatchObject({ status: "conflict", holders: [], ahead: [{ agentId: b, key: "docs" }] });
+      expect(go(4 * MIN, first, second)).toEqual([]);
+      const [ping, ...more] = go(MIN, first, second);
+      expect(more).toEqual([]);
+      expect(ping).toMatchObject({ kind: "ping", key: "docs", moreHolders: 0, moreWaiters: 0 });
+      expect(ping.holders).toEqual([expect.objectContaining({ agentId: a, key: "db", purpose: "migrate" })]);
+      expect(ping.waiters).toEqual([
+        expect.objectContaining({ agentId: b, key: "db", moreKeys: 1, waitedMs: 16 * MIN }),
+        expect.objectContaining({ agentId: c, key: "docs", waitedMs: 5 * MIN, keptFor: { agentId: b, name: "b", key: "docs", waitedMs: 16 * MIN } }),
+      ]);
+      expect(ping.waiters[0]).not.toHaveProperty("keptFor");
+      expect(events("notice_opened")).toEqual([expect.objectContaining({ agentId: c, key: "docs", detail: `waited 300s; leases in the way: 1; behind the wait of ${b}` })]);
+      // A third one joins it at its limit, and nobody is told again.
+      const third = one(d, "docs", { pingAfterMs: MIN });
+      third();
+      expect(go(3 * MIN, first, second, third)).toEqual([]);
+      expect(events("notice_joined").map((e) => e.agentId)).toEqual([b, d]);
+      expect(waits().map((x) => x.notifiedAt)).toEqual([ping.at, ping.at, ping.at]);
+      release(lease);
+      expect(claimAll(b, ["db", "docs"]).status).toBe("granted");
+      expect(go(4 * MIN, second, third)).toEqual([]);
+    });
+
+    itClean("joins the notice that those ahead of it have opened", () => {
+      address();
+      hold(a, "db");
+      const [first, second] = [all(b, ["db", "docs"]), one(c, "docs")];
+      first();
+      expect(go(11 * MIN, first).map((x) => x.waiters.map((q) => q.agentId))).toEqual([[b]]);
+      second();
+      expect(go(10 * MIN, first, second)).toEqual([]);
+      expect(events("notice_joined").map((e) => e.agentId)).toEqual([c]);
+      expect(events("notice_opened")).toHaveLength(1);
+    });
+
+    itClean("follows the line as far as it goes", () => {
+      address();
+      hold(a, "db");
+      const [first, second, third] = [all(b, ["db", "deploy"], { pingAfterMs: DAY }), all(c, ["deploy", "docs"], { pingAfterMs: DAY }), one(d, "docs")];
+      first();
+      go(11 * MIN, first);
+      second();
+      go(11 * MIN, first, second);
+      third();
+      const [ping, ...more] = go(6 * MIN, first, second, third);
+      expect(more).toEqual([]);
+      expect(ping.holders.map((h) => [h.agentId, h.key])).toEqual([[a, "db"]]);
+      expect(ping.waiters.map((x) => [x.agentId, x.keptFor?.agentId, x.keptFor?.key])).toEqual([[b, undefined, undefined], [c, b, "deploy"], [d, c, "docs"]]);
+    });
+
+    itClean("names the leases of all that are ahead of it, and each once", () => {
+      address();
+      const [e, f] = ["e", "f"].map((name) => engine.registerAgent(name).id);
+      hold(a, "deploy");
+      hold(b, "db");
+      const [first, second, third] = [all(c, ["deploy", "docs"], { pingAfterMs: DAY }), all(d, ["db", "path:x"], { pingAfterMs: DAY }), all(e, ["path:x", "docs"])];
+      first();
+      second();
+      go(11 * MIN, first, second);
+      third();
+      one(f, "docs", { pingAfterMs: DAY })(); // behind c and e, and so behind the same leases
+      const [ping, ...more] = go(5 * MIN, first, second, third, one(f, "docs", { pingAfterMs: DAY }));
+      expect(more).toEqual([]);
+      expect(ping.holders.map((h) => [h.agentId, h.key])).toEqual([[a, "deploy"], [b, "db"]]);
+      expect(ping.waiters.map((x) => [x.agentId, x.keptFor?.agentId, x.keptFor?.key])).toEqual([[c, undefined, undefined], [d, undefined, undefined], [e, c, "docs"], [f, c, "docs"]]);
+    });
+
+    itClean("is not sent if there was one about any of the leases that it waits for through others", () => {
+      address();
+      const [e, f] = ["e", "f"].map((name) => engine.registerAgent(name).id);
+      hold(a, "db");
+      hold(b, "deploy");
+      const late = { pingAfterMs: DAY };
+      const reads = (agentId: string) => () => void waitAll(agentId, ["path:x", "docs"], late, { mode: "shared" });
+      const asks = [all(c, ["db", "docs"], late), all(d, ["deploy", "docs"])];
+      for (const ask of asks) ask();
+      expect(go(11 * MIN, ...asks).map((m) => m.holders.map((h) => h.key))).toEqual([["deploy"]]);
+      asks.push(reads(d), reads(e)); // d is only behind c, because the other wait ahead is its own; e is behind both
+      for (const ask of asks) ask();
+      expect(go(11 * MIN, ...asks)).toEqual([]);
+      const last = one(f, "path:x");
+      last();
+      expect(go(6 * MIN, ...asks, last)).toEqual([]);
+      expect(events("notice_joined").map((x) => x.agentId)).toEqual([f]);
+    });
+
+    itClean("tells a reader who is behind a writer", () => {
+      address();
+      hold(a, "db");
+      hold(d, "docs", { mode: "shared" }); // not in the reader's way, but in the writer's
+      const writer = all(b, ["db", "docs"], { pingAfterMs: DAY });
+      const reader = () => void wait(c, "docs", {}, { mode: "shared" });
+      writer();
+      reader();
+      const [ping] = go(5 * MIN, writer, reader);
+      expect(ping.holders.map((h) => [h.agentId, h.key])).toEqual([[a, "db"], [d, "docs"]]);
+      expect(ping.waiters.map((x) => [x.agentId, x.keptFor?.agentId])).toEqual([[b, undefined], [c, b]]);
+    });
+
+    itClean("says which of its keys is kept, if that is not the one it was refused for", () => {
+      address();
+      const lease = hold(a, "db");
+      hold(d, "deploy");
+      const [first, second] = [all(b, ["deploy", "docs"], { pingAfterMs: DAY }), all(c, ["db", "docs"])];
+      first();
+      go(11 * MIN, first);
+      second();
+      go(4 * MIN, first, second);
+      release(lease);
+      clock += MIN;
+      expect(deliver().waiters.at(-1)).toMatchObject({ agentId: c, key: "db", moreKeys: 1, keptFor: { agentId: b, key: "docs" } });
+    });
+
+    itClean("is one for a whole line, also when nobody holds anything", () => {
+      address();
+      const lease = hold(a, "db");
+      const asks = [one(b, "db", { pingAfterMs: DAY }), all(c, ["db", "docs"], { pingAfterMs: DAY })];
+      for (const ask of asks) ask();
+      go(11 * MIN, ...asks);
+      asks.push(one(d, "docs"));
+      asks[2]();
+      go(4 * MIN, ...asks);
+      release(lease);
+      clock += MIN;
+      const { holders, waiters } = deliver();
+      expect(holders).toEqual([]);
+      expect(waiters.map((x) => [x.agentId, x.keptFor?.agentId])).toEqual([[c, b], [d, c]]); // it is b's turn
+    });
+
+    itClean("says that nobody holds anything, and for whom it is kept, if that is all that is in the way", () => {
+      address();
+      const lease = hold(a, "db");
+      const [late, slow] = [{ pingAfterMs: DAY }, { pingAfterMs: 5 * MIN }];
+      wait(b, "db", late);
+      clock += MIN;
+      wait(c, "db", slow);
+      wait(d, "db", slow);
+      go(4 * MIN, one(b, "db", late), one(c, "db", slow), one(d, "db", slow));
+      release(lease); // b has asked just before, and could have it now
+      expect(claim(c, "db", { wait: slow })).toMatchObject({ holders: [], ahead: [{ agentId: b, next: true }] });
+      clock += MIN;
+      expect(engine.nextWaitAt()).toBe(clock); // the alarm wakes for it
+      const { holders, waiters } = deliver();
+      expect(holders).toEqual([]);
+      const keptFor = { agentId: b, name: "b", key: "db", waitedMs: 6 * MIN };
+      expect(waiters).toEqual([expect.objectContaining({ agentId: c, key: "db", keptFor }), expect.objectContaining({ agentId: d, key: "db", keptFor })]); // one message for both
+      expect(events("notice_opened")[0].detail).toBe(`waited 300s; leases in the way: 0; behind the wait of ${b}`);
+      expect(engine.takeNotice()).toBeUndefined();
+      expect(hold(b, "db").agentId).toBe(b);
+      expect(go(3 * MIN, one(c, "db", slow), one(d, "db", slow))).toEqual([]); // the same blockage, and they have been told of it
+    });
+
+    itClean("is tried again for as long as they are ahead", () => {
+      address();
+      hold(a, "db");
+      const asks = [all(b, ["db", "docs"], { pingAfterMs: DAY }), one(c, "docs")];
+      const refused = () => settle(take(), fail("http_status", { status: 500 }));
+      asks[0]();
+      go(11 * MIN, asks[0]);
+      asks[1]();
+      go(4 * MIN, ...asks);
+      clock += MIN;
+      expect(refused()).toBe("retry");
+      expect(engine.takeNotice()).toBeUndefined();
+      clock += MIN;
+      for (const ask of asks) ask();
+      expect(refused()).toBe("retry"); // no lease is in c's way, but b still goes first
+      expect(engine.withdrawWait(b, waits()[0].id)).toEqual({ withdrawn: true });
+      clock += 90 * SEC;
+      expect(engine.takeNotice()).toBeUndefined(); // c only has to ask now
+      expect(claim(c, "docs").status).toBe("granted");
+    });
+
+    itClean("does not keep a person from being told of what they are behind later", () => {
+      address();
+      const lease = hold(a, "path:src/a.ts");
+      hold(b, "db");
+      const asks = [all(c, ["path:src/b.ts", "db"], { pingAfterMs: DAY }), one(d, "path:src/")];
+      asks[0]();
+      clock += SEC;
+      asks[1]();
+      const [ping] = go(5 * MIN, ...asks);
+      expect(ping.waiters.map((x) => x.agentId)).toEqual([d]); // a is in nobody else's way
+      go(6 * MIN, ...asks);
+      release(lease);
+      expect(claim(d, "path:src/", { wait: {} })).toMatchObject({ holders: [], ahead: [{ agentId: c }] }); // now b is what it waits for
+      const e = engine.registerAgent("e").id;
+      const other = one(e, "db", { pingAfterMs: MIN });
+      other();
+      const [second, ...more] = go(3 * MIN, ...asks, other);
+      expect(more).toEqual([]);
+      expect(second.holders.map((h) => [h.agentId, h.key])).toEqual([[b, "db"]]);
+      expect(second.waiters.map((x) => x.agentId)).toEqual([c, e]);
+    });
+
+    itClean("is not sent once those ahead are gone, or have been quiet for two minutes", () => {
+      address();
+      const lease = hold(a, "db");
+      wait(b, "db", { pingAfterMs: DAY });
+      wait(c, "db", { pingAfterMs: 3 * MIN });
+      go(2 * MIN, one(c, "db", { pingAfterMs: 3 * MIN }));
+      release(lease);
+      clock += MIN;
+      expect(engine.takeNotice()).toBeUndefined(); // b last asked three minutes ago: c only has to ask
+      expect(claim(c, "db").status).toBe("granted");
+    });
+
+    itClean("leaves what was in the way of a wait that joined in cooldown, also if that ends at once", () => {
+      address();
+      hold(a, "db");
+      hold(b, "docs");
+      const [first, second] = [one(c, "db"), all(d, ["db", "docs"])];
+      first();
+      expect(go(5 * MIN, first)).toHaveLength(1);
+      second();
+      go(4 * MIN, first, second);
+      clock += MIN;
+      engine.expireStale(); // d joins
+      expect(events("notice_joined").map((x) => x.agentId)).toEqual([d]);
+      for (const w of waits()) engine.withdrawWait(w.agentId, w.id);
+      expect(go(MIN).map((m) => m.kind)).toEqual(["resolved"]);
+      const last = one(engine.registerAgent("e").id, "docs");
+      last();
+      expect(go(28 * MIN, last)).toEqual([]);
+      expect(go(2 * MIN, last).map((m) => m.kind)).toEqual(["ping"]);
+    });
+
+    itClean("opens no other for the same wait ahead during the cooldown, as for a lease", () => {
+      address();
+      const never = one(b, "db", { pingAfterMs: DAY });
+      const opened: number[] = [];
+      let lease = hold(a, "db");
+      never();
+      for (let round = 0; round < 24; round++) { // b asks just before each release and never takes its turn
+        const other = one(round % 2 ? c : d, "db", { pingAfterMs: 90 * SEC });
+        other();
+        expect(go(MIN, never, other)).toEqual([]);
+        release(lease);
+        opened.push(...go(MIN, other).map((x) => x.at));
+        clock += MIN;
+        lease = hold(round % 2 ? c : d, "db"); // b has been quiet for two minutes
+        for (let m = engine.takeNotice(); m; m = engine.takeNotice()) settle(m, OK);
+      }
+      expect(waits().map((x) => x.agentId)).toEqual([b]);
+      for (const [i, at] of opened.entries()) if (i > 0) expect(at - opened[i - 1]).toBeGreaterThanOrEqual(WAIT_LIMITS.cooldownMs);
+      expect(opened).toHaveLength(3); // in 72 minutes
+    });
+
+    itClean("is not sent while the queue is off, because then nobody is behind another", () => {
+      address();
+      hold(a, "db");
+      const [first, second] = [all(b, ["db", "docs"], { pingAfterMs: DAY }), one(c, "docs", { pingAfterMs: MIN })];
+      first();
+      go(11 * MIN, first);
+      second();
+      engine.updateSettings({ waitQueue: "off" });
+      clock += MIN;
+      expect(engine.takeNotice()).toBeUndefined();
+      expect(waits()).toHaveLength(2);
+      engine.updateSettings({ waitQueue: "on" });
+      expect(deliver().waiters.map((x) => x.agentId)).toEqual([b, c]);
     });
   });
 
@@ -1231,6 +1542,7 @@ export function waitingSuite(
     });
 
     itClean("a retry reports things as they are by then", () => {
+      engine.updateSettings({ waitQueue: "off" }); // so that d can have it before b
       due();
       settle(take(), fail("http_status", { status: 500 }));
       release(store.allLeases()[0]);
@@ -1348,7 +1660,7 @@ export function waitingSuite(
     });
   });
 
-  describe("never part of the lock", () => {
+  describe("never part of the lock while the queue is off", () => {
     /** The same random operations, decided by an engine whose agents declare waits and by one whose agents do not. */
     itClean("the same operations give the same grants, refusals and fencing tokens with and without waits", async () => {
       for (const seed of [1, 2, 3]) {
@@ -1417,6 +1729,7 @@ export function waitingSuite(
       clock = T0;
       ids = 0;
       engine = newEngine(store);
+      engine.updateSettings({ waitQueue: "off" }); // what it does while it is on: tests/queue.suite.ts
       engine.defineResource({ key: "db", rank: 10 });
       engine.defineResource({ key: "deploy", rank: 20 });
       engine.defineResource({ key: "docs", rank: 30 });

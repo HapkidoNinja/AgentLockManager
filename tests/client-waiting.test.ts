@@ -408,7 +408,7 @@ describe("a wait that was not recorded", () => {
     const h = cli(svc);
     expect(await runCli([...claim, "--wait", "1h", ...command], h.io)).toBe(0);
     const [line, ...others] = h.stderr().split("\n");
-    expect(line).toBe(`alm: your wait for ${named} is not on record, so nobody sees it or is told: ${why}. alm keeps asking until the time is up.`);
+    expect(line).toBe(`alm: your wait for ${named} is not on record, so it has no place in line, and nobody sees it or is told: ${why}. alm keeps asking until the time is up.`);
     expect(others).toEqual(command.length ? ["alm: holding migrations (fencing token 42)", ""] : [""]);
     // stdout is what it is without a wait
     expect(h.stdout()).toBe(command.length ? "" : `${JSON.stringify(several ? { status: "granted", leases: [lease] } : { status: "granted", lease }, null, 2)}\n`);

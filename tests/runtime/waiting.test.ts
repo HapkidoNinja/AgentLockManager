@@ -74,7 +74,7 @@ describe("over HTTP", () => {
     const { lease } = await w.claim(w.a, "docs");
     const ask = (more: object = {}) => w.post("claim/batch", { agentId: w.b, keys: ["docs", "db"], nonce: crypto.randomUUID(), purpose: "both", wait: { pingAfterMs: MIN }, ...more });
     const r = await ask();
-    expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: w.a })], failedKey: "docs", order: ["db", "docs"], wait: { id: expect.any(String), since: expect.any(Number), lapsesAt: expect.any(Number) } });
+    expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: w.a })], failedKey: "docs", order: ["db", "docs"], wait: { id: expect.any(String), since: expect.any(Number), lapsesAt: expect.any(Number), place: 1 } });
     expect((await w.get("state")).waits).toEqual([expect.objectContaining({ id: r.wait.id, agentId: w.b, key: "docs", keys: ["db", "docs"], purpose: "both", blockedBy: [expect.objectContaining({ leaseId: lease.id })] })]);
     await evictDurableObject(w.stub);
     expect((await ask()).wait).toMatchObject({ id: r.wait.id, since: r.wait.since });

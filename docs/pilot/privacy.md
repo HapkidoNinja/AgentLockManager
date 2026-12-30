@@ -41,7 +41,7 @@ It is built from the [data inventory](data-inventory.md), row by row: the ids be
 | W18 | The last restore of the workspace: an id, whether it took effect, two counts | To finish a restore safely | Until the next restore |
 | W19 | Open pull requests we could not check because the workspace is at its limit: **repository name**, number, commit, a link to your dashboard, retry state | To put a failing check on them, and check them once there is room | While the pull request is open and left out, at most 2,000 |
 | W20 | Reports of writes that your resources refused: time, key (can be a **file path**), the token presented, the agents and leases concerned, why, and what we found. Never what was being written | To show you attempts to write without a valid lease | 30 days, and at most the newest 1,000 from trusted resources and 1,000 from other agents |
-| W21 | Agents that said they are waiting for something another agent holds: agent, keys (can be **file paths**), mode, purpose, times | To show who is blocked, and by whom | Until the agent gets it or stops asking, at most 7 minutes after it last asked |
+| W21 | Agents that said they are waiting for something another agent holds: agent, keys (can be **file paths**), mode, purpose, times | To let the agent that has waited longest go first, and to show who is blocked, and by whom | Until the agent gets it or stops asking, at most 7 minutes after it last asked |
 | W22 | Messages to a person about a long wait: key, agents and leases concerned, times, and whether the message arrived. Only if you set an address for them | To send each message once, and to say when the wait is over | At least an hour after it opened and 30 minutes after it closed, then until the workspace is next used |
 
 ## What we store about your organization's account
@@ -100,7 +100,7 @@ Logs are kept by Cloudflare for **at most 7 days** and are not removed early whe
 | X4 | Cloudflare keeps a recovery history of the stored data for **30 days** |
 | X5 | If a merge check keeps failing, an alert goes to our own alert channel, if we have set one up: your tenant id, workspace name, and the **repository names** and numbers of the pull requests. [Operator: name the channel and how long it keeps messages.] |
 | X6 | If you set a security webhook, we send that address a notice of what we do to your account and of changes to its credentials: ids, event, time, workspace name, role of who acted, and our reason |
-| X7 | If you set a Slack address for messages about waiting agents, we send that channel a message when an agent has waited too long, and another when it is over: the workspace name, the key (can be a **file path**), the names and purposes of the agents that hold it and wait for it, and how long they have waited or been silent. The start of an agent's id is sent only if its name does not tell it apart. Everyone in the channel can read it. We cannot remove it; your agreement with Slack applies |
+| X7 | If you set a Slack address for messages about waiting agents, we send that channel a message when an agent has waited too long, and another when it is over: the workspace name, the key (can be a **file path**), the names and purposes of the agents that hold it and wait for it, the name of an agent it is kept for, and how long they have waited or been silent. The start of an agent's id is sent only if its name does not tell it apart. Everyone in the channel can read it. We cannot remove it; your agreement with Slack applies |
 
 ## Who can see it
 

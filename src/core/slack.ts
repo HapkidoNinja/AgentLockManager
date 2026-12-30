@@ -68,13 +68,16 @@ function ping(n: WaitNotice): Line[] {
   const [first, ...others] = n.waiters.slice(0, SLACK_LIMITS.listed);
   if (!first) return [[bold("An agent is waiting for "), ...quoteKey(n.key)]];
   const holders = n.holders.slice(0, SLACK_LIMITS.listed);
-  const call = namer([first, ...others, ...holders]);
+  const call = namer([first, ...others, ...holders, ...[first, ...others].flatMap((w) => w.keptFor ?? [])]);
   // An agent can have several waits, and whose the left out ones are is not known.
   const besides = new Set(n.waiters.map((w) => w.agentId)).size - 1;
   const waited = lasted(first.waitedMs);
   const alone = n.holders.length + n.moreHolders === 1;
+  const kept = first.keptFor;
+  const nobody = n.holders.length === 0;
   return [
     [...call(first), bold(besides > 0 ? ` and ${n.moreWaiters > 0 ? "at least " : ""}${besides} ${besides > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quoteKey(first.key), ...more(first, bold)],
+    ...(kept ? [[...(nobody ? [say("Nobody has ")] : []), ...quoteKey(kept.key, SLACK_LIMITS.text), say(nobody ? ", but it is kept for " : " is kept for "), ...call(kept), say(`, which has waited ${lasted(kept.waitedMs)}.`)]] : []),
     ...holders.flatMap((h): Line[] => {
       const state = [...call(h), say(" has "), ...it(h.key, first.key), say(contact(h, n.at, alone))];
       if (h.purpose === undefined) return [state];
@@ -84,8 +87,10 @@ function ping(n: WaitNotice): Line[] {
     ...rest(n.holders.length + n.moreHolders, "lease"),
     ...(first.purpose === undefined ? [] : [[...call(first), say(` needs ${first.moreKeys ? "them" : "it"} for: `), ...quote(first.purpose, SLACK_LIMITS.text)]]),
     ...others.map((w): Line => [
-      ...call(w), say(` has waited ${lasted(w.waitedMs)}`), ...(w.key === first.key && !w.moreKeys ? [] : [say(" for "), ...quoteKey(w.key, SLACK_LIMITS.text), ...more(w)]),
-      ...(w.purpose === undefined ? [say(".")] : [say(` and needs ${w.moreKeys ? "them" : "it"} for: `), ...quote(w.purpose, SLACK_LIMITS.text)]),
+      ...call(w), say(` has waited ${lasted(w.waitedMs)}`),
+      ...(w.key === first.key && !w.moreKeys && !w.keptFor ? [] : [say(" for "), ...(w.moreKeys ? quoteKey(w.key, SLACK_LIMITS.text) : it(w.key, first.key)), ...more(w)]),
+      ...(w.keptFor ? [say(w.moreKeys ? ", and " : ", which"), ...(w.moreKeys ? quoteKey(w.keptFor.key, SLACK_LIMITS.text) : []), say(" is kept for "), ...call(w.keptFor)] : []),
+      ...(w.purpose === undefined ? [say(".")] : [say(`${w.keptFor ? "," : ""} and needs ${w.moreKeys ? "them" : "it"} for: `), ...quote(w.purpose, SLACK_LIMITS.text)]),
     ]),
     ...rest(n.waiters.length + n.moreWaiters, "wait"),
   ];

@@ -475,11 +475,10 @@ describe("waiting (docs/issues/145)", () => {
     const d = def("claim").description;
     expect(d).toMatch(/claim the same key and mode again, with `wait` and no `nonce`, about once a minute/);
     expect(d).toMatch(/`heartbeat` does not keep a wait alive/);
-    expect(d).toMatch(/lapses 7 minutes/);
+    expect(d).toMatch(/After 2 minutes without asking, others go first until you ask again\. After 7, the wait lapses and your place is lost/);
     expect(d).toMatch(/call `withdraw_wait`/);
     expect(def("heartbeat").description).toMatch(/does not keep a wait alive/);
     const batch = def("claim_batch").description;
-    expect(batch).toMatch(/one wait for the whole set/);
     expect(batch).toMatch(/claim the same keys and mode again, with `wait` and no `nonce`, about once a minute/);
     expect(batch).toMatch(/call `withdraw_wait`/);
     expect(batch).toMatch(/`wait.notRecorded` instead of an id/);
@@ -488,6 +487,21 @@ describe("waiting (docs/issues/145)", () => {
     expect(batch).toMatch(/Keep asking: it is recorded once there is room/);
     for (const { description } of TOOLS) expect(description).not.toMatch(/declares no wait|`failedKey` alone/); // the advice from before
     expect(def("state").description).toMatch(/`blockedBy`/);
+  });
+
+  it("tells a model about its place in line, and that a resource nobody holds can be kept for another", () => {
+    for (const [tool] of CLAIMS) {
+      const d = def(tool).description;
+      expect(d, tool).toMatch(/`ahead`: agents that have waited longer and go first/);
+      expect(d, tool).toMatch(/If `holders` is empty, nobody has the resource, but it is kept for them: you do not have it either/);
+      expect(d, tool).toMatch(/Without `wait` you have no place/);
+    }
+    expect(def("claim").description).toMatch(/`wait\.place`: at 1 you go next/);
+    const batch = def("claim_batch").description;
+    expect(batch).toMatch(/one place in line, for the whole set/);
+    expect(batch).toMatch(/until they are granted: that uses it up/);
+    expect(batch).toMatch(/change it first: it can never be granted as it is, for example because two of its keys overlap/);
+    expect(def("state").description).toMatch(/If it is empty, nobody has it, and that agent, or one that has waited longer, goes first/);
   });
 
   it("state marks a waiting agent's purpose as untrusted", () => {
