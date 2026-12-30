@@ -161,27 +161,31 @@ const inTransaction = async () => {
 };
 
 const scenarios = {
-  "The approved release, with the current version": [() => deploy(approved()), "committed"],
-  "A grant for another release": [() => deploy(approved({ release: "r2" })), "wrong_release"],
-  "A grant with an old version": [async () => [await approve("r1", 1), await deploy(approved())], [2, "approval_changed"]],
-  "A grant with a version this database has not seen": [() => deploy(approved({ approvalVersion: 2 })), "approval_changed"],
-  "A frozen approval": [async () => [await freeze("f1"), await deploy(approved())], [2, "approval_frozen"]],
-  "A frozen approval, and a grant that names the version of the freeze": [async () => [await freeze("f1"), await deploy(approved({ approvalVersion: 2 }))], [2, "approval_frozen"]],
-  "A grant without the version": [() => deploy(approved({ approvalVersion: undefined })), "approval_missing"],
-  "A grant without the release": [() => deploy(approved({ release: undefined })), "approval_missing"],
-  "A grant with neither, as ALM signs them today": [() => deploy(approved({ approvalVersion: undefined, release: undefined })), "approval_missing"],
-  "The approved grant, but another release is written": [() => deploy(approved(), insert("r2")), "wrong_release_written"],
-  "The approved grant, and the newest deployment is deleted": [async () => [await deploy(approved()), await deploy(approved(), "DELETE FROM deployments")], ["committed", "removal_not_approved"]],
-  "The grant expires while its write waits for the approval": [expiresWhileWaiting, "expired"],
-  "A lifted freeze, and grants that name the versions before it": [async () => [await freeze("f1"), await approve("r1", 2), await deploy(approved()), await deploy(approved({ approvalVersion: 2 })), await deploy(approved({ approvalVersion: 3 }))], [2, 3, "approval_changed", "approval_changed", "committed"]],
-  "An approval by someone who has not seen the freeze": [async () => [await freeze("f1"), await approve("r1", 1), await approval()], [2, "approval_changed", { version: 2, release: "r1", frozen: true }]],
-  "A freeze while a deployment finishes": [freezeMeetsFinishing, { answeredBeforeTheCommit: false, commit: "COMMIT", freeze: 2, deployed: ["r1", "r1"], ended: [] }],
-  "A freeze while an agent is stuck in its transaction, without the operator process": [freezeMeetsStuck, { freeze: 2, approval: { version: 2, release: "r1", frozen: true }, deployed: [], ended: [{ role_name: "agent_a", ended_by: "postgres", reason: "approval_frozen" }] }],
-  "A freeze while a person's open transaction holds the approval, and again afterwards": [freezeMeetsPerson, { first: "freeze_not_done", approval: { version: 1, release: "r1", frozen: false }, again: 2 }],
-  "A freeze inside a transaction that is still open": [inTransaction, { answer: "invalid transaction termination", approval: { version: 1, release: "r1", frozen: false } }],
-  "The same freeze from two sessions at once": [twoAtOnce, { answers: ["2", "2"], version: 2 }],
-  "The same freeze again after it was lifted, during a deployment": [lateRepeat, { first: 2, again: 2, deployment: "committed", approval: { version: 3, release: "r1", frozen: false } }],
-} satisfies Record<string, [() => Promise<unknown>, unknown]>;
+  "The approved release, with the current version": ["G8a", () => deploy(approved()), "committed"],
+  "A grant for another release": ["G8a", () => deploy(approved({ release: "r2" })), "wrong_release"],
+  "A grant with an old version": ["G8a", async () => [await approve("r1", 1), await deploy(approved())], [2, "approval_changed"]],
+  "A grant with a version this database has not seen": ["G8a", () => deploy(approved({ approvalVersion: 2 })), "approval_changed"],
+  "A frozen approval": ["G8a", async () => [await freeze("f1"), await deploy(approved())], [2, "approval_frozen"]],
+  "A frozen approval, and a grant that names the version of the freeze": ["G8a", async () => [await freeze("f1"), await deploy(approved({ approvalVersion: 2 }))], [2, "approval_frozen"]],
+  "A grant without the version": ["G8a", () => deploy(approved({ approvalVersion: undefined })), "approval_missing"],
+  "A grant without the release": ["G8a", () => deploy(approved({ release: undefined })), "approval_missing"],
+  "A grant with neither, as ALM signs them today": ["G8a", () => deploy(approved({ approvalVersion: undefined, release: undefined })), "approval_missing"],
+  "A key under which nothing is approved yet": ["G8a", async () => {
+    await w.admin.query("UPDATE alm.approvals SET version = 0, release = NULL"); // as alm.require_approval leaves it
+    return deploy(approved({ approvalVersion: 0 }));
+  }, "not_approved"],
+  "The approved grant, but another release is written": ["G8b", () => deploy(approved(), insert("r2")), "wrong_release_written"],
+  "The approved grant, and the newest deployment is deleted": ["G8b", async () => [await deploy(approved()), await deploy(approved(), "DELETE FROM deployments")], ["committed", "removal_not_approved"]],
+  "The grant expires while its write waits for the approval": ["G8a", expiresWhileWaiting, "expired"],
+  "A lifted freeze, and grants that name the versions before it": ["G8g", async () => [await freeze("f1"), await approve("r1", 2), await deploy(approved()), await deploy(approved({ approvalVersion: 2 })), await deploy(approved({ approvalVersion: 3 }))], [2, 3, "approval_changed", "approval_changed", "committed"]],
+  "An approval by someone who has not seen the freeze": ["G8g", async () => [await freeze("f1"), await approve("r1", 1), await approval()], [2, "approval_changed", { version: 2, release: "r1", frozen: true }]],
+  "A freeze while a deployment finishes": ["G8e", freezeMeetsFinishing, { answeredBeforeTheCommit: false, commit: "COMMIT", freeze: 2, deployed: ["r1", "r1"], ended: [] }],
+  "A freeze while an agent is stuck in its transaction, without the operator process": ["G8e", freezeMeetsStuck, { freeze: 2, approval: { version: 2, release: "r1", frozen: true }, deployed: [], ended: [{ role_name: "agent_a", ended_by: "postgres", reason: "approval_frozen" }] }],
+  "A freeze while a person's open transaction holds the approval, and again afterwards": ["G8e", freezeMeetsPerson, { first: "freeze_not_done", approval: { version: 1, release: "r1", frozen: false }, again: 2 }],
+  "A freeze inside a transaction that is still open": ["G8e", inTransaction, { answer: "invalid transaction termination", approval: { version: 1, release: "r1", frozen: false } }],
+  "The same freeze from two sessions at once": ["G8f", twoAtOnce, { answers: ["2", "2"], version: 2 }],
+  "The same freeze again after it was lifted, during a deployment": ["G8f", lateRepeat, { first: 2, again: 2, deployment: "committed", approval: { version: 3, release: "r1", frozen: false } }],
+} satisfies Record<string, [string, () => Promise<unknown>, unknown]>;
 
 const GUARD = "alm.guard()";
 const FREEZE = "alm.freeze(text,text,bigint)";
@@ -191,6 +195,8 @@ const controls: [string, string, string, string, keyof typeof scenarios, unknown
   ["the version is compared", GUARD, "IF m.grant_approval <> a.version::text THEN", "IF false THEN", "A grant with an old version", [2, "committed"]],
   ["the release in the grant is compared", GUARD, "IF m.grant_release <> a.release THEN", "IF false THEN", "A grant for another release", "committed"],
   ["a freeze is looked at", GUARD, "IF a.frozen THEN", "IF false THEN", "A frozen approval, and a grant that names the version of the freeze", [2, "committed"]],
+  ["a freeze marks the approval", FREEZE, "frozen = true", "frozen = frozen", "A frozen approval, and a grant that names the version of the freeze", [2, "committed"]],
+  ["something must be approved", GUARD, "IF a.release IS NULL THEN", "IF false THEN", "A key under which nothing is approved yet", "wrong_release_written"],
   ["the written release is compared", "alm.guard_release()", "IS DISTINCT FROM", "IS NULL AND NULL =", "The approved grant, but another release is written", "committed"],
   ["removals are refused", GUARD, "IF TG_OP IN ('DELETE', 'TRUNCATE') THEN", "IF false THEN", "The approved grant, and the newest deployment is deleted", ["committed", "committed"]],
   ["an approval raises the version", "alm.approve(text,text,bigint)", "version = version + 1", "version = version", "A lifted freeze, and grants that name the versions before it", [2, 2, "approval_changed", "committed", "approval_changed"]],
@@ -203,33 +209,33 @@ const controls: [string, string, string, string, keyof typeof scenarios, unknown
 ];
 
 describe("G8 approval", () => {
-  for (const [what, [run, expected]] of Object.entries(scenarios)) {
-    it(what, async () => check("G8", what, await run(), expected));
+  for (const [what, [id, run, expected]] of Object.entries(scenarios)) {
+    it(what, async () => check(id, what, await run(), expected));
   }
 
   for (const [rule, fn, text, instead, scenario, wrong] of controls) {
     it(`CONTROL: without the rule that ${rule}`, async () => {
-      check("G8", `CONTROL: without the rule that ${rule}. ${scenario}`, await without<unknown>(fn, text, instead, scenarios[scenario][0]), wrong);
+      check("G8k", `CONTROL: without the rule that ${rule}. ${scenario}`, await without<unknown>(fn, text, instead, scenarios[scenario][1]), wrong);
     });
   }
 
   it("CONTROL: without the second look for a repeated freeze, and without the time check after the wait", async () => {
     // Both rules stand twice in their function, so the text around them says which one is meant.
     const second = "SELECT version INTO answer FROM alm.freezes WHERE key = k AND request = request_id;\n    IF answer IS NULL THEN\n      UPDATE";
-    check("G8", "CONTROL: a freeze that does not look again after the wait. The same freeze from two sessions at once", await without(FREEZE, second, "IF answer IS NULL THEN\n      UPDATE", twoAtOnce), { answers: ["2", 'duplicate key value violates unique constraint "freezes_pkey"'], version: 2 });
+    check("G8k", "CONTROL: a freeze that does not look again after the wait. The same freeze from two sessions at once", await without(FREEZE, second, "IF answer IS NULL THEN\n      UPDATE", twoAtOnce), { answers: ["2", 'duplicate key value violates unique constraint "freezes_pkey"'], version: 2 });
     await clean();
     const time = "IF alm.may_have_expired(alm.trusted_now(), m.issued, m.expires) THEN PERFORM alm.refuse('expired'); END IF;";
     const source: string = (await w.admin.query("SELECT pg_get_functiondef('alm.guard()'::regprocedure) AS d")).rows[0].d;
     await w.admin.query(source.replace(time, "").replace("IF m.needs_approval THEN", () => `${time}\n  IF m.needs_approval THEN`));
     try {
-      check("G8", "CONTROL: the time is checked before the wait. The grant expires while its write waits for the approval", await expiresWhileWaiting(), "INSERT");
+      check("G8k", "CONTROL: the time is checked before the wait. The grant expires while its write waits for the approval", await expiresWhileWaiting(), "INSERT");
     } finally {
       await w.admin.query(source);
     }
   });
 
   it("compares the release in every form of write", async () => {
-    check("G8", "Before: r1 is deployed", await deploy(approved()), "committed");
+    check("G8b", "Before: r1 is deployed", await deploy(approved()), "committed");
     for (const sql of [
       "INSERT INTO deployments (release) VALUES (NULL)",
       "INSERT INTO deployments (release) VALUES ('r1'), ('r2')",
@@ -238,44 +244,44 @@ describe("G8 approval", () => {
       "INSERT INTO deployments SELECT seq, 'r1' FROM deployments ON CONFLICT (seq) DO UPDATE SET release = 'r2'",
       "MERGE INTO deployments d USING (VALUES (1)) s ON true WHEN MATCHED THEN UPDATE SET release = 'r2'",
       "WITH x AS (UPDATE deployments SET release = 'r2' RETURNING 1) SELECT * FROM x",
-    ]) check("G8", `Approved is r1: ${sql}`, await deploy(approved(), sql), "wrong_release_written");
-    check("G8", "TRUNCATE deployments", await deploy(approved(), "TRUNCATE deployments"), "removal_not_approved");
-    check("G8", "Afterwards", await deployed(), ["r1"]);
+    ]) check("G8b", `Approved is r1: ${sql}`, await deploy(approved(), sql), "wrong_release_written");
+    check("G8b", "TRUNCATE deployments", await deploy(approved(), "TRUNCATE deployments"), "removal_not_approved");
+    check("G8b", "Afterwards", await deployed(), ["r1"]);
     await approve("r2", 1);
     const next = approved({ approvalVersion: 2, release: "r2" });
-    check("G8", "Approved is r2 now: a change to the old row that leaves r1 in it", await deploy(next, "UPDATE deployments SET note = 'x'"), "wrong_release_written");
-    check("G8", "The same row, with r2 written into it", [await deploy(next, "UPDATE deployments SET release = 'r2'"), await deployed()], ["committed", ["r2"]]);
+    check("G8b", "Approved is r2 now: a change to the old row that leaves r1 in it", await deploy(next, "UPDATE deployments SET note = 'x'"), "wrong_release_written");
+    check("G8b", "The same row, with r2 written into it", [await deploy(next, "UPDATE deployments SET release = 'r2'"), await deployed()], ["committed", ["r2"]]);
   });
 
   it("cannot be got around by calling enter directly, more than once, or before the freeze", async () => {
     const bare = approved({ approvalVersion: undefined, release: undefined });
-    check("G8", "ADVERSARY: enter takes a grant without the fields, since it proves ownership. The write is refused", [await enter(a, bare), await deploy(bare)], ["entered 1", "approval_missing"]);
+    check("G8c", "ADVERSARY: enter takes a grant without the fields, since it proves ownership. The write is refused", [await enter(a, bare), await deploy(bare)], ["entered 1", "approval_missing"]);
     await a.query("BEGIN");
     await a.query("SELECT alm.enter($1), alm.enter($2)", [approved(), approved({ release: "r2" })]);
-    check("G8", "ADVERSARY: enters with the approved grant, and then with one for another release", await outcome(async () => (await a.query(insert("r2"))).command), "wrong_release");
+    check("G8c", "ADVERSARY: enters with the approved grant, and then with one for another release", await outcome(async () => (await a.query(insert("r2"))).command), "wrong_release");
     await a.query("ROLLBACK");
     await a.query("BEGIN");
     await a.query("SELECT alm.enter($1)", [approved()]);
     const answer = await freeze("f1");
-    check("G8", "ADVERSARY: enters, and writes after the freeze", [answer, await outcome(async () => (await a.query(insert("r1"))).command)], [2, "approval_frozen"]);
+    check("G8c", "ADVERSARY: enters, and writes after the freeze", [answer, await outcome(async () => (await a.query(insert("r1"))).command)], [2, "approval_frozen"]);
     await a.query("ROLLBACK");
-    check("G8", "Nothing was deployed, and no session had to be ended", [await deployed(), await ended()], [[], []]);
+    check("G8c", "Nothing was deployed, and no session had to be ended", [await deployed(), await ended()], [[], []]);
   });
 
   it("changes nothing for a key that needs no approval", async () => {
     await freeze("f1");
-    check("G8", "Another key during the freeze: a grant without the fields, and one with fields that mean nothing here", [await write(a, grant("a", 1), "1"), await write(a, grant("a", 1, { approvalVersion: 99, release: "r9" }), "2"), await w.value()], ["committed", "committed", "2"]);
+    check("G8j", "Another key during the freeze: a grant without the fields, and one with fields that mean nothing here", [await write(a, grant("a", 1), "1"), await write(a, grant("a", 1, { approvalVersion: 99, release: "r9" }), "2"), await w.value()], ["committed", "committed", "2"]);
     await a.query("BEGIN");
     await a.query("SELECT alm.enter($1)", [grant("a", 1)]);
     await a.query("UPDATE accounts SET v = 'x' WHERE id = 1; DELETE FROM accounts WHERE id = 2");
     const { rowCount } = await w.admin.query("SELECT FROM pg_locks WHERE pid = $1 AND relation = 'alm.approvals'::regclass", [await pidOf(a)]);
     await a.query("ROLLBACK");
-    check("G8", "Its transactions do not touch the approvals", rowCount, 0);
+    check("G8j", "Its transactions do not touch the approvals", rowCount, 0);
   });
 
   it("answers a repeated freeze with the first answer, and takes another request as another freeze", async () => {
-    check("G8", "f1, f1 again, f2, f1 once more", [await freeze("f1"), await freeze("f1"), await freeze("f2"), await freeze("f1")], [2, 2, 3, 2]);
-    check("G8", "Someone who has seen only f1 cannot lift f2", [await approve("r1", 2), await approval()], ["approval_changed", { version: 3, release: "r1", frozen: true }]);
+    check("G8f", "f1, f1 again, f2, f1 once more", [await freeze("f1"), await freeze("f1"), await freeze("f2"), await freeze("f1")], [2, 2, 3, 2]);
+    check("G8f", "Someone who has seen only f1 cannot lift f2", [await approve("r1", 2), await approval()], ["approval_changed", { version: 3, release: "r1", frozen: true }]);
   });
 
   it("freezes once, however the answer to a request is lost", async () => {
@@ -295,7 +301,7 @@ describe("G8 approval", () => {
       if (answer !== version + 1 || now.version !== version + 1 || !now.frozen) wrong.push({ i, answer, now });
       version = now.version;
     }
-    check("G8", "20 requests whose answer was lost, each asked again: those that did not freeze exactly once", wrong, []);
+    check("G8f", "20 requests whose answer was lost, each asked again: those that did not freeze exactly once", wrong, []);
   });
 
   it("keeps an agent's login away from the approvals", async () => {
@@ -304,7 +310,7 @@ describe("G8 approval", () => {
       ["DELETE FROM alm.approvals", "permission denied for table approvals"],
       ["TRUNCATE alm.approvals", "permission denied for table approvals"],
       ["INSERT INTO alm.approvals VALUES ('x', 1, 'r2', false)", "permission denied for table approvals"],
-      ["LOCK TABLE alm.approvals", "permission denied for table approvals"],
+      ["DO $$ BEGIN LOCK TABLE alm.approvals; END $$", "permission denied for table approvals"],
       ["DROP TABLE alm.approvals", "must be owner of table approvals"],
       ["DELETE FROM alm.freezes", "permission denied for table freezes"],
       ["UPDATE alm.marks SET needs_approval = false", "permission denied for table marks"],
@@ -315,8 +321,8 @@ describe("G8 approval", () => {
       ["DROP TRIGGER alm_release ON deployments", "must be owner of relation deployments"],
       ["ALTER TABLE deployments DISABLE TRIGGER alm_release", "must be owner of table deployments"],
       ["ALTER TABLE deployments RENAME release TO other", "must be owner of table deployments"],
-    ]) check("G8", `As the agent: ${sql}`, await outcome(async () => (await a.query(sql)).command), expected);
-    check("G8", "The approval afterwards", await approval(), { version: 1, release: "r1", frozen: false });
+    ]) check("G8h", `As the agent: ${sql}`, await outcome(async () => (await a.query(sql)).command), expected);
+    check("G8h", "The approval afterwards", await approval(), { version: 1, release: "r1", frozen: false });
   });
 });
 
@@ -324,7 +330,7 @@ describe("G8 marking a key as needing approval", () => {
   const problems = async () => (await w.admin.query("SELECT problem FROM alm.check_setup() ORDER BY 1")).rows.map((r) => r.problem);
 
   it("reports what would leave an approval unchecked, and refuses writes meanwhile where it can", async () => {
-    check("G8", "This setup, approved and then frozen: neither is a problem", [await problems(), await freeze("f1"), await problems()], [[], 2, []]);
+    check("G8i", "This setup, approved and then frozen: neither is a problem", [await problems(), await freeze("f1"), await problems()], [[], 2, []]);
     await clean();
     const unchecked = "key deploy needs approval, but table public.deployments does not check the release";
     const cases: [string, string, string, string[]][] = [
@@ -339,26 +345,25 @@ describe("G8 marking a key as needing approval", () => {
       await w.admin.query(breakIt);
       const actual = [await problems(), await deploy(approved(), "INSERT INTO deployments VALUES (DEFAULT, 'r1')")];
       await w.admin.query(mendIt);
-      check("G8", `${breakIt}: the setup check, and a write`, actual, [found, result]);
+      check("G8i", `${breakIt}: the setup check, and a write`, actual, [found, result]);
     }
   });
 
   it("refuses writes to another table under the key until that one says where its release is", async () => {
     await w.admin.query("SELECT alm.protect('extra', 'deploy')");
     const sql = "INSERT INTO extra (release) VALUES ('r1')";
-    check("G8", "Protected later under the same key: the setup check, and a write", [await problems(), await deploy(approved(), sql)], [["key deploy needs approval, but table public.extra does not check the release"], "release_not_checked"]);
-    check("G8", "CONTROL: without the rule that the guard looks for the release check", await without(GUARD, "AND tgfoid = 'alm.guard_release()'::regprocedure", "", () => deploy(approved(), "INSERT INTO extra (release) VALUES ('r2')")), "committed");
+    check("G8i", "Protected later under the same key: the setup check, and a write", [await problems(), await deploy(approved(), sql)], [["key deploy needs approval, but table public.extra does not check the release"], "release_not_checked"]);
+    check("G8i", "CONTROL: without the rule that the guard looks for the release check", await without(GUARD, "AND tgfoid = 'alm.guard_release()'::regprocedure", "", () => deploy(approved(), "INSERT INTO extra (release) VALUES ('r2')")), "committed");
     const require = (table: string, column: string) => outcome(async () => (await w.admin.query("SELECT alm.require_approval($1::text::regclass, $2)", [table, column])).command);
-    check("G8", "A column that is not text, one that does not exist, and a table that is not protected", [await require("extra", "id"), await require("extra", "nothing"), await require("test_clock", "t")], ["the release must be in a column of type text", "the release must be in a column of type text", "only a protected table can need approval"]);
-    check("G8", "The approval and its version stay", [await require("extra", "release"), await approval(), await problems()], ["SELECT", { version: 1, release: "r1", frozen: false }, []]);
-    check("G8", "Now it takes the approved release and no other", [await deploy(approved(), sql), await deploy(approved(), "INSERT INTO extra (release) VALUES ('r2')")], ["committed", "wrong_release_written"]);
+    check("G8i", "A column that is not text, one that does not exist, and a table that is not protected", [await require("extra", "id"), await require("extra", "nothing"), await require("test_clock", "t")], ["the release must be in a column of type text", "the release must be in a column of type text", "only a protected table can need approval"]);
+    check("G8i", "The approval and its version stay", [await require("extra", "release"), await approval(), await problems()], ["SELECT", { version: 1, release: "r1", frozen: false }, []]);
+    check("G8i", "Now it takes the approved release and no other", [await deploy(approved(), sql), await deploy(approved(), "INSERT INTO extra (release) VALUES ('r2')")], ["committed", "wrong_release_written"]);
   });
 
-  it("refuses everything until something is approved, and a freeze declared before that holds", async () => {
-    await w.admin.query("UPDATE alm.approvals SET version = 0, release = NULL"); // as alm.require_approval leaves it
-    check("G8", "Nothing approved yet", await deploy(approved({ approvalVersion: 0 })), "not_approved");
-    check("G8", "Frozen before the first approval, which has not seen it", [await freeze("f1"), await approve("r1", 0), await deploy(approved())], [1, "approval_changed", "approval_frozen"]);
-    check("G8", "A freeze for a key that has no approval", await outcome(async () => (await person.query("CALL alm.freeze('backfill', 'f1')")).command), "unknown_key");
+  it("keeps a freeze that was declared before anything was approved", async () => {
+    await w.admin.query("UPDATE alm.approvals SET version = 0, release = NULL");
+    check("G8a", "Frozen before the first approval, which has not seen it", [await freeze("f1"), await approve("r1", 0), await deploy(approved())], [1, "approval_changed", "approval_frozen"]);
+    check("G8a", "A freeze for a key that has no approval", await outcome(async () => (await person.query("CALL alm.freeze('backfill', 'f1')")).command), "unknown_key");
   });
 });
 
@@ -412,12 +417,12 @@ describe("G8 the race", () => {
 
   for (const seed of [1, 2]) {
     it(`lands nothing after the freeze has committed (seed ${seed})`, async () => {
-      check("G8", `${ROUNDS} races of a freeze and a deployment, seed ${seed}: landed after the freeze; both outcomes seen; why refused; the same grant afterwards; sessions ended`, await race(seed), { afterTheFreeze: 0, both: true, refusals: ["approval_frozen"], later: ["approval_frozen"], ended: 0 });
+      check("G8d", `${ROUNDS} races of a freeze and a deployment, seed ${seed}: landed after the freeze; both outcomes seen; why refused; the same grant afterwards; sessions ended`, await race(seed), { afterTheFreeze: 0, both: true, refusals: ["approval_frozen"], later: ["approval_frozen"], ended: 0 });
     }, 60_000);
   }
 
   it("CONTROL: without the lock on the approval, the same race lets deployments land after the freeze", async () => {
     const { afterTheFreeze } = await without(GUARD, " FOR SHARE", "", () => race(1));
-    check("G8", `CONTROL: the approval is read without a lock, ${ROUNDS} races, seed 1. The race must catch this`, { caught: afterTheFreeze > 0 }, { caught: true });
+    check("G8d", `CONTROL: the approval is read without a lock, ${ROUNDS} races, seed 1: ${afterTheFreeze} landed after the freeze. The race must catch this`, { caught: afterTheFreeze > 0 }, { caught: true });
   }, 60_000);
 });

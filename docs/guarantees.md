@@ -17,6 +17,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 - **Overlapping path keys and escalation.** The resource compares generations per exact key and does not know that `path:src/` covers `path:src/a.ts`.
 - **Schema changes.** PostgreSQL table triggers do not fire for DDL. Migrations need a runner that holds the credentials.
 - **Several resources at once.** There is no atomicity across databases or systems.
+- **How an approval or a freeze is recorded in ALM, and how it reaches the database.** G8 starts where the database has been told.
 
 ## Terms
 
@@ -29,6 +30,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 - **Mark age limit (M):** the longest the time mark may go without being advanced. 2 seconds.
 - **Epoch:** a random name that the resource makes each time it is opened: when an operator process starts, and when a person reopens it. A grant that names another epoch is refused, whatever its expiry.
 - **Operator process:** a small process the operator runs beside the database, under a role no agent can use. Twice a second it advances the time mark and ends transactions older than L.
+- **Approval:** a row in the resource that says which release may be written under a key, its version, and whether it is frozen. Every approval and every freeze raises the version. It is separate from the generation, which says who owns the work, and from the epoch, which changes at a recovery: an agent can get a new grant with a new epoch, but that does not make its work approved.
 - **Enter:** the first step of a protected transaction. The resource checks the grant and raises the mark.
 
 **A valid, unexpired grant does not prove current ownership.** It proves that ALM issued it, to whom, for what and until when. Only the mark tells the resource that a newer owner exists.
@@ -44,6 +46,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | **G5 No bypass** | An agent's own database role cannot write to a protected table without a grant, or change what enforces this | Guard trigger; the agent's role owns nothing and cannot read the signing secret | **Prototype in CI** |
 | **G6 Partition** | Losing contact with ALM never lets a second owner in, and never extends a grant | The resource decides alone, from the grant and the mark. No contact means no renewal | ALM and CLI: **Holds**. At the resource: **Prototype in CI** |
 | **G7 Handoff** | A new owner is told how the previous lease ended, and that the outcome of its work is unknown unless the resource confirms it | Previous lease's end in the claim reply; a completion record committed with the work | **Missing.** ALM records how each token ended, but a claim's reply does not say |
+| **G8 Approval** | Under a key that needs approval, only the approved release can be written, with a grant that names it and the current version. Once a freeze has committed in the resource, nothing more commits under that key until something is approved again | The guard compares the grant with the approval row, and locks that row until the transaction ends. A second trigger compares every row written | **Prototype in CI**, with grants the tests signed. ALM does not sign the version and the release yet ([#175](https://github.com/HapkidoNinja/AgentLockManager/issues/175)) |
 
 ## Open issues
 
@@ -142,6 +145,17 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
 
 **G7.** `released` does not mean the work succeeded. ALM reports only how the lease ended: `released`, `expired`, `revoked`, `superseded`, `restored` or unknown.
 
+**G8.** It says what may be written, and G1 to G4 say by whom. A key that needs no approval works as before.
+- **It counts from the commit in the resource.** A freeze that someone has declared elsewhere stops nothing here until `alm.freeze` has succeeded. A deployment that committed before that stays.
+- **Only the text in one column is compared.** That the row names the approved release does not prove that this release is what runs. Other columns of the row are not checked.
+- **Removing rows is refused,** because an earlier release could become the newest one. Rows of an earlier release cannot be changed either, unless the approved one is written into them.
+- **Why there is no deadlock.** A deployment locks the key's mark, then the epoch, then the approval, then its rows. A freeze locks the approval alone, and waits for nothing after that. It commits by itself and is refused inside a transaction, so nobody can hold one frozen approval while waiting for another.
+- **A freeze does not wait for ever.** It waits 0.9 seconds for a deployment that is writing, then ends that agent's session, and tries twice more. After about 3 seconds it has either committed or failed with `freeze_not_done`, and then nothing has changed. An agent that keeps opening new transactions could in theory make it fail, and it must be called again.
+- **It never reports success early.** It is a procedure that commits before it answers. If the answer is lost, the same request returns the first answer: each request is stored with its version, in the same transaction as the freeze.
+- **A late or repeated approval cannot undo a freeze.** It names the version its author has seen, and is refused if that is not the current one.
+- **A restore or failover can lose the newest freeze or approval,** like any other transaction, and so can a crash of a server that runs with `synchronous_commit` off. The new epoch makes the old grants useless, but a new grant would be checked against the old approval. A person must compare `alm.approvals` with what was decided before reopening the resource. No test covers this.
+- **The mark on the key is what switches it on.** A superuser who clears it switches the check off. `alm.check_setup()` reports that, and nothing refuses it. Superusers and table owners are outside this guarantee, as in G5.
+
 ## Tests
 
 Phase 1 is done when every row passes in CI against a real PostgreSQL, with grants that ALM issued. **CI** means that `npm run test:postgres` covers the row today, with grants signed by the tests. **CI, ALM** means that it also does so with grants that ALM's engine decided on and ALM's code signed, in a database that holds no other key. Each run writes down what was expected and what happened.
@@ -193,6 +207,17 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 | **G6c** The operator process is dead and an open transaction blocks the new owner | The session is ended without that process | CI |
 | **G7a** Lease expires, then another agent claims | Reply says `expired`, outcome unknown | No |
 | **G7b** Work commits its completion record, then its owner dies before releasing | New owner sees `expired`, outcome confirmed | No |
+| **G8a** Deploy the approved release with the current version; another release, an old version, a frozen approval, and a grant without the fields | Accepted; each refused, with a reason of its own | CI |
+| **G8b** An approved grant, but another release is written: insert, update, upsert, merge, several rows, no release. Delete and truncate | Refused | CI |
+| **G8c** Call `alm.enter` directly, enter twice with different grants, enter before a freeze and write after it | Refused | CI |
+| **G8d** A freeze and a deployment race, 300 times for each of 2 seeds | Nothing lands after the freeze has committed | CI, with a control without the lock, where it does |
+| **G8e** A freeze meets a deployment that is about to commit, an agent stuck in its transaction with no operator process, and a person's open transaction | It waits, and the deployment is kept; the session is ended, and nothing is kept; it fails within 6 seconds, and nothing has changed | CI |
+| **G8f** The same freeze again: after a lost answer, twice at once, and after it was lifted | The version is raised once, and the answer is the first one | CI |
+| **G8g** Lift a freeze | Grants that name an earlier version stay refused | CI |
+| **G8h** As the agent: change or remove an approval, freeze, approve, or switch the check off | All refused | CI |
+| **G8i** Setup check finds a table under the key that does not check the release, a missing approval, and a key that is no longer marked | Reported. The first two also refuse every write | CI |
+| **G8j** A key that needs no approval, during a freeze of another | As before | CI |
+| **G8k** Take each rule out of the database in turn | The test for that rule fails | CI, as controls |
 
 ## Known failure in the examples
 
