@@ -30,7 +30,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 - **Mark age limit (M):** the longest the time mark may go without being advanced. 2 seconds.
 - **Epoch:** a random name that the resource makes each time it is opened: when an operator process starts, and when a person reopens it. A grant that names another epoch is refused, whatever its expiry.
 - **Operator process:** a small process the operator runs beside the database, under a role no agent can use. Twice a second it advances the time mark and ends transactions older than L.
-- **Approval:** a row in the resource that says which release may be written under a key, its version, and whether it is frozen. Every approval and every freeze raises the version. It is separate from the generation, which says who owns the work, and from the epoch, which changes at a recovery: an agent can get a new grant with a new epoch, but that does not make its work approved.
+- **Approval:** a row in the resource that says which release may be written under a key, its version, and whether it is frozen. Every approval and every freeze raises the version. A freeze that has begun and is not finished is **pending**. The approval is separate from the generation, which says who owns the work, and from the epoch, which changes at a recovery: an agent can get a new grant with a new epoch, but that does not make its work approved.
 - **Enter:** the first step of a protected transaction. The resource checks the grant and raises the mark.
 
 **A valid, unexpired grant does not prove current ownership.** It proves that ALM issued it, to whom, for what and until when. Only the mark tells the resource that a newer owner exists.
@@ -46,7 +46,7 @@ Phase 1 covers **one exclusive lease on one exact key, protecting named tables i
 | **G5 No bypass** | An agent's own database role cannot write to a protected table without a grant, or change what enforces this | Guard trigger; the agent's role owns nothing and cannot read the signing secret | **Prototype in CI** |
 | **G6 Partition** | Losing contact with ALM never lets a second owner in, and never extends a grant | The resource decides alone, from the grant and the mark. No contact means no renewal | ALM and CLI: **Holds**. At the resource: **Prototype in CI** |
 | **G7 Handoff** | A new owner is told how the previous lease ended, and that the outcome of its work is unknown unless the resource confirms it | Previous lease's end in the claim reply; a completion record committed with the work | **Missing.** ALM records how each token ended, but a claim's reply does not say |
-| **G8 Approval** | Under a key that needs approval, only the approved release can be written, with a grant that names it and the current version. Once a freeze has committed in the resource, nothing more commits under that key until something is approved again | The guard compares the grant with the approval row, and locks that row until the transaction ends. A second trigger compares every row written | **Prototype in CI**, with grants the tests signed. ALM does not sign the version and the release yet ([#175](https://github.com/HapkidoNinja/AgentLockManager/issues/175)) |
+| **G8 Approval** | Under a key that needs approval, only the approved release can be written, with a grant that names it and the current version, and only into the columns a person listed. Once `alm.freeze` has succeeded in the resource, nothing more commits under that key until something is approved again | The guard compares the grant with the approval row, and locks that row until the transaction ends. A second trigger compares every row written. For new rows, the guard also requires that the login's column privileges allow no more. A freeze first closes the key to everyone who has not entered | **Prototype in CI**, with grants the tests signed. ALM does not sign the version and the release yet ([#175](https://github.com/HapkidoNinja/AgentLockManager/issues/175)) |
 
 ## Open issues
 
@@ -147,13 +147,30 @@ Still open: a virtual machine snapshot that includes memory, where PostgreSQL ne
 
 **G8.** It says what may be written, and G1 to G4 say by whom. A key that needs no approval works as before.
 - **It counts from the commit in the resource.** A freeze that someone has declared elsewhere stops nothing here until `alm.freeze` has succeeded. A deployment that committed before that stays.
-- **Only the text in one column is compared.** That the row names the approved release does not prove that this release is what runs. Other columns of the row are not checked.
+- **Only the text in one column is compared.** That the row names the approved release does not prove that this release is what runs.
+- **The agent must not decide which row is current.** An `UPDATE` may change only the release and the columns a person listed. For an `INSERT`, a trigger cannot tell a chosen value from a default, so the guard refuses a login that may insert into any other column, directly, through `PUBLIC` or through any role it is a member of, or that may create triggers on the table. It rests on a person's choices: a listed column that decides the order, a `now()` default that does, or a sequence that the agent may set, defeats it. `alm.check_setup()` reports only the last of these.
+- **One key and one table for each service.** Writing the approved release to another service's row under the same key is not prevented. A view or function that writes with its owner's rights is another route to the same data, as in G5.
 - **Removing rows is refused,** because an earlier release could become the newest one. Rows of an earlier release cannot be changed either, unless the approved one is written into them.
-- **Why there is no deadlock.** A deployment locks the key's mark, then the epoch, then the approval, then its rows. A freeze locks the approval alone, and waits for nothing after that. It commits by itself and is refused inside a transaction, so nobody can hold one frozen approval while waiting for another.
-- **A freeze does not wait for ever.** It waits 0.9 seconds for a deployment that is writing, then ends that agent's session, and tries twice more. After about 3 seconds it has either committed or failed with `freeze_not_done`, and then nothing has changed. An agent that keeps opening new transactions could in theory make it fail, and it must be called again.
-- **It never reports success early.** It is a procedure that commits before it answers. If the answer is lost, the same request returns the first answer: each request is stored with its version, in the same transaction as the freeze.
-- **A late or repeated approval cannot undo a freeze.** It names the version its author has seen, and is refused if that is not the current one.
-- **A restore or failover can lose the newest freeze or approval,** like any other transaction, and so can a crash of a server that runs with `synchronous_commit` off. The new epoch makes the old grants useless, but a new grant would be checked against the old approval. A person must compare `alm.approvals` with what was decided before reopening the resource. No test covers this.
+- **A freeze has two halves.** The first commits a record that it is pending, and waits for no agent. Enter looks for that record after it has locked the key's mark, so nobody who was waiting slips through. So at most one deployment can still be in the way: the one that had entered. The second half locks the approval, freezes it and raises the version.
+- **A freeze that fails or is cut short leaves the key closed.** Nobody enters, nothing is approved, and a write by someone who had entered is refused more than 0.9 seconds after the freeze began. What that one had written before can still commit until the freeze succeeds. Any later freeze of the key finishes it, whatever its name, and each request gets a version of its own, so that someone who has seen one cannot lift another.
+- **The lock order, and why there is no deadlock.** Everything that locks more than one of these takes them in this order: the operator's rows and the time mark, the key's mark, the epoch, the approval, the freeze records, the table's rows.
+
+| Who | Locks |
+|---|---|
+| A deployment | The key's mark, the epoch, the approval (shared), its rows |
+| A freeze, first half | Its own new record |
+| A freeze, second half | The approval, then the pending records |
+| An approval | The approval |
+| Operator start, reopen | The operator's rows and the time mark, then the epoch. Reopening and starting end the agents that hold it |
+| Tick | The operator's row, then the time mark |
+| Evict | None. It ends a session |
+
+A freeze never waits for a mark, the epoch or a table's row, and commits by itself, so it cannot be part of a circle. A person who approves inside a longer transaction and then locks other things, or an agent that enters several keys in different orders, can cause one. PostgreSQL then ends one of the two transactions.
+- **A freeze does not wait for ever.** It waits for the approval at most three times, 0.9 seconds each. After the first wait it ends the session of the agent that holds the approval, if one does. That limits the waits for locks and not the whole call, which takes longer on a loaded server. Then it has either succeeded or failed with `freeze_not_done`, and in that case it is still pending.
+- **It ends only a session that is in its way:** one that has entered the key and begun to write to a table under it, while nobody holds the approval exclusively. The record of it is committed even if the freeze then fails.
+- **It never reports success early.** It is a procedure that commits before it answers, and it is refused when nothing checks the approval. If the answer is lost, the same request returns the first answer, with a notice if nothing is frozen any more.
+- **A late or repeated approval cannot undo a freeze.** It names the version its author has seen, and is refused if that is not the current one, or while a freeze is pending.
+- **A restore or failover can lose the newest freeze or approval,** like any other transaction, and so can a crash of a server that runs with `synchronous_commit` off. The new epoch makes the old grants useless, but a new grant would be checked against the old approval. A person must compare `alm.approvals` and `alm.freezes` with what was decided before reopening the resource. No test covers this.
 - **The mark on the key is what switches it on.** A superuser who clears it switches the check off. `alm.check_setup()` reports that, and nothing refuses it. Superusers and table owners are outside this guarantee, as in G5.
 
 ## Tests
@@ -211,13 +228,15 @@ Phase 1 is done when every row passes in CI against a real PostgreSQL, with gran
 | **G8b** An approved grant, but another release is written: insert, update, upsert, merge, several rows, no release. Delete and truncate | Refused | CI |
 | **G8c** Call `alm.enter` directly, enter twice with different grants, enter before a freeze and write after it | Refused | CI |
 | **G8d** A freeze and a deployment race, 300 times for each of 2 seeds | Nothing lands after the freeze has committed | CI, with a control without the lock, where it does |
-| **G8e** A freeze meets a deployment that is about to commit, an agent stuck in its transaction with no operator process, and a person's open transaction | It waits, and the deployment is kept; the session is ended, and nothing is kept; it fails within 6 seconds, and nothing has changed | CI |
-| **G8f** The same freeze again: after a lost answer, twice at once, and after it was lifted | The version is raised once, and the answer is the first one | CI |
-| **G8g** Lift a freeze | Grants that name an earlier version stay refused | CI |
+| **G8e** A freeze meets a deployment that is about to commit; an agent stuck in its transaction with no operator process; a person's open transaction that holds the approval exclusively or shared, with an agent that has only entered or also written | It waits, and the deployment is kept; the session is ended, and nothing of it is kept; it fails with `freeze_not_done` and stays pending, only an agent that holds the approval is ended, and that stays on record | CI |
+| **G8f** The same freeze again: after a lost answer, twice at once, and after it was lifted, also while it waits | The version is raised once, the answer is the first one, and a notice says when nothing is frozen | CI |
+| **G8g** Lift a freeze; approve while someone holds the approval | Grants that name an earlier version stay refused; refused with a reason of its own | CI |
 | **G8h** As the agent: change or remove an approval, freeze, approve, or switch the check off | All refused | CI |
-| **G8i** Setup check finds a table under the key that does not check the release, a missing approval, and a key that is no longer marked | Reported. The first two also refuse every write | CI |
+| **G8i** Setup check finds a table under the key that does not check the release, a missing approval, and a key that is no longer marked | Reported. The first two also refuse every write, and under the last a freeze is refused | CI |
 | **G8j** A key that needs no approval, during a freeze of another | As before | CI |
-| **G8k** Take each rule out of the database in turn | The test for that rule fails | CI, as controls |
+| **G8k** Take each rule out of the database in turn, or move it before the wait that it must follow | The test for that rule fails | CI, as controls |
+| **G8l** Decide which row is current: change the number or the service of a row, insert a number that no later one reaches, with a privilege on the table, through `PUBLIC`, through a role, or with a trigger of the agent's own | Refused, and the setup check reports the privilege | CI. Known limit: an agent that may set the table's sequence is reported and not refused |
+| **G8m** A freeze is pending: agents wait for the key; the freeze is cut short between its commits, by a lost session and by a crash of the server; two are pending at once; an old one is asked for again; an approval waits; the resource is opened again | Nobody enters and nothing is approved until it is finished. Asking again finishes it, and each request keeps its own answer | CI |
 
 ## Known failure in the examples
 

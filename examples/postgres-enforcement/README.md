@@ -80,28 +80,81 @@ SELECT * FROM alm.approvals;                            -- version 0, nothing ap
 SELECT alm.approve('deploy', 'r42', 0);                 -- approve r42, having seen version 0. Returns version 1
 CALL alm.freeze('deploy', 'incident-7');                -- returns version 2
 SELECT alm.approve('deploy', 'r42', 2);                 -- lift the freeze, having seen version 2. Returns version 3
+SELECT * FROM alm.check_setup();                        -- no rows: nothing found
 ```
 
-The grant must carry `approvalVersion` and `release`. The agent works as before: `alm.enter`, write, commit. A write is refused with one of these:
+The grant must carry `approvalVersion` and `release`. The agent works as before: `alm.enter`, write, commit. It is refused with one of these:
 
 | Reason | Meaning |
 |---|---|
+| `freeze_pending` | A freeze has begun and is not finished. At `alm.enter`, or at a write more than 0.9 seconds after the freeze began |
 | `approval_missing` | The grant does not carry both fields |
 | `approval_frozen` | There is a freeze |
 | `not_approved` | Nothing has been approved under this key |
 | `approval_changed` | The grant names another version than the current one |
 | `wrong_release` | The grant names another release than the approved one |
 | `wrong_release_written` | The grant is right, but the row that was written holds another release |
+| `column_not_allowed` | An `UPDATE` changed a column that is not listed |
+| `insert_not_limited` | The agent's login may insert into a column that is not listed, or may create triggers on the table |
 | `removal_not_approved` | `DELETE` or `TRUNCATE`. Removing the newest row could bring an earlier release back |
-| `release_not_checked` | This table is under the key, but `alm.require_approval` was not called for it, or its trigger is off |
+| `release_not_checked` | This table is under the key, but `alm.require_approval` was not called for it, its trigger is off, or its release column is gone |
 
-- **Entering does not look at the approval.** It settles who owns the work. Every write statement checks the approval.
-- **Every row written must hold the approved release,** also when an `UPDATE` changes only another column.
-- **A freeze** has taken effect once `CALL` has succeeded, and not before. It gives a deployment that is writing 0.9 seconds to finish, and then ends its session. This is recorded in `alm.ended_sessions` as `approval_frozen`. It does not need the operator process. Run it on its own, not inside a transaction.
-- **If the freeze fails or its answer is lost,** call it again with the same name. If it had worked, you get the first answer, and nothing changes. `freeze_not_done` means that nothing is frozen: something that is not an agent, such as a person's open transaction, holds the row. The same name under another key is another freeze.
-- **A repeated answer is about the first call.** If the freeze was lifted since, it stays lifted. `alm.approvals` says what holds now.
+**Entering does not compare the approval.** It settles who owns the work. Every write statement checks the approval, and every row written must hold the approved release.
+
+### What an agent may write
+
+The agent must not decide which row is the current one. So it may write the release column and nothing else, unless you list more columns: first those it may change, then those it may fill in in a new row.
+
+```sql
+SELECT alm.require_approval('deployments', 'release', may_change => '{note}', may_fill => '{note}');
+```
+
+Calling it again replaces both lists. For new rows, the database cannot tell a value that the agent chose from a default, so you must limit the login with column privileges. The guard refuses every insert by a login that may do more, whether by a grant on the whole table, to `PUBLIC`, or to a role that it is a member of.
+
+One row for each deployment, where the highest number is the current one:
+
+```sql
+CREATE TABLE deployments (seq bigserial PRIMARY KEY, release text, note text);
+GRANT SELECT, INSERT (release, note) ON deployments TO agent_a;  -- not INSERT on the whole table, and no UPDATE
+GRANT USAGE ON SEQUENCE deployments_seq_seq TO agent_a;          -- not UPDATE, which allows setval
+```
+
+One row for each service, which is overwritten:
+
+```sql
+CREATE TABLE api_deployment (service text PRIMARY KEY, release text);
+INSERT INTO api_deployment VALUES ('api', 'r41');                -- a person adds the row
+GRANT SELECT, UPDATE (release) ON api_deployment TO agent_a;     -- no INSERT
+```
+
+- **Never list the column that decides what is current,** such as `seq` or `service`.
+- **Do not decide it by a time that defaults to `now()`.** That is when the transaction began, which the agent chooses. The same goes for any default that an agent can influence. A sequence must keep its `CACHE` of 1, or a session can hold back a low number.
+- **`setval` reorders rows too.** `alm.check_setup()` reports an agent that may use it on a sequence of the table. Nothing refuses its writes.
+- **Use one key and one table for each service.** With several services under one key, writing the approved release to the wrong one is not prevented.
+- **Views and functions that write with their owner's rights** are not covered by the check of the login's privileges. Do not give an agent one that takes the columns above from it.
+
+### Freezing
+
+- **A freeze has taken effect once `CALL` has succeeded,** and not before. It has two halves, each with its own commit. First it records that it is pending: from then on nobody enters the key, and nothing can be approved. Then it locks the approval and freezes it. It needs no operator process. Run it on its own, not inside a transaction.
+- **A deployment that had already entered** has 0.9 seconds to finish. If it holds the approval for longer, its session is ended, and `alm.ended_sessions` records that as `approval_frozen`, also when the freeze then fails. A session that is not in the way is left alone.
+- **It waits at most three times, 0.9 seconds each.** That limits the waits for locks, not the whole call: a loaded server can take much longer.
+- **`freeze_not_done`** means that something else holds the approval, such as a person's open transaction, or that an ended session was slow to go. The freeze is then **pending and the key stays closed**. The same is true after a crash or a lost connection between the halves. A deployment that had written before can still commit until the freeze succeeds.
+- **The way out is always the same:** call it again with the same name until it succeeds, then approve. A freeze with another name finishes the pending one as well, and each gets a version of its own. `alm.check_setup()` lists every pending freeze.
+- **If the answer is lost,** call it again with the same name. If it had worked, you get the first answer, and nothing changes. A `NOTICE` tells you when that freeze was lifted since, or when another one is pending. The same name under another key is another freeze.
+- **`approval_not_checked`:** the key is not marked as needing approval, so a freeze would stop nobody. `unknown_key`: it has no approval at all.
+
+### Approving
+
 - **Lifting a freeze is a new approval** with a new version. `alm.approve` is refused with `approval_changed` if anything changed since the version you name. So if its answer is lost, look at `alm.approvals` before you call it again.
-- **`alm.check_setup()`** reports a table under the key that does not check the release, a missing approval row, and an approval that nothing checks because the key is no longer marked. A freeze, or nothing being approved yet, is not a problem of the setup.
+- **`freeze_pending`:** finish the freeze first. Its author may have seen something that you have not.
+- **`approval_busy`:** someone held the approval for more than 0.9 seconds. Nothing was approved. Try again.
+- **`isolation_not_allowed`:** the transaction must be `READ COMMITTED`, or it could miss a new freeze.
+
+### The setup check
+
+`alm.check_setup()` reports, for keys that need approval: a table that does not check the release, a missing approval row, an approval that nothing checks because the key is no longer marked, a pending freeze, a login that may insert into a column that is not listed or create triggers, and one that may set a sequence of the table. A finished freeze, or nothing being approved yet, is not a problem of the setup.
+
+**Known limit:** if a person runs `alm.protect` or `alm.require_approval` for a key while an agent's transaction under it is open, neither a freeze nor `alm.evict` can find that session, so they do not end it. An agent cannot cause this alone. Make such changes while no agent works, or let the operator process end the session at its limit.
 
 ## When the resource is opened again
 
@@ -121,7 +174,7 @@ So keep batches short, and make each one safe to run again. Restarting the opera
 |---|---|---|
 | The operator process stops | New protected writes are refused: at once if it died, within 2 seconds if it hangs | Start it again |
 | It starts, or PostgreSQL restarts | Open protected transactions are ended, and every earlier grant is refused. Agents go on once ALM has renewed theirs | Nothing |
-| Promotion, or a restored backup or snapshot | Everything is refused, and the process exits and says so | Check that it is the right database, and that `alm.approvals` has every freeze and approval that was made: the newest can be lost. Then `SELECT alm.reopen('<operator id>')` and start the process |
+| Promotion, or a restored backup or snapshot | Everything is refused, and the process exits and says so | Check that it is the right database, and that `alm.approvals` and `alm.freezes` have every freeze and approval that was made: the newest can be lost. Then `SELECT alm.reopen('<operator id>')` and start the process |
 | The clock is wrong by more than 5 seconds | Everything is refused | Mend the clock, then `alm.reopen` |
 
 The limits are in `alm.config`. Making one weaker than tested needs a reason in `weaker_because`, and `alm.check_setup()` then reports it.
