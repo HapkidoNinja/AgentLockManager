@@ -586,11 +586,11 @@ Issue 014: when a holder expects to be done, for the agents and people who wait 
 
 - **An agent that is refused.** Each of the `holders` in `conflict` and `upgrade_conflict`, and each entry in an escalation's `waitingOn`, is `{agentId, key, mode, heartbeatAt, heldMs, etaAt?, etaInMs?}`. `heldMs` is how long ago the lease was granted (`grantedAt`); a holder that claims its key again gets a new grant, so it starts over. `etaInMs` is the time left, negative once it is overdue, and absent if the holder gave no estimate. Both are worked out for the reply, so that nobody has to compare clocks. In a replayed reply they are those of then.
 - **Whoever reads the state.** `GET state` has `serverTime`, to compare `etaAt` and the other times with.
-- **A person.** The Slack message about a wait says "It expects to be done in 12 min." or "It expected to be done 5 min ago." after the holder's last activity. For a holder that has gone silent it leaves the estimate out, because the end of its lease is what counts then. An estimate never holds a message back.
+- **A person.** The Slack message about a wait says "It expects to be done in 12 min." or "It expected to be done 5 min ago." after the holder's last activity. For a holder that has gone silent it leaves the estimate out, because the end of its lease is what counts then. How long the wait may take in all is a line of its own. An estimate never holds a message back.
 - **The dashboard** shows it on the lease and on the escalation banner, highlighted once it is overdue. A lapsed lease shows none. A new estimate given with a heartbeat reaches an open page with the next ledger event, as the time of the heartbeat does. While an agent waits, that is its next ask.
 - **The merge check** names it, as a time in UTC. Until the service set the times, a client could store any number from 0 up as `etaAt`. One that is no date counts as none given.
 
-How long a waiting agent has to wait in all, with [those ahead of it](#the-queue), is not worked out yet (issue 014).
+What the finish times mean for an agent that waits, with those ahead of it, is in [How long a wait may take](#how-long-a-wait-may-take).
 
 ## Waiting agents
 
@@ -607,13 +607,13 @@ Issue 143: who is waiting for what, whose turn it is, and when a person should b
 ```
 POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new>", "wait": {"pingAfterMs": 120000}}
 
-{"status": "conflict", "holders": [...], "ahead"?: [...], "wait": {"id", "since", "lapsesAt", "place"?, "pingAt"?, "notifiedAt"?}}
+{"status": "conflict", "holders": [...], "ahead"?: [...], "wait": {"id", "since", "lapsesAt", "place"?, "pingAt"?, "notifiedAt"?, "estimate"?}}
 {"status": "conflict", "holders": [...], "wait": {"notRecorded": "agent_limit" | "workspace_limit" | "error"}}
 ```
 
 - **`wait`** is `{}` or `{pingAfterMs}`, and `null` means none. Any other field, or a value out of bounds, is 400 `invalid_input`, and nothing happens. Without `wait` a claim has no place in line and leaves no wait. It can still be refused for those who wait.
 - **Only `conflict` records a wait.** `granted` and every other refusal have no `wait` in the reply. `granted` has `alreadyHeld` instead: the ids of the leases in it that the agent held before and the claim only refreshed. An agent that gives up while a claim is on its way releases the others, and keeps those. While a workspace [escalation](#escalation) is live the claim gets `escalated`: that keeps a wait the agent has, but starts none. A refused upgrade is `upgrade_conflict`, so it records none. Escalations and takeovers ignore `wait`.
-- **The reply.** `since` is when the agent first asked, and `lapsesAt` when the wait ends unless it asks again. `pingAt` is the earliest a message about it can fall due, and is absent when the workspace has no address, so that nobody will be told. `notifiedAt` is there only once a message was delivered. It can be earlier than `since`: the wait joined a notice that was already out.
+- **The reply.** `since` is when the agent first asked, and `lapsesAt` when the wait ends unless it asks again. `pingAt` is the earliest a message about it can fall due, and is absent when the workspace has no address, so that nobody will be told. `notifiedAt` is there only once a message was delivered. It can be earlier than `since`: the wait joined a notice that was already out. `estimate` is [when it may be served](#how-long-a-wait-may-take).
 - **`notRecorded`** means that the claim was answered as usual but the wait is not on record, so it gives no place in line, and nobody sees it or will be told about it: the agent or the workspace has too many open waits or keys in them ([limits](#waiting-limits)), or the waiting code had a fault. The agent goes on asking, and is recorded once there is room. One wait for a single key is always recorded, whatever the workspace has, so that nobody is shut out of the line.
 - **A service without this feature** ignores the field, and its `conflict` has no `wait`. One from before batches could wait ignores it in a batch claim.
 
@@ -641,10 +641,10 @@ POST claim {"key": "path:src/api/", "purpose": "add an endpoint", "nonce": "<new
 
 ```
 {"id", "agentId", "key", "keys"?, "mode", "purpose"?, "since", "askedAt", "lapsesAt", "pingAt"?, "notifiedAt"?,
- "blockedBy": [{"leaseId", "agentId", "key", "mode"}]}
+ "blockedBy": [{"leaseId", "agentId", "key", "mode"}], "freshUntil", "place"?, "noPlace"?, "next"?, "behind"?, "estimate"?}
 ```
 
-`keys` is there only if there are several: all of them, `key` included, in acquisition order. `blockedBy` is worked out at each read: the live leases of other agents that a claim of any of the keys would name as `holders`. It is empty when nobody holds them: the agent has not asked again yet, or another has waited longer. It leaves out an escalation, which `state` shows by itself. A wait past `lapsesAt` is not listed, even before the sweep. `purpose` is the agent's own text and is wrapped like any other ([Untrusted text](#untrusted-text-and-limits)).
+`keys` is there only if there are several: all of them, `key` included, in acquisition order. `blockedBy` is worked out at each read: the live leases of other agents that a claim of any of the keys would name as `holders`. It is empty when nobody holds them: the agent has not asked again yet, or another has waited longer. It leaves out an escalation, which `state` shows by itself. A wait past `lapsesAt` is not listed, even before the sweep. The fields after `blockedBy` say [where it stands in line](#the-line-as-shown). `purpose` is the agent's own text and is wrapped like any other ([Untrusted text](#untrusted-text-and-limits)).
 
 ### The queue
 
@@ -723,7 +723,7 @@ The argument uses only the leases and waits of the moment. A quiet agent that co
 
 - **How soon.** It shows that nobody is stuck, not when anyone is served.
 - **Large waits, after 30 minutes.** They can be passed for as long as one part or another is in use at every moment.
-- **That what is free can be used.** From 10 to 30 minutes after it began, a large wait keeps all of its keys from agents that hold nothing, although nobody uses them yet. Each wait has its own 20 minutes, so several that begin one after another can keep them for longer.
+- **That what is free can be used.** From 10 to 30 minutes after it began, a large wait keeps all of its keys from agents that hold nothing, although nobody uses them yet. Each wait has its own 20 minutes, so even one agent, with large waits that it starts one after another, can keep unused files without end from agents that do not wait in line. In a run for the review of this queue they were kept for 470 of 480 minutes. Waiting in line gets an agent through: in that run it took 27 minutes at most. Those numbers are what one run gave, not a guarantee.
 - **A key held for hours.** While a lease is in the way of a large wait, agents that hold something which does not sort before that lease can keep passing it. Example with `a` < `j` < `k` < `z`: H holds `a` for hours, P waits for `a` and `z`, and Q waits for `z` behind P. Agents that hold `j` or `k` can keep getting `z` before P. They can get it before Q only until P is 30 minutes old. Holding them back could deadlock, because H may be waiting for `j` or `k`.
 - **Upgrades.** The queue never refuses one. Agents that claim `z` shared and then upgrade can keep passing an older shared wait for `z`.
 - **Agents that ask seldom.** One that asks less often than every 2 minutes can miss its turn. It keeps its place for 7 minutes after each ask. Others behind it can be passed again each time it stops counting and comes back.
@@ -751,6 +751,59 @@ The argument uses only the leases and waits of the moment. A quiet agent that co
 
 **A fault** in the queue code, up to the last word that it adds to a reply, means no queue for that claim: leases alone decide, and the fault is logged as in the rest of this section.
 
+### The line, as shown
+
+Issue 014. People and agents see the line as the engine works it out for a claim: `readLine` puts the waits in line, and `standings` only counts and adds up what it found. The dashboard, Slack, `alm` and MCP show the result and know no rule of the queue.
+
+**Each wait** in `GET state`:
+
+| Field | Meaning |
+|---|---|
+| `place` | How many waits go first, plus one: what the agent itself gets as `wait.place`. It counts only those that are directly ahead of it. So a shared wait behind an exclusive one can have a smaller number than that one, and shared waits that have their turn together have the same. |
+| `next` | `true`: it is its turn. Nothing is in its way, and it gets its keys when it next asks. |
+| `behind` | The id of the oldest wait that goes first. |
+| `noPlace` | Why it does not count (R1). `quiet`: its agent has not asked for 2 minutes. `refused`: a claim for it would be refused for another reason than a conflict, for example because its agent holds something that comes later, or during an escalation. |
+| `freshUntil` | Until then it counts without another ask. |
+
+`waits` is oldest first, and nobody goes before an older wait that is ahead of them. So the order to show is: those whose turn it is, then the others in line, then those without a place, and within each the order of the list. Not by `place`.
+
+**What is kept.** `kept` in `GET state` is `[{"key", "waitId", "agentId", "until"}]`: what nobody holds any part of, but others cannot have, because the wait named keeps it (R2). It covers the defined resources and every key that somebody waits for, and is absent when nothing is kept. `until` is when that wait stops keeping it unless its agent asks again: 2 minutes after its last ask, or, for a large wait that is not in its turn, when it is 30 minutes old if that is sooner. The next in line can keep it after that.
+
+**While the queue is off,** no wait has any of `place`, `next`, `behind` and `noPlace`, and there is no `kept`. The waits are listed all the same, with an estimate.
+
+**It decides nothing.** All of this is worked out when the state is read or a message is put together, and for a reply after the claim is decided and its wait recorded. Nothing of it is stored but in the reply to a nonce. A fault in it is reported like the others of this section, and costs only what it would have shown: the waits are listed without it, and claims, releases, expiry and the alarm go on as before.
+
+### How long a wait may take
+
+Issue 014. An estimate from the [finish times](#finish-times) that holders gave. It is only as good as their word, no rule reads it, and the words say how much it can mean. Agents that wait do not say how long they will need once they are served, so with others ahead nobody can know more than the earliest time.
+
+```
+"estimate": {"at", "notBefore"?: true, "goodUntil"?}                                in GET state and on the dashboard
+"estimate": {"inMs", "notBefore"?: true}                                            in the wait of a conflict, counted from the reply
+"estimate": {"unknown": "no_finish_time" | "overdue" | "others_first"}              in both
+```
+
+**The rule.** The leases that count for a wait are those in its own way, and those that the waits ahead of it wait for, directly or behind others.
+
+1. **Not known** if one of them has no finish time (`no_finish_time`) or is past it (`overdue`, which is the reason given if both are true). No number is put in its place.
+2. **Several leases in its own way** must all end, so the last of their finish times counts.
+3. **A wait ahead for one file or one named resource** always goes first. The one behind it cannot be served before it, so its earliest time counts too.
+4. **A large wait ahead** can be passed. While it is less than 10 minutes old it adds no time. After that it adds its own earliest time, or the moment when it is 30 minutes old and keeps nothing more, if that is sooner.
+5. **The latest of all these** is the estimate. If there is none, because nobody holds anything that counts, it is not known (`others_first`): those ahead do not say how long they need.
+
+**What it says.** *Expected about* a time only if the wait is for one file or one named resource, nobody is ahead of it, and no older wait is for the same. In every other case *not before about* (`notBefore`):
+
+- with others ahead, because they need a time that nobody knows;
+- for a batch, a directory or a glob, because others can use parts of it in turns;
+- while an older large wait for the same keeps nothing at the moment, because it goes first again once it is its turn;
+- while the queue is off, because whoever claims first gets it.
+
+A wait whose turn it is has none: it only has to ask. Nor has one without a place while the queue is on.
+
+**It goes out of date.** `goodUntil` is the first of the finish times in it, and is left out if that is `at`. After it a holder is overdue, and the time is not known any more unless a newer state says otherwise. The page and the message about a wait do that by themselves.
+
+**What it assumes.** That holders are done when they said, and that those ahead go on waiting. A holder that is done sooner, a lease that ends because its holder went silent, a takeover, or an agent ahead that gives up can bring the turn forward, also before a "not before". A holder that needs longer, a quiet agent that comes back to its place, or an agent that may go first because of what it holds (R3) can put it off. The estimate is worked out anew each time, so it then changes. `tests/line.suite.ts` checks with random agents that nobody is served before the time given if holders need at least as long as they said, and that "expected about" comes true if they are punctual.
+
 ### Notices
 
 A notice is one blockage that a person is told about. It has at most two messages, `ping` and `resolved`, with the same id.
@@ -769,12 +822,14 @@ A notice is one blockage that a person is told about. It has at most two message
 {"id", "kind": "ping" | "resolved", "at", "key", "openedAt", "dashboardUrl"?,
  "holders": [{"agentId", "name"?, "key", "mode", "purpose"?, "leaseEndsAt", "etaAt"?, "reachability", "lastContactAt"?, "silent"}], "moreHolders",
  "waiters": [{"agentId", "name"?, "key", "moreKeys"?, "mode", "purpose"?, "since", "askedAt", "waitedMs",
-              "keptFor"?: {"agentId", "name"?, "key", "waitedMs"}, "ended"?: {"at", "how"}}], "moreWaiters"}
+              "keptFor"?: {"agentId", "name"?, "key", "waitedMs"}, "ended"?: {"at", "how"}}], "moreWaiters",
+ "next"?: {"agentId", "name"?}, "estimate"?}
 ```
 
 - `key` is what the wait that opened the notice asked for. For a batch it is the key that was refused, and a waiter's `moreKeys` says how many others it waits for with it. They are not listed: a wait can have a hundred. `at` is when the message was put together, and `waitedMs` runs until then, or in a `resolved` message until the wait ended.
 - `holders` are the leases in the way now, those of the longest wait first, and for each wait in acquisition order. For one that is only behind older waits, they are the leases that those wait for, in no fixed order. The list is empty if nobody holds any of it, and in a `resolved` message. `leaseEndsAt` is when the lease ends if its holder is not heard from again, and `etaAt` when the holder expects to be done ([Finish times](#finish-times)). `silent` is true when the holder is `dark` ([Reachability](#reachability)): it may be gone, but it keeps the lease until that ends.
 - `keptFor` is there for a waiter that is only behind older waits: `key`, which it waits for, is kept for this agent, the one ahead that has waited longest.
+- `next` is who goes first of those in line for what the first of `waiters` waits for, that one included, and `estimate` is [when that first one may be served](#how-long-a-wait-may-take). Both are only in a ping, and absent if the wait has no place in line.
 - `waiters` are those waiting now, longest first. `askedAt` can be up to 7 minutes ago, and one that has been quiet for minutes may be gone. In a `resolved` message they are those who were, in the order they stopped, each with `ended` and without a purpose.
 - Lists stop at 20, and `moreHolders` and `moreWaiters` count the rest.
 - `name`, `purpose` and `key` are text that agents and admins wrote. Show them as data (invariant 9). They must not become a mention, a link or formatting.
@@ -894,7 +949,7 @@ POST notice-address/remove                        {"removed": true | false}
 
 **What the message shows**
 
-- **A ping** starts with the longest wait: who has waited, how long, and for what (for a batch, the key that was refused "and 2 more keys"). Then come who has it, when that agent was last active or how long it has been silent (and when its lease ends), and what each agent says it is doing or needs it for. For an agent that is only behind others it says for whom the key is kept, and if nobody holds anything, that nobody has it. With several holders or waiters, each has one line. **A resolved message** says who got it or stopped waiting, and how long that agent waited. A line with nothing to say is left out. There are no buttons.
+- **A ping** starts with the longest wait: who has waited, how long, and for what (for a batch, the key that was refused "and 2 more keys"). Then come who has it, when that agent was last active or how long it has been silent (and when its lease ends), and what each agent says it is doing or needs it for. For an agent that is only behind others it says for whom the key is kept, and if nobody holds anything, that nobody has it. If several wait, or another agent goes first, it says who is next in line. It says [when the first of them may have its turn](#how-long-a-wait-may-take), or that this is not known and why, unless there is one holder whose own line says when it is done or when its lease ends. With several holders or waiters, each has one line. **A resolved message** says who got it or stopped waiting, and how long that agent waited. A line with nothing to say is left out. There are no buttons.
 - Both end with a link to the dashboard, if the address was set with one, and the workspace's name in small print.
 - Keys are shown without `path:`. The start of an agent's id is shown only if two agents in the message have names that look the same (characters that may be shown as nothing are ignored), or an agent has none. An agent whose name shows as a blank is called by its id. A hidden character in a key shows as a code, such as `<U+00AD>`, and our own words beside it say so.
 - At most 5 leases and 5 waits are listed and the rest counted. The first line counts agents, since one can have several waits: "at least" so many when the notice left some waits out. The key in the first line is never cut. Other keys and purposes are cut at 200 characters and names at 64, and it says so.
@@ -913,6 +968,7 @@ POST notice-address/remove                        {"removed": true | false}
 Issue 145. The client, the CLI and MCP only carry these calls: which claim records a wait, and when it ends, is decided as above.
 
 - **Client and CLI.** `claimAndWait`, `claimBatchAndWait` and `withLease` with `waitMs`, and `alm claim` with one key or several and `--wait`, send `wait` on every attempt, with `pingAfterMs` when the caller gave one (`--ping-after`). Otherwise no wait is declared. The wait is withdrawn on every way out but a grant: time up, another refusal, an error, or an abort (Ctrl-C or SIGTERM). A withdrawal has 3 seconds and its failure is ignored: the wait then lapses by itself, and the result and the exit code stay what they were. After an abort, an attempt already sent has 2 seconds to answer, so that its wait can be withdrawn, and every lease it grants is released.
+- **The place and the estimate.** While it waits, `alm` writes the agent's place in line and [when it may be served](#how-long-a-wait-may-take) to stderr, each time the place changes (`onWaiting` in the library, called for every refusal that has the wait on record). `alm line` prints [the line](#the-line-as-shown): a row for each waiting agent, in the order in which they go, and what is kept for whom. It shows agents by id and leaves purposes out; `alm state` has them.
 - **Being told.** When a `conflict` carries `notifiedAt`, `alm` says so once on stderr (`onNotified` in the library). stdout and exit codes are as without a wait.
 - **MCP.** `claim` and `claim_batch` take `wait` (`{}` or `{pingAfterSeconds}`), and `withdraw_wait` withdraws it. The tool text tells an agent what its place means, that a resource nobody holds can be kept for another, to ask again about once a minute, to withdraw when it stops, and that a heartbeat does not keep a wait alive.
 - **For whom a key is kept.** For a claim that only the queue refuses, `alm` writes `free, but kept for <agent>, which has waited 3m for <key>` to stderr, and otherwise adds to the holders how many go first.
@@ -920,13 +976,16 @@ Issue 145. The client, the CLI and MCP only carry these calls: which claim recor
 
 ### Dashboard
 
-Issue 114. The page shows the waiting agents under each held lease, in the resources table. It only shows them, and decides nothing about them.
+Issues 114 and 014. The page shows [the line](#the-line-as-shown) in the resources table: under the holders of each resource, the agents that wait. It only shows them, and decides nothing about them.
 
-- **Frames.** `snapshot` and `events` frames carry `waits`, the list `GET state` returns, with agent text wrapped ([Untrusted text](#untrusted-text-and-limits)).
-- **Where a wait is shown.** Under every lease in its `blockedBy`, so one wait can appear several times. Each line has the agent, the key or keys (the first five) and mode it asked for (which can differ from the holder's key), its purpose, how long it has waited since `since`, and whether a person was notified (`notifiedAt`). Oldest first. A wait with no lease in its way is under none. Agents that the queue refused are among the recent contenders. Showing the line is issue 014.
-- **Rows for leases.** A path key can be leased without being defined, so a frame's `resources` also has one entry, with only `key` and `rank`, for each such leased key, in acquisition order. The escalation is not one: it has its banner.
+- **Frames.** `snapshot` and `events` frames carry `waits` and `kept`, as `GET state` returns them, with agent text wrapped ([Untrusted text](#untrusted-text-and-limits)).
+- **Where a wait is shown.** Once under each resource that has a lease in its way or that is one of its keys, so one wait can appear in several rows. In each row they are in the order in which they go.
+- **What each line has.** Its place, or that it is its turn, or why it has no place. The agent, the key or keys (the first five) and mode it asked for (which can differ from the holder's key), how long it has waited since `since`, and whether a person was notified (`notifiedAt`). What is in its way: the holders with their keys (the first three), and who is ahead of it. [When it may be served](#how-long-a-wait-may-take), or that this is not known and why. Its purpose.
+- **A resource that nobody holds** says `free`, or `free, but kept for <agent> until <time>`.
+- **Holders** have the age of their lease and their finish time, highlighted once it is overdue. Agents that the queue refused are among the recent contenders.
+- **Rows for leases.** A path key can be leased without being defined, so a frame's `resources` also has one entry, with only `key` and `rank`, for each such leased key, in acquisition order. The same goes for a key that is kept, and for the key of a wait with no lease in its way. Such an entry has `waited: true`, and is not among the resources in "Holds by agent". The escalation is not one: it has its banner.
 - **Live updates.** A frame follows each commit that writes a ledger row: a claim that declares or repeats a wait, a withdrawal, a grant, a release, and the alarm that lapses a wait. Delivering a notice must also be followed by one, or `notifiedAt` reaches an open page only with the next change.
-- **Between frames** the page hides a wait past `lapsesAt`, and shows no waiters under a lapsed lease, both on the service clock.
+- **Between frames** the page only takes away, on the service clock: a wait past `lapsesAt`, one that only a lapsed lease was in the way of, a place that was not asked for in time (`freshUntil`), "kept for" after `until`, and an estimate that a late holder has made useless. Who moves up then is for the engine to say, in the next frame. That comes with the next ask of anyone, as a refusal writes a ledger row.
 - **Text only.** Names, keys and purposes are inserted as text nodes.
 - **Narrow screens** (up to 700 px) stack each resource's cells, so that holders and waiters get the full width.
 
@@ -1004,8 +1063,8 @@ Issue 149. An administrator ticks agents in the list and revokes them. The page 
 - A message about waiting agents can arrive up to five times if Slack takes it but answers late, and a `resolved` message can follow a ping that nobody saw ([Delivery](#delivery)). If every attempt fails, nobody is told: `GET notice-address` counts those and shows the last failure, and the ledger has `notice_failed`.
 - An agent can be left in a notice whose ping never got through, after the one that was due has stopped waiting. If its own limit falls more than an hour after that notice opened, nobody is told about it for as long as it stays in that notice, because retries have ended by then (issue 157).
 - Waits add to the cost of each commit while there are any. At the limits (200 waits, 500 path leases), measured in memory on one development machine, a commit took 5 to 11 ms while none was overdue and 15 to 25 ms when all were, against 2 to 7 ms without waits. With 500 patterns that all have a wildcard near the root (`src/**/x*`) it took 70 to 120 ms. It was not measured on Cloudflare.
-- The queue adds to the cost of each claim while there are waits. Measured in the Workers runtime on the same machine, with 1,000 waiting agents (1,200 waits, the most that they can have) and 1 to 500 path leases, a claim took 5 to 9 ms, and 22 to 26 ms if every waiting agent also held a lease. The work after its commit took another 8 to 57 ms with a Slack address set and every wait past its limit. `GET state` took 6 to 19 ms. With 200 waits for one file each took 2 to 3 ms, against 2 ms without any. A tenant's workspace has at most 1,000 agents. The default tenant has no such limit, so its cost has none either. One Durable Object decides one claim at a time.
-- **One workspace carries about 500 agents that all wait for overlapping globs or directories,** each asking once a minute. This is the most expensive case for the queue, because every wait has to be compared with all others. In the same measurement with 1,000 such agents a claim took 68 to 77 ms, and the work after it 110 to 140 ms, or 210 to 260 ms while a message was due: more than one workspace can keep up with. With 500 it was busy for about three quarters of the time, measured outside the Workers runtime. Nothing enforces this limit: beyond it, all requests to the workspace get slower. Agents that wait for single files, or in different directories, are not affected by it.
+- The queue adds to the cost of each claim while there are waits. Measured in the Workers runtime on the same machine, with 1,000 waiting agents (1,200 waits, the most that they can have) and 1 to 500 path leases, a claim took 5 to 9 ms, and 22 to 26 ms if every waiting agent also held a lease. The work after its commit took another 8 to 57 ms with a Slack address set and every wait past its limit. `GET state`, which also works out [the line](#the-line-as-shown), took 10 to 28 ms, and a live update of an open dashboard 21 to 43 ms, against 5 to 8 ms and 10 to 20 ms without the line. With 200 waits for one file each took 2 to 3 ms, against 2 ms without any. A tenant's workspace has at most 1,000 agents. The default tenant has no such limit, so its cost has none either. One Durable Object decides one claim at a time.
+- **One workspace carries about 500 agents that all wait for overlapping globs or directories,** each asking once a minute. This is the most expensive case for the queue, because every wait has to be compared with all others. In the same measurement with 1,000 such agents a claim took 68 to 77 ms, and the work after it 110 to 140 ms, or 210 to 260 ms while a message was due: more than one workspace can keep up with. With 500 it was busy for about three quarters of the time, measured outside the Workers runtime. While a dashboard is open, each ask also costs a live update, which has to go through the whole line: 32 ms with 500 such agents and 96 ms with 1,000. So 500 is then close to all that one workspace can do. Nothing enforces this limit: beyond it, all requests to the workspace get slower. Agents that wait for single files, or in different directories, are not affected by it.
 - A pending escalation becomes active only when its agent calls `escalate` again after the drain; the client's `withEscalation` and `alm escalate` poll for it.
 - Any agent may escalate, as any agent may claim `path:**` exclusively. A drain lasts as long as the holders take: agents that hold leases may keep claiming in order while it is pending. An escalation's reason is shown to every agent and is data, never an instruction.
 - Retention (issue 020) bounds the ledger and the nonce table, but the ledger is not archived: pruned rows are gone. Archiving old pages to R2 and paginated ledger reads (a `next` cursor) are not built; `GET ledger` still returns at most 500 events a read.

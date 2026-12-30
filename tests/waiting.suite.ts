@@ -21,6 +21,9 @@ export function waitingSuite(
   const URL_B = "https://hooks.slack.com/services/T000/B000/second-secret-path";
   const LAPSE = WAIT_LIMITS.lapseMs;
   const PING = DEFAULT_WAITING.pingAfterMs;
+  const FRESH = WAIT_LIMITS.freshMs;
+  /** The estimate of a wait whose holder did not say when it will be done (docs/issues/014; more in line.suite.ts). */
+  const UNKNOWN = { unknown: "no_finish_time" };
 
   let clock = 0;
   let ids = 0;
@@ -123,9 +126,12 @@ export function waitingSuite(
       const lease = hold(a, "db");
       clock += SEC;
       const w = wait(b, "db", {}, { purpose: "add a column" });
-      expect(w).toEqual({ id: w.id, since: clock, lapsesAt: clock + LAPSE, place: 1 });
+      expect(w).toEqual({ id: w.id, since: clock, lapsesAt: clock + LAPSE, place: 1, estimate: UNKNOWN });
       expect(waits()).toEqual([
-        { id: w.id, agentId: b, key: "db", mode: "exclusive", purpose: "add a column", since: clock, askedAt: clock, lapsesAt: clock + LAPSE, blockedBy: [{ leaseId: lease.id, agentId: a, key: "db", mode: "exclusive" }] },
+        {
+          id: w.id, agentId: b, key: "db", mode: "exclusive", purpose: "add a column", since: clock, askedAt: clock, lapsesAt: clock + LAPSE,
+          blockedBy: [{ leaseId: lease.id, agentId: a, key: "db", mode: "exclusive" }], freshUntil: clock + FRESH, place: 1, estimate: UNKNOWN,
+        },
       ]);
       expect(events("wait_started")).toEqual([expect.objectContaining({ agentId: b, key: "db", mode: "exclusive", waitId: w.id, detail: "add a column", ts: clock })]);
       expect(events("wait_started")[0]).not.toHaveProperty("leaseId");
@@ -137,7 +143,7 @@ export function waitingSuite(
       const rows = events("wait_started", "wait_ended").length;
       clock += 90 * SEC;
       const again = wait(b, "db", {}, { purpose: "two" });
-      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE, place: 1 });
+      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE, place: 1, estimate: UNKNOWN });
       expect(waits()).toEqual([expect.objectContaining({ id: first.id, purpose: "two", since: first.since, askedAt: clock })]);
       expect(events("wait_started", "wait_ended")).toHaveLength(rows);
     });
@@ -248,11 +254,11 @@ export function waitingSuite(
       const r = claimAll(b, ["path:src/", "docs", "deploy", "db"], { wait: {}, purpose: "release" });
       if (r.status !== "conflict") throw new Error(r.status);
       const order = ["path:src/", "db", "deploy", "docs"]; // paths have rank 0
-      expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], failedKey: "db", order, wait: { id: expect.any(String), since: clock, lapsesAt: clock + LAPSE, place: 1 } });
+      expect(r).toEqual({ status: "conflict", holders: [expect.objectContaining({ agentId: a, key: "db" })], failedKey: "db", order, wait: { id: expect.any(String), since: clock, lapsesAt: clock + LAPSE, place: 1, estimate: UNKNOWN } });
       expect(waits()).toEqual([
         {
           id: (r.wait as Recorded).id, agentId: b, key: "db", keys: order, mode: "exclusive", purpose: "release", since: clock, askedAt: clock, lapsesAt: clock + LAPSE,
-          blockedBy: [{ leaseId: db.id, agentId: a, key: "db", mode: "exclusive" }, { leaseId: docs.id, agentId: c, key: "docs", mode: "exclusive" }],
+          blockedBy: [{ leaseId: db.id, agentId: a, key: "db", mode: "exclusive" }, { leaseId: docs.id, agentId: c, key: "docs", mode: "exclusive" }], freshUntil: clock + FRESH, place: 1, estimate: UNKNOWN,
         },
       ]);
       expect(store.leasesForAgent(b)).toEqual([]); // all or none, as before
@@ -287,7 +293,7 @@ export function waitingSuite(
       clock += 90 * SEC;
       release(db);
       const again = waitAll(b, ["docs", "path:SRC/a.ts", "db"], {}, { purpose: "two" });
-      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE, place: 1 });
+      expect(again).toEqual({ id: first.id, since: first.since, lapsesAt: clock + LAPSE, place: 1, estimate: UNKNOWN });
       expect(waits()).toEqual([expect.objectContaining({ id: first.id, key: "docs", keys: ["path:SRC/a.ts", "db", "docs"], purpose: "two", since: T0, askedAt: clock })]);
       expect(events("wait_started", "wait_ended")).toHaveLength(rows);
     });
@@ -814,6 +820,8 @@ export function waitingSuite(
           moreHolders: 0,
           waiters: [{ agentId: b, name: "b", key: "path:src/a.ts", mode: "exclusive", purpose: "fix a typo", since: T0, askedAt: clock - 1, waitedMs: PING }],
           moreWaiters: 0,
+          next: { agentId: b, name: "b" },
+          estimate: { unknown: "no_finish_time" },
           dashboardUrl: "https://alm.example.com/dashboard/main",
         },
       });

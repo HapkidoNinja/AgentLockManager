@@ -34,6 +34,7 @@ import {
   type ReachabilityState,
   type WaitAsk,
   type WaitEnd,
+  type WaitEstimate,
   type WaitingPolicy,
   type WaitNotice,
   type WaitQueueMode,
@@ -233,6 +234,11 @@ export interface Behind {
   turn: string;
 }
 
+/** Where a wait stands in the queue, to be shown. */
+export type InLine = Pick<WaitView, "place" | "noPlace" | "next" | "behind" | "estimate">;
+/** Finds the leases in the way of a wait. */
+export type Blockers = (w: WaitRecord) => Lease[];
+
 /** What the rules need from the engine. */
 export interface WaitHost {
   now(): number;
@@ -251,6 +257,8 @@ export interface WaitHost {
   blockerFinder(): (wanted: { agentId: string; keys: string[]; mode: LeaseMode }) => Lease[];
   /** By id, those of these waits, oldest first, that are behind others in the queue and have no lease in their way. */
   behind(waits: WaitRecord[]): ReadonlyMap<string, Behind>;
+  /** By id, where each of these waits, oldest first, stands. For a message only: it decides nothing, and never throws. */
+  places(waits: WaitRecord[], blockers: Blockers): ReadonlyMap<string, InLine>;
   liveLeaseIds(): ReadonlySet<string>;
   leaseEndsAt(lease: Lease): number;
   contact(agentId: string): { state: ReachabilityState; lastContactAt?: number };
@@ -455,24 +463,30 @@ export class Waits {
     for (const w of waits) this.end(w, "revoked", { actor, note: "workspace restored", left });
   }
 
-  /** The open waits, oldest first. One that has lapsed is not open, even before the sweep. */
-  list(): WaitView[] {
+  /**
+   * The open waits, oldest first. One that has lapsed is not open, even before the sweep. `places`: says where they stand in
+   * the queue. It must not throw.
+   */
+  list(places: WaitHost["places"] = this.host.places): WaitView[] {
     const now = this.host.now();
     const board = new Board(this.store, this.host);
     const told = { policy: this.host.policy(), address: this.store.getNoticeAddress() !== undefined, notices: new Map(board.notices.map((n) => [n.id, n])) };
-    return board.waits.filter((w) => lapsesAt(w) > now).map((w) => {
+    const open = board.waits.filter((w) => lapsesAt(w) > now);
+    const line = open.length > 0 ? places(open, (w) => board.blockers(w)) : undefined;
+    return open.map((w) => {
       const { id: _id, since: _since, ...times } = this.replyTo(w, told);
       return {
         id: w.id, agentId: w.agentId, key: w.key, ...(w.keys ? { keys: w.keys } : {}), mode: w.mode,
         ...(w.purpose !== undefined ? { purpose: w.purpose } : {}),
-        since: w.since, askedAt: w.askedAt, ...times,
+        since: w.since, askedAt: w.askedAt, freshUntil: freshUntil(w), ...times,
         blockedBy: board.blockers(w).map((l) => ({ leaseId: l.id, agentId: l.agentId, key: l.key, mode: l.mode })),
+        ...line?.get(w.id),
       };
     });
   }
 
   /** `told`: what the store has about telling people, if it was read already. */
-  private replyTo(w: WaitRecord, told?: { policy: WaitingPolicy; address: boolean; notices: ReadonlyMap<string, NoticeRecord> }): Exclude<WaitReply, { notRecorded: unknown }> {
+  private replyTo(w: WaitRecord, told?: { policy: WaitingPolicy; address: boolean; notices: ReadonlyMap<string, NoticeRecord> }): Omit<Exclude<WaitReply, { notRecorded: unknown }>, "place" | "estimate"> {
     const notice = w.noticeId === undefined ? undefined : told ? told.notices.get(w.noticeId) : this.store.getNotice(w.noticeId);
     const notifiedAt = notice?.ping.deliveredAt;
     return {
@@ -694,7 +708,7 @@ export class Waits {
   }
 
   /** Who a message names, as things are now. `before`: a board from the same step. */
-  private people(n: NoticeRecord, kind: NoticeKind, now: number, before: Board): Pick<WaitNotice, "holders" | "moreHolders" | "waiters" | "moreWaiters"> {
+  private people(n: NoticeRecord, kind: NoticeKind, now: number, before: Board): Pick<WaitNotice, "holders" | "moreHolders" | "waiters" | "moreWaiters" | "next" | "estimate"> {
     const called = (agentId: string) => {
       const name = this.host.agentName(agentId);
       return { agentId, ...(name !== undefined ? { name } : {}) };
@@ -722,10 +736,22 @@ export class Waits {
       };
     });
     const { listed } = WAIT_LIMITS;
+    const { next, estimate } = this.lineOf(waits, board);
     return {
       holders: holders.slice(0, listed), moreHolders: Math.max(0, holders.length - listed),
       waiters: waiters.slice(0, listed), moreWaiters: Math.max(0, waiters.length - listed),
+      ...(next !== undefined ? { next: called(next) } : {}), ...(estimate ? { estimate } : {}),
     };
+  }
+
+  /** For the first of these waits that has a place: which agent goes first of those in line for the same, and when it may be served itself. */
+  private lineOf(waits: WaitRecord[], board: Board): { next?: string; estimate?: WaitEstimate } {
+    const places = this.host.places(board.waits, (w) => board.blockers(w));
+    const own = waits.find((w) => places.get(w.id)?.place !== undefined);
+    if (!own) return {};
+    let first = own.id;
+    for (let ahead = places.get(first)?.behind; ahead !== undefined; ahead = places.get(first)?.behind) first = ahead; // each is older than the one before
+    return { next: board.waits.find((w) => w.id === first)?.agentId, estimate: places.get(own.id)!.estimate };
   }
 
   /** Records how an attempt went. `dropped`: the notice is gone or did not ask, for example because the address was changed meanwhile. */
@@ -856,6 +882,54 @@ function sameStart(a: PathPattern, b: PathPattern): boolean {
   const [short, long] = a.literalPrefix.length < b.literalPrefix.length ? [a.literalPrefix, b.literalPrefix] : [b.literalPrefix, a.literalPrefix];
   for (let i = short.length - 1; i >= 0; i--) if (short[i] !== long[i]) return false; // names differ at the end more often
   return true;
+}
+
+// ----- When a wait may be served (docs/design.md "How long a wait may take"). Only to be shown: no rule reads it. -----
+
+/**
+ * What holders said about when they will be done: the last of them, and the first, from which on it is not known any more
+ * unless that one is done. Undefined: there are none.
+ */
+export type Finish = { at: number; goodUntil: number } | { unknown: "no_finish_time" | "overdue" } | undefined;
+
+/** Both must be over. What is not known of one is not known of both. */
+export function later(a: Finish, b: Finish): Finish {
+  if (!a || !b) return a ?? b;
+  if ("unknown" in a) return "unknown" in b && b.unknown === "overdue" ? b : a;
+  if ("unknown" in b) return b;
+  return { at: Math.max(a.at, b.at), goodUntil: Math.min(a.goodUntil, b.goodUntil) };
+}
+
+/** The last moment that a date can have. Clients could once store any number as a finish time. */
+const LAST_DATE = 8.64e15;
+
+export function finishOf(leases: Lease[], now: number): Finish {
+  let all: Finish;
+  for (const { etaAt } of leases) {
+    if (etaAt === undefined || !(etaAt <= LAST_DATE)) all = later(all, { unknown: "no_finish_time" });
+    else all = later(all, etaAt < now ? { unknown: "overdue" } : { at: etaAt, goodUntil: etaAt });
+  }
+  return all;
+}
+
+/**
+ * What waits ahead mean for one behind them. `finish`: when they may be served themselves. For one file or one named resource,
+ * that is the earliest that the one behind can be. A large wait lets others pass before that: once it is `keepsAllUntilMs`
+ * old, and while it is less than `keepsAllAfterMs` old at any moment. `oldest`, `youngest`: when the waits began.
+ */
+export function through({ finish, oneThing, oldest, youngest }: { finish: Finish; oneThing: boolean; oldest: number; youngest: number }, now: number): Finish {
+  if (!finish || "unknown" in finish || oneThing) return finish;
+  if (now - youngest < WAIT_LIMITS.keepsAllAfterMs) return undefined;
+  const at = Math.min(finish.at, oldest + WAIT_LIMITS.keepsAllUntilMs);
+  return { at, goodUntil: Math.min(finish.goodUntil, at) };
+}
+
+/** As a reader gets it. `notBefore`: it can be later although every holder keeps its word. */
+export function estimateOf(finish: Finish, notBefore: boolean): WaitEstimate {
+  if (!finish) return { unknown: "others_first" };
+  if ("unknown" in finish) return { unknown: finish.unknown };
+  const { at, goodUntil } = finish;
+  return { at, ...(notBefore ? { notBefore } : {}), ...(goodUntil < at ? { goodUntil } : {}) };
 }
 
 /** How many of these waits each notice has. */

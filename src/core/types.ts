@@ -802,12 +802,45 @@ export type WaitReply =
       pingAt?: number;
       /** A message about what blocks this wait was delivered then. It can be before `since`: the wait joined an open notice. */
       notifiedAt?: number;
+      /** When it may be served (WaitEstimate), counted from the reply. Absent: nothing is in its way any more, or a fault. */
+      estimate?: { inMs: number; notBefore?: true } | { unknown: WaitUnknown };
     }
   /** The claim was answered as usual, but the wait is not on record: too many already, or a fault. Nobody will be told. */
   | { notRecorded: WaitNotRecorded };
 
 /** `agent_limit` and `workspace_limit`: too many open waits, or too many keys in them (docs/design.md "Waiting limits"). */
 export type WaitNotRecorded = "agent_limit" | "workspace_limit" | "error";
+
+/**
+ * When a wait may be served, from what the holders in its way said about when they will be done (docs/design.md "How long a
+ * wait may take"). To be read by people and agents: no rule reads it.
+ */
+export type WaitEstimate =
+  | {
+      /** Service time. */
+      at: number;
+      /** It can be later, however good the holders' word is: others go first and do not say how long they need, or can get in between. */
+      notBefore?: true;
+      /** From then on it is not known any more: a holder that it counts on is overdue. Absent: that is `at`. */
+      goodUntil?: number;
+    }
+  | { unknown: WaitUnknown };
+
+/**
+ * Why nobody can say when a wait is served. `no_finish_time`, `overdue`: a holder that it waits for, itself or through those
+ * ahead of it, gave no finish time or is past it. `others_first`: only those ahead of it are in its way, and they do not
+ * say how long they need.
+ */
+export type WaitUnknown = "no_finish_time" | "overdue" | "others_first";
+
+/** Something that nobody holds, and that others cannot have because it is kept for the first in line (docs/design.md "The queue"). */
+export interface KeptKey {
+  key: string;
+  waitId: string;
+  agentId: string;
+  /** Then it is no longer kept for that agent, unless it asks again before. */
+  until: number;
+}
 
 /** An open wait, as `GET state` lists it. */
 export interface WaitView {
@@ -831,6 +864,21 @@ export interface WaitView {
   notifiedAt?: number;
   /** Other agents' live leases in its way now, on any of its keys, in acquisition order. Empty: nobody has them, though an older wait may go first. */
   blockedBy: { leaseId: string; agentId: string; key: string; mode: LeaseMode }[];
+  /** Its place in line: how many waits go first, plus one. Absent: it has none now, or the queue is off. */
+  place?: number;
+  /**
+   * Why it has no place although the queue is on. `quiet`: its agent has not asked for a while. `refused`: a claim for it
+   * would be refused for another reason than a conflict, for example because its agent holds something that comes later.
+   */
+  noPlace?: "quiet" | "refused";
+  /** Until then it has a place without asking again. */
+  freshUntil: number;
+  /** It is its turn: nothing is in its way, and it gets its keys when it next asks. */
+  next?: true;
+  /** Of the waits that go first, the id of the oldest. */
+  behind?: string;
+  /** Absent if nothing is in its way, or if it has no place although the queue is on. */
+  estimate?: WaitEstimate;
 }
 
 /**
@@ -868,6 +916,10 @@ export interface WaitNotice {
   /** ping: who is waiting, longest first. resolved: who was, in the order they stopped. */
   waiters: NoticeWaiter[];
   moreWaiters: number;
+  /** Only in a ping: who goes first of those in line for what the first of `waiters` waits for, itself included. Absent if none has a place. */
+  next?: { agentId: string; name?: string };
+  /** Only with `next`: when the first of `waiters` may be served. */
+  estimate?: WaitEstimate;
   /** The dashboard, if the address was set with a link to it. */
   dashboardUrl?: string;
 }

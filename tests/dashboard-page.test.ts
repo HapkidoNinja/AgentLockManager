@@ -60,11 +60,13 @@ function runPage(html: string) {
     node: (id: string) => byId.get(id)!,
     /** What the page's one-second and one-minute timers do. */
     tick: () => timers.forEach((fn) => fn()),
-    /** By resource key, then by holder: the lines under that holder's chip. */
+    /** By resource key: the lines of those that wait, in order. */
     waiters: () => Object.fromEntries(byId.get("resources")!.children.map((tr) => [
       tr.children[2].textContent,
-      tr.children[3].children.map((holder) => holder.children[1]?.children.map((li) => li.textContent) ?? []),
+      tr.children[3].children.filter((c) => c.className === "waiters").flatMap((ul) => ul.children.map((li) => li.textContent)),
     ])),
+    /** By resource key: what is there besides those lines, which is its holders, or that it is free. */
+    holders: () => Object.fromEntries(byId.get("resources")!.children.map((tr) => [tr.children[2].textContent, tr.children[3].children.filter((c) => c.className !== "waiters").map((c) => c.textContent)])),
   };
 }
 
@@ -426,19 +428,19 @@ describe("dashboard page: waiting agents (issue 114)", () => {
     return { ...p, now, lease, wait, send };
   }
 
-  it("lists each waiter under the holder's lease, oldest first, with the key, purpose, age and notice", async () => {
+  it("lists each waiter under the holders, oldest first, with the key, purpose, age and notice", async () => {
     const p = await page();
     p.send([p.lease("l1", "h1", "db")], [
       p.wait("w1", "db", ["l1"], { since: p.now - 200 * SEC, purpose: wrap("<b>add</b> a column"), notifiedAt: p.now - 30 * SEC }),
       p.wait("w2", "db", ["l1"], { mode: "shared" }),
     ]);
-    const [[first, second]] = p.waiters().db;
+    const [first, second] = p.waiters().db;
     // Names and purposes are agent text: they appear as written, as text (the fake DOM refuses HTML).
     expect(first).toContain("<img src=x onerror=alert(1)> (w1) waits for db (exclusive)");
     expect(first).toContain("<b>add</b> a column");
     expect(first).toContain("waiting 3m 20s · person notified 30s ago");
     expect(second).toContain("south (w2) waits for db (shared) · waiting 1m 30s · no person notified");
-    expect(p.waiters().db[0]).toHaveLength(2);
+    expect(p.waiters().db).toHaveLength(2);
   });
 
   it("shows one wait under every lease that blocks it, with the key that was asked for", async () => {
@@ -446,38 +448,37 @@ describe("dashboard page: waiting agents (issue 114)", () => {
     const leases = [p.lease("l1", "h1", "path:src/a.ts"), p.lease("l2", "h2", "path:src/b.ts"), p.lease("l3", "h2", "path:docs/x.md")];
     p.send(leases, [p.wait("w1", "path:src/", ["l1", "l2"])]);
     const shown = p.waiters();
-    expect(shown["path:src/a.ts"][0][0]).toContain("waits for path:src/ (exclusive)");
-    expect(shown["path:src/b.ts"][0][0]).toContain("waits for path:src/ (exclusive)");
-    expect(shown["path:docs/x.md"]).toEqual([[]]);
+    expect(shown["path:src/a.ts"][0]).toContain("waits for path:src/ (exclusive)");
+    expect(shown["path:src/b.ts"][0]).toContain("waits for path:src/ (exclusive)");
+    expect(shown["path:docs/x.md"]).toEqual([]);
   });
 
   it("shows every key of a wait for several, up to five, under each lease in its way (docs/issues/013)", async () => {
     const p = await page();
     const keys = ["path:docs/a.md", "path:docs/x\u00ADb.md", "db"];
     p.send([p.lease("l1", "h1", "path:docs/"), p.lease("l2", "h2", "db")], [p.wait("w1", "db", ["l1", "l2"], { keys })]);
-    for (const key of ["path:docs/", "db"]) expect(p.waiters()[key][0][0]).toContain("waits for path:docs/a.md, path:docs/x<U+00AD>b.md (hidden characters shown as codes), db (exclusive) · waiting 1m 30s");
+    for (const key of ["path:docs/", "db"]) expect(p.waiters()[key][0]).toContain("waits for path:docs/a.md, path:docs/x<U+00AD>b.md (hidden characters shown as codes), db (exclusive) · waiting 1m 30s");
     const many = Array.from({ length: 7 }, (_, i) => `k${i}`);
     p.send([p.lease("l2", "h2", "k6")], [p.wait("w1", "k6", ["l2"], { keys: many })]);
-    expect(p.waiters().k6[0][0]).toContain("waits for k0, k1, k2, k3, k4 and 2 more (exclusive)");
+    expect(p.waiters().k6[0]).toContain("waits for k0, k1, k2, k3, k4 and 2 more (exclusive)");
   });
 
-  it("puts a waiter under the lease in its way only, when two agents share a resource", async () => {
+  it("names only the holder that is in the way, when two agents share a resource", async () => {
     const p = await page();
     p.send([p.lease("l1", "h1", "db", { mode: "shared" }), p.lease("l2", "h2", "db", { mode: "shared" })], [p.wait("w1", "db", ["l2"])]);
-    const [one, two] = p.waiters().db;
-    expect(one).toEqual([]);
-    expect(two).toHaveLength(1);
+    expect(p.waiters().db).toHaveLength(1);
+    expect(p.waiters().db[0]).toMatch(/in its way: north \(h2\) on db$/);
   });
 
   it("adds and removes rows as frames arrive, and drops a lapsed wait or holder between them", async () => {
     const p = await page();
     const leases = [p.lease("l1", "h1", "db")];
     p.send(leases, []);
-    expect(p.waiters().db).toEqual([[]]);
+    expect(p.waiters().db).toEqual([]);
     p.send(leases, [p.wait("w1", "db", ["l1"])]);
-    expect(p.waiters().db[0]).toHaveLength(1);
+    expect(p.waiters().db).toHaveLength(1);
     p.send(leases, []);
-    expect(p.waiters().db).toEqual([[]]);
+    expect(p.waiters().db).toEqual([]);
 
     // Nothing arrives, but the wait's time passes. So does a lease's: it blocks nobody then.
     // w2's own time is far off, so only the lease's lapse can hide it.
@@ -485,11 +486,11 @@ describe("dashboard page: waiting agents (issue 114)", () => {
     vi.useFakeTimers({ now: p.now + 61 * SEC, toFake: ["Date"] });
     try {
       p.tick();
-      expect(p.waiters().db[0]).toHaveLength(1);
-      expect(p.waiters().db[0][0]).toContain("south (w2)");
+      expect(p.waiters().db).toHaveLength(1);
+      expect(p.waiters().db[0]).toContain("south (w2)");
       vi.setSystemTime(p.now + 901 * SEC);
       p.tick();
-      expect(p.waiters().db).toEqual([[]]);
+      expect(p.waiters().db).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
@@ -498,6 +499,104 @@ describe("dashboard page: waiting agents (issue 114)", () => {
   it("shows a wait with nothing in its way under no lease", async () => {
     const p = await page();
     p.send([p.lease("l1", "h1", "db")], [p.wait("w1", "docs", [])]);
-    expect(p.waiters().db).toEqual([[]]);
+    expect(p.waiters().db).toEqual([]);
+  });
+
+  describe("the line (issue 014)", () => {
+    /** The place that the service gives: how many go first, and the first of them. */
+    const place = (n: number, more: object = {}) => ({ place: n, freshUntil: Date.now() + 120 * SEC, ...more });
+    const time = (ms: number) => new Date(ms).toLocaleTimeString();
+    const resources = (...keys: string[]) => ({ resources: keys.map((key) => ({ key, rank: 0 })) });
+
+    it("shows each one's place, what is in its way and when it may be served, in the order in which they go", async () => {
+      const p = await page();
+      const lease = p.lease("l1", "h1", "db", { grantedAt: p.now - 65 * SEC, etaAt: p.now + 750 * SEC });
+      p.send([lease], [
+        p.wait("h2", "db", ["l1"], { noPlace: "quiet", freshUntil: p.now - SEC, askedAt: p.now - 150 * SEC }),
+        p.wait("w1", "db", ["l1"], place(1, { estimate: { at: p.now + 750 * SEC } })),
+        p.wait("w2", "db", ["l1"], place(4, { behind: "wait-w1-db", estimate: { at: p.now + 750 * SEC, notBefore: true } })),
+      ]);
+      expect(p.holders().db[0]).toMatch(/^east \(h1\) · exclusive · fence #1 · held 1m \ds · .* · ETA in 12m \d+s$/);
+      const [first, second, quiet] = p.waiters().db;
+      expect(first).toMatch(/^place 1 in line · <img src=x onerror=alert\(1\)> \(w1\) waits for db/);
+      expect(first).toMatch(new RegExp(`in its way: east \\(h1\\) on dbexpected about ${time(p.now + 750 * SEC)} \\(in 12m \\d+s\\)$`));
+      expect(second).toMatch(/^place 4 in line · south/);
+      expect(second).toMatch(new RegExp(`in its way: east \\(h1\\) on db; behind <img src=x onerror=alert\\(1\\)> \\(w1\\) and 2 morenot before about ${time(p.now + 750 * SEC)}`));
+      expect(quiet).toMatch(/^no place in line until it asks again: last asked 2m \d+s ago · north \(h2\)/);
+      expect(quiet).not.toMatch(/expected|not before|behind|not known/);
+      expect(p.waiters().db).toHaveLength(3);
+    });
+
+    it("says for whom a free resource is kept, and until when, and who has its turn", async () => {
+      const p = await page();
+      const free = (more: object) => p.frame({ type: "snapshot", serverTime: Date.now(), events: [], refusals: [], reachability, leases: [], ...resources("db"), ...more });
+      const waits = [p.wait("w1", "db", [], place(2, { behind: "wait-w2-db", estimate: { unknown: "others_first" } })), p.wait("w2", "db", [], place(1, { next: true }))];
+      free({ waits, kept: [{ key: "db", waitId: "wait-w2-db", agentId: "w2", until: p.now + 90 * SEC }] });
+      expect(p.holders().db).toEqual([expect.stringMatching(new RegExp(`^free, but kept for south \\(w2\\) until ${time(p.now + 90 * SEC)} \\(in 1m \\d+s\\)$`))]);
+      const [first, second] = p.waiters().db;
+      expect(first).toMatch(/^next: gets it when it asks again · south \(w2\)/);
+      expect(second).toMatch(/^place 2 in line · .*behind south \(w2\)when is not known: those that go first do not say how long they need$/);
+      // Its time passes and no frame comes: it is not kept for that agent any more.
+      vi.useFakeTimers({ now: p.now + 91 * SEC, toFake: ["Date"] });
+      try {
+        p.tick();
+        expect(p.holders().db).toEqual(["free"]);
+      } finally {
+        vi.useRealTimers();
+      }
+      free({ waits: [] });
+      expect(p.holders().db).toEqual(["free"]);
+    });
+
+    it("shows no place, order or keeper while the queue is off", async () => {
+      const p = await page();
+      p.send([p.lease("l1", "h1", "db")], [p.wait("w1", "db", ["l1"], { freshUntil: p.now - SEC, estimate: { at: p.now + 60 * SEC, notBefore: true } })]);
+      expect(p.waiters().db[0]).toMatch(/^<img src=x onerror=alert\(1\)> \(w1\) waits for db/);
+      expect(p.waiters().db[0]).toContain("not before about");
+      p.frame({ type: "events", serverTime: Date.now(), events: [], reachability, leases: [], ...resources("db"), waits: [p.wait("w1", "db", [], { freshUntil: p.now + 100 * SEC })] });
+      expect([p.holders().db, p.waiters().db.length]).toEqual([["free"], 1]);
+      expect(p.waiters().db[0]).not.toMatch(/place|next|kept/);
+    });
+
+    it("never shows a time that has passed, or one that a late holder has made useless", async () => {
+      const p = await page();
+      const lease = p.lease("l1", "h1", "db");
+      const said = (estimate: object) => { p.send([lease], [p.wait("w1", "db", ["l1"], place(1, { estimate }))]); return p.waiters().db[0].split("on db")[1]; };
+      expect(said({ unknown: "no_finish_time" })).toBe("when is not known: a holder did not say when it will be done");
+      expect(said({ unknown: "overdue" })).toBe("when is not known: a holder is overdue");
+      expect(said({ unknown: "something new" })).toBe("when is not known: a holder did not say");
+      expect(said({ at: p.now - SEC })).toBe("when is not known: a holder is overdue");
+      expect(said({ at: p.now + 60 * SEC, goodUntil: p.now - SEC })).toBe("when is not known: a holder is overdue");
+      expect(said({ at: p.now + 60 * SEC, goodUntil: p.now + 30 * SEC })).toMatch(/^expected about/);
+      // The same between frames.
+      vi.useFakeTimers({ now: p.now + 31 * SEC, toFake: ["Date"] });
+      try {
+        p.tick();
+        expect(p.waiters().db[0]).toMatch(/when is not known: a holder is overdue$/);
+        vi.setSystemTime(p.now + 125 * SEC); // it did not ask for two minutes
+        p.tick();
+        expect(p.waiters().db[0]).toMatch(/^no place in line until it asks again/);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("names the first few of many that are in the way, and says why a claim would be refused", async () => {
+      const p = await page();
+      const leases = [1, 2, 3, 4, 5].map((n) => p.lease(`l${n}`, "h1", `path:src/${n}\u00AD.ts`));
+      p.send(leases, [p.wait("w1", "path:src/", leases.map((l) => l.id), { noPlace: "refused", freshUntil: p.now + 100 * SEC })]);
+      const [line] = Object.values(p.waiters())[0];
+      expect(line).toMatch(/^no place in line: a claim would be refused, for example because of what it holds/);
+      expect(line).toContain("in its way: east (h1) on path:src/1<U+00AD>.ts (hidden characters shown as codes), east (h1) on path:src/2");
+      expect(line).toMatch(/ and 2 more$/);
+    });
+
+    it("puts a row that is there only for those that wait in the list, and not among what agents hold", async () => {
+      const p = await page();
+      p.frame({ type: "snapshot", serverTime: Date.now(), events: [], refusals: [], reachability, leases: [p.lease("l1", "h1", "zz")], waits: [p.wait("w1", "path:src/a.ts", [], place(1, { next: true }))], resources: [{ key: "path:src/a.ts", rank: 0, waited: true }, { key: "zz", rank: 5 }], kept: [{ key: "path:src/a.ts", waitId: "wait-w1-path:src/a.ts", agentId: "w1", until: p.now + 60 * SEC }] });
+      expect(p.holders()["path:src/a.ts"][0]).toContain("free, but kept for <img src=x onerror=alert(1)> (w1)");
+      expect(p.rows("grid-head")[0]).toEqual(["Agent", "2. zz"]);
+      expect(p.rows("grid-body")[0]).toEqual(["east (h1)", "#1"]);
+    });
   });
 });

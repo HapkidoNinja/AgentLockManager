@@ -1078,10 +1078,34 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
     };
     const openClaims = (): Asked[] => there().flatMap((x) => (x.pos < x.steps.length ? [{ agentId: x.id, ...x.steps[x.pos] }] : []));
 
+    /** Holds the line, as everyone sees it (docs/issues/014), against the rules. */
+    const look = (should: ReturnType<typeof rules>) => {
+      const { waits, kept = [] } = engine.state();
+      const on = engine.settings().waitQueue === "on";
+      const counting = new Map(should.counting.map((q) => [q.id, q]));
+      for (const seen of waits) {
+        const q = counting.get(seen.id);
+        if (seen.place !== (q && q.behind.length + 1)) say(`shown: place ${seen.place}, and not ${q && q.behind.length + 1}`);
+        if ((seen.next === true) !== (q?.way.length === 0)) say("shown: wrong about whose turn it is");
+        if (seen.behind !== q?.behind[0]?.id) say("shown: behind the wrong wait");
+        if ((seen.noPlace !== undefined) !== (on && !q)) say("shown: wrong about who has no place");
+        if ((seen.noPlace === "quiet") !== (on && clock.now >= seen.askedAt + 2 * MIN)) say("shown: wrong about who is quiet");
+        if ((seen.estimate === undefined) !== (on ? !q || q.way.length === 0 : seen.blockedBy.length === 0)) say("shown: an estimate too many or too few");
+      }
+      const free = pool.filter((key) => !store.allLeases().some((l) => !l.escalation && l.heartbeatAt + l.ttlMs > clock.now && should.overlap(l.key, key)));
+      for (const key of pool) {
+        const first = free.includes(key) ? should.counting.find((q) => q.keys.some((k) => should.overlap(k, key)) && should.kept(q, { keys: [key], mode: "exclusive" }).length > 0) : undefined;
+        const shown = kept.find((k) => k.key === key);
+        if (shown || store.getResource(key) || waits.some((o) => w.keysOf(o).includes(key))) if (shown?.waitId !== first?.id) say(`shown: ${key} is kept for ${shown?.agentId}, and not ${first?.agentId}`);
+        if (first) count("shown as kept");
+      }
+    };
+
     /** Asks, and holds the answer against the rules. */
     const ask = (x: Walker, want: Want, declares = x.declares): Reply => {
       const [should, asked] = [rules(w), { agentId: x.id, ...want }];
       const { leases: inTheWay, ahead, older, wanted, place } = should.of(asked);
+      look(should);
       const had = should.held(x.id);
       const line = (q: (typeof should.counting)[number]): typeof should.counting => q.behind.flatMap((y) => [y, ...line(y)]);
       for (const q of should.counting) {
@@ -1214,9 +1238,9 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       switch (random(260)) {
         case 0:
         case 1: {
-          const before = [leases(), JSON.stringify(w.waits())];
+          const before = [leases(), JSON.stringify(store.listWaits())];
           engine.updateSettings({ waitQueue: engine.settings().waitQueue === "on" ? "off" : "on" });
-          if (leases() !== before[0] || JSON.stringify(w.waits()) !== before[1]) say("rule: the setting changed a lease or a wait");
+          if (leases() !== before[0] || JSON.stringify(store.listWaits()) !== before[1]) say("rule: the setting changed a lease or a wait");
           return count("switched");
         }
         case 2:
@@ -1279,7 +1303,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
         for (const [what, n] of Object.entries(seen)) total[what] = (total[what] ?? 0) + n;
       }
       // It did exercise them. The rare ones only show in many runs.
-      const often = ["granted", "conflict", "kept for others", "rank_violation", "quiet", "part of a batch", "impossible", "withdrawn"];
+      const often = ["granted", "conflict", "kept for others", "rank_violation", "quiet", "part of a batch", "impossible", "withdrawn", "shown as kept"];
       const rare = ["passed", "not needed yet", "not kept any more", "not behind an old large one", "escalated", "upgrade_conflict", "crash", "takeover", "sign-off", "switched", "rank", "modes", "revoked", "restored", "escalation granted", "escalation pending"];
       for (const what of runs.walks >= 40 ? [...often, ...rare] : often) expect(total[what] ?? 0, what).toBeGreaterThan(0);
     }, 120_000);
@@ -1311,7 +1335,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
       w.clock.now += SEC;
       w.ask(c, "zz");
       w.release(a);
-      const all = () => [w.store.allLeases(), w.waits()];
+      const all = () => [w.store.allLeases(), w.store.listWaits()];
       const before = all();
       expect(behindOf(w.ask(c, "zz"))).toEqual([b]);
       w.engine.updateSettings({ waitQueue: "off" });

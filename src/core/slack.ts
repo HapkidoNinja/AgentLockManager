@@ -8,7 +8,7 @@
 
 import { cutText, isBlank, markedKey, visibleText } from "./limits";
 import { isLoopbackHost, probeUrlProblem } from "./probes";
-import type { NoticeHolder, NoticeWaiter, WaitNotice } from "./types";
+import type { NoticeHolder, NoticeWaiter, WaitEstimate, WaitNotice, WaitUnknown } from "./types";
 
 export const SLACK_HOST = "hooks.slack.com";
 
@@ -68,13 +68,15 @@ function ping(n: WaitNotice): Line[] {
   const [first, ...others] = n.waiters.slice(0, SLACK_LIMITS.listed);
   if (!first) return [[bold("An agent is waiting for "), ...quoteKey(n.key)]];
   const holders = n.holders.slice(0, SLACK_LIMITS.listed);
-  const call = namer([first, ...others, ...holders, ...[first, ...others].flatMap((w) => w.keptFor ?? [])]);
+  const call = namer([first, ...others, ...holders, ...[first, ...others].flatMap((w) => w.keptFor ?? []), ...(n.next ? [n.next] : [])]);
   // An agent can have several waits, and whose the left out ones are is not known.
   const besides = new Set(n.waiters.map((w) => w.agentId)).size - 1;
   const waited = lasted(first.waitedMs);
   const alone = n.holders.length + n.moreHolders === 1;
   const kept = first.keptFor;
   const nobody = n.holders.length === 0;
+  // Not if it is the only one that waits, or if the line before says that the key is kept for it.
+  const next = n.next && (besides > 0 || n.next.agentId !== first.agentId) && n.next.agentId !== kept?.agentId ? n.next : undefined;
   return [
     [...call(first), bold(besides > 0 ? ` and ${n.moreWaiters > 0 ? "at least " : ""}${besides} ${besides > 1 ? "others" : "other"} have waited up to ${waited} for ` : ` has waited ${waited} for `), ...quoteKey(first.key), ...more(first, bold)],
     ...(kept ? [[...(nobody ? [say("Nobody has ")] : []), ...quoteKey(kept.key, SLACK_LIMITS.text), say(nobody ? ", but it is kept for " : " is kept for "), ...call(kept), say(`, which has waited ${lasted(kept.waitedMs)}.`)]] : []),
@@ -85,6 +87,9 @@ function ping(n: WaitNotice): Line[] {
       return alone ? [state, [...call(h), say(" is doing: "), ...doing]] : [[...state, say(" Doing: "), ...doing]];
     }),
     ...rest(n.holders.length + n.moreHolders, "lease"),
+    ...(next ? [[say("Next in line: "), ...call(next), say(".")]] : []),
+    // Of one holder, its own line says it, or that its lease ends.
+    ...(n.estimate && !(alone && (holders[0]?.silent || holders[0]?.etaAt !== undefined)) ? [turn(call(first), n.estimate, n.at)] : []),
     ...(first.purpose === undefined ? [] : [[...call(first), say(` needs ${first.moreKeys ? "them" : "it"} for: `), ...quote(first.purpose, SLACK_LIMITS.text)]]),
     ...others.map((w): Line => [
       ...call(w), say(` has waited ${lasted(w.waitedMs)}`),
@@ -102,6 +107,20 @@ function contact(h: NoticeHolder, now: number, alone: boolean): string {
   if (!h.silent) return `${heard === undefined ? "." : ` and was active ${heard} ago.`}${estimate(h, now)}`;
   const ends = Number.isFinite(h.leaseEndsAt) ? ` ${alone ? "It frees up" : "Its lease ends"} in ${lasted(h.leaseEndsAt - now)}.` : "";
   return ` but has ${heard === undefined ? "gone silent" : `been silent for ${heard}`}.${ends}`;
+}
+
+/** Why nobody knows when an agent gets its turn, for a person to read. The dashboard says the same. */
+export const NOT_KNOWN: Record<WaitUnknown, string> = {
+  no_finish_time: "a holder did not say when it will be done",
+  overdue: "a holder is overdue",
+  others_first: "those that go first do not say how long they need",
+};
+
+/** When the first of the waiting agents may be served, as far as the holders said when they will be done. */
+function turn(who: Line, estimate: WaitEstimate, now: number): Line {
+  const why = "unknown" in estimate ? estimate.unknown : Math.min(estimate.at, estimate.goodUntil ?? estimate.at) < now ? "overdue" : undefined;
+  if (why || "unknown" in estimate) return [say("When "), ...who, say(` gets its turn is not known: ${NOT_KNOWN[why!]}.`)];
+  return [...who, say(` can expect its turn ${estimate.notBefore ? "not before" : "in"} about ${lasted(estimate.at - now)}${estimate.notBefore ? " from now" : ""}, by what the holders said.`)];
 }
 
 /** What the holder itself said about when it will be done. Not used for a silent one: then the end of its lease is what counts. */

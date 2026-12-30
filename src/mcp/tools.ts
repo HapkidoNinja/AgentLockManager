@@ -91,6 +91,7 @@ const MAX_BATCH = MAX_BATCH_KEYS;
 const WAIT_RULE =
   "If you will keep trying after a `conflict`, pass `wait`: you then have a place in line, others see that you wait, and a person may be told. " +
   "The `conflict` carries `wait.id`, and `wait.place`: at 1 you go next (absent: this workspace has no line, and whoever claims first gets it). " +
+  "`wait.estimate`: when you may get it, from what the holders said: `inMs` from now (with `notBefore`, at the earliest), or `unknown` and why. It promises nothing. " +
   "While you wait, claim the same key and mode again, with `wait` and no `nonce`, about once a minute. Nobody calls you: you get the resource by asking when it is your turn. " +
   `After ${WAIT_LIMITS.freshMs / 60_000} minutes without asking, others go first until you ask again. After ${WAIT_LIMITS.lapseMs / 60_000}, the wait lapses and your place is lost. \`heartbeat\` does not keep a wait alive. ` +
   "If you stop before `granted`, call `withdraw_wait`: the resource is kept from others for you. " +
@@ -412,6 +413,7 @@ export const TOOLS = [
     description:
       "Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose), and `escalation` when a workspace escalation is live. " +
       "`waits`: agents that said they are waiting, for `key`, or for all of `keys` if it is there. `blockedBy` names the leases in each one's way: if one is yours, others need what you hold. If it is empty, nobody has it, and that agent, or one that has waited longer, goes first. " +
+      "`place`: its place in line, or `noPlace` and why it has none now. `kept`: what nobody holds, but is kept until then for the agent named. `estimate`: when a wait may be served, as in a `conflict`, but as a time `at`. " +
       "`etaAt`: when a holder expects to be done, by its own estimate; compare it with `serverTime`. " +
       `${DATA_RULE}`,
     inputSchema: z.object({}),

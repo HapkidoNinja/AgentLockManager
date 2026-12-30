@@ -8,6 +8,7 @@
 //   alm sort path:README.md path:docs/design.md           the keys in the service's acquisition order
 //   alm heartbeat [--eta 10m] | release <leaseId> | takeover <leaseId> [--probe-confirmed-free]
 //   alm state | ledger [--since N]
+//   alm line                                              who waits, in the order in which they go
 //   alm agents [<agentId>]                                who is active, quiet, dark, unseen or signed off
 //   alm sign-off [<leaseId>...]                           done for now; releases the leases named, and no other
 //   alm metrics [--days N]                                pilot metrics per week (admin token)
@@ -29,7 +30,7 @@
 import { DOCTOR_CHECKS, formatDoctor, runDoctor } from "./doctor.ts";
 import { runPreToolUseHook, runSessionEndHook } from "./hook.ts";
 import { markedKey, visibleJson } from "../core/visible.ts";
-import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type BatchClaimResult, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseHolder, type LeaseMode, type RefusalReason, type TakeoverResult, type WaitNotRecorded } from "./client.ts";
+import { AlmClient, AlmError, AlmNetworkError, EscalationDeniedError, InvalidInputError, LeaseDeniedError, LeaseLostError, PayloadTooLargeError, RateLimitedError, type BatchClaimResult, type ClaimOptions, type ClaimResult, type EscalationResult, type FenceValidation, type LeaseHolder, type LeaseMode, type RefusalReason, type TakeoverResult, type WaitNotRecorded, type WaitReply, type WaitUnknown, type WaitView } from "./client.ts";
 
 export interface CliIo {
   env: Record<string, string | undefined>;
@@ -60,6 +61,7 @@ Usage:
   alm release <leaseId>
   alm takeover <leaseId> [--probe-confirmed-free]
   alm state
+  alm line
   alm ledger [--since N]
   alm agents [<agentId>]
   alm sign-off [<leaseId>...]
@@ -75,7 +77,10 @@ With "-- command", claim holds the lease while the command runs, heartbeats in t
 and releases afterwards. The command gets ALM_RESOURCE_KEY, ALM_LEASE_ID and ALM_FENCING_TOKEN.
 --wait keeps asking while the key is held, and tells the service that you are waiting: others see it
 in state, and a person may be told. It is withdrawn when the time is up or on Ctrl-C. --ping-after
-is how long you may be kept waiting before that (the workspace's setting when left out).
+is how long you may be kept waiting before that (the workspace's setting when left out). Your place
+in line, and when you may be served, is printed on stderr when it changes.
+line lists the agents that wait, in the order in which they go: how long each has waited, what is in
+its way, and when it may be served, as far as the holders said when they will be done.
 --eta is how much longer you expect to need, for agents that wait for you. It is only an estimate:
 it never ends a lease. heartbeat --eta changes it, for all your leases; one that cannot be used
 is ignored, with a note on stderr, and the leases are refreshed all the same.
@@ -228,12 +233,18 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
         const waitMs = wait ? parseDuration(wait) : undefined;
         const pingAfter = str(p.flags.get("ping-after"));
         if (pingAfter !== undefined && !waitMs) throw new UsageError("--ping-after needs --wait: without it no wait is declared.");
+        let place: number | undefined;
         // The service checks the bounds of the ping limit.
         const waiting = {
           waitMs,
           pingAfterMs: pingAfter === undefined ? undefined : parseDuration(pingAfter),
           signal: io.signal,
           onNotified: () => io.stderr(`alm: a person was notified about what is blocking ${batch ? "these keys" : key}\n`),
+          onWaiting: (wait: Extract<WaitReply, { id: string }>) => {
+            if (wait.place === undefined || wait.place === place) return;
+            place = wait.place;
+            io.stderr(`alm: waiting for ${batch ? "these keys" : key}: place ${place} in line${wait.estimate ? `, ${chance(wait.estimate)}` : ""}\n`);
+          },
           onNotRecorded: (reason: WaitNotRecorded) =>
             io.stderr(`alm: your wait for ${batch ? "these keys" : key} is not on record, so it has no place in line, and nobody sees it or is told: ${NOT_RECORDED[reason] ?? "the service gave no known reason"}. alm keeps asking until the time is up.\n`),
         };
@@ -315,6 +326,10 @@ export async function runCli(argv: string[], given: CliIo): Promise<number> {
       }
       case "state":
         out(await client.state(io.signal));
+        return 0;
+      case "line":
+        if (p.positional.length > 0) throw new UsageError("line takes no arguments.");
+        io.stdout(readable(describeLine(await client.state(io.signal))));
         return 0;
       case "ledger":
         out(await client.ledger(Number(str(p.flags.get("since")) ?? 0), io.signal));
@@ -490,7 +505,7 @@ function describeDenied(error: LeaseDeniedError): string {
 }
 
 /** What a holder said about when it will be done, as of the reply. Empty if it said nothing, or the service is older. */
-function finish({ etaInMs }: LeaseHolder): string {
+function finish({ etaInMs }: Pick<LeaseHolder, "etaInMs">): string {
   if (typeof etaInMs !== "number") return "";
   const time = timeOf(etaInMs);
   return etaInMs >= 0 ? ` (expects to be done in ${time})` : ` (overdue: expected to be done ${time} ago)`;
@@ -509,6 +524,47 @@ function describeConflict({ holders, ahead = [], moreAhead = 0 }: Extract<ClaimR
   if (count === 0) return "conflict";
   const [first] = ahead;
   return `free, but kept for ${first.agentId}, which has waited ${timeOf(first.waitedMs)} for ${first.key}${count > 1 ? `; then ${others(count - 1)}` : ""}`;
+}
+
+const NOT_KNOWN: Record<WaitUnknown, string> = {
+  no_finish_time: "a holder did not say when it will be done",
+  overdue: "a holder is overdue",
+  others_first: "those that go first do not say how long they need",
+};
+
+/** When a wait may be served, `inMs` from now. It is never told as more than it is (docs/design.md "How long a wait may take"). */
+function chance(estimate: { inMs: number; notBefore?: true } | { unknown: WaitUnknown }): string {
+  if ("unknown" in estimate) return `when is not known: ${NOT_KNOWN[estimate.unknown] ?? "the service gave no known reason"}`;
+  return estimate.notBefore ? `not before about ${timeOf(estimate.inMs)} from now` : `expected in about ${timeOf(estimate.inMs)}`;
+}
+
+/**
+ * The waiting agents, a line for each, in the order in which they go: who has its turn, then the others in line, then who has
+ * no place. All of it is the service's word, which lists the oldest first. Purposes stay in the JSON of `alm state`.
+ */
+function describeLine({ serverTime: now = Date.now(), waits, kept = [], leases }: Awaited<ReturnType<AlmClient["state"]>>): string {
+  if (!waits) return "This service does not say who is waiting.\n";
+  if (waits.length === 0) return "Nobody is waiting.\n";
+  const byId = new Map(waits.map((w) => [w.id, w]));
+  const until = new Map(leases.map((l) => [l.id, l.etaAt === undefined ? {} : { etaInMs: l.etaAt - now }]));
+  const order = (w: WaitView) => (w.next ? 0 : w.noPlace ? 2 : 1);
+  const some = (texts: string[]) => `${texts.slice(0, 3).join(", ")}${texts.length > 3 ? ` and ${texts.length - 3} more` : ""}`;
+  const lines = [...waits].sort((a, b) => order(a) - order(b)).map((w) => {
+    const where = w.next ? "next" : w.noPlace ? "no place" : w.place === undefined ? "waiting" : `place ${w.place}`;
+    const facts = [`${where}: ${w.agentId} for ${some(w.keys ?? [w.key])} (${w.mode}), has waited ${timeOf(now - w.since)}`];
+    if (w.next) facts.push("gets it when it asks again");
+    if (w.noPlace === "quiet") facts.push(`others go first until it asks again, which it last did ${timeOf(now - w.askedAt)} ago`);
+    if (w.noPlace === "refused") facts.push("a claim would be refused now, for example because of what it holds");
+    if (w.blockedBy.length > 0) {
+      facts.push(`in its way: ${some(w.blockedBy.map((b) => `${b.agentId} on ${b.key}${finish(until.get(b.leaseId) ?? {})}`))}`);
+    }
+    const first = w.behind === undefined ? undefined : byId.get(w.behind);
+    if (first) facts.push(`behind ${first.agentId}${w.place !== undefined && w.place > 2 ? ` and ${w.place - 2} more` : ""}`);
+    if (w.estimate) facts.push(chance("unknown" in w.estimate ? w.estimate : { inMs: w.estimate.at - now, notBefore: w.estimate.notBefore }));
+    return facts.join("; ");
+  });
+  if (waits.every((w) => w.place === undefined && !w.noPlace)) lines.unshift("Nobody has a place in line: whoever claims first goes first.");
+  return `${[...lines, ...kept.map((k) => `${k.key} is free, but kept for ${k.agentId} for ${timeOf(k.until - now)} more, unless it asks again`)].join("\n")}\n`;
 }
 
 /** Why a wait is not on record. The numbers are the service's (docs/design.md "Waiting limits"), and may change there. */

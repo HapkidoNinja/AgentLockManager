@@ -61,7 +61,10 @@ import {
 } from "./paths";
 import { DEFAULT_TENANT, equalHashes } from "./tenancy";
 import { lasted } from "./slack";
-import { byAge, checkWaitAsk, checkWaiting, checkWaitQueue, freshUntil, keysOf, overlapFinder, readWaiting, readWaitQueue, WAIT_LIMITS, Waits, type Behind, type WaitRecord } from "./waiting";
+import {
+  byAge, checkWaitAsk, checkWaiting, checkWaitQueue, estimateOf, finishOf, freshUntil, keysOf, later, overlapFinder, readWaiting, readWaitQueue, through, WAIT_LIMITS, Waits,
+  type Behind, type Blockers, type Finish, type InLine, type WaitHost, type WaitRecord,
+} from "./waiting";
 import {
   applyReachability,
   CONTACT_RESOLUTION_MS,
@@ -137,6 +140,7 @@ import {
   type GrantResult,
   type GrantTargetInfo,
   type KeyOrder,
+  type KeptKey,
   type Lease,
   type LeaseHolder,
   type LeaseMode,
@@ -247,6 +251,11 @@ interface LineView {
   heldBack?: Refusal & { key: string };
   /** Whether the queue is on, and worked. */
   queued: boolean;
+  /**
+   * For the estimate in the reply: when those waits may be served, and whether an older wait can come to go first. Worked out
+   * only when it is called, once the claim is decided. Absent if no other agent waits.
+   */
+  standing?: () => { finish: Finish; passable: boolean };
 }
 
 /** A wait that holds a claim back. `key`: its key that clashes. `kept`: the claim's keys that are kept for it. `next`: nothing is in its way. */
@@ -280,6 +289,28 @@ interface Waiting {
   /** The last question asked of it, and the answer. */
   askedBy: number;
   holdsBack: boolean;
+}
+
+/** How one wait came to stand where it does: what is ahead of it, and those in the same situation that it was put with, if it keeps anything. */
+interface Placed {
+  wait: WaitRecord;
+  keys: number[];
+  /** The same text for all with the same keys and mode. */
+  kind: string;
+  ahead: Waiting[];
+  next: boolean;
+  as?: Waiting;
+}
+
+/** What is known of a `Waiting` when only the first of its waits are looked at. */
+interface Reached {
+  waits: WaitRecord[];
+  /** How many of them each agent has. */
+  of: Map<string, number>;
+  oneThing: boolean;
+  /** When they may be served, and what that means for those behind them (`through`). */
+  finish: Finish;
+  bound: Finish;
 }
 
 /** A workspace escalation request (issue 017). */
@@ -1409,7 +1440,9 @@ export class CoordinationEngine {
     if (result.status === "conflict") {
       const refused = "failedKey" in result ? result.failedKey : keys[0];
       const wait = this.waiting<WaitReply>({ notRecorded: "error" }, (w) => w.ask({ ...wanted, refused }, ask));
-      return { ...result, wait: "id" in wait && line?.queued ? { ...wait, place: line.ahead + 1 } : wait };
+      if (!("id" in wait)) return { ...result, wait };
+      const estimate = this.forShow(undefined, () => this.estimateFor(wanted, line));
+      return { ...result, wait: { ...wait, ...(line?.queued ? { place: line.ahead + 1 } : {}), ...(estimate ? { estimate } : {}) } };
     }
     // A workspace escalation holds the agent up for now. It is still asking, so a wait it has goes on.
     this.waiting(undefined, (w) => void w.refresh(wanted, ask));
@@ -1673,10 +1706,10 @@ export class CoordinationEngine {
       if (wanted.length === 0) return { ...none, queued }; // a refresh or an upgrade, which the queue never refuses
       const place = this.waits.placeOf({ agentId, keys: wanted, mode }, waits);
       const older = place ? waits.slice(0, waits.indexOf(place)) : waits;
-      const ahead = queued ? this.waitsAhead(older, { agentId, keys: wanted, mode }) : [];
-      if (ahead.length === 0) return { ...none, place, wanted, queued };
+      const { ahead, standing } = queued ? this.waitsAhead(older, { agentId, keys: wanted, mode }) : { ahead: [] };
+      if (ahead.length === 0) return { ...none, place, wanted, queued, standing };
       const shown = this.showAhead(ahead);
-      return { place, wanted, queued, ahead: ahead.length, shown, heldBack: this.heldBack({ agentId, keys: wanted, mode }, ahead, shown) };
+      return { place, wanted, queued, ahead: ahead.length, shown, heldBack: this.heldBack({ agentId, keys: wanted, mode }, ahead, shown), standing };
     });
   }
 
@@ -1696,30 +1729,33 @@ export class CoordinationEngine {
   }
 
   /** The waits among `older`, oldest first, that hold this claim back (R1 to R4). */
-  private waitsAhead(older: WaitRecord[], claim: { agentId: string; keys: string[]; mode: LeaseMode }): Ahead[] {
+  private waitsAhead(older: WaitRecord[], claim: { agentId: string; keys: string[]; mode: LeaseMode }): { ahead: Ahead[]; standing?: LineView["standing"] } {
     const t = this.now();
     const fresh = older.filter((w) => freshUntil(w) > t); // R1b
-    if (fresh.every((w) => w.agentId === claim.agentId)) return [];
-    const { claimed, heldBy, near, keeps, inTheWay } = this.readLine(fresh, claim.keys);
+    if (fresh.every((w) => w.agentId === claim.agentId)) return { ahead: [] };
+    const { claimed, heldBy, near, keeps, inTheWay, line } = this.readLine(fresh, claim.keys);
     const age = new Map(fresh.map((w, i) => [w, i]));
-    return inTheWay({ ...claim, keys: claimed, held: heldBy.get(claim.agentId) ?? [] })
-      .behind.flatMap((x) => {
+    const { behind } = inTheWay({ ...claim, keys: claimed, held: heldBy.get(claim.agentId) ?? [] });
+    const ahead = behind
+      .flatMap((x) => {
         const kept = claim.keys.filter((_, i) => keeps(x, claimed[i]));
         const clashes = x.keys.findIndex((o) => claimed.some((k) => near(k).has(o)));
         return x.waits.filter((w) => w.agentId !== claim.agentId).map((wait) => ({ wait, key: keysOf(wait)[clashes], kept, next: x.way.isEmpty() }));
       })
       .sort((a, b) => age.get(a.wait)! - age.get(b.wait)!);
+    return { ahead, standing: () => this.standings(line).of({ ...claim, keys: claimed }, behind) };
   }
 
   /**
    * Puts these waits, oldest first, in line (R1 to R3), for one of two questions. Everything is read once. A key, of a wait, a
    * lease or a claim, is known by a number here, the same for every spelling.
    *  - With `claimedKeys`: what is ahead of a claim for them? The waits must all be fresh, and only those that overlap the claim,
-   *    directly or through others, are looked at.
+   *    directly or through others, are looked at. With `all`, to show the line, every wait is, and these are any keys.
    *  - Without, for notices: which waits have no lease in their way, but others ahead of them? They are in `behind`. A wait that
    *    is not fresh is ahead of nobody, but can be behind others.
+   * `placed` has each wait that counts, oldest first, for what is only shown (`standings`).
    */
-  private readLine(waits: WaitRecord[], claimedKeys?: string[]) {
+  private readLine(waits: WaitRecord[], claimedKeys?: string[], all = false) {
     const t = this.now();
     const [numbers, areas] = [new Map<string, number>(), [] as (PathPattern | string)[]];
     const numberOf = (key: string): number => {
@@ -1748,7 +1784,7 @@ export class CoordinationEngine {
 
     // The waits that matter: those that overlap the claim, those that overlap them, and so on. Or all that overlap another.
     const overlapsAnother = (i: number): boolean => keysOfWait[i].some((k) => overlapping(k).some((o) => waitsOn[o]?.some((other) => other !== i)));
-    const [matter, keys] = [new Set(claimedKeys ? [] : [...waits.keys()].filter(overlapsAnother)), new Set(claimed)];
+    const [matter, keys] = [new Set(all ? waits.keys() : claimedKeys ? [] : [...waits.keys()].filter(overlapsAnother)), new Set(all ? [] : claimed)];
     for (const k of keys) {
       for (const o of overlapping(k)) {
         for (const i of waitsOn[o] ?? []) {
@@ -1824,6 +1860,7 @@ export class CoordinationEngine {
 
     const counts = this.waitCounter(heldBy, matter.size);
     const alike = new Map<string, Waiting>(); // the last of those with the same keys and mode
+    const placed: Placed[] = [];
     for (const i of [...matter].sort((a, b) => a - b)) {
       const [wait, own] = [waits[i], keysOfWait[i]];
       const held = heldBy.get(wait.agentId) ?? [];
@@ -1842,18 +1879,130 @@ export class CoordinationEngine {
         if (freshUntil(wait) <= t) continue; // R1b
       }
       const kept = keptBy(wait, own, way);
+      const at: Placed = { wait, keys: own, kind, ahead, next: way.isEmpty() };
+      placed.push(at);
       if (kept.isEmpty()) continue;
       const last = alike.get(kind);
       if (last && last.kept.equals(kept) && last.floor === floor && last.leases === waitsFor && last.way.equals(way)) {
         last.waits.push(wait);
+        at.as = last;
         continue;
       }
       const x: Waiting = { waits: [wait], keys: own, mode: wait.mode, way, floor, kept, leases: waitsFor, turn, keeps: new Map(), askedBy: 0, holdsBack: false };
       alike.set(kind, x);
+      at.as = x;
       for (const k of own) listed(inLine, k, x);
     }
 
-    return { claimed, heldBy, near, keeps, inTheWay, behind };
+    /** The first in line that keeps this key, if nobody holds any of it. */
+    const keeperOf = (k: number): WaitRecord | undefined => {
+      if (overlapping(k).some((o) => leasesOn[o])) return undefined;
+      const keepers = overlapping(k).flatMap((o) => (inLine[o] ?? []).filter((x) => keeps(x, k)).map((x) => x.waits[0]));
+      return keepers.length > 0 ? keepers.reduce((a, b) => (byAge(a, b) <= 0 ? a : b)) : undefined;
+    };
+    return { claimed, heldBy, near, keeps, inTheWay, behind, keeperOf, line: { placed, overlapping, leasesOf } };
+  }
+
+  // What follows is only shown, on the dashboard, in a message or in a reply. It runs after a claim is decided or apart from
+  // any, and always in `forShow`, so that nothing in it can change what is decided.
+
+  /** Runs what only shows something. A fault in it is reported and costs nothing but that. */
+  private forShow<T>(fallback: T, fn: () => T): T {
+    try {
+      return fn();
+    } catch (err) {
+      this.config.onWaitFault?.(err);
+      return fallback;
+    }
+  }
+
+  /**
+   * Goes through the line as `readLine` built it, from the oldest wait on: how many waits are ahead of each, the oldest of
+   * them, and when it may be served (docs/design.md "How long a wait may take").
+   */
+  private standings({ placed, overlapping, leasesOf }: ReturnType<CoordinationEngine["readLine"]>["line"]) {
+    const t = this.now();
+    const direct = new Map<string, Finish>();
+    const directOf = ({ kind, keys, wait }: Placed): Finish => {
+      if (!direct.has(kind)) direct.set(kind, finishOf([...leasesOf(kind, keys, wait.mode)], t));
+      return direct.get(kind);
+    };
+    const reached = new Map<Waiting, Reached>();
+    // By key and mode, the agent of the older waits for it. An empty text: there are several.
+    const wanted: Partial<Record<LeaseMode, string>>[] = [];
+    const SEVERAL = "";
+    /** Whether an older wait of another agent is for the same. One that keeps nothing now goes first once it is its turn. */
+    const passable = (who: { agentId: string; keys: number[]; mode: LeaseMode }): boolean =>
+      who.keys.some((k) => overlapping(k).some((o) => (["exclusive", "shared"] as const).some((mode) => {
+        const by = wanted[o]?.[mode];
+        return by !== undefined && by !== who.agentId && modesConflict(mode, who.mode);
+      })));
+    const finishThrough = (ahead: Waiting[], direct?: Finish): Finish => ahead.reduce((all, x) => later(all, reached.get(x)!.bound), direct);
+    const places = new Map<string, InLine>();
+    for (const at of placed) {
+      const { wait, keys, ahead, next, as } = at;
+      let [before, first]: [number, WaitRecord | undefined] = [0, undefined];
+      for (const x of ahead) {
+        const { waits, of } = reached.get(x)!;
+        before += waits.length - (of.get(wait.agentId) ?? 0);
+        const oldest = waits[0].agentId !== wait.agentId ? waits[0] : waits.find((w) => w.agentId !== wait.agentId)!;
+        if (!first || byAge(oldest, first) < 0) first = oldest;
+      }
+      const finish = finishThrough(ahead, directOf(at));
+      places.set(wait.id, {
+        place: before + 1,
+        ...(next ? { next } : { estimate: estimateOf(finish, before > 0 || !this.isForOneThing(keysOf(wait)) || passable({ ...wait, keys })) }),
+        ...(first ? { behind: first.id } : {}),
+      });
+      for (const k of keys) {
+        const by = (wanted[k] ??= {});
+        by[wait.mode] = by[wait.mode] === undefined || by[wait.mode] === wait.agentId ? wait.agentId : SEVERAL;
+      }
+      if (!as) continue;
+      const so = reached.get(as) ?? { waits: [], of: new Map<string, number>(), oneThing: this.isForOneThing(keysOf(wait)), finish: undefined, bound: undefined };
+      reached.set(as, so);
+      so.waits.push(wait);
+      so.of.set(wait.agentId, (so.of.get(wait.agentId) ?? 0) + 1);
+      so.finish = later(so.finish, finish);
+      so.bound = through({ finish: so.finish, oneThing: so.oneThing, oldest: so.waits[0].since, youngest: wait.since }, t);
+    }
+    return { places, of: (claim: { agentId: string; keys: number[]; mode: LeaseMode }, ahead: Waiting[]) => ({ finish: finishThrough(ahead), passable: passable(claim) }) };
+  }
+
+  /** Whether a wait for these keys is for one file or one named resource, and so always keeps it (R2). */
+  private isForOneThing(keys: string[]): boolean {
+    return keys.length === 1 && (!isPathKey(keys[0]) || isOneThing(this.pathPattern(keys[0])));
+  }
+
+  /** When a claim that was just refused, and waits, may be served. `line`: what was found when it was decided. */
+  private estimateFor(claim: { agentId: string; keys: string[]; mode?: LeaseMode }, line?: LineView): Extract<WaitReply, { id: string }>["estimate"] {
+    const t = this.now();
+    const direct = finishOf(this.blockerFinder()({ mode: "exclusive", ...claim }), t);
+    const standing = line?.standing?.();
+    const estimate = estimateOf(later(direct, standing?.finish), !line?.queued || line.ahead > 0 || !this.isForOneThing(claim.keys) || standing?.passable === true);
+    return "unknown" in estimate ? estimate : { inMs: estimate.at - t, ...(estimate.notBefore ? { notBefore: true } : {}) };
+  }
+
+  /**
+   * Where these open waits, oldest first, stand in line, and which of `keys` are kept for one of them although nobody holds
+   * them. With the queue off no wait has a place and nothing is kept.
+   */
+  private showLine(open: WaitRecord[], blockers: Blockers, keys: string[] = []): { places: Map<string, InLine>; kept: KeptKey[] } {
+    const t = this.now();
+    if (this.waitQueue !== "on") {
+      const blocked = open.filter((w) => blockers(w).length > 0); // whoever asks first gets it, so it can always be later
+      return { places: new Map(blocked.map((w) => [w.id, { estimate: estimateOf(finishOf(blockers(w), t), true) }])), kept: [] };
+    }
+    const { claimed, keeperOf, line } = this.readLine(open.filter((w) => freshUntil(w) > t), keys, true);
+    const { places } = this.standings(line);
+    for (const w of open) if (!places.has(w.id)) places.set(w.id, { noPlace: freshUntil(w) > t ? "refused" : "quiet" });
+    const kept = keys.flatMap((key, i): KeptKey[] => {
+      const w = keeperOf(claimed[i]);
+      if (!w) return [];
+      const always = places.get(w.id)!.next || this.isForOneThing(keysOf(w));
+      return [{ key, waitId: w.id, agentId: w.agentId, until: always ? freshUntil(w) : Math.min(freshUntil(w), w.since + WAIT_LIMITS.keepsAllUntilMs) }];
+    });
+    return { places, kept };
   }
 
   /** R1 c to e: whether a wait counts, given what its agent holds. One that could not be granted now holds nobody back. `many`: how many it will be asked about. */
@@ -2342,6 +2491,24 @@ export class CoordinationEngine {
     }
   }
 
+  /** The overlap and mode rules of evaluateClaim, with the leases read once, and each key that is waited for looked up once. */
+  private blockerFinder(): ReturnType<WaitHost["blockerFinder"]> {
+    const live = this.liveLeases(this.store.allLeases()).filter((l) => !isEscalation(l));
+    const inOrder = (leases: Lease[]) => (leases.length > 1 ? leases.sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken) : leases);
+    const area = (key: string) => (isPathKey(key) ? this.pathPattern(key) : key);
+    const find = overlapFinder(live.map((l) => area(l.key)), this.patternsOverlap);
+    const found = new Map<string, Lease[]>();
+    const over = (key: string) => {
+      let leases = found.get(key);
+      if (!leases) found.set(key, (leases = inOrder(find(area(key)).map((i) => live[i]))));
+      return leases;
+    };
+    return ({ agentId, keys, mode }) => {
+      const leases = (keys.length === 1 ? over(keys[0]) : [...new Set(keys.flatMap(over))]).filter((l) => l.agentId !== agentId && modesConflict(l.mode, mode));
+      return keys.length === 1 ? leases : inOrder(leases);
+    };
+  }
+
   private makeWaits(): Waits {
     return new Waits(this.store, {
       now: () => this.now(),
@@ -2357,24 +2524,9 @@ export class CoordinationEngine {
         if (this.sameKey(lease.key, key)) return true;
         return isPathKey(lease.key) && isPathKey(key) && patternCovers(this.pathPattern(lease.key), this.pathPattern(key));
       },
-      blockerFinder: () => {
-        // The overlap and mode rules of evaluateClaim, with the leases read once, and each key that is waited for looked up once.
-        const live = this.liveLeases(this.store.allLeases()).filter((l) => !isEscalation(l));
-        const inOrder = (leases: Lease[]) => (leases.length > 1 ? leases.sort((a, b) => this.compare(a, b) || a.fencingToken - b.fencingToken) : leases);
-        const area = (key: string) => (isPathKey(key) ? this.pathPattern(key) : key);
-        const find = overlapFinder(live.map((l) => area(l.key)), this.patternsOverlap);
-        const found = new Map<string, Lease[]>();
-        const over = (key: string) => {
-          let leases = found.get(key);
-          if (!leases) found.set(key, (leases = inOrder(find(area(key)).map((i) => live[i]))));
-          return leases;
-        };
-        return ({ agentId, keys, mode }) => {
-          const leases = (keys.length === 1 ? over(keys[0]) : [...new Set(keys.flatMap(over))]).filter((l) => l.agentId !== agentId && modesConflict(l.mode, mode));
-          return keys.length === 1 ? leases : inOrder(leases);
-        };
-      },
+      blockerFinder: () => this.blockerFinder(),
       behind: (waits) => (this.waitQueue === "on" ? this.readLine(waits).behind : new Map()),
+      places: (waits, blockers) => this.forShow(new Map(), () => this.showLine(waits, blockers).places),
       liveLeaseIds: () => new Set(this.liveLeases(this.store.allLeases()).map((l) => l.id)),
       leaseEndsAt: (lease) => leaseDueAt(lease),
       contact: (agentId) => {
@@ -3048,18 +3200,29 @@ export class CoordinationEngine {
   /**
    * `nextExpiryAt` is when the earliest live lease lapses (service clock), for the dashboard.
    * `escalation` is the live workspace escalation (issue 017), which is also among `leases`.
-   * `waits` are the agents that said they are waiting, oldest first (docs/design.md "Waiting agents").
+   * `waits` are the agents that said they are waiting, oldest first (docs/design.md "Waiting agents"), each with its place in
+   * line. `kept`: what nobody holds but is kept for one of them, of the defined resources and of the keys that they wait for.
    * `serverTime` is what the times in it, such as a lease's `etaAt`, are to be compared with.
    */
-  state(): { serverTime: number; resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease; waits: WaitView[] } {
+  state(): { serverTime: number; resources: ResourceSpec[]; leases: Lease[]; nextExpiryAt?: number; escalation?: Lease; waits: WaitView[]; kept?: KeptKey[] } {
     const escalation = this.liveEscalation();
+    const resources = this.store.listResources();
+    let kept: KeptKey[] = [];
+    const places: WaitHost["places"] = (open, blockers) =>
+      this.forShow(new Map(), () => {
+        const line = this.showLine(open, blockers, [...new Set([...resources.map((r) => r.key), ...open.flatMap(keysOf)])]);
+        kept = line.kept;
+        return line.places;
+      });
+    const waits = this.faultless<WaitView[]>([], () => this.waits.list(places));
     return {
       serverTime: this.now(),
-      resources: this.store.listResources(),
+      resources,
       leases: this.liveLeases(this.store.allLeases()),
       nextExpiryAt: this.nextExpiryAt(),
       ...(escalation ? { escalation } : {}),
-      waits: this.faultless<WaitView[]>([], () => this.waits.list()),
+      waits,
+      ...(kept.length > 0 ? { kept } : {}),
     };
   }
 
