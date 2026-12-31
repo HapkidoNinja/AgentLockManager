@@ -925,7 +925,10 @@ export interface WaitNotice {
   /** ping: who is waiting, longest first. resolved: who was, in the order they stopped. */
   waiters: NoticeWaiter[];
   moreWaiters: number;
-  /** Only in a ping: who goes first of those in line for what the first of `waiters` that has a place waits for, itself included. Absent if none has one. */
+  /**
+   * Only in a ping: who goes first of those in line for what the first of `waiters` waits for. That is the first one itself, if it
+   * has a place, or an agent whose wait clashes with its wait: the keys overlap, and one of the two is exclusive. Absent if there is none.
+   */
   next?: { agentId: string; name?: string };
   /** Only in a ping: when the first of `waiters` may be served. Absent if that one has no place, though others may have one. */
   estimate?: WaitEstimate;
