@@ -260,7 +260,7 @@ All routes are under `/v1/workspaces/<workspace>/`. Each workspace is its own Du
 | POST | `grant-targets/key` | `{ resource }`: issues the next signing key, returned once. It signs nothing until it is activated | admin, operator |
 | POST | `grant-targets/key/activate` | `{ resource, kid }` | admin, operator |
 | POST | `grant` | `{ leaseId, resource, epoch }`: a signed grant for an exclusive lease the agent holds, or `denied` with a `reason` | agent |
-| GET | `state` | returns `{ serverTime, resources, leases, nextExpiryAt?, escalation?, waits }` | any |
+| GET | `state` | returns `{ serverTime, resources, leases, nextExpiryAt?, escalation?, waits, kept? }` | any |
 | GET | `ledger?since=<seq>` | | any |
 | GET | `holders?key=<key>` | live leases on the key, or on any path key overlapping it | any |
 | GET | `reachability[?agentId=<id>]` | `{ serverTime, quietAfterMs, darkAfterMs, agents }`: each agent's `state` (`active`, `quiet`, `dark`, `unseen` or `signed_off`), last contact and live leases. Information only | any |

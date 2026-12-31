@@ -13,6 +13,7 @@
 // over the live WebSocket, which passes the Worker's auth check, except the pilot metrics
 // (docs/issues/087): those need an admin token, so the page fetches GET metrics with it.
 
+import { NOT_KNOWN } from "../core/slack";
 import { EMOJI_OR_REFUSED } from "../core/visible";
 
 export function renderDashboardPage(): Response {
@@ -74,11 +75,11 @@ const PAGE = /* html */ `<!DOCTYPE html>
   .chip .purpose { display: block; color: var(--muted); max-height: 3em; overflow: hidden; }
   .chip.lapsed { opacity: .55; border-style: dashed; }
   .holders { min-width: 18em; }
-  .holder { display: inline-block; vertical-align: top; max-width: 42em; }
   .waiters { list-style: none; margin: 0 6px 8px 10px; padding: 0 0 0 8px; border-left: 2px solid var(--warn); font-size: 12px; }
   .waiters li { margin-top: 4px; }
   .waiters .purpose { display: block; color: var(--muted); max-height: 3em; overflow: hidden; }
-  .notified, .overdue { color: var(--warn); font-weight: 600; }
+  .waiters .place { font-weight: 600; }
+  .notified, .overdue, .kept { color: var(--warn); font-weight: 600; }
   /* Narrow screens: each resource is a block, so holders and their waiters get the full width. */
   @media (max-width: 700px) {
     .resources thead { display: none; }
@@ -191,7 +192,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   </section>
   <section>
     <h2>Resources in acquisition order</h2>
-    <p class="hint">Agents must claim top to bottom: a claim is refused unless the resource comes after everything the agent already holds. Under a holder are the agents that said they are waiting for it, oldest first. The first to wait goes first, unless an administrator has turned the queue off, so a free resource can be kept for a while. "Recent contenders" are agents refused for a conflict who have not since got the lease, waiting or not.</p>
+    <p class="hint">Agents must claim top to bottom: a claim is refused unless the resource comes after everything the agent already holds. Under the holders are the agents that said they are waiting, in the order in which they go, each with what is in its way. The first to wait goes first, unless an administrator has turned the queue off, so a free resource can be kept for a while. When an agent gets its turn is an estimate, from what the holders said. "Recent contenders" are agents refused for a conflict who have not since got the lease, waiting or not.</p>
     <div class="scroll"><table class="resources">
       <thead><tr><th class="num">Order</th><th class="num">Rank</th><th>Resource</th><th>Holders</th><th>Recent contenders</th></tr></thead>
       <tbody id="resources"><tr><td colspan="5" class="empty">No data yet.</td></tr></tbody>
@@ -453,7 +454,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
       events.forEach(function (e) { if (e.event === "agent_registered" && e.agentId) names.set(e.agentId, String(e.detail || "")); });
       var reach = frame.reachability && typeof frame.reachability === "object" ? frame.reachability : null;
       if (reach && Array.isArray(reach.agents)) reach.agents.forEach(function (a) { if (a && a.agentId) names.set(a.agentId, String(a.name || "")); });
-      view = { resources: frame.resources || [], leases: frame.leases || [], reachability: reach, waits: Array.isArray(frame.waits) ? frame.waits : [] };
+      view = { resources: frame.resources || [], leases: frame.leases || [], reachability: reach, waits: Array.isArray(frame.waits) ? frame.waits : [], kept: Array.isArray(frame.kept) ? frame.kept : [] };
       if (typeof frame.serverTime === "number") skew = frame.serverTime - Date.now();
       render();
       revokeFrame(frame.serverTime);
@@ -927,19 +928,27 @@ const PAGE = /* html */ `<!DOCTYPE html>
     return Array.from(latest.values());
   }
 
-  // Waiting agents (docs/design.md "Waiting agents"), by the lease in their way, in the service's order: oldest first.
-  // One wait can be behind several leases. Between frames, a wait past lapsesAt is over.
-  function waitsByLease() {
-    var map = new Map(), now = serverNow();
+  // Waiting agents (docs/design.md "Waiting agents"), by the resource they are shown at: one that has a lease in their way, and
+  // one that they wait for. The service says who goes first, and why. Between frames, a wait past lapsesAt is over.
+  function waitsByKey() {
+    var map = new Map(), now = serverNow(), live = new Map();
+    view.leases.forEach(function (l) { if (l.heartbeatAt + l.ttlMs > now) live.set(l.id, l); });
     view.waits.forEach(function (w) {
       if (w.lapsesAt <= now) return;
-      (w.blockedBy || []).forEach(function (b) {
-        if (!map.has(b.leaseId)) map.set(b.leaseId, []);
-        map.get(b.leaseId).push(w);
+      var blocked = (w.blockedBy || []).map(function (b) { return live.get(b.leaseId); }).filter(Boolean);
+      if ((w.blockedBy || []).length && !blocked.length) return; // a lapsed lease blocks nobody: the next frame says where it stands
+      var item = { w: w, blocked: blocked, rank: !placed(w, now) ? 2 : w.next ? 0 : 1 };
+      new Set(blocked.map(function (l) { return l.key; }).concat(Array.isArray(w.keys) ? w.keys : [w.key])).forEach(function (key) {
+        if (!map.has(key)) map.set(key, []);
+        map.get(key).push(item);
       });
     });
+    // Who has its turn, then the others in line, then who has no place. The service lists the oldest first, and that stays.
+    map.forEach(function (items) { items.sort(function (a, b) { return a.rank - b.rank; }); });
     return map;
   }
+  // Whether it has a place in line, or the queue is off and nobody has. It loses its place when it has not asked for a while.
+  function placed(w, now) { return !w.noPlace && !(typeof w.place === "number" && w.freshUntil <= now); }
   // The keys are the ones the waiter asked for, which can differ from the holder's. Of a long list, the first few.
   var KEYS_SHOWN = 5;
   function waitKeys(w) { return (Array.isArray(w.keys) ? w.keys : [w.key]).map(keyText); }
@@ -947,39 +956,85 @@ const PAGE = /* html */ `<!DOCTYPE html>
     var keys = waitKeys(w), more = keys.length - KEYS_SHOWN;
     return keys.slice(0, KEYS_SHOWN).join(", ") + (more > 0 ? " and " + more + " more" : "");
   }
+  var BLOCKERS_SHOWN = 3, waitById = new Map();
+  /** Where it stands: its place, or why it has none. Nothing while the queue is off. */
+  function placeItem(w) {
+    if (!placed(w, serverNow())) {
+      return el("span", "muted", [(w.noPlace === "refused" ? "no place in line now, for example because of what it holds" : "no place in line until it asks again: last asked " + ago(w.askedAt)) + " · "]);
+    }
+    if (typeof w.place !== "number") return null;
+    return el("span", "place", [(w.next ? "next: gets it when it asks again" : "place " + w.place + " in line") + " · "]);
+  }
+  /** What is in its way: the leases, and who goes before it. */
+  function wayItems(w, blocked) {
+    var out = [], more = blocked.length - BLOCKERS_SHOWN, first = w.behind && waitById.get(w.behind);
+    blocked.slice(0, BLOCKERS_SHOWN).forEach(function (l, i) {
+      out.push(i ? ", " : "in its way: ", el("span", "data", [agentLabel(l.agentId)], l.agentId), " on ", el("span", "data mono", [keyText(l.key)]));
+    });
+    if (more > 0) out.push(" and " + more + " more");
+    if (first && placed(w, serverNow())) {
+      out.push(out.length ? "; behind " : "behind ", el("span", "data", [agentLabel(first.agentId)], first.agentId));
+      if (w.place > 2) out.push(" and " + (w.place - 2) + " more");
+    }
+    return out.length ? el("div", "muted", out) : null;
+  }
+  var NOT_KNOWN = ${JSON.stringify(NOT_KNOWN)};
+  /** When it may get its turn. Never a time that has passed: then a holder is overdue, and nobody knows. */
+  function estimateItem(w) {
+    var e = w.estimate, now = serverNow();
+    if (!e || !placed(w, now)) return null;
+    var why = e.unknown || (Math.min(e.at, typeof e.goodUntil === "number" ? e.goodUntil : e.at) < now ? "overdue" : "");
+    if (why) return el("div", "muted", ["when is not known: " + (NOT_KNOWN[why] || "a holder did not say")]);
+    return el("div", "muted", [(e.notBefore ? "not before about " : "expected about ") + time(e.at) + " (" + until(e.at) + ")"],
+      e.notBefore ? "At the earliest, by the finish times that holders gave. It can be later: those that go first do not say how long they need, and others can get in between." : "By the finish time that the holder gave.");
+  }
   // Every value becomes a Text node.
-  function waiterItem(w) {
-    var told = typeof w.notifiedAt === "number";
+  function waiterItem(item) {
+    var w = item.w, told = typeof w.notifiedAt === "number";
     return el("li", null, [
+      placeItem(w),
       el("strong", "data", [agentLabel(w.agentId)], w.agentId), " waits for ", el("span", "data mono", [waitText(w)], w.keys ? waitKeys(w).join(", ") : ""),
       " (" + w.mode + ") · waiting " + dur(Math.max(0, Math.round((serverNow() - w.since) / 1000))) + " · ",
       el("span", told ? "notified" : "muted", [told ? "person notified " + ago(w.notifiedAt) : "no person notified"]),
+      wayItems(w, item.blocked), estimateItem(w),
       w.purpose ? el("span", "purpose data", [w.purpose], w.purpose) : null,
     ]);
   }
+  /**
+   * Nobody holds this key itself. Until then it is kept for the first in line, unless that one asks again, which a frame would say.
+   * waiters: those shown with it. A lease in the way of one can be on a part of it, such as a file of a directory. That is not free,
+   * and only the service knows which keys overlap.
+   */
+  function freeItem(key, waiters) {
+    var kept = view.kept.filter(function (k) { return k.key === key && k.until > serverNow(); })[0];
+    if (!kept && waiters.some(function (item) { return item.blocked.length > 0; })) {
+      return el("span", "muted", ["not held itself, but something is in the way of an agent that waits for it"], "What is in the way can be a part of it, such as one file of a directory. A claim for it can be refused.");
+    }
+    if (!kept) return el("span", "muted", ["free"]);
+    var keeper = waitById.get(kept.waitId);
+    return el("span", "kept", ["free, but kept for ", el("span", "data", [agentLabel(kept.agentId)], kept.agentId), " until " + time(kept.until) + " (" + until(kept.until) + ")" + (kept.shareable ? ", and others can share it" : "")],
+      (keeper && keeper.next ? "It gets it when it asks again." : "It is not its turn yet: it waits for something else too. An agent that already holds something later in the order may get this one first.") + " If it does not ask by then, the next in line goes first.");
+  }
 
   function renderResources() {
-    var body = $("resources"), byKey = leasesByKey(), grants = lastGrants(), states = agentStates(), waiting = waitsByLease();
+    var body = $("resources"), byKey = leasesByKey(), grants = lastGrants(), states = agentStates(), waiting = waitsByKey();
+    waitById = new Map(view.waits.map(function (w) { return [w.id, w]; }));
     if (!view.resources.length) { replace(body, [el("tr", null, [el("td", "empty", ["No resources defined."])])]); body.firstChild.firstChild.colSpan = 5; return; }
     replace(body, view.resources.map(function (r, i) {
-      var holders = byKey.get(r.key) || [];
+      var holders = byKey.get(r.key) || [], waiters = waiting.get(r.key) || [];
       var holderCell = holders.length ? holders.map(function (l) {
         var lapsed = l.heartbeatAt + l.ttlMs <= serverNow();
         var bits = [l.mode, "fence #" + l.fencingToken, "held " + dur(Math.max(0, Math.round((serverNow() - l.grantedAt) / 1000))), "heartbeat " + ago(l.heartbeatAt)];
         if (lapsed) bits.push("lapsed");
         var holderState = states.get(l.agentId);
         if (holderState === "dark" || holderState === "quiet") bits.push("holder " + stateText(holderState));
-        // A lapsed lease blocks nobody, so nobody is shown waiting for it.
-        var waiters = lapsed ? [] : waiting.get(l.id) || [];
-        return el("div", "holder", [
-          el("span", "chip" + (lapsed ? " lapsed" : ""), [
-            el("strong", "data", [agentLabel(l.agentId)]), " · ", bits.join(" · "),
-            lapsed ? null : finishItem(l),
-            l.purpose ? el("span", "purpose data", [l.purpose], l.purpose) : null,
-          ]),
-          waiters.length ? el("ul", "waiters", waiters.map(waiterItem)) : null,
+        return el("span", "chip" + (lapsed ? " lapsed" : ""), [
+          el("strong", "data", [agentLabel(l.agentId)]), " · ", bits.join(" · "),
+          lapsed ? null : finishItem(l),
+          l.purpose ? el("span", "purpose data", [l.purpose], l.purpose) : null,
         ]);
-      }) : [el("span", "muted", ["free"])];
+      }) : [freeItem(r.key, waiters)];
+      if (waiters.length) holderCell.push(el("ul", "waiters", waiters.map(waiterItem)));
       var cont = contenders(r.key, holders, grants);
       var contCell = cont.length ? cont.map(function (e) {
         return el("span", "chip", [el("span", "data", [agentLabel(e.agentId)]), " · refused " + ago(e.ts)]);
@@ -997,6 +1052,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
   function renderGrid() {
     var head = $("grid-head"), body = $("grid-body");
     var agents = [], seen = new Set(), grants = lastGrants();
+    // Without the rows that are only there for waiting agents. The numbers stay those of the list above.
+    var columns = view.resources.map(function (r, i) { return { r: r, order: i + 1 }; }).filter(function (c) { return !c.r.waited; });
     view.leases.forEach(function (l) { if (!seen.has(l.agentId)) { seen.add(l.agentId); agents.push(l.agentId); } });
     // Refused out-of-order claims and takeovers since that agent's last grant on the key.
     var refused = new Map();
@@ -1007,19 +1064,19 @@ const PAGE = /* html */ `<!DOCTYPE html>
       if (!seen.has(e.agentId)) { seen.add(e.agentId); agents.push(e.agentId); }
       refused.set(e.agentId + "\\u0000" + e.key, e);
     });
-    replace(head, [el("tr", null, [el("th", "agent", ["Agent"])].concat(view.resources.map(function (r, i) {
-      return el("th", "data mono", [String(i + 1) + ". " + keyText(r.key)], "rank " + r.rank);
+    replace(head, [el("tr", null, [el("th", "agent", ["Agent"])].concat(columns.map(function (c) {
+      return el("th", "data mono", [String(c.order) + ". " + keyText(c.r.key)], "rank " + c.r.rank);
     })))]);
     if (!agents.length) {
-      var td = el("td", "empty agent", ["No agent holds anything."]); td.colSpan = view.resources.length + 1;
+      var td = el("td", "empty agent", ["No agent holds anything."]); td.colSpan = columns.length + 1;
       replace(body, [el("tr", null, [td])]);
       return;
     }
     var held = new Map();
     view.leases.forEach(function (l) { held.set(l.agentId + "\\u0000" + l.key, l); });
     replace(body, agents.map(function (a) {
-      return el("tr", null, [el("td", "agent data", [agentLabel(a)])].concat(view.resources.map(function (r) {
-        var k = a + "\\u0000" + r.key, l = held.get(k), bad = refused.get(k);
+      return el("tr", null, [el("td", "agent data", [agentLabel(a)])].concat(columns.map(function (c) {
+        var k = a + "\\u0000" + c.r.key, l = held.get(k), bad = refused.get(k);
         if (l) return el("td", "cell-held", ["#" + l.fencingToken], l.mode + (l.purpose ? ": " + l.purpose : ""));
         if (bad) return el("td", "cell-refused", ["refused"], String(bad.detail || ""));
         return el("td", "muted", [""]);

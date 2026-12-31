@@ -166,7 +166,10 @@ describe("a client that waits", () => {
     await w.inObject((instance) => void instance.engine.removeNoticeAddress());
     await w.holder.client.release(w.lease.id);
     expect(await running).toBe(0);
-    expect(h.stderr()).toBe("alm: a person was notified about what is blocking migrations\n");
+    expect(h.stderr()).toBe(
+      "alm: waiting for migrations: place 1 in line, when is not known: a holder did not say when it will be done\n" +
+        "alm: a person was notified about what is blocking migrations\n",
+    );
     expect(JSON.parse(h.stdout())).toMatchObject({ status: "granted", lease: { key: "migrations", agentId: w.waiter.id } });
   });
 });

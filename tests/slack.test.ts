@@ -78,6 +78,39 @@ describe("a ping", () => {
     expect(line({ ...silent, etaAt: T + 2 * MIN })).toBe(line(silent));
   });
 
+  it("says who is next in line, if more than one waits or it is somebody else (docs/issues/014)", () => {
+    const [east, north] = [WAITER, third].map(({ agentId, name }) => ({ agentId, name }));
+    const holders = [{ ...HOLDER, key: PING.key, purpose: undefined }];
+    const next = (more: Partial<WaitNotice>) => read({ ...PING, holders, ...more }).filter((l) => l.startsWith("Next"));
+    expect(next({ next: east })).toEqual([]); // it is the only one
+    expect(next({ next: east, waiters: [WAITER, third] })).toEqual(["Next in line: east."]);
+    expect(next({ next: north })).toEqual(["Next in line: north."]);
+    expect(next({ waiters: [WAITER, third] })).toEqual([]); // the queue is off
+    const keptFor = { ...north, key: PING.key, waitedMs: 6 * MIN };
+    expect(next({ holders: [], next: north, waiters: [{ ...WAITER, keptFor }] })).toEqual([]); // the line before says so
+    // A name is text from an agent, and one that looks like another gets its id.
+    const twin = { agentId: "0badcafe-dddd", name: "<!channel> east" };
+    expect(parts({ ...PING, next: twin })).toContainEqual({ type: "text", text: "<!channel> east", style: { code: true } });
+    expect(next({ next: { agentId: "0badcafe-dddd", name: "east" } })).toEqual(["Next in line: east (0badcafe)."]);
+  });
+
+  it("says when the first may have its turn, unless the holder's own line does (docs/issues/014)", () => {
+    const one = { ...HOLDER, key: PING.key, purpose: undefined };
+    const turn = (estimate: WaitNotice["estimate"], holders: NoticeHolder[], more: Partial<WaitNotice> = {}) => read({ ...PING, waiters: [{ ...WAITER, purpose: undefined }], holders, estimate, ...more }).filter((l) => /turn/.test(l));
+    const soon = { at: T + 12 * MIN };
+    expect(turn(soon, [{ ...one, etaAt: T + 12 * MIN }])).toEqual([]);
+    expect(turn({ unknown: "overdue" }, [{ ...one, etaAt: T - MIN }])).toEqual([]);
+    expect(turn({ unknown: "no_finish_time" }, [{ ...one, silent: true, reachability: "dark" }])).toEqual([]); // that says when its lease ends
+    expect(turn({ unknown: "no_finish_time" }, [one])).toEqual(["When east gets its turn is not known: a holder did not say when it will be done."]);
+    const two = [{ ...one, etaAt: T + 5 * MIN }, { ...one, agentId: "h2", etaAt: T + 12 * MIN }];
+    expect(turn({ ...soon, goodUntil: T + 5 * MIN }, two)).toEqual(["east can expect its turn in about 12 min, by what the holders said."]);
+    expect(turn({ ...soon, notBefore: true }, two)).toEqual(["east can expect its turn not before about 12 min from now, by what the holders said."]);
+    expect(turn({ ...soon, notBefore: true }, [])).toEqual(["east can expect its turn not before about 12 min from now, by what the holders said."]);
+    expect(turn({ ...soon, goodUntil: T - 1 }, two)).toEqual(["When east gets its turn is not known: a holder is overdue."]);
+    expect(turn({ unknown: "others_first" }, [])).toEqual(["When east gets its turn is not known: those that go first do not say how long they need."]);
+    expect(turn(undefined, two)).toEqual([]);
+  });
+
   it("names the key a holder has, or a waiter wants, where it is not the one in the first line", () => {
     const lines = read({ ...PING, waiters: [WAITER, { ...third, key: "db:schema", purpose: undefined }] });
     expect(lines[1]).toBe("west has src/ and was active 10 s ago.");

@@ -502,6 +502,9 @@ describe("waiting (docs/issues/145)", () => {
     expect(batch).toMatch(/until they are granted: that uses it up/);
     expect(batch).toMatch(/change it first: it can never be granted as it is, for example because two of its keys overlap/);
     expect(def("state").description).toMatch(/If it is empty, nobody has it, and that agent, or one that has waited longer, goes first/);
+    expect(def("state").description).toMatch(/`kept`: what nobody holds, but the queue keeps until then for the agent named\. `shareable`: a shared claim for it is not refused\. Before that agent's turn \(`next` in its wait\), one that already holds something later in the order may get it first/);
+    expect(def("claim").description).toMatch(/`wait\.estimate`: when you may get it, .*`notBefore`, at the earliest.*`unknown` and why\. It promises nothing/);
+    for (const text of [/`place`: its place in line/, /`estimate`/]) expect(def("state").description).toMatch(text);
   });
 
   it("state marks a waiting agent's purpose as untrusted", () => {

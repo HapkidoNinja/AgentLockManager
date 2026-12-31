@@ -14,9 +14,9 @@
 // Types come from src/core/types.ts as type-only imports (erased at runtime); src/core/names.ts has no imports of its own.
 
 import { isDotName } from "../core/names.ts";
-import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitNotRecorded, WaitReply, WaitView } from "../core/types";
+import type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GateRecord, GateStatus, GrantResult, GrantTargetInfo, KeptKey, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitNotRecorded, WaitReply, WaitUnknown, WaitView } from "../core/types";
 
-export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitNotRecorded, WaitReply, WaitView };
+export type { AgentReachability, BatchClaimResult, ClaimResult, EscalationResult, FenceValidation, GrantResult, GrantTargetInfo, KeptKey, KeyOrder, LedgerEvent, Lease, LeaseHolder, LeaseMode, MetricsReport, ProbeEvidence, ProbeInfo, ReachabilityView, RefreshedLease, RefusalReason, RefusedWrite, RefusedWriteInput, RefusedWritePage, RefusedWriteReceipt, ResourceSpec, SignOffResult, TakeoverResult, WaitAsk, WaitNotRecorded, WaitReply, WaitUnknown, WaitView };
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -169,6 +169,11 @@ export interface WaitOptions extends ClaimOptions {
   onNotified?: () => void;
   /** Called once, when the service says that this wait is not on record, and why: it gives no place in line, and nobody sees it or will be told. Asking goes on. */
   onNotRecorded?: (reason: WaitNotRecorded) => void;
+  /**
+   * Called with `wait` of each `conflict` that puts the wait on record: its place in line, and an estimate of when it may be
+   * served (docs/design.md "How long a wait may take"). Information only. An older service sends neither.
+   */
+  onWaiting?: (wait: Extract<WaitReply, { id: string }>) => void;
 }
 
 export interface TakeoverOptions {
@@ -315,7 +320,7 @@ export class AlmClient {
   }
 
   private async askUntil<R extends ClaimResult | BatchClaimResult>(ask: (attempt: SingleClaimOptions, signal?: AbortSignal) => Promise<R>, options: WaitOptions): Promise<R> {
-    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, onNotRecorded, nonce, mode, ttlMs, purpose, etaMs } = options;
+    const { waitMs = 0, pollMs = 2000, pingAfterMs, signal, onNotified, onNotRecorded, onWaiting, nonce, mode, ttlMs, purpose, etaMs } = options;
     const claimOptions = { mode, ttlMs, purpose, etaMs };
     if (waitMs <= 0) return ask({ ...claimOptions, nonce }, signal);
 
@@ -347,6 +352,7 @@ export class AlmClient {
         }
         if (result.status === "conflict" && result.wait && "id" in result.wait) {
           waitId = result.wait.id;
+          onWaiting?.(result.wait);
           if (result.wait.notifiedAt !== undefined && !notified) {
             notified = true;
             onNotified?.();
@@ -454,10 +460,11 @@ export class AlmClient {
   /**
    * `nextExpiryAt`: when the earliest live lease lapses, on the service clock (absent if none).
    * `escalation`: the live workspace escalation, if any (also among `leases`). `waits`: who said they are
-   * waiting, oldest first, each with the leases in its way (`blockedBy`). Absent from a service without the feature.
+   * waiting, oldest first, each with the leases in its way (`blockedBy`), its `place` in line and an `estimate`. `kept`: what
+   * nobody holds but is kept for one of them, and whether others can share it (`KeptKey`). Absent from a service without the feature.
    * `serverTime`: the service clock, to compare the times in the reply with, such as a lease's `etaAt`.
    */
-  state(signal?: AbortSignal): Promise<{ serverTime?: number; resources: ResourceSpec[]; leases: Lease[]; waits?: WaitView[]; nextExpiryAt?: number; escalation?: Lease }> {
+  state(signal?: AbortSignal): Promise<{ serverTime?: number; resources: ResourceSpec[]; leases: Lease[]; waits?: WaitView[]; kept?: KeptKey[]; nextExpiryAt?: number; escalation?: Lease }> {
     return this.request("GET", "state", undefined, signal);
   }
 

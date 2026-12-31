@@ -1,6 +1,7 @@
 import { compareOrder, type CoordinationEngine, type Credential, type Principal } from "../core/engine";
 import type { LedgerEvent, ReachabilityView, RefusedWrite } from "../core/types";
 import { quoteUntrusted } from "../core/untrusted";
+import { errorFields } from "../ops/events";
 
 // Live dashboard stream (docs/issues/006), run inside the Coordinator Durable Object.
 //
@@ -59,13 +60,18 @@ export type LiveFrame =
 interface View {
   /** The service clock at send time, so the page can show ages without trusting its own clock. */
   serverTime: number;
-  /** In acquisition order: (rank, key). The defined resources, and each leased key that has no definition. */
-  resources: ReturnType<CoordinationEngine["state"]>["resources"];
+  /**
+   * In acquisition order: (rank, key). The defined resources, and each key without a definition that is leased, that is kept
+   * for a waiting agent, or that an agent waits for with no lease in its way. `waited`: it is here only for the last two.
+   */
+  resources: (ReturnType<CoordinationEngine["state"]>["resources"][number] & { waited?: true })[];
   leases: ReturnType<CoordinationEngine["state"]>["leases"];
   /** Which agents are active, quiet, dark or unseen, with the thresholds (docs/issues/019). Information only. */
   reachability: ReachabilityView;
-  /** Open waits, oldest first, each with the leases in its way (docs/design.md "Waiting agents"). Information only. */
+  /** Open waits, oldest first, each with the leases in its way, its place in line and an estimate (docs/design.md "Waiting agents"). Information only. */
   waits: ReturnType<CoordinationEngine["state"]>["waits"];
+  /** What nobody holds but is kept for a waiting agent (docs/design.md "The queue"). Absent: nothing is. */
+  kept?: ReturnType<CoordinationEngine["state"]>["kept"];
 }
 
 /**
@@ -185,16 +191,25 @@ function send(ws: WebSocket, frame: LiveFrame): void {
 }
 
 function currentView(engine: CoordinationEngine): View {
-  const { resources, leases, waits } = engine.state();
-  // A path key can be leased without ever being defined. The page draws holders, and who waits for them, by row.
+  const { resources, leases, waits, kept } = engine.state();
+  // A path key can be leased or waited for without ever being defined. The page draws holders, and who waits, by row.
   const defined = new Set(resources.map((r) => r.key));
-  const undefinedKeys = new Map(leases.filter((l) => !l.escalation && !defined.has(l.key)).map((l) => [l.key, { key: l.key, rank: l.rank }]));
+  const undefinedKeys = new Map<string, View["resources"][number]>(leases.filter((l) => !l.escalation && !defined.has(l.key)).map((l) => [l.key, { key: l.key, rank: l.rank }]));
+  try {
+    const waited = [...(kept ?? []).map((k) => k.key), ...waits.filter((w) => w.blockedBy.length === 0).map((w) => w.key)].filter((key) => !defined.has(key) && !undefinedKeys.has(key));
+    const rank = waited.length > 0 ? engine.sortKeys([waited[0]]).order[0]?.rank ?? 0 : 0; // they are all paths, which have one rank
+    for (const key of waited) undefinedKeys.set(key, { key, rank, waited: true });
+  } catch (err) {
+    // What this frame is about is committed, and the agent that asked for it still gets its reply.
+    console.error("rows for waiting agents failed", errorFields(err));
+  }
   return {
     serverTime: Date.now(),
     resources: [...resources, ...undefinedKeys.values()].sort((a, b) => compareOrder(a, b, engine.pathOptions())),
     leases: [...leases].sort((a, b) => compareOrder(a, b, engine.pathOptions()) || a.fencingToken - b.fencingToken),
     reachability: engine.reachability(),
     waits,
+    ...(kept ? { kept } : {}),
   };
 }
 
