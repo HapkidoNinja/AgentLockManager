@@ -833,11 +833,19 @@ export type WaitEstimate =
  */
 export type WaitUnknown = "no_finish_time" | "overdue" | "others_first";
 
-/** Something that nobody holds, and that others cannot have because it is kept for the first in line (docs/design.md "The queue"). */
+/**
+ * Something that nobody holds, and that is kept for the first in line (docs/design.md "The queue"). The queue refuses it to others,
+ * with two exceptions: `shareable`, and, while that wait does not have its turn yet (`next`), an agent that holds something
+ * later in the order may get it.
+ */
 export interface KeptKey {
   key: string;
   waitId: string;
   agentId: string;
+  /** What that agent wants it for: `shared`, or alone. */
+  mode: LeaseMode;
+  /** Others can share it: the queue refuses no shared claim, because nobody that it is kept for wants it alone. */
+  shareable?: true;
   /** Then it is no longer kept for that agent, unless it asks again before. */
   until: number;
 }
@@ -867,8 +875,9 @@ export interface WaitView {
   /** Its place in line: how many waits go first, plus one. Absent: it has none now, or the queue is off. */
   place?: number;
   /**
-   * Why it has no place although the queue is on. `quiet`: its agent has not asked for a while. `refused`: a claim for it
-   * would be refused for another reason than a conflict, for example because its agent holds something that comes later.
+   * Why it has no place although the queue is on. `quiet`: its agent has not asked for a while. `refused`: a claim for all of its
+   * keys could not be granted now even if nobody had them, for example because its agent holds something that comes later, or
+   * already has one of them. If the agent asks for the rest, that can have a place.
    */
   noPlace?: "quiet" | "refused";
   /** Until then it has a place without asking again. */
@@ -916,9 +925,9 @@ export interface WaitNotice {
   /** ping: who is waiting, longest first. resolved: who was, in the order they stopped. */
   waiters: NoticeWaiter[];
   moreWaiters: number;
-  /** Only in a ping: who goes first of those in line for what the first of `waiters` waits for, itself included. Absent if none has a place. */
+  /** Only in a ping: who goes first of those in line for what the first of `waiters` that has a place waits for, itself included. Absent if none has one. */
   next?: { agentId: string; name?: string };
-  /** Only with `next`: when the first of `waiters` may be served. */
+  /** Only in a ping: when the first of `waiters` may be served. Absent if that one has no place, though others may have one. */
   estimate?: WaitEstimate;
   /** The dashboard, if the address was set with a link to it. */
   dashboardUrl?: string;

@@ -507,6 +507,7 @@ describe("dashboard page: waiting agents (issue 114)", () => {
     const place = (n: number, more: object = {}) => ({ place: n, freshUntil: Date.now() + 120 * SEC, ...more });
     const time = (ms: number) => new Date(ms).toLocaleTimeString();
     const resources = (...keys: string[]) => ({ resources: keys.map((key) => ({ key, rank: 0 })) });
+    const titles = (node: any): string[] => [...(node.title ? [node.title] : []), ...(node.children ?? []).flatMap(titles)];
 
     it("shows each one's place, what is in its way and when it may be served, in the order in which they go", async () => {
       const p = await page();
@@ -548,6 +549,35 @@ describe("dashboard page: waiting agents (issue 114)", () => {
       expect(p.holders().db).toEqual(["free"]);
     });
 
+    it("says that others can share what is kept if the service does, and when it is not yet that agent's turn", async () => {
+      const p = await page();
+      const free = (kept: object, wait: object) => {
+        p.frame({ type: "snapshot", serverTime: Date.now(), events: [], refusals: [], reachability, leases: [], ...resources("db"), waits: [p.wait("w2", "db", [], wait)], kept: [{ key: "db", waitId: "wait-w2-db", agentId: "w2", until: p.now + 90 * SEC, ...kept }] });
+        return [p.holders().db[0], titles(p.node("resources")).find((t) => /next in line goes first/.test(t))];
+      };
+      const nextGoes = "If it does not ask by then, the next in line goes first.";
+      expect(free({ mode: "shared", shareable: true }, place(1, { next: true }))).toEqual([expect.stringMatching(/^free, but kept for south \(w2\) until .*\), and others can share it$/), `It gets it when it asks again. ${nextGoes}`]);
+      expect(free({ mode: "shared" }, place(1, { next: true }))[0]).toMatch(/\(in 1m \d+s\)$/); // one behind it wants it alone
+      expect(free({ mode: "exclusive" }, place(1))[1]).toBe(`It is not its turn yet: it waits for something else too. An agent that already holds something later in the order may get this one first. ${nextGoes}`);
+    });
+
+    it("does not call a resource free while a lease is in the way of an agent that waits for it, such as one file of a directory", async () => {
+      const p = await page();
+      const show = (waits: unknown[]) => p.frame({ type: "snapshot", serverTime: Date.now(), events: [], refusals: [], reachability, leases: [p.lease("l1", "h1", "path:src/a.ts")], ...resources("path:src/", "path:src/a.ts", "db"), waits });
+      show([p.wait("w1", "path:src/", ["l1"], place(1)), p.wait("w2", "db", [], place(1, { next: true }))]);
+      expect(p.waiters()["path:src/"][0]).toContain("in its way: east (h1) on path:src/a.ts");
+      expect(p.holders()["path:src/"]).toEqual(["not held itself, but something is in the way of an agent that waits for it"]);
+      expect(p.holders()["path:src/a.ts"][0]).toContain("east (h1)");
+      expect(p.holders().db).toEqual(["free"]); // nothing is in the way there
+      vi.useFakeTimers({ now: p.now + 901 * SEC, toFake: ["Date"] });
+      try {
+        p.tick(); // the lease has lapsed, and blocks nobody
+        expect(p.holders()["path:src/"]).toEqual(["free"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("shows no place, order or keeper while the queue is off", async () => {
       const p = await page();
       p.send([p.lease("l1", "h1", "db")], [p.wait("w1", "db", ["l1"], { freshUntil: p.now - SEC, estimate: { at: p.now + 60 * SEC, notBefore: true } })]);
@@ -581,12 +611,13 @@ describe("dashboard page: waiting agents (issue 114)", () => {
       }
     });
 
-    it("names the first few of many that are in the way, and says why a claim would be refused", async () => {
+    it("names the first few of many that are in the way, and says no more than it knows of why one has no place", async () => {
       const p = await page();
       const leases = [1, 2, 3, 4, 5].map((n) => p.lease(`l${n}`, "h1", `path:src/${n}\u00AD.ts`));
       p.send(leases, [p.wait("w1", "path:src/", leases.map((l) => l.id), { noPlace: "refused", freshUntil: p.now + 100 * SEC })]);
       const [line] = Object.values(p.waiters())[0];
-      expect(line).toMatch(/^no place in line: a claim would be refused, for example because of what it holds/);
+      expect(line).toMatch(/^no place in line now, for example because of what it holds · /);
+      expect(line).not.toMatch(/refused/); // a claim for the rest of a batch may be granted
       expect(line).toContain("in its way: east (h1) on path:src/1<U+00AD>.ts (hidden characters shown as codes), east (h1) on path:src/2");
       expect(line).toMatch(/ and 2 more$/);
     });

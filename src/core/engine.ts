@@ -62,7 +62,7 @@ import {
 import { DEFAULT_TENANT, equalHashes } from "./tenancy";
 import { lasted } from "./slack";
 import {
-  byAge, checkWaitAsk, checkWaiting, checkWaitQueue, estimateOf, finishOf, freshUntil, keysOf, later, overlapFinder, readWaiting, readWaitQueue, through, WAIT_LIMITS, Waits,
+  byAge, checkWaitAsk, checkWaiting, checkWaitQueue, estimateOf, finishOf, freshUntil, keysOf, later, overlapFinder, passing, readWaiting, readWaitQueue, WAIT_LIMITS, Waits,
   type Behind, type Blockers, type Finish, type InLine, type WaitHost, type WaitRecord,
 } from "./waiting";
 import {
@@ -251,11 +251,13 @@ interface LineView {
   heldBack?: Refusal & { key: string };
   /** Whether the queue is on, and worked. */
   queued: boolean;
+  /** The open waits that are older, oldest first, also those that hold nobody back now. */
+  older: WaitRecord[];
   /**
-   * For the estimate in the reply: when those waits may be served, and whether an older wait can come to go first. Worked out
+   * For the estimate in the reply: when the leases that count for it are done, from what was read for the decision. Worked out
    * only when it is called, once the claim is decided. Absent if no other agent waits.
    */
-  standing?: () => { finish: Finish; passable: boolean };
+  finish?: () => Finish;
 }
 
 /** A wait that holds a claim back. `key`: its key that clashes. `kept`: the claim's keys that are kept for it. `next`: nothing is in its way. */
@@ -302,13 +304,16 @@ interface Placed {
   as?: Waiting;
 }
 
+/** The line, for what is only shown. */
+type Line = ReturnType<CoordinationEngine["readLine"]>["line"];
+
 /** What is known of a `Waiting` when only the first of its waits are looked at. */
 interface Reached {
   waits: WaitRecord[];
   /** How many of them each agent has. */
   of: Map<string, number>;
   oneThing: boolean;
-  /** When they may be served, and what that means for those behind them (`through`). */
+  /** When they may be served, and what that means for those behind them (`passing`). */
   finish: Finish;
   bound: Finish;
 }
@@ -1696,7 +1701,7 @@ export class CoordinationEngine {
    * alone decide. So all that the queue adds to a reply is made in here, and what uses it only passes it on.
    */
   private lineFor(agentId: string, keys: string[], mode: LeaseMode = "exclusive"): LineView {
-    const none: LineView = { wanted: [], ahead: 0, shown: {}, queued: false };
+    const none: LineView = { wanted: [], ahead: 0, shown: {}, queued: false, older: [] };
     return this.faultless(none, () => {
       const waits = this.waits.openWaits();
       const queued = this.waitQueue === "on";
@@ -1706,10 +1711,10 @@ export class CoordinationEngine {
       if (wanted.length === 0) return { ...none, queued }; // a refresh or an upgrade, which the queue never refuses
       const place = this.waits.placeOf({ agentId, keys: wanted, mode }, waits);
       const older = place ? waits.slice(0, waits.indexOf(place)) : waits;
-      const { ahead, standing } = queued ? this.waitsAhead(older, { agentId, keys: wanted, mode }) : { ahead: [] };
-      if (ahead.length === 0) return { ...none, place, wanted, queued, standing };
+      const { ahead, finish } = queued ? this.waitsAhead(older, { agentId, keys: wanted, mode }) : { ahead: [] };
+      if (ahead.length === 0) return { ...none, place, wanted, queued, older, finish };
       const shown = this.showAhead(ahead);
-      return { place, wanted, queued, ahead: ahead.length, shown, heldBack: this.heldBack({ agentId, keys: wanted, mode }, ahead, shown), standing };
+      return { place, wanted, queued, ahead: ahead.length, shown, heldBack: this.heldBack({ agentId, keys: wanted, mode }, ahead, shown), older, finish };
     });
   }
 
@@ -1729,7 +1734,7 @@ export class CoordinationEngine {
   }
 
   /** The waits among `older`, oldest first, that hold this claim back (R1 to R4). */
-  private waitsAhead(older: WaitRecord[], claim: { agentId: string; keys: string[]; mode: LeaseMode }): { ahead: Ahead[]; standing?: LineView["standing"] } {
+  private waitsAhead(older: WaitRecord[], claim: { agentId: string; keys: string[]; mode: LeaseMode }): { ahead: Ahead[]; finish?: LineView["finish"] } {
     const t = this.now();
     const fresh = older.filter((w) => freshUntil(w) > t); // R1b
     if (fresh.every((w) => w.agentId === claim.agentId)) return { ahead: [] };
@@ -1743,7 +1748,7 @@ export class CoordinationEngine {
         return x.waits.filter((w) => w.agentId !== claim.agentId).map((wait) => ({ wait, key: keysOf(wait)[clashes], kept, next: x.way.isEmpty() }));
       })
       .sort((a, b) => age.get(a.wait)! - age.get(b.wait)!);
-    return { ahead, standing: () => this.standings(line).of({ ...claim, keys: claimed }, behind) };
+    return { ahead, finish: () => this.finishThrough(line, { ...claim, keys: claimed }, behind) };
   }
 
   /**
@@ -1894,11 +1899,12 @@ export class CoordinationEngine {
       for (const k of own) listed(inLine, k, x);
     }
 
-    /** The first in line that keeps this key, if nobody holds any of it. */
-    const keeperOf = (k: number): WaitRecord | undefined => {
+    /** The first in line that keeps this key, if nobody holds any of it. `shared`: all that keep it would share it, so none refuses a shared claim. */
+    const keeperOf = (k: number): { first: WaitRecord; shared: boolean } | undefined => {
       if (overlapping(k).some((o) => leasesOn[o])) return undefined;
-      const keepers = overlapping(k).flatMap((o) => (inLine[o] ?? []).filter((x) => keeps(x, k)).map((x) => x.waits[0]));
-      return keepers.length > 0 ? keepers.reduce((a, b) => (byAge(a, b) <= 0 ? a : b)) : undefined;
+      const keepers = overlapping(k).flatMap((o) => (inLine[o] ?? []).filter((x) => keeps(x, k)));
+      if (keepers.length === 0) return undefined;
+      return { first: keepers.map((x) => x.waits[0]).reduce((a, b) => (byAge(a, b) <= 0 ? a : b)), shared: keepers.every((x) => x.mode === "shared") };
     };
     return { claimed, heldBy, near, keeps, inTheWay, behind, keeperOf, line: { placed, overlapping, leasesOf } };
   }
@@ -1917,10 +1923,11 @@ export class CoordinationEngine {
   }
 
   /**
-   * Goes through the line as `readLine` built it, from the oldest wait on: how many waits are ahead of each, the oldest of
-   * them, and when it may be served (docs/design.md "How long a wait may take").
+   * Goes through the line as `readLine` built it, from the oldest wait on, and adds up when each may be served (docs/design.md
+   * "How long a wait may take"). `each` gets that, how many waits are ahead of it, and the oldest of them. Returns what the waits
+   * `ahead` add to what is known `direct`ly, from the leases in the way.
    */
-  private standings({ placed, overlapping, leasesOf }: ReturnType<CoordinationEngine["readLine"]>["line"]) {
+  private standings({ placed, leasesOf }: Line, each?: (at: Placed, finish: Finish, before: number, first?: WaitRecord) => void) {
     const t = this.now();
     const direct = new Map<string, Finish>();
     const directOf = ({ kind, keys, wait }: Placed): Finish => {
@@ -1928,35 +1935,19 @@ export class CoordinationEngine {
       return direct.get(kind);
     };
     const reached = new Map<Waiting, Reached>();
-    // By key and mode, the agent of the older waits for it. An empty text: there are several.
-    const wanted: Partial<Record<LeaseMode, string>>[] = [];
-    const SEVERAL = "";
-    /** Whether an older wait of another agent is for the same. One that keeps nothing now goes first once it is its turn. */
-    const passable = (who: { agentId: string; keys: number[]; mode: LeaseMode }): boolean =>
-      who.keys.some((k) => overlapping(k).some((o) => (["exclusive", "shared"] as const).some((mode) => {
-        const by = wanted[o]?.[mode];
-        return by !== undefined && by !== who.agentId && modesConflict(mode, who.mode);
-      })));
-    const finishThrough = (ahead: Waiting[], direct?: Finish): Finish => ahead.reduce((all, x) => later(all, reached.get(x)!.bound), direct);
-    const places = new Map<string, InLine>();
+    const through = (ahead: Waiting[], direct: Finish): Finish => ahead.reduce((all, x) => later(all, reached.get(x)!.bound), direct);
     for (const at of placed) {
-      const { wait, keys, ahead, next, as } = at;
-      let [before, first]: [number, WaitRecord | undefined] = [0, undefined];
-      for (const x of ahead) {
-        const { waits, of } = reached.get(x)!;
-        before += waits.length - (of.get(wait.agentId) ?? 0);
-        const oldest = waits[0].agentId !== wait.agentId ? waits[0] : waits.find((w) => w.agentId !== wait.agentId)!;
-        if (!first || byAge(oldest, first) < 0) first = oldest;
-      }
-      const finish = finishThrough(ahead, directOf(at));
-      places.set(wait.id, {
-        place: before + 1,
-        ...(next ? { next } : { estimate: estimateOf(finish, before > 0 || !this.isForOneThing(keysOf(wait)) || passable({ ...wait, keys })) }),
-        ...(first ? { behind: first.id } : {}),
-      });
-      for (const k of keys) {
-        const by = (wanted[k] ??= {});
-        by[wait.mode] = by[wait.mode] === undefined || by[wait.mode] === wait.agentId ? wait.agentId : SEVERAL;
+      const { wait, ahead, as } = at;
+      const finish = through(ahead, directOf(at));
+      if (each) {
+        let [before, first]: [number, WaitRecord | undefined] = [0, undefined];
+        for (const x of ahead) {
+          const { waits, of } = reached.get(x)!;
+          before += waits.length - (of.get(wait.agentId) ?? 0);
+          const oldest = waits[0].agentId !== wait.agentId ? waits[0] : waits.find((w) => w.agentId !== wait.agentId)!;
+          if (!first || byAge(oldest, first) < 0) first = oldest;
+        }
+        each(at, finish, before, first);
       }
       if (!as) continue;
       const so = reached.get(as) ?? { waits: [], of: new Map<string, number>(), oneThing: this.isForOneThing(keysOf(wait)), finish: undefined, bound: undefined };
@@ -1964,9 +1955,15 @@ export class CoordinationEngine {
       so.waits.push(wait);
       so.of.set(wait.agentId, (so.of.get(wait.agentId) ?? 0) + 1);
       so.finish = later(so.finish, finish);
-      so.bound = through({ finish: so.finish, oneThing: so.oneThing, oldest: so.waits[0].since, youngest: wait.since }, t);
+      so.bound = passing({ finish: so.finish, oneThing: so.oneThing, oldest: so.waits[0].since, youngest: wait.since }, t);
     }
-    return { places, of: (claim: { agentId: string; keys: number[]; mode: LeaseMode }, ahead: Waiting[]) => ({ finish: finishThrough(ahead), passable: passable(claim) }) };
+    return through;
+  }
+
+  /** For a claim: when the leases in its way, and those that the waits `ahead` of it wait for, are done. */
+  private finishThrough(line: Line, { agentId, keys, mode }: { agentId: string; keys: number[]; mode: LeaseMode }, ahead: Waiting[]): Finish {
+    const direct = finishOf([...line.leasesOf("claim", keys, mode)].filter((l) => l.agentId !== agentId), this.now());
+    return ahead.length > 0 ? this.standings(line)(ahead, direct) : direct;
   }
 
   /** Whether a wait for these keys is for one file or one named resource, and so always keeps it (R2). */
@@ -1974,33 +1971,78 @@ export class CoordinationEngine {
     return keys.length === 1 && (!isPathKey(keys[0]) || isOneThing(this.pathPattern(keys[0])));
   }
 
+  /**
+   * Of these open waits, oldest first, those for one thing that an older one of another agent is for as well. That one goes first
+   * whenever it is its turn. It may keep nothing now, or have no place, and get it back. `numbers`: of their keys, for `overlapping`.
+   */
+  private withRivals(open: WaitRecord[], numbers: ReadonlyMap<string, number>, overlapping: (k: number) => number[]): ReadonlySet<string> {
+    const found = new Set<string>();
+    // By key and mode, the agent of the older waits for it. An empty text: there are several.
+    const wanted: Partial<Record<LeaseMode, string>>[] = [];
+    const SEVERAL = "";
+    for (const { id, agentId, mode, ...w } of open) {
+      const keys = keysOf(w).map((k) => numbers.get(k)!);
+      const rival = (o: number) => (["exclusive", "shared"] as const).some((other) => {
+        const by = wanted[o]?.[other];
+        return by !== undefined && by !== agentId && modesConflict(other, mode);
+      });
+      if (this.isForOneThing(keysOf(w)) && overlapping(keys[0]).some(rival)) found.add(id);
+      for (const k of keys) {
+        const by = (wanted[k] ??= {});
+        by[mode] = by[mode] === undefined || by[mode] === agentId ? agentId : SEVERAL;
+      }
+    }
+    return found;
+  }
+
+  /** The same for a claim for one thing: whether one of these older waits is another agent's, and for it as well. */
+  private hasRival({ agentId, keys: [key], mode = "exclusive" }: { agentId: string; keys: string[]; mode?: LeaseMode }, older: WaitRecord[]): boolean {
+    const area = (k: string) => (isPathKey(k) ? this.pathPattern(k) : k);
+    const find = overlapFinder([area(key)], this.patternsOverlap);
+    return older.some((w) => w.agentId !== agentId && modesConflict(w.mode, mode) && keysOf(w).some((k) => find(area(k)).length > 0));
+  }
+
   /** When a claim that was just refused, and waits, may be served. `line`: what was found when it was decided. */
   private estimateFor(claim: { agentId: string; keys: string[]; mode?: LeaseMode }, line?: LineView): Extract<WaitReply, { id: string }>["estimate"] {
     const t = this.now();
-    const direct = finishOf(this.blockerFinder()({ mode: "exclusive", ...claim }), t);
-    const standing = line?.standing?.();
-    const estimate = estimateOf(later(direct, standing?.finish), !line?.queued || line.ahead > 0 || !this.isForOneThing(claim.keys) || standing?.passable === true);
+    const finish = line?.finish ? line.finish() : finishOf(this.blockerFinder()({ mode: "exclusive", ...claim }), t);
+    const estimate = estimateOf(finish, !line?.queued || line.ahead > 0 || !this.isForOneThing(claim.keys) || this.hasRival(claim, line.older));
     return "unknown" in estimate ? estimate : { inMs: estimate.at - t, ...(estimate.notBefore ? { notBefore: true } : {}) };
   }
 
   /**
-   * Where these open waits, oldest first, stand in line, and which of `keys` are kept for one of them although nobody holds
-   * them. With the queue off no wait has a place and nothing is kept.
+   * Where these open waits, oldest first, stand in line. With `resources`, also which of them, and of the keys that the waits are
+   * for, are kept for one of them although nobody holds them. With the queue off no wait has a place and nothing is kept.
    */
-  private showLine(open: WaitRecord[], blockers: Blockers, keys: string[] = []): { places: Map<string, InLine>; kept: KeptKey[] } {
+  private showLine(open: WaitRecord[], blockers: Blockers, resources?: ResourceSpec[]): { places: Map<string, InLine>; kept: KeptKey[] } {
     const t = this.now();
     if (this.waitQueue !== "on") {
       const blocked = open.filter((w) => blockers(w).length > 0); // whoever asks first gets it, so it can always be later
       return { places: new Map(blocked.map((w) => [w.id, { estimate: estimateOf(finishOf(blockers(w), t), true) }])), kept: [] };
     }
+    const keys = [...new Set([...(resources ?? []).map((r) => r.key), ...open.flatMap(keysOf)])];
     const { claimed, keeperOf, line } = this.readLine(open.filter((w) => freshUntil(w) > t), keys, true);
-    const { places } = this.standings(line);
+    const rivals = this.withRivals(open, new Map(keys.map((key, i) => [key, claimed[i]])), line.overlapping);
+    const places = new Map<string, InLine>();
+    this.standings(line, ({ wait, next }, finish, before, first) =>
+      void places.set(wait.id, {
+        place: before + 1,
+        ...(next ? { next } : { estimate: estimateOf(finish, before > 0 || !this.isForOneThing(keysOf(wait)) || rivals.has(wait.id)) }),
+        ...(first ? { behind: first.id } : {}),
+      }));
     for (const w of open) if (!places.has(w.id)) places.set(w.id, { noPlace: freshUntil(w) > t ? "refused" : "quiet" });
-    const kept = keys.flatMap((key, i): KeptKey[] => {
-      const w = keeperOf(claimed[i]);
-      if (!w) return [];
+    let defined: ReturnType<CoordinationEngine["definitions"]> | undefined;
+    const canBeShared = (key: string): boolean => {
+      const r = this.resolveClaimKey(key, (defined ??= this.definitions()));
+      return r.ok && (r.resource.modes ?? ["shared"]).includes("shared");
+    };
+    const kept = (resources ? keys : []).flatMap((key, i): KeptKey[] => {
+      const keeper = keeperOf(claimed[i]);
+      if (!keeper) return [];
+      const { first: w, shared } = keeper;
       const always = places.get(w.id)!.next || this.isForOneThing(keysOf(w));
-      return [{ key, waitId: w.id, agentId: w.agentId, until: always ? freshUntil(w) : Math.min(freshUntil(w), w.since + WAIT_LIMITS.keepsAllUntilMs) }];
+      const until = always ? freshUntil(w) : Math.min(freshUntil(w), w.since + WAIT_LIMITS.keepsAllUntilMs);
+      return [{ key, waitId: w.id, agentId: w.agentId, mode: w.mode, ...(shared && canBeShared(key) ? { shareable: true } : {}), until }];
     });
     return { places, kept };
   }
@@ -3210,7 +3252,7 @@ export class CoordinationEngine {
     let kept: KeptKey[] = [];
     const places: WaitHost["places"] = (open, blockers) =>
       this.forShow(new Map(), () => {
-        const line = this.showLine(open, blockers, [...new Set([...resources.map((r) => r.key), ...open.flatMap(keysOf)])]);
+        const line = this.showLine(open, blockers, resources);
         kept = line.kept;
         return line.places;
       });

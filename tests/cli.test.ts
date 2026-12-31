@@ -533,14 +533,22 @@ describe("alm line (docs/issues/014)", () => {
       wait("W3", "b3", { place: 3, behind: "W1", blockedBy: [onDb], estimate: { at: T + 12 * MIN, notBefore: true } }),
       wait("W4", "b4", { noPlace: "refused" }),
       wait("W5", "b5", { key: "zz", place: 1, next: true }),
-    ], kept: [{ key: "zz", waitId: "W5", agentId: "b5", until: T + 90_000 }] })).toEqual([
+      wait("W6", "b6", { key: "kk", mode: "shared", place: 1, next: true }),
+    ], kept: [
+      { key: "zz", waitId: "W5", agentId: "b5", mode: "exclusive", until: T + 90_000 },
+      { key: "kk", waitId: "W6", agentId: "b6", mode: "shared", shareable: true, until: T + 90_000 },
+      { key: "k1", waitId: "W2", agentId: "b2", mode: "exclusive", until: T + 90_000 },
+    ] })).toEqual([
       "next: b5 for zz (exclusive), has waited 5m; gets it when it asks again",
+      "next: b6 for kk (shared), has waited 5m; gets it when it asks again",
       "place 1: b1 for db (exclusive), has waited 5m; in its way: a2 on db (expects to be done in 12m); expected in about 12m",
       "place 2: b2 for db, docs, k1 and 1 more (exclusive), has waited 5m; in its way: a2 on db (expects to be done in 12m), a3 on docs; behind b1; when is not known: a holder did not say when it will be done",
       "place 3: b3 for db (exclusive), has waited 5m; in its way: a2 on db (expects to be done in 12m); behind b1 and 1 more; not before about 12m from now",
       "no place: b0 for db (exclusive), has waited 5m; others go first until it asks again, which it last did 3m ago; in its way: a2 on db (expects to be done in 12m)",
-      "no place: b4 for db (exclusive), has waited 5m; a claim would be refused now, for example because of what it holds",
+      "no place: b4 for db (exclusive), has waited 5m; it has none now, for example because of what it holds",
       "zz is free, but kept for b5 for 1m more, unless it asks again",
+      "kk is free, but kept for b6 for 1m more, unless it asks again; others can share it",
+      "k1 is free, but kept for b2 for 1m more, unless it asks again; it is not its turn yet, so an agent that already holds something later in the order may get it first",
     ]);
   });
 

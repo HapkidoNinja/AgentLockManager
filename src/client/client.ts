@@ -461,7 +461,7 @@ export class AlmClient {
    * `nextExpiryAt`: when the earliest live lease lapses, on the service clock (absent if none).
    * `escalation`: the live workspace escalation, if any (also among `leases`). `waits`: who said they are
    * waiting, oldest first, each with the leases in its way (`blockedBy`), its `place` in line and an `estimate`. `kept`: what
-   * nobody holds but is kept for one of them. Absent from a service without the feature.
+   * nobody holds but is kept for one of them, and whether others can share it (`KeptKey`). Absent from a service without the feature.
    * `serverTime`: the service clock, to compare the times in the reply with, such as a lease's `etaAt`.
    */
   state(signal?: AbortSignal): Promise<{ serverTime?: number; resources: ResourceSpec[]; leases: Lease[]; waits?: WaitView[]; kept?: KeptKey[]; nextExpiryAt?: number; escalation?: Lease }> {

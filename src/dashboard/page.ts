@@ -960,7 +960,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
   /** Where it stands: its place, or why it has none. Nothing while the queue is off. */
   function placeItem(w) {
     if (!placed(w, serverNow())) {
-      return el("span", "muted", [(w.noPlace === "refused" ? "no place in line: a claim would be refused, for example because of what it holds" : "no place in line until it asks again: last asked " + ago(w.askedAt)) + " · "]);
+      return el("span", "muted", [(w.noPlace === "refused" ? "no place in line now, for example because of what it holds" : "no place in line until it asks again: last asked " + ago(w.askedAt)) + " · "]);
     }
     if (typeof w.place !== "number") return null;
     return el("span", "place", [(w.next ? "next: gets it when it asks again" : "place " + w.place + " in line") + " · "]);
@@ -1000,12 +1000,20 @@ const PAGE = /* html */ `<!DOCTYPE html>
       w.purpose ? el("span", "purpose data", [w.purpose], w.purpose) : null,
     ]);
   }
-  /** Nobody holds it. Until then it is kept for the first in line, unless that one asks again, which a frame would say. */
-  function freeItem(key) {
+  /**
+   * Nobody holds this key itself. Until then it is kept for the first in line, unless that one asks again, which a frame would say.
+   * waiters: those shown with it. A lease in the way of one can be on a part of it, such as a file of a directory. That is not free,
+   * and only the service knows which keys overlap.
+   */
+  function freeItem(key, waiters) {
     var kept = view.kept.filter(function (k) { return k.key === key && k.until > serverNow(); })[0];
+    if (!kept && waiters.some(function (item) { return item.blocked.length > 0; })) {
+      return el("span", "muted", ["not held itself, but something is in the way of an agent that waits for it"], "What is in the way can be a part of it, such as one file of a directory. A claim for it can be refused.");
+    }
     if (!kept) return el("span", "muted", ["free"]);
-    return el("span", "kept", ["free, but kept for ", el("span", "data", [agentLabel(kept.agentId)], kept.agentId), " until " + time(kept.until) + " (" + until(kept.until) + ")"],
-      "It gets it when it asks again. If it does not ask by then, the next in line goes first.");
+    var keeper = waitById.get(kept.waitId);
+    return el("span", "kept", ["free, but kept for ", el("span", "data", [agentLabel(kept.agentId)], kept.agentId), " until " + time(kept.until) + " (" + until(kept.until) + ")" + (kept.shareable ? ", and others can share it" : "")],
+      (keeper && keeper.next ? "It gets it when it asks again." : "It is not its turn yet: it waits for something else too. An agent that already holds something later in the order may get this one first.") + " If it does not ask by then, the next in line goes first.");
   }
 
   function renderResources() {
@@ -1013,7 +1021,7 @@ const PAGE = /* html */ `<!DOCTYPE html>
     waitById = new Map(view.waits.map(function (w) { return [w.id, w]; }));
     if (!view.resources.length) { replace(body, [el("tr", null, [el("td", "empty", ["No resources defined."])])]); body.firstChild.firstChild.colSpan = 5; return; }
     replace(body, view.resources.map(function (r, i) {
-      var holders = byKey.get(r.key) || [];
+      var holders = byKey.get(r.key) || [], waiters = waiting.get(r.key) || [];
       var holderCell = holders.length ? holders.map(function (l) {
         var lapsed = l.heartbeatAt + l.ttlMs <= serverNow();
         var bits = [l.mode, "fence #" + l.fencingToken, "held " + dur(Math.max(0, Math.round((serverNow() - l.grantedAt) / 1000))), "heartbeat " + ago(l.heartbeatAt)];
@@ -1025,9 +1033,8 @@ const PAGE = /* html */ `<!DOCTYPE html>
           lapsed ? null : finishItem(l),
           l.purpose ? el("span", "purpose data", [l.purpose], l.purpose) : null,
         ]);
-      }) : [freeItem(r.key)];
-      var waiters = waiting.get(r.key);
-      if (waiters) holderCell.push(el("ul", "waiters", waiters.map(waiterItem)));
+      }) : [freeItem(r.key, waiters)];
+      if (waiters.length) holderCell.push(el("ul", "waiters", waiters.map(waiterItem)));
       var cont = contenders(r.key, holders, grants);
       var contCell = cont.length ? cont.map(function (e) {
         return el("span", "chip", [el("span", "data", [agentLabel(e.agentId)]), " · refused " + ago(e.ts)]);

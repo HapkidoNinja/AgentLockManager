@@ -554,7 +554,7 @@ function describeLine({ serverTime: now = Date.now(), waits, kept = [], leases }
     const facts = [`${where}: ${w.agentId} for ${some(w.keys ?? [w.key])} (${w.mode}), has waited ${timeOf(now - w.since)}`];
     if (w.next) facts.push("gets it when it asks again");
     if (w.noPlace === "quiet") facts.push(`others go first until it asks again, which it last did ${timeOf(now - w.askedAt)} ago`);
-    if (w.noPlace === "refused") facts.push("a claim would be refused now, for example because of what it holds");
+    if (w.noPlace === "refused") facts.push("it has none now, for example because of what it holds");
     if (w.blockedBy.length > 0) {
       facts.push(`in its way: ${some(w.blockedBy.map((b) => `${b.agentId} on ${b.key}${finish(until.get(b.leaseId) ?? {})}`))}`);
     }
@@ -564,7 +564,10 @@ function describeLine({ serverTime: now = Date.now(), waits, kept = [], leases }
     return facts.join("; ");
   });
   if (waits.every((w) => w.place === undefined && !w.noPlace)) lines.unshift("Nobody has a place in line: whoever claims first goes first.");
-  return `${[...lines, ...kept.map((k) => `${k.key} is free, but kept for ${k.agentId} for ${timeOf(k.until - now)} more, unless it asks again`)].join("\n")}\n`;
+  const free = kept.map((k) =>
+    `${k.key} is free, but kept for ${k.agentId} for ${timeOf(k.until - now)} more, unless it asks again${k.shareable ? "; others can share it" : ""}${
+      byId.get(k.waitId)?.next ? "" : "; it is not its turn yet, so an agent that already holds something later in the order may get it first"}`);
+  return `${[...lines, ...free].join("\n")}\n`;
 }
 
 /** Why a wait is not on record. The numbers are the service's (docs/design.md "Waiting limits"), and may change there. */

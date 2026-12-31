@@ -1097,6 +1097,11 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
         const first = free.includes(key) ? should.counting.find((q) => q.keys.some((k) => should.overlap(k, key)) && should.kept(q, { keys: [key], mode: "exclusive" }).length > 0) : undefined;
         const shown = kept.find((k) => k.key === key);
         if (shown || store.getResource(key) || waits.some((o) => w.keysOf(o).includes(key))) if (shown?.waitId !== first?.id) say(`shown: ${key} is kept for ${shown?.agentId}, and not ${first?.agentId}`);
+        if (shown && shown.mode !== first?.mode) say(`shown: ${key} is kept in the wrong mode`);
+        // What a shared claim of an agent that holds nothing would get.
+        const refused = should.counting.some((q) => should.kept(q, { keys: [key], mode: "shared" }).length > 0);
+        if (shown) count(shown.shareable ? "shown as shareable" : "shown as not shareable");
+        if (shown && shown.shareable !== (refused || !(store.getResource(key)?.modes ?? ["shared"]).includes("shared") ? undefined : true)) say(`shown: wrong about whether others can share ${key}`);
         if (first) count("shown as kept");
       }
     };
@@ -1303,7 +1308,7 @@ export function queueSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>
         for (const [what, n] of Object.entries(seen)) total[what] = (total[what] ?? 0) + n;
       }
       // It did exercise them. The rare ones only show in many runs.
-      const often = ["granted", "conflict", "kept for others", "rank_violation", "quiet", "part of a batch", "impossible", "withdrawn", "shown as kept"];
+      const often = ["granted", "conflict", "kept for others", "rank_violation", "quiet", "part of a batch", "impossible", "withdrawn", "shown as kept", "shown as shareable", "shown as not shareable"];
       const rare = ["passed", "not needed yet", "not kept any more", "not behind an old large one", "escalated", "upgrade_conflict", "crash", "takeover", "sign-off", "switched", "rank", "modes", "revoked", "restored", "escalation granted", "escalation pending"];
       for (const what of runs.walks >= 40 ? [...often, ...rare] : often) expect(total[what] ?? 0, what).toBeGreaterThan(0);
     }, 120_000);

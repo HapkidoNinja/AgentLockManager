@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { CoordinationEngine } from "../src/core/engine";
 import { verifyStore } from "../src/core/invariants";
+import { slackMessage } from "../src/core/slack";
 import type { Store } from "../src/core/store";
-import type { BatchClaimResult, ClaimResult, LeaseMode, WaitReply, WaitView } from "../src/core/types";
+import type { BatchClaimResult, ClaimResult, LeaseMode, WaitNotice, WaitReply, WaitView } from "../src/core/types";
 import { WAIT_LIMITS } from "../src/core/waiting";
 
 /**
@@ -28,9 +29,9 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
     const w = {
       store, clock, faults, engine,
       agent: (name: string) => engine.registerAgent(name).id,
-      ask(agentId: string, keys: string | string[], more: { mode?: LeaseMode; wait?: boolean; etaMs?: number } = {}): Reply {
-        const { wait = true, ...rest } = more;
-        const [req, list] = [{ agentId, nonce: `n${++n}`, ...rest, ...(wait ? { wait: {} } : {}) }, [keys].flat()];
+      ask(agentId: string, keys: string | string[], more: { mode?: LeaseMode; wait?: boolean; etaMs?: number; pingAfterMs?: number } = {}): Reply {
+        const { wait = true, pingAfterMs, ...rest } = more;
+        const [req, list] = [{ agentId, nonce: `n${++n}`, ...rest, ...(wait ? { wait: { pingAfterMs } } : {}) }, [keys].flat()];
         const r = list.length === 1 ? engine.claim({ ...req, key: list[0] }) : engine.claimBatch({ ...req, keys: list });
         engine.expireStale(); // as the Durable Object does after every commit
         return r;
@@ -217,6 +218,51 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
       expect(w.ask(d, "path:src/c.ts").status).toBe("granted");
     });
 
+    test("only the earliest, too, while an older wait for the same has no place because of what its agent holds", (w, a, b, c) => {
+      w.hold(a, "yy", 10 * MIN);
+      w.wait(b, "yy");
+      w.hold(b, "zz", 5 * MIN);
+      w.clock.now += SEC;
+      expect(w.wait(c, "yy")).toMatchObject({ place: 1, estimate: { inMs: 10 * MIN - SEC, notBefore: true } });
+      expect([w.seen(b).noPlace, w.estimate(c)]).toEqual(["refused", notBefore(10 * MIN)]);
+      w.release(b);
+      w.wait(b, "yy");
+      expect([w.seen(b), w.seen(c)]).toMatchObject([{ place: 1, estimate: at(10 * MIN) }, { place: 2, estimate: notBefore(10 * MIN) }]);
+      w.release(a); // every holder was punctual, and c is not served
+      expect(w.ask(c, "yy")).toMatchObject({ status: "conflict", ahead: [{ agentId: b, next: true }] });
+      expect(w.ask(b, "yy").status).toBe("granted");
+    });
+
+    test("only the earliest, too, while an older wait for the same has no place because its agent is quiet", (w, a, b, c, d, e) => {
+      w.hold(a, "path:src/", HOUR);
+      w.wait(b, ["path:src/a.ts", "path:src/b.ts"]);
+      w.wait(c, "path:src/c.ts", "shared");
+      w.pass(2 * MIN, [d, "path:src/b.ts"], [e, "path:src/c.ts"]);
+      expect([w.seen(b).noPlace, w.seen(c).noPlace]).toEqual(["quiet", "quiet"]);
+      expect(w.wait(d, "path:src/b.ts")).toMatchObject({ place: 1, estimate: { notBefore: true } });
+      expect(w.wait(e, "path:src/c.ts")).toMatchObject({ place: 1, estimate: { notBefore: true } });
+      w.engine.withdrawWait(b, w.seen(b).id); // now it cannot come back to its place
+      expect(w.wait(d, "path:src/b.ts").estimate).not.toHaveProperty("notBefore");
+      expect(w.wait(e, "path:src/c.ts")).toMatchObject({ estimate: { notBefore: true } });
+      w.pass(5 * MIN, [d, "path:src/b.ts"], [e, "path:src/c.ts"]); // nor can c, whose wait has lapsed
+      expect(w.wait(e, "path:src/c.ts").estimate).not.toHaveProperty("notBefore");
+    });
+
+    test("but not because of a wait without a place that is no rival: newer, shared like it, its own, or for something else", (w, a, b, c, d, e) => {
+      for (const key of ["path:src/", "yy", "zz"]) w.hold(a, key, HOUR);
+      w.wait(b, "path:src/a.ts", "shared");
+      w.wait(c, "path:src/c.ts", "shared");
+      w.wait(d, "yy");
+      w.clock.now += SEC;
+      w.wait(e, "yy");
+      w.clock.now += 2 * MIN;
+      for (const quiet of [b, c, d, e]) expect(w.seen(quiet).noPlace).toBe("quiet");
+      for (const [agentId, key, mode] of [[d, "yy", "exclusive"], [d, "path:src/a.ts", "shared"], [c, "path:src/c.ts", "exclusive"], [d, "zz", "exclusive"]] as const) {
+        const { place, estimate } = w.wait(agentId, key, mode);
+        expect([key, place, estimate]).toEqual([key, 1, { inMs: 58 * MIN - SEC }]);
+      }
+    });
+
     test("a lease that only one ahead waits for makes it not known, too", (w, a, b, c, d) => {
       w.hold(a, "zz");
       w.hold(b, "kk", 5 * MIN);
@@ -294,6 +340,19 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
       w.engine.escalate({ agentId: c, reason: "push", nonce: "e" });
       expect(w.seen(b)).toMatchObject({ noPlace: "refused" });
     });
+
+    test("an agent that has got a part of its batch: its next claim is for the rest, and is not refused for that", (w, a, b) => {
+      w.hold(a, "kk");
+      w.hold(a, "zz");
+      const batch: [string, string[]] = [b, ["kk", "zz"]];
+      w.wait(...batch);
+      w.pass(4 * MIN, batch);
+      const [kk] = w.store.leasesForAgent(a);
+      expect(w.engine.takeover({ agentId: b, leaseId: kk.id, probeConfirmedFree: true, nonce: "t" }).status).toBe("granted");
+      expect(w.seen(b)).toMatchObject({ keys: ["kk", "zz"], noPlace: "refused" });
+      expect(w.ask(...batch)).toMatchObject({ status: "conflict", wait: { id: w.seen(b).id, place: 1 } });
+      expect(w.seen(b)).toMatchObject({ key: "zz", place: 1 });
+    });
   });
 
   describe("what is kept", () => {
@@ -326,6 +385,47 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
       expect(w.kept()).toEqual([]);
       w.release(a);
       expect(w.kept().map(([key]) => key).sort()).toEqual(["path:src/", "path:src/a.ts", "yy", "zz"]); // it is its turn
+    });
+
+    test("says in which mode, and whether others can share it: if nobody that keeps it wants it exclusively", (w, a, b, c, d) => {
+      const shown = () => (w.engine.state().kept ?? []).map(({ waitId: _, until: __, ...k }) => k);
+      const nobody = (r: Reply) => expect(r).toMatchObject({ status: "conflict", holders: [] });
+      const free = () => { w.hold(a, "zz"); w.wait(b, "zz", "shared"); w.release(a); };
+      free();
+      expect(shown()).toEqual([{ key: "zz", agentId: b, mode: "shared", shareable: true }]);
+      nobody(w.ask(c, "zz", { wait: false }));
+      expect(w.ask(c, "zz", { wait: false, mode: "shared" }).status).toBe("granted");
+      expect(shown()).toEqual([]);
+      w.release(c);
+      w.ask(d, "zz"); // it waits for all of it, behind b
+      expect(shown()).toEqual([{ key: "zz", agentId: b, mode: "shared" }]);
+      nobody(w.ask(c, "zz", { wait: false, mode: "shared" }));
+      expect(w.ask(b, "zz", { mode: "shared" }).status).toBe("granted");
+      w.release(b);
+      expect(shown()).toEqual([{ key: "zz", agentId: d, mode: "exclusive" }]);
+      nobody(w.ask(c, "zz", { wait: false, mode: "shared" }));
+    });
+
+    test("does not say that others can share what is defined for one holder only", (w, a, b, c) => {
+      w.engine.defineResource({ key: "path:src/", rank: 0, modes: ["exclusive"] });
+      w.hold(a, "path:src/");
+      w.wait(b, "path:src/a.ts", "shared");
+      w.release(a);
+      expect(w.engine.state().kept!.map((k) => [k.key, k.shareable])).toEqual([["path:src/", undefined], ["path:src/a.ts", true]]);
+      expect(w.ask(c, "path:src/", { wait: false, mode: "shared" }).status).toBe("mode_not_allowed");
+      expect(w.ask(c, "path:src/a.ts", { wait: false, mode: "shared" }).status).toBe("granted");
+    });
+
+    test("before its turn, not from an agent that holds something later in the order", (w, a, b, c, d) => {
+      const batch: [string, string[]] = [b, ["aa", "yy"]];
+      w.hold(a, "aa", HOUR);
+      w.wait(...batch);
+      w.pass(10 * MIN, batch);
+      expect(w.kept()).toEqual([["yy", b, 2 * MIN]]);
+      expect(w.seen(b)).not.toHaveProperty("next"); // which is how one can tell
+      w.hold(d, "kk");
+      expect(w.ask(c, "yy", { wait: false })).toMatchObject({ status: "conflict", holders: [] });
+      expect(w.ask(d, "yy", { wait: false }).status).toBe("granted");
     });
 
     test("is what others are refused, and for whom", (w, a, b, c) => {
@@ -380,6 +480,36 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
       expect(w.ask(b, "zz").status).toBe("granted");
       const resolved = w.engine.takeNotice();
       if (resolved) for (const none of ["next", "estimate"]) expect(resolved.notice).not.toHaveProperty(none);
+    });
+
+    /** Two hold yy. b has waited longest and has no place. c has one, and is why the message is sent. */
+    const placeless = (w: World, [a, b, c, d]: string[], after: number, lose: () => void = () => {}) => {
+      w.engine.setNoticeAddress({ kind: "slack", url: "https://hooks.slack.com/services/T0/B0/x" });
+      w.hold(a, "yy", 20 * MIN, "shared");
+      w.hold(d, "yy", 10 * MIN, "shared");
+      w.ask(b, "yy");
+      w.clock.now += SEC;
+      w.ask(c, "yy", { pingAfterMs: after });
+      lose();
+      w.clock.now += after;
+      w.ask(c, "yy", { pingAfterMs: after });
+      const notice = told(w);
+      expect(notice).toMatchObject({ kind: "ping", waiters: [{ agentId: b }, { agentId: c }], next: { agentId: c } });
+      expect(w.seen(c)).toMatchObject({ place: 1, estimate: { at: T0 + 20 * MIN } });
+      expect(w.seen(b).estimate).toBeUndefined();
+      expect(notice).not.toHaveProperty("estimate"); // that of c is not b's
+      expect(text(notice)).toContain("Next in line: c.");
+      expect(text(notice)).not.toContain("turn");
+      return w.seen(b).noPlace;
+    };
+    const text = (notice: WaitNotice) => slackMessage(notice).blocks.flatMap((x) => x.elements as { elements?: { text: string }[] }[]).flatMap((x) => x.elements ?? []).map((x) => x.text).join("");
+
+    test("gives no agent the estimate of another, when the one that has waited longest holds something later", (w, ...agents) => {
+      expect(placeless(w, agents, MIN, () => w.hold(agents[1], "zz"))).toBe("refused");
+    });
+
+    test("gives no agent the estimate of another, when the one that has waited longest has gone quiet", (w, ...agents) => {
+      expect(placeless(w, agents, 2 * MIN)).toBe("quiet");
     });
 
     test("names nobody while the queue is off", (w, a, b) => {
@@ -453,14 +583,15 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
 
     /**
      * Agents that hold nothing when they claim, say how long they need, keep to it (or, if not `punctual`, are late at
-     * times), and ask every minute until they are served.
+     * times), and ask every minute until they are served. The `restless` stop asking for a while now and then, or take zz
+     * meanwhile if that comes later: then their wait has no place, and they come back to it.
      */
-    function walk(store: Store, seed: number, punctual: boolean) {
+    function walk(store: Store, seed: number, punctual: boolean, restless = false) {
       const { random, pick } = randomFrom(seed);
       const w = world(store);
       defined(w);
       const seen = { early: 0, about: 0, unknown: 0 };
-      const agents = Array.from({ length: 6 }, (_, i) => ({ id: w.agent(`w${i}`), want: undefined as { keys: string[]; mode: LeaseMode } | undefined, until: 0, next: T0 + random(120) * SEC, notBefore: 0, about: undefined as number | undefined }));
+      const agents = Array.from({ length: 6 }, (_, i) => ({ id: w.agent(`w${i}`), want: undefined as { keys: string[]; mode: LeaseMode } | undefined, until: 0, away: false, next: T0 + random(120) * SEC, notBefore: 0, about: undefined as number | undefined }));
       for (const end = T0 + 2 * HOUR; w.clock.now < end; ) {
         const x = agents.reduce((p, q) => (q.next < p.next ? q : p));
         w.clock.now = Math.max(w.clock.now, x.next);
@@ -470,6 +601,10 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
           Object.assign(x, { until: 0, next: w.clock.now + random(4 * 60) * SEC });
           continue;
         }
+        if (x.away) {
+          w.release(x.id);
+          x.away = false;
+        }
         if (!x.want) {
           const keys = [...new Set(Array.from({ length: pick([1, 1, 1, 2, 3]) }, () => pick(POOL)))].filter((k, _, all) => !/^path:src/.test(k) || all.find((o) => /^path:src/.test(o)) === k);
           Object.assign(x, { want: { keys, mode: pick(["exclusive", "exclusive", "shared"] as const) }, notBefore: 0, about: undefined });
@@ -477,7 +612,7 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
         const need = (1 + random(40)) * MIN;
         const r = w.ask(x.id, x.want!.keys, { mode: x.want!.mode, etaMs: need });
         if (r.status === "granted") {
-          expect(w.clock.now, `${x.want!.keys}, seed ${seed}`).toBeGreaterThanOrEqual(x.notBefore);
+          if (!restless) expect(w.clock.now, `${x.want!.keys}, seed ${seed}`).toBeGreaterThanOrEqual(x.notBefore); // it can be, if one ahead is away
           Object.assign(x, { want: undefined, until: 1, next: w.clock.now + need + (punctual || random(3) > 0 ? 0 : random(20) * MIN) });
           continue;
         }
@@ -497,6 +632,10 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
           x.about = e.notBefore ? undefined : w.clock.now + e.inMs;
         }
         x.next = w.clock.now + MIN;
+        if (!restless || random(4) > 0) continue;
+        const most = (3 + random(5)) * MIN;
+        if (random(2) > 0 && !x.want!.keys.includes("zz") && w.ask(x.id, "zz", { wait: false, etaMs: most }).status !== "granted") continue;
+        Object.assign(x, { away: true, about: undefined, next: w.clock.now + most });
       }
       expect(w.faults).toEqual([]);
       return seen;
@@ -512,6 +651,15 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
         for (const k of ["early", "about", "unknown"] as const) expect(total[k], k).toBeGreaterThan(5);
       }, 60_000);
     }
+
+    it("are served by the time that is expected, also if others stop asking or take something else, and come back to their place", async () => {
+      const total = { early: 0, about: 0, unknown: 0 };
+      for (let seed = 1; seed <= runs * 2; seed++) {
+        const seen = await withStore((store) => walk(store, seed, true, true));
+        for (const k of ["early", "about", "unknown"] as const) total[k] += seen[k];
+      }
+      for (const k of ["early", "about", "unknown"] as const) expect(total[k], k).toBeGreaterThan(5);
+    }, 60_000);
 
     it("get the same replies with and without finish times, apart from the times themselves", async () => {
       const play = (store: Store, seed: number, estimates: boolean) => {

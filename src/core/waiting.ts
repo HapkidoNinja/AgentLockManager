@@ -744,14 +744,17 @@ export class Waits {
     };
   }
 
-  /** For the first of these waits that has a place: which agent goes first of those in line for the same, and when it may be served itself. */
+  /**
+   * Which agent goes first of those in line for the same as the first of these waits that has a place, and when the first of all
+   * of them may be served. A message names that one, so it gets no estimate if it has no place: that of another is not its own.
+   */
   private lineOf(waits: WaitRecord[], board: Board): { next?: string; estimate?: WaitEstimate } {
     const places = this.host.places(board.waits, (w) => board.blockers(w));
     const own = waits.find((w) => places.get(w.id)?.place !== undefined);
     if (!own) return {};
     let first = own.id;
     for (let ahead = places.get(first)?.behind; ahead !== undefined; ahead = places.get(first)?.behind) first = ahead; // each is older than the one before
-    return { next: board.waits.find((w) => w.id === first)?.agentId, estimate: places.get(own.id)!.estimate };
+    return { next: board.waits.find((w) => w.id === first)?.agentId, estimate: places.get(waits[0].id)!.estimate };
   }
 
   /** Records how an attempt went. `dropped`: the notice is gone or did not ask, for example because the address was changed meanwhile. */
@@ -917,7 +920,7 @@ export function finishOf(leases: Lease[], now: number): Finish {
  * that is the earliest that the one behind can be. A large wait lets others pass before that: once it is `keepsAllUntilMs`
  * old, and while it is less than `keepsAllAfterMs` old at any moment. `oldest`, `youngest`: when the waits began.
  */
-export function through({ finish, oneThing, oldest, youngest }: { finish: Finish; oneThing: boolean; oldest: number; youngest: number }, now: number): Finish {
+export function passing({ finish, oneThing, oldest, youngest }: { finish: Finish; oneThing: boolean; oldest: number; youngest: number }, now: number): Finish {
   if (!finish || "unknown" in finish || oneThing) return finish;
   if (now - youngest < WAIT_LIMITS.keepsAllAfterMs) return undefined;
   const at = Math.min(finish.at, oldest + WAIT_LIMITS.keepsAllUntilMs);

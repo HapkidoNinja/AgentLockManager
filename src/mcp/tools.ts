@@ -413,7 +413,7 @@ export const TOOLS = [
     description:
       "Lists the workspace's resources and live leases (holder, mode, rank, fencing token, heartbeat, purpose), and `escalation` when a workspace escalation is live. " +
       "`waits`: agents that said they are waiting, for `key`, or for all of `keys` if it is there. `blockedBy` names the leases in each one's way: if one is yours, others need what you hold. If it is empty, nobody has it, and that agent, or one that has waited longer, goes first. " +
-      "`place`: its place in line, or `noPlace` and why it has none now. `kept`: what nobody holds, but is kept until then for the agent named. `estimate`: when a wait may be served, as in a `conflict`, but as a time `at`. " +
+      "`place`: its place in line, or `noPlace` and why it has none now. `kept`: what nobody holds, but the queue keeps until then for the agent named. `shareable`: a shared claim for it is not refused. Before that agent's turn (`next` in its wait), one that already holds something later in the order may get it first. `estimate`: when a wait may be served, as in a `conflict`, but as a time `at`. " +
       "`etaAt`: when a holder expects to be done, by its own estimate; compare it with `serverTime`. " +
       `${DATA_RULE}`,
     inputSchema: z.object({}),
