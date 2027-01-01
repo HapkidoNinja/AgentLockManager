@@ -1,3 +1,4 @@
+import { readApproval, readFreeze, type ApprovalRecord, type ApprovalStore, type Freeze, type FreezeEntry } from "../core/approvals";
 import type { GrantTarget } from "../core/grants";
 import { isTrustedReport } from "../core/refusals";
 import type { Store } from "../core/store";
@@ -44,6 +45,9 @@ CREATE INDEX IF NOT EXISTS write_refusals_kept ON write_refusals(trusted, seq);
 CREATE TABLE IF NOT EXISTS waits (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, wait TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS waits_agent ON waits(agent_id);
 CREATE TABLE IF NOT EXISTS wait_notices (id TEXT PRIMARY KEY, notice TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS approvals (key TEXT PRIMARY KEY, version INTEGER NOT NULL, record TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS approval_freezes (version INTEGER PRIMARY KEY, key TEXT NOT NULL, entry INTEGER NOT NULL, freeze TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS approval_freezes_key ON approval_freezes(key, entry, version);
 `;
 
 /** A change was refused because the workspace is stopped for a restore (docs/issues/078). The API answers 503. */
@@ -54,14 +58,53 @@ export class WorkspaceFrozenError extends Error {
   }
 }
 
+/** Approvals and their open freezes. Apart from SqlStore, because a restore reads them before there is an engine (src/do/restore.ts). */
+export class SqlApprovals implements ApprovalStore {
+  constructor(private readonly sql: SqlStorage) {}
+
+  private records(query: string, ...bindings: unknown[]): ApprovalRecord[] {
+    return (this.sql.exec(query, ...bindings).toArray() as { key: string; version: number; record: string }[]).map((r) => readApproval(r.key, Number(r.version), r.record, () => this.entriesOf(r.key)));
+  }
+  /** From the freezes themselves, for a record that cannot be read. */
+  private entriesOf(key: string): FreezeEntry[] {
+    const rows = this.sql.exec("SELECT entry, MAX(version) AS version, COUNT(*) AS n FROM approval_freezes WHERE key = ? GROUP BY entry ORDER BY 2", key).toArray();
+    return rows.map((r) => ({ first: Number(r.entry), version: Number(r.version), count: Number(r.n) }));
+  }
+  getApproval(key: string): ApprovalRecord | undefined { return this.records("SELECT key, version, record FROM approvals WHERE key = ?", key)[0]; }
+  listApprovals() { return this.records("SELECT key, version, record FROM approvals ORDER BY key"); }
+  putApproval(r: ApprovalRecord) { this.sql.exec("INSERT OR REPLACE INTO approvals (key, version, record) VALUES (?, ?, ?)", r.key, r.version, JSON.stringify(r)); }
+  deleteApproval(key: string) { this.sql.exec("DELETE FROM approvals WHERE key = ?", key); }
+
+  private freezes(query: string, ...bindings: unknown[]): Freeze[] {
+    return (this.sql.exec(query, ...bindings).toArray() as { version: number; key: string; entry: number; freeze: string }[]).map((r) => readFreeze(r.key, Number(r.version), Number(r.entry), r.freeze));
+  }
+  addFreeze({ key, version, entry, ...rest }: Freeze) {
+    this.sql.exec("INSERT INTO approval_freezes (version, key, entry, freeze) VALUES (?, ?, ?, ?)", version, key, entry, JSON.stringify(rest));
+  }
+  listFreezes(key: string, entry: number, before: number, limit: number) {
+    return this.freezes("SELECT version, key, entry, freeze FROM approval_freezes WHERE key = ? AND entry = ? AND version < ? ORDER BY version DESC LIMIT ?", key, entry, before, limit);
+  }
+  countFreezes(key: string, entry: number, before: number) {
+    return Number(this.sql.exec("SELECT COUNT(*) AS n FROM approval_freezes WHERE key = ? AND entry = ? AND version < ?", key, entry, before).toArray()[0].n);
+  }
+  freezesOf(key: string) { return this.freezes("SELECT version, key, entry, freeze FROM approval_freezes WHERE key = ? ORDER BY version", key); }
+  deleteFreezes(key: string) { this.sql.exec("DELETE FROM approval_freezes WHERE key = ?", key); }
+  /** Of all keys, newest first. */
+  newestFreezes(before: number, limit: number) {
+    return this.freezes("SELECT version, key, entry, freeze FROM approval_freezes WHERE version < ? ORDER BY version DESC LIMIT ?", before, limit);
+  }
+}
+
 export class SqlStore implements Store {
   /**
    * While true no transaction runs, so the engine can change nothing and hand out no fencing token, whichever way
    * it is called. Set for the length of a restore (src/do/restore.ts).
    */
   frozen = false;
+  private readonly approvals: SqlApprovals;
 
   constructor(private readonly storage: DurableObjectStorage) {
+    this.approvals = new SqlApprovals(storage.sql);
     for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) {
       this.storage.sql.exec(stmt);
     }
@@ -342,6 +385,17 @@ export class SqlStore implements Store {
     this.storage.sql.exec("INSERT OR REPLACE INTO secrets (name, value) VALUES ('notice_address', ?)", JSON.stringify(address));
   }
   deleteNoticeAddress() { this.storage.sql.exec("DELETE FROM secrets WHERE name = 'notice_address'"); }
+
+  // Approvals (docs/design.md "Approvals").
+  getApproval(key: string) { return this.approvals.getApproval(key); }
+  listApprovals() { return this.approvals.listApprovals(); }
+  putApproval(record: ApprovalRecord) { this.approvals.putApproval(record); }
+  deleteApproval(key: string) { this.approvals.deleteApproval(key); }
+  addFreeze(freeze: Freeze) { this.approvals.addFreeze(freeze); }
+  listFreezes(key: string, entry: number, before: number, limit: number) { return this.approvals.listFreezes(key, entry, before, limit); }
+  countFreezes(key: string, entry: number, before: number) { return this.approvals.countFreezes(key, entry, before); }
+  freezesOf(key: string) { return this.approvals.freezesOf(key); }
+  deleteFreezes(key: string) { this.approvals.deleteFreezes(key); }
 
   raiseLedgerFloor(floor: number) {
     if (floor <= (this.ledgerBounds()?.maxSeq ?? 0)) return;

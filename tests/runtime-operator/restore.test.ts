@@ -181,6 +181,54 @@ describe("waiting agents across a restore (docs/issues/143)", () => {
   });
 });
 
+describe("approvals across a restore (docs/design.md \"Approvals\")", () => {
+  const engineOf = <T>(ws: Ws, fn: (engine: CoordinationEngine, storage: DurableObjectStorage) => T) => runInDurableObject(ws.history.stub(), (instance, state) => fn((instance as any).engine, state.storage));
+  const key = "res:a";
+  const closing = () => ({ key, reason: "why", nonce: crypto.randomUUID() });
+  const approve = (e: CoordinationEngine) => {
+    const s = e.approvals(key)[0];
+    return e.approve({ ...closing(), release: "r42", seen: s.version, lifts: s.freezes.map((f) => f.version) });
+  };
+
+  it("closes a key that was approved then, keeps a freeze made since, and uses no number twice", async () => {
+    const ws = await defaultWs();
+    await engineOf(ws, (e) => { e.requireApproval(closing()); approve(e); });
+    await ws.history.save(10);
+    const highest = await engineOf(ws, (e, storage) => {
+      const stop = e.freezeApproval({ ...closing(), reason: "errors rise" });
+      storage.sql.exec("DELETE FROM ledger"); // as retention may have done
+      return stop.version;
+    });
+    expect((await restore(ws)).body).toMatchObject({ restored: true });
+    const [state] = await engineOf(ws, (e) => e.approvals(key));
+    expect(state).toMatchObject({ state: "frozen", freezes: [{ version: highest, reasons: [{ note: "errors rise" }] }, { version: state.version, count: 1 }] });
+    expect(state.version).toBeGreaterThan(highest);
+    expect((await ledger(ws)).find((e) => e.event === "workspace_restored").seq).toBe(highest + 1);
+    expect((await get(`${ws.base}/verify`, ws.admin)).body).toMatchObject({ ok: true, violations: [] });
+    expect((await engineOf(ws, approve)).status).toBe("approved");
+  });
+
+  it("changes nothing, and the workspace goes on, if more must be carried than there is room for", async () => {
+    const ws = await defaultWs();
+    const a = await agent(ws, "a");
+    await granted(ws, a.token, "res:b");
+    await ws.history.save(10);
+    await engineOf(ws, (_e, storage) => {
+      // Far more open freezes than people make: 30 keys with 2,000 entries each.
+      for (let k = 0; k < 30; k++) {
+        const version = 1_000_000 * (k + 1);
+        const freezes = Array.from({ length: 2_000 }, (_, i) => ({ first: version - 1_999 + i, version: version - 1_999 + i, count: 1 }));
+        storage.sql.exec("INSERT INTO approvals (key, version, record) VALUES (?, ?, ?)", `many:${k}`, version, JSON.stringify({ key: `many:${k}`, version, requiredSince: 1, freezes }));
+      }
+    });
+    const r = await restore(ws);
+    expect(r).toMatchObject({ status: 503, body: { error: "unavailable", message: expect.stringContaining("Nothing was restored") } });
+    expect((await get(`${ws.base}/state`, a.token)).body.leases).toHaveLength(1);
+    expect((await claim(ws, a.token, "res:b")).body.status).toBe("granted");
+    expect(await engineOf(ws, (e) => e.approvals("many:3")[0].freezes.length)).toBe(2_000);
+  });
+});
+
 describe("fencing across a restore", () => {
   it("never reissues a fencing token: tokens after the restore are above every one handed out before it", async () => {
     const ws = await defaultWs();

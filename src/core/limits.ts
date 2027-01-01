@@ -33,6 +33,8 @@ export const LIMITS = {
   description: 512,
   /** Token labels. */
   label: 128,
+  /** The text of an approval's condition. */
+  condition: 200,
   /** Agent metadata: entries, key length and value length. */
   metaEntries: 16,
   metaKey: 64,
@@ -114,6 +116,19 @@ export const checkOperatorReason = (v: unknown): string => {
   const reason = checkString("reason", typeof v === "string" ? v.trim() : v, { max: LIMITS.purpose });
   if (SECRET_SHAPE.test(reason)) throw new InputError("reason", "reason seems to hold a token or code. The tenant sees it, so leave secrets out.");
   return reason;
+};
+/** Why a person marks, approves, freezes or opens a key (issue 173): required, one line. Everyone in the workspace can read it. */
+export const checkPersonReason = (v: unknown): string => {
+  if (v === undefined || v === null) throw new InputError("reason", "reason is required: say why, for those who read it later.");
+  const reason = checkString("reason", v, { max: LIMITS.purpose, trimmed: true });
+  if (SECRET_SHAPE.test(reason)) throw new InputError("reason", "reason seems to hold a token or code. Everyone in the workspace can read it, so leave secrets out.");
+  return reason;
+};
+/** What has to stay true for an approval (issue 173). For people: the service does not check it. */
+export const checkConditionText = (v: unknown): string => {
+  const text = checkString("description", v, { max: LIMITS.condition, trimmed: true });
+  if (SECRET_SHAPE.test(text)) throw new InputError("description", "description seems to hold a token or code. Everyone in the workspace can read it, so leave secrets out.");
+  return text;
 };
 /** A gate result's note (issue 018), such as a CI run link. One line, like a description. */
 export const checkGateDetail = (v: unknown) => optionalText("detail", v, LIMITS.description);

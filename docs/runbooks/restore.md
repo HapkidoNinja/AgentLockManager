@@ -15,6 +15,7 @@ Use it when a workspace's data is damaged or was changed by mistake, and the cha
 | **An agent in the middle of an edit** | Has lost its lease. It finds out at its next heartbeat, and until then another agent may be granted the same key. **Stop the agents first** (step 2). |
 | **Requests during the restore** | Get `503 restoring`, usually for a few seconds. The client retries. |
 | **Revoked tokens and agents** | Stay revoked. |
+| **Keys that need an approval** | All are frozen: those marked at that moment and those marked just before the restore. No approval is in force. Every open freeze of both moments is open. **This stops nothing yet:** no lease or grant is checked against an approval ([design.md](../design.md#approvals)). |
 | **Tokens and agents created since that moment** | Are gone, and answer `401`. Register them again. |
 | **Signing keys for grants** | Are as they were then. If one was replaced since, the resource refuses every new grant with `unknown_key_id`: issue, install and activate a new key ([design.md](../design.md#signed-grants)). |
 | **Settings, resources, probes and the probe secret** | Are as they were then. If a setting was tightened, or the probe secret was rotated since, do it again. |
@@ -48,6 +49,7 @@ The restore is on record: `GET /v1/tenants/$TENANT/events` (`default` too) and t
 | Reply | Meaning | Do |
 | --- | --- | --- |
 | `503`, "Nothing was restored" | It stopped before changing anything. The workspace is running. | Try again, or choose another moment. |
+| `503`, "More must survive the restore than can be kept for it" | The workspace has too many revoked tokens and agents, or too many marked keys with open freezes (more than 1.9 MB). Nothing was restored, and the workspace is running. | Trying again does not help. Have people open or unmark keys with very many freezes. If that is not the cause, report it. |
 | `503`, "The restore has not finished" | It was interrupted. The workspace answers `503` until it is finished: a safe stop. | Send `{"resume": true}`. Repeat until it answers `200`. |
 | `409`, "interrupted" | An earlier restore was never finished. | Send `{"resume": true}`. You can undo it afterwards. |
 | `409` on a deletion, "is being restored" | Same. | Finish the restore, then delete. |
@@ -95,6 +97,7 @@ admin -X POST $W/revoke -d "{\"tokenId\":\"$ID\"}" > /dev/null
 AGENT2=$(admin -X POST $W/agents -d '{"name":"second-agent"}' | jq -r .token)
 HIGH=$(curl -s -X POST $W/claim -H "authorization: Bearer $AGENT2" -d '{"key":"path:drill.txt","nonce":"drill"}' | jq -r .lease.fencingToken)
 echo "highest token handed out: $HIGH"
+SEQ=$(admin "$W/ledger?since=0" | jq '[.[].seq] | max'); echo "highest ledger number: $SEQ"
 ```
 
 **4. Restore to T-10.** Leave the agents connected: the drill must show that is safe.
@@ -111,10 +114,19 @@ admin $W/settings | jq -r .pathCase                                  # as printe
 jq -e ".fencingTokensAbove >= $HIGH" restore.json                    # true
 NEW=$(claim db:good); echo "$NEW > $HIGH"; test "$NEW" -gt "$HIGH" && echo PASS   # PASS
 admin $W/verify | jq -c '{ok, violations}'                           # {"ok":true,"violations":[]}
+R=$(admin "$W/ledger?since=$SEQ" | jq '[.[] | select(.event=="workspace_restored") | .seq] | max'); echo "$R > $SEQ"   # see "Ledger numbers"
 curl -s -o /dev/null -w '%{http_code}\n' $W/state -H "authorization: Bearer $LEAKED"   # 401: still revoked
 curl -s -o /dev/null -w '%{http_code}\n' $W/state -H "authorization: Bearer $AGENT2"   # 401: created after T-10
 admin $T/events | jq -c '.[] | select(.event=="workspace_restored") | {actor, detail}' # operator, with the reason
 ```
+
+**Ledger numbers.** The `workspace_restored` row must have a number above `$SEQ`. How far above tells whether the platform lets the service read SQLite's own count, which local tests cannot show:
+
+| `$R` minus `$SEQ` | Meaning |
+| --- | --- |
+| 1, or a few more if the service wrote rows in between | The count was read. Expected. |
+| 10,000 or more | It could not be read, or was too low. The restore used the other sources and skipped numbers: safe, but report it on issue #173. If it could not be read, the logs have a line starting `workspace: SQLite's count of the ledger could not be read`. |
+| 0 or less, or no row | **Failed.** Numbers can come twice. Do not use the restore in production. |
 
 **6. Undo it, and check the tokens again.**
 
@@ -124,7 +136,31 @@ admin $W/state | jq '.resources | length'                            # 6
 LAST=$(claim db:good); test "$LAST" -gt "$NEW" && echo PASS          # PASS
 ```
 
-**7. Record the result** below and on issue #78, then clean up: `curl -s -X DELETE $T -H "authorization: Bearer $OPERATOR" -d '{"reason":"staging drill done"}' | jq -c`.
+**7. Once, after the update that brought approvals (issue #173): an empty ledger.** Step 5 cannot show this case, because there the highest number is still in a row. Here retention has removed every row, so only the other sources know it. It takes about 4 hours, nearly all of it waiting.
+
+```bash
+START=$(date +%s)                                                    # the restore goes back to here
+sleep 180                                                            # the platform finds only an approximate point
+for i in 1 2 3 4 5 6 7 8 9; do admin -X POST $W/resources -d "{\"key\":\"later:$i\",\"rank\":$i}" > /dev/null; done
+admin -X POST $W/settings -d '{"retention":{"ledgerMaxAgeMs":3600000}}' | jq -c .retention
+# The row of an agent that is silent is kept, so the agents have to go.
+for id in $(admin $W/tokens | jq -r '[.[].agentId // empty] | unique | .[]'); do admin -X POST $W/revoke -d "{\"agentId\":\"$id\"}" > /dev/null; done
+SEQ=$(admin "$W/ledger?since=0" | jq '[.[].seq] | max'); echo "highest ledger number: $SEQ"
+```
+
+Send nothing to the workspace for 3.5 hours. Then:
+
+```bash
+admin "$W/ledger?since=0" | jq length                                # 0. If not, wait another hour
+AGO=$(( ($(date +%s) - START) / 60 ))
+curl -s -X POST $W/restore -H "authorization: Bearer $OPERATOR" -d "{\"minutesAgo\":$AGO,\"reason\":\"staging drill: empty ledger\"}" | jq -c
+R=$(admin "$W/ledger?since=0" | jq '[.[] | select(.event=="workspace_restored") | .seq] | max'); echo "$R > $SEQ"
+admin $W/verify | jq -c '{ok, violations}'                           # {"ok":true,"violations":[]}
+```
+
+`$R` must be above `$SEQ`, and the table in step 5 applies. Retention's own rows used the next few numbers, so up to 20 above is as expected here.
+
+**8. Record the result** below and on issue #78, then clean up: `curl -s -X DELETE $T -H "authorization: Bearer $OPERATOR" -d '{"reason":"staging drill done"}' | jq -c`.
 
 If a check fails, keep the tenant, save `restore.json` and the logs, and do not use the restore in production.
 
