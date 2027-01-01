@@ -512,6 +512,86 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
       expect(placeless(w, agents, 2 * MIN)).toBe("quiet");
     });
 
+    /** a holds the directory. b has waited longest for src/x.ts and has no place, unless `placed`. The others ask after it, in this order. */
+    const directory = (w: World, a: string, b: string, others: [agentId: string, keys: string | string[], mode?: LeaseMode][], { mode = "exclusive", quiet = false, placed = false }: { mode?: LeaseMode; quiet?: boolean; placed?: boolean } = {}) => {
+      w.engine.setNoticeAddress({ kind: "slack", url: "https://hooks.slack.com/services/T0/B0/x" });
+      w.hold(a, "path:src/", 20 * MIN);
+      w.ask(b, "path:src/x.ts", { mode });
+      if (!quiet && !placed) w.hold(b, "zz");
+      const after = quiet ? WAIT_LIMITS.freshMs : MIN;
+      const askAll = () => {
+        for (const [agentId, keys, m] of others) {
+          w.clock.now += SEC;
+          w.ask(agentId, keys, { mode: m, pingAfterMs: after });
+        }
+      };
+      askAll();
+      w.clock.now += after;
+      if (placed) w.ask(b, "path:src/x.ts", { mode });
+      askAll();
+      const notice = told(w);
+      expect(notice).toMatchObject({ kind: "ping", waiters: [{ agentId: b, key: "path:src/x.ts" }, ...others.map(([agentId]) => ({ agentId }))] });
+      expect(w.seen(b).noPlace).toBe(placed ? undefined : quiet ? "quiet" : "refused");
+      for (const [agentId] of others) expect(w.seen(agentId).place).toBeGreaterThan(0);
+      if (!placed) expect(notice).not.toHaveProperty("estimate");
+      return notice;
+    };
+    const namesNobody = (notice: WaitNotice) => {
+      expect(notice).not.toHaveProperty("next");
+      expect(text(notice)).not.toContain("Next in line");
+    };
+
+    for (const quiet of [false, true]) {
+      const why = quiet ? "has gone quiet" : "holds something later";
+      test(`names nobody who waits for another file in the same directory, when the first one ${why}`, (w, a, b, c) => {
+        namesNobody(directory(w, a, b, [[c, "path:src/y.ts"]], { quiet }));
+      });
+
+      test(`names the one that waits for the same file, not an older one for another, when the first one ${why}`, (w, a, b, c, d, e) => {
+        const notice = directory(w, a, b, [[c, "path:src/y.ts"], [d, "path:src/x.ts"], [e, "path:src/x.ts"]], { quiet });
+        expect(notice.next).toEqual({ agentId: d, name: "d" });
+        expect(text(notice)).toContain("Next in line: d.");
+      });
+
+      test(`names nobody who would share the same file, when the first one ${why}`, (w, a, b, c) => {
+        namesNobody(directory(w, a, b, [[c, "path:src/x.ts", "shared"]], { mode: "shared", quiet }));
+      });
+    }
+
+    test("names one that waits for the same file exclusively if the first one would share it, and the other way round", (w, a, b, c, d) => {
+      expect(directory(w, a, b, [[c, "path:src/x.ts", "shared"], [d, "path:src/x.ts"]], { mode: "shared" }).next).toMatchObject({ agentId: d });
+    });
+
+    test("names one whose directory or batch has the file in it", (w, a, b, c, d) => {
+      expect(directory(w, a, b, [[c, "path:src/y.ts"], [d, ["path:src/w.ts", "path:src/x.ts"]]]).next).toMatchObject({ agentId: d });
+    });
+
+    test("names the first one itself if it has a place, also when others wait for other files", (w, a, b, c, d) => {
+      const notice = directory(w, a, b, [[c, "path:src/y.ts"], [d, "path:src/x.ts"]], { placed: true });
+      expect(notice).toMatchObject({ next: { agentId: b }, estimate: at(20 * MIN) });
+      expect(text(notice)).toContain("Next in line: b.");
+    });
+
+    test("names the one ahead that wants the same, not one further ahead that waits for something else", (w, a, b, c, d, e) => {
+      w.engine.setNoticeAddress({ kind: "slack", url: "https://hooks.slack.com/services/T0/B0/x" });
+      w.hold(a, "path:src/x.ts", 60 * MIN);
+      w.hold(e, "path:src/y.ts", 60 * MIN);
+      const [forY, both, forX] = [[d, "path:src/y.ts"], [c, ["path:src/y.ts", "path:src/z.ts"]], [b, ["path:src/x.ts", "path:src/z.ts"]]] as [string, string | string[]][];
+      w.ask(...forY);
+      w.clock.now += SEC;
+      w.ask(...both);
+      w.pass(WAIT_LIMITS.keepsAllAfterMs, forY, both); // from now on, c keeps z from b as well
+      expect(told(w).waiters.map((x) => x.agentId)).toEqual([d, c]);
+      w.ask(...forX);
+      w.pass(PING, forY, both, forX);
+      expect(w.seen(c).behind).toBe(w.seen(d).id);
+      expect(w.seen(b).behind).toBe(w.seen(c).id);
+      const notice = told(w);
+      expect(notice.waiters.map((x) => x.agentId)).toEqual([b]);
+      expect(notice.next).toMatchObject({ agentId: c });
+      expect(notice.estimate).toEqual(w.estimate(b));
+    });
+
     test("names nobody while the queue is off", (w, a, b) => {
       w.engine.setNoticeAddress({ kind: "slack", url: "https://hooks.slack.com/services/T0/B0/x" });
       w.engine.updateSettings({ waitQueue: "off" });
@@ -525,7 +605,7 @@ export function lineSuite(withStore: <T>(fn: (store: Store) => T) => Promise<T>,
 
   describe("a fault in what is only shown", () => {
     /** The steps of it, by their names in the engine. */
-    for (const step of ["showLine", "standings", "estimateFor", "isForOneThing"]) {
+    for (const step of ["showLine", "standings", "estimateFor", "isForOneThing", "clashesWith"]) {
       it(`in ${step}, changes no reply but the estimate, and is reported`, () => withStore((store) => {
         const play = (broken: boolean) => {
           let out: unknown;

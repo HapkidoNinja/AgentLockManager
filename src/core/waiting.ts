@@ -259,6 +259,8 @@ export interface WaitHost {
   behind(waits: WaitRecord[]): ReadonlyMap<string, Behind>;
   /** By id, where each of these waits, oldest first, stands. For a message only: it decides nothing, and never throws. */
   places(waits: WaitRecord[], blockers: Blockers): ReadonlyMap<string, InLine>;
+  /** The ids of those of `others` that clash with this wait: a key of one overlaps a key of the other, and one of the two is exclusive. For a message only, like `places`. */
+  clashing(wait: WaitRecord, others: WaitRecord[]): ReadonlySet<string>;
   liveLeaseIds(): ReadonlySet<string>;
   leaseEndsAt(lease: Lease): number;
   contact(agentId: string): { state: ReachabilityState; lastContactAt?: number };
@@ -745,16 +747,23 @@ export class Waits {
   }
 
   /**
-   * Which agent goes first of those in line for the same as the first of these waits that has a place, and when the first of all
-   * of them may be served. A message names that one, so it gets no estimate if it has no place: that of another is not its own.
+   * Which agent goes first of those in line for what the first of these waits is for, and when that one may be served. The message
+   * is about that one, so nobody is named who only waits for something else that the same lease blocks. If it has no place, it
+   * gets no estimate: that of another is not its own.
    */
   private lineOf(waits: WaitRecord[], board: Board): { next?: string; estimate?: WaitEstimate } {
     const places = this.host.places(board.waits, (w) => board.blockers(w));
-    const own = waits.find((w) => places.get(w.id)?.place !== undefined);
-    if (!own) return {};
-    let first = own.id;
-    for (let ahead = places.get(first)?.behind; ahead !== undefined; ahead = places.get(first)?.behind) first = ahead; // each is older than the one before
-    return { next: board.waits.find((w) => w.id === first)?.agentId, estimate: places.get(waits[0].id)!.estimate };
+    const inLine = board.waits.filter((w) => places.get(w.id)?.place !== undefined);
+    const [about] = waits;
+    if (!about || inLine.length === 0) return {};
+    const same = this.host.clashing(about, inLine);
+    let first = inLine.find((w) => w.id === about.id);
+    if (!first) return { next: inLine.find((w) => same.has(w.id))?.agentId };
+    // Each is older than the one before. One that is ahead of another on the way can wait for something else.
+    for (let ahead = places.get(first.id)!.behind; ahead !== undefined; ahead = places.get(ahead)?.behind) {
+      if (same.has(ahead)) first = inLine.find((w) => w.id === ahead)!;
+    }
+    return { next: first.agentId, estimate: places.get(about.id)!.estimate };
   }
 
   /** Records how an attempt went. `dropped`: the notice is gone or did not ask, for example because the address was changed meanwhile. */

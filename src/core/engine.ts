@@ -1996,10 +1996,16 @@ export class CoordinationEngine {
   }
 
   /** The same for a claim for one thing: whether one of these older waits is another agent's, and for it as well. */
-  private hasRival({ agentId, keys: [key], mode = "exclusive" }: { agentId: string; keys: string[]; mode?: LeaseMode }, older: WaitRecord[]): boolean {
+  private hasRival({ agentId, keys, mode = "exclusive" }: { agentId: string; keys: string[]; mode?: LeaseMode }, older: WaitRecord[]): boolean {
+    const clashes = this.clashesWith(keys, mode);
+    return older.some((w) => w.agentId !== agentId && clashes(w));
+  }
+
+  /** Tells whether a wait clashes with these keys in this mode, by the overlap and mode rules of the queue. Whose it is does not matter. */
+  private clashesWith(keys: string[], mode: LeaseMode): (w: WaitRecord) => boolean {
     const area = (k: string) => (isPathKey(k) ? this.pathPattern(k) : k);
-    const find = overlapFinder([area(key)], this.patternsOverlap);
-    return older.some((w) => w.agentId !== agentId && modesConflict(w.mode, mode) && keysOf(w).some((k) => find(area(k)).length > 0));
+    const find = overlapFinder(keys.map(area), this.patternsOverlap);
+    return (w) => modesConflict(w.mode, mode) && keysOf(w).some((k) => find(area(k)).length > 0);
   }
 
   /** When a claim that was just refused, and waits, may be served. `line`: what was found when it was decided. */
@@ -2569,6 +2575,7 @@ export class CoordinationEngine {
       blockerFinder: () => this.blockerFinder(),
       behind: (waits) => (this.waitQueue === "on" ? this.readLine(waits).behind : new Map()),
       places: (waits, blockers) => this.forShow(new Map(), () => this.showLine(waits, blockers).places),
+      clashing: (wait, others) => this.forShow(new Set<string>(), () => new Set(others.filter(this.clashesWith(keysOf(wait), wait.mode)).map((w) => w.id))),
       liveLeaseIds: () => new Set(this.liveLeases(this.store.allLeases()).map((l) => l.id)),
       leaseEndsAt: (lease) => leaseDueAt(lease),
       contact: (agentId) => {
