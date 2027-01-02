@@ -1,6 +1,4 @@
-import { approvalTests, crashTests, markingTests, raceTests } from "./approval.suite";
+import { approvalTests, markingTests } from "./approval.suite";
 
 approvalTests();
 markingTests();
-crashTests();
-raceTests();

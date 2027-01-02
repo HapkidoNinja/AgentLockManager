@@ -290,7 +290,9 @@ describe("G3k-4 the epoch a grant was checked against is the current one when th
           }
         }
       });
+      const before = committed;
       await new Promise((r) => setTimeout(r, int(5, 25)));
+      await until("the writers have committed twice in this round", async () => committed >= before + 2); // on a busy machine, the pause is not enough
       // Retried as the operator process would.
       await until("it opens", async () => (await w.operatorStart()) === "started");
       const atOpening = await count(); // the new epoch can be seen: from here on, nothing under the old one

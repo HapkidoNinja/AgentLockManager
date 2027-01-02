@@ -18,7 +18,8 @@ import { MemoryStore } from "../../src/core/store";
 import type { Lease } from "../../src/core/types";
 import { writeCheck } from "./report";
 
-const BIN = process.env.ALM_PG_BIN ?? "/usr/lib/postgresql/16/bin";
+/** PostgreSQL's programs. */
+export const BIN = process.env.ALM_PG_BIN ?? "/usr/lib/postgresql/16/bin";
 if (!existsSync(join(BIN, "initdb"))) throw new Error(`No PostgreSQL server programs in ${BIN}. Install PostgreSQL 16, or set ALM_PG_BIN.`);
 
 // PostgreSQL refuses to run as root, so a root shell (a container) runs it as the postgres user.
@@ -89,7 +90,8 @@ export class Server {
   }
 }
 
-const cluster = (): string => {
+/** A folder for servers, which the account that runs PostgreSQL may use. */
+export const folder = (): string => {
   const root = mkdtempSync(join(tmpdir(), "almpg-"));
   if (account.uid !== undefined) chownSync(root, account.uid, account.gid);
   return root;
@@ -103,7 +105,7 @@ export class World {
   private constructor(public server: Server) {}
 
   static async create(options: { simulated?: boolean } = {}): Promise<World> {
-    const w = new World(new Server(cluster(), "main"));
+    const w = new World(new Server(folder(), "main"));
     w.server.initdb();
     w.server.start();
     w.admin = await w.server.connect();
