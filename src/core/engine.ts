@@ -58,12 +58,19 @@ import {
 import { expireMetrics, metricsReport, nextMetricsExpiry, rollUpMetrics, type MergeVerdict } from "./metrics";
 import { describeTarget, type RestoreCarry, type RestoreTarget } from "./restore";
 import {
+  APPROVAL_ROW_EVENTS,
+  APPROVAL_ROW_LIMITS,
   applyRetention,
+  LEDGER_LIMITS,
+  nextApprovalRowsPrune,
+  pruneApprovalRows,
   retentionChanges,
   PRUNE_BATCH,
   PRUNE_CONTINUE_MS,
   PRUNE_INTERVAL_MS,
   readRetention,
+  resetApprovalRowsPause,
+  storedLimits,
   type PruneResult,
   type RetentionPolicy,
 } from "./retention";
@@ -721,6 +728,8 @@ function checkMergeGate(input: unknown): MergeGateMode {
 }
 
 const RETENTION_SETTING = "retention";
+/** The limits of approval rows, stored apart (LEDGER_LIMITS in retention.ts). */
+const APPROVAL_RETENTION_SETTING = "retention_approvals";
 const REACHABILITY_SETTING = "reachability";
 const WAITING_SETTING = "waiting";
 const WAIT_QUEUE_SETTING = "waitQueue";
@@ -1547,7 +1556,7 @@ export class CoordinationEngine {
   applyRestore(carry: RestoreCarry, info: { id: string; target: RestoreTarget; reason: string }, by: Principal): { leasesEnded: number; fence: number } {
     return this.store.transaction(() => {
       const actor = this.actorFor(by);
-      const last = this.store.ledgerBounds()?.maxSeq ?? 0;
+      const last = this.store.highestLedgerRow();
       const leases = this.store.allLeases();
       const fence = leases.reduce((max, l) => Math.max(max, l.fencingToken), carry.fence);
       noteRestored(this.store, fence);
@@ -3315,7 +3324,7 @@ export class CoordinationEngine {
 
   /**
    * Changes workspace settings: any of `pathCase` (see setPathCase), `mergeGate` (setMergeGate) and
-   * `retention` (a partial policy, applyRetention). One transaction: every value is checked first,
+   * `retention` (a partial policy, applyRetention; a change of both kinds of limit writes two rows). One transaction: every value is checked first,
    * a refused path case changes nothing, and one that is not valid changes nothing. The reply names
    * the settings that were in the request, with their values now in force. Retention takes effect
    * at the next alarm. `requireGithubBinding` (issue 077) is a boolean. `waiting` holds for waits already open too.
@@ -3363,12 +3372,21 @@ export class CoordinationEngine {
           note(r.status);
         }
         if (nextRetention !== undefined) {
-          const changes = retentionChanges(before, nextRetention);
+          const changes = retentionChanges(before, nextRetention, LEDGER_LIMITS);
           if (changes.length > 0) {
-            this.store.putSetting(RETENTION_SETTING, JSON.stringify(nextRetention));
+            this.store.putSetting(RETENTION_SETTING, storedLimits(nextRetention, LEDGER_LIMITS));
             this.log({ event: "settings_changed", detail: `retention: ${changes.join("; ")}`, actor: this.actorFor(by) });
             this.store.putMeta(PRUNE_NOT_BEFORE, 0); // a tighter policy takes effect at once
             resetHistoryPause(this.store);
+            note("updated");
+          }
+          // The limits of approval rows have a row of their own, which is kept as long as they are.
+          const forApprovals = retentionChanges(before, nextRetention, APPROVAL_ROW_LIMITS);
+          if (forApprovals.length > 0) {
+            this.store.putSetting(APPROVAL_RETENTION_SETTING, storedLimits(nextRetention, APPROVAL_ROW_LIMITS));
+            this.log({ event: "approval_limits_changed", detail: forApprovals.join("; "), actor: this.actorFor(by) });
+            this.store.putMeta(PRUNE_NOT_BEFORE, 0);
+            resetApprovalRowsPause(this.store);
             note("updated");
           }
           reply.retention = nextRetention;
@@ -3557,7 +3575,7 @@ export class CoordinationEngine {
 
   /** The retention policy in force: the stored settings over the defaults. */
   retention(): RetentionPolicy {
-    return readRetention(this.store.getSetting(RETENTION_SETTING));
+    return readRetention(this.store.getSetting(RETENTION_SETTING), this.store.getSetting(APPROVAL_RETENTION_SETTING));
   }
 
   /**
@@ -3574,6 +3592,10 @@ export class CoordinationEngine {
    *
    * The token history (docs/issues/129) follows the same limits, apart from what live leases and the pull requests in
    * `watched` still need (pruneHistory).
+   *
+   * Approval rows (issue 173) are not deleted then. They move to a table of their own, in the same transaction, and
+   * are deleted there when they are past the limits of that table as well (pruneApprovalRows). Nothing but approvals
+   * uses it, so a workspace without them prunes as if it were not there.
    *
    * It also deletes the pilot metrics' day counts past their own age limit (docs/issues/112), whatever the ledger's
    * limits are. That writes no row: a row would be counted, start a new day and so never let the workspace settle.
@@ -3593,6 +3615,7 @@ export class CoordinationEngine {
 
       const bounds = this.store.ledgerBounds();
       const doomed: LedgerEvent[] = [];
+      const moved: number[] = [];
       let more = false;
       if (bounds) {
         // seq <= capLine is over the cap. One slot is kept for the summary row this run may write,
@@ -3607,22 +3630,27 @@ export class CoordinationEngine {
           (e.leaseId !== undefined && live.has(e.leaseId)) ||
           (e.event === "agent_dark" && e.agentId !== undefined && e.ts >= (darkSince.get(e.agentId) ?? Infinity)) ||
           (keepShas !== undefined && keepShas.size > 0 && e.event === "gate_result" && keepShas.has(gateShaOf(e.detail) ?? ""));
+        // The newest restore explains approvals whose rows it lost, so it stays with them. Without approvals it explains nothing.
+        const explainsApprovals = (e: LedgerEvent) =>
+          e.event === "workspace_restored" && (moved.length > 0 || this.store.approvalRowCount() > 0 || this.store.listApprovals().length > 0) && e.seq === this.store.newestRestoreSeq();
         scan: for (let cursor = 0; ; ) {
-          const batch = this.store.readLedger(cursor, PRUNE_BATCH);
+          const batch = this.store.readLedgerTable(cursor, PRUNE_BATCH);
           if (batch.length === 0) break;
           for (const e of batch) {
             const seq = e.seq ?? 0;
             if (!(seq <= capLine || e.ts < ageLine)) break scan; // oldest first: nothing later is over a limit
             if (seq >= keepFrom) break scan; // all later rows are unread or uncounted too
             if (needed(e)) continue;
-            if (doomed.length >= PRUNE_BATCH) {
+            if (doomed.length + moved.length >= PRUNE_BATCH) {
               more = true;
               break scan;
             }
-            doomed.push(e);
+            if (APPROVAL_ROW_EVENTS.has(e.event) || explainsApprovals(e)) moved.push(seq);
+            else doomed.push(e);
           }
           cursor = batch[batch.length - 1].seq ?? cursor;
         }
+        if (moved.length) this.store.moveToApprovalRows(moved);
         if (doomed.length) {
           this.store.deleteLedgerRows(doomed.map((e) => e.seq!));
           if (doomed.some((e) => e.event !== "ledger_pruned")) {
@@ -3635,11 +3663,13 @@ export class CoordinationEngine {
           }
         }
       }
+      const approvalRows = pruneApprovalRows(this.store, t, policy);
+      if (approvalRows.summary !== undefined) this.log({ event: "approval_rows_pruned", detail: approvalRows.summary });
       const history = pruneHistory(this.store, t, {
         capLine: bounds && policy.ledgerMaxRows !== null ? bounds.maxSeq + 1 - policy.ledgerMaxRows : -Infinity,
         ageLine: policy.ledgerMaxAgeMs === null ? -Infinity : t - policy.ledgerMaxAgeMs,
       }, opts.watched);
-      more = more || nonces >= PRUNE_BATCH || counted.more || history.more;
+      more = more || nonces >= PRUNE_BATCH || counted.more || history.more || approvalRows.more;
       this.store.putMeta(PRUNE_NOT_BEFORE, t + (more ? PRUNE_CONTINUE_MS : PRUNE_INTERVAL_MS));
       return { ledgerRows: doomed.length, nonces, more, ...(history.dropped ? { historyDropped: true } : {}) };
     });
@@ -3665,10 +3695,12 @@ export class CoordinationEngine {
     if (bounds) {
       if (policy.ledgerMaxRows !== null && bounds.maxSeq - bounds.minSeq + 1 > policy.ledgerMaxRows) soonest(t);
       if (policy.ledgerMaxAgeMs !== null) {
-        const oldest = this.store.readLedger(bounds.minSeq - 1, 1)[0];
+        const oldest = this.store.readLedgerTable(bounds.minSeq - 1, 1)[0];
         if (oldest) soonest(oldest.ts + policy.ledgerMaxAgeMs + 1);
       }
     }
+    const approvalRows = nextApprovalRowsPrune(this.store, t, policy);
+    if (approvalRows !== undefined) soonest(approvalRows);
     const oldestNonce = this.store.oldestNonceAt();
     if (oldestNonce !== undefined) soonest(oldestNonce + policy.nonceWindowMs + 1);
     const history = nextHistoryPrune(this.store, t, policy.ledgerMaxAgeMs, bounds && policy.ledgerMaxRows !== null ? bounds.maxSeq + 1 - policy.ledgerMaxRows : -Infinity);

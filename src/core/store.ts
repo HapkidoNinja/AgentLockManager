@@ -1,6 +1,7 @@
 import { MemoryApprovals, type ApprovalRecord, type ApprovalStore, type Freeze, type FreezeEntry } from "./approvals";
 import type { GrantTarget } from "./grants";
 import { MemoryRefusals, type RefusalStore } from "./refusals";
+import type { ApprovalRowStore } from "./retention";
 import { MemoryHistory, type FenceRecord, type GrantSpan, type HistoryStore } from "./token-history";
 import type { Agent, AgentContact, GateRecord, Lease, LedgerEvent, ProbeSpec, RefusedWrite, ResourceSpec, TokenRecord } from "./types";
 import { MemoryWaits, type NoticeAddressRecord, type NoticeRecord, type WaitRecord, type WaitStore } from "./waiting";
@@ -9,7 +10,7 @@ import { MemoryWaits, type NoticeAddressRecord, type NoticeRecord, type WaitReco
  * Persistence used by the engine. Every engine operation runs inside transaction(),
  * so a state change and its ledger entry commit together or not at all.
  */
-export interface Store extends HistoryStore, RefusalStore, WaitStore, ApprovalStore {
+export interface Store extends HistoryStore, RefusalStore, WaitStore, ApprovalStore, ApprovalRowStore {
   transaction<T>(fn: () => T): T;
 
   getResource(key: string): ResourceSpec | undefined;
@@ -74,7 +75,12 @@ export interface Store extends HistoryStore, RefusalStore, WaitStore, ApprovalSt
 
   /** Returns the row's sequence number. */
   appendLedger(event: LedgerEvent): number;
+  /** What readers see: the ledger's own table and the approval rows that were moved out of it, as one, in order. */
   readLedger(sinceSeq?: number, limit?: number): LedgerEvent[];
+  /** The ledger's own table only. Pruning reads this: through `readLedger` it would meet the moved rows again at every run. */
+  readLedgerTable(sinceSeq: number, limit: number): LedgerEvent[];
+  /** The rows with these numbers, in either table. */
+  ledgerRowsAt(seqs: number[]): LedgerEvent[];
   /** Makes every later ledger row's sequence number higher than `floor` (docs/issues/078). Never lowers it. */
   raiseLedgerFloor(floor: number): void;
 
@@ -92,9 +98,11 @@ export interface Store extends HistoryStore, RefusalStore, WaitStore, ApprovalSt
   putGrantTarget(target: GrantTarget): void;
   deleteGrantTarget(resource: string): void;
 
-  /** Lowest and highest sequence number in the ledger, or undefined if it is empty. */
+  /** Lowest and highest sequence number in the ledger's own table, or undefined if it is empty. */
   ledgerBounds(): { minSeq: number; maxSeq: number } | undefined;
-  /** Deletes ledger rows by sequence number (retention). Sequence numbers are never reused. */
+  /** The highest number that a stored row has, in either table, or 0. Retention may have deleted higher ones. */
+  highestLedgerRow(): number;
+  /** Deletes rows of the ledger's own table by sequence number (retention). Sequence numbers are never reused. */
   deleteLedgerRows(seqs: number[]): void;
 
   /** Named numbers kept for the adapter's scheduling, such as when pruning may next run. */
@@ -110,6 +118,7 @@ export class MemoryStore implements Store {
   private leases = new Map<string, Lease>();
   private nonces = new Map<string, { result: string; ts: number }>();
   private ledger: LedgerEvent[] = [];
+  private approvalRows: LedgerEvent[] = [];
   private lastSeq = 0;
   private meta = new Map<string, number>();
   private fence = 0;
@@ -142,6 +151,7 @@ export class MemoryStore implements Store {
       leases: new Map([...this.leases].map(([k, v]) => [k, { ...v }])),
       nonces: new Map(this.nonces),
       ledger: [...this.ledger],
+      approvalRows: [...this.approvalRows],
       lastSeq: this.lastSeq,
       meta: new Map(this.meta),
       fence: this.fence,
@@ -165,6 +175,7 @@ export class MemoryStore implements Store {
     this.leases = s.leases;
     this.nonces = s.nonces;
     this.ledger = s.ledger;
+    this.approvalRows = s.approvalRows;
     this.lastSeq = s.lastSeq;
     this.meta = s.meta;
     this.fence = s.fence;
@@ -296,7 +307,28 @@ export class MemoryStore implements Store {
     return this.lastSeq;
   }
   raiseLedgerFloor(floor: number) { this.lastSeq = Math.max(this.lastSeq, floor); }
-  readLedger(sinceSeq = 0, limit = 500) { return this.ledger.filter((e) => (e.seq ?? 0) > sinceSeq).slice(0, limit); }
+  readLedger(sinceSeq = 0, limit = 500) {
+    const moved = this.readApprovalRows(sinceSeq, limit);
+    const own = this.readLedgerTable(sinceSeq, limit);
+    return moved.length === 0 ? own : [...moved, ...own].sort((a, b) => a.seq! - b.seq!).slice(0, limit);
+  }
+  readLedgerTable(sinceSeq: number, limit: number) { return this.ledger.filter((e) => e.seq! > sinceSeq).slice(0, limit); }
+  ledgerRowsAt(seqs: number[]) {
+    const wanted = new Set(seqs);
+    return [...this.approvalRows, ...this.ledger].filter((e) => wanted.has(e.seq!));
+  }
+  moveToApprovalRows(seqs: number[]) {
+    const wanted = new Set(seqs);
+    this.approvalRows = [...this.approvalRows, ...this.ledger.filter((e) => wanted.has(e.seq!))].sort((a, b) => a.seq! - b.seq!);
+    this.deleteLedgerRows(seqs);
+  }
+  readApprovalRows(sinceSeq: number, limit: number) { return this.approvalRows.filter((e) => e.seq! > sinceSeq).slice(0, limit); }
+  approvalRowCount() { return this.approvalRows.length; }
+  deleteApprovalRows(seqs: number[]) {
+    const gone = new Set(seqs);
+    this.approvalRows = this.approvalRows.filter((e) => !gone.has(e.seq!));
+  }
+  newestRestoreSeq() { return [...this.approvalRows, ...this.ledger].filter((e) => e.event === "workspace_restored").map((e) => e.seq!).sort((a, b) => b - a)[0]; }
 
   listProbes() { return [...this.probes.values()].map((p) => ({ ...p })).sort((a, b) => (a.prefix < b.prefix ? -1 : a.prefix > b.prefix ? 1 : 0)); }
   putProbe(spec: ProbeSpec) { this.probes.set(spec.prefix, { ...spec }); }
@@ -310,6 +342,7 @@ export class MemoryStore implements Store {
   ledgerBounds() {
     return this.ledger.length === 0 ? undefined : { minSeq: this.ledger[0].seq!, maxSeq: this.ledger[this.ledger.length - 1].seq! };
   }
+  highestLedgerRow() { return Math.max(this.ledger.at(-1)?.seq ?? 0, this.approvalRows.at(-1)?.seq ?? 0); }
   deleteLedgerRows(seqs: number[]) {
     const gone = new Set(seqs);
     this.ledger = this.ledger.filter((e) => !gone.has(e.seq!));

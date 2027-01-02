@@ -48,3 +48,4 @@ npx wrangler rollback <version id> --env=""
 - **Secrets go back too.** A version includes the secrets it ran with, so rotate again any that changed since ([secret-rotation.md](secret-rotation.md)).
 - Cloudflare refuses a rollback across a Durable Object migration. Fix forward instead.
 - **Never roll back to a version older than issue 078 while a restore is unfinished.** That version does not ask the registry when a workspace starts, so it could hand out fencing tokens again. Finish the restore first.
+- **Rolling back to a version from before approval rows were kept longer (issue #173) loses nothing that was moved already:** that version does not know the table and leaves it alone, and the limits for approval rows stay stored. But it does not show those rows in the ledger, and it deletes approval rows that reach the general limits in the meantime.

@@ -1,6 +1,7 @@
 import { APPROVAL_LIMITS, ApprovalRefusedError, type ApprovalAnswer, type ApprovalState } from "../src/core/approvals";
 import { CoordinationEngine, type Principal } from "../src/core/engine";
 import { verifyStore } from "../src/core/invariants";
+import { RETENTION_BOUNDS } from "../src/core/retention";
 import type { Bench } from "./approvals.suite";
 
 /**
@@ -10,6 +11,9 @@ import type { Bench } from "./approvals.suite";
  *
  * Half of the runs are about restores: there are many, to moments of several histories, freezes join early, and a restore often
  * leaves reasons behind, as it does when there are too many to take along.
+ *
+ * The general limits of the ledger and those of approval rows are small, and change during a run. The watcher remembers every
+ * approval row it has seen. One may only go when it is past both kinds of limit and explains nothing that is in force or open.
  *
  * The watcher does not use the engine's rules, or its idea of the state. It has a memory of its own, which no restore undoes. It
  * knows each change by the reason in the request, which is a name that the engine does not know to be one.
@@ -28,9 +32,12 @@ interface View {
 }
 interface Request { op: Op; key: string; name: string; by: number; told: Set<string | number>; named: string[]; lost: number; body: Record<string, unknown>; }
 interface Change { name: string; version: number }
+interface Limits { ledgerMaxAgeMs: number; ledgerMaxRows: number; approvalMaxAgeMs: number | null; approvalMaxRows: number | null }
 /** What the watcher knows of one key. */
 interface Known {
   marked: boolean;
+  /** Its latest change, while it is marked. */
+  latest?: number;
   /** In force. */
   approval?: { name: string; version: number };
   frozen: Change[];
@@ -64,7 +71,12 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
   let engine!: CoordinationEngine;
   const open = () => void (engine = new CoordinationEngine(bench.store, () => clock, () => `id${++ids}`));
   open();
-  engine.updateSettings({ retention: { ledgerMaxAgeMs: 2 * HOUR, nonceWindowMs: 24 * HOUR } });
+  const bounds = RETENTION_BOUNDS as unknown as Record<"ledgerMaxRows" | "approvalMaxAgeMs" | "approvalMaxRows", { min: number }>;
+  const usualBounds = structuredClone(bounds);
+  bounds.ledgerMaxRows.min = bounds.approvalMaxRows.min = 2;
+  bounds.approvalMaxAgeMs.min = HOUR;
+  let inForce: Limits = { ledgerMaxAgeMs: 2 * HOUR, ledgerMaxRows: 100_000, approvalMaxAgeMs: pick([null, 10 * HOUR, 60 * HOUR]), approvalMaxRows: pick([null, 3, 8, 20]) };
+  engine.updateSettings({ retention: { ...inForce, nonceWindowMs: 24 * HOUR } });
   for (const key of KEYS) engine.defineResource({ key, rank: 1 });
   const agent = engine.registerAgent("a").id;
   const restores = chance(0.5);
@@ -77,7 +89,11 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
   const accepted = new Map<string, { round: number; at: number; version: number }>();
   const views = PEOPLE.map((): Record<string, View> => ({}));
   const sent: Request[] = [];
-  const past: { saved: unknown; known: Record<string, Known> }[] = [];
+  /** Every approval row that is there, as it was first seen, and the numbers of those that the general limits have reached. */
+  let rows = new Map<number, string>();
+  let moved = new Set<number>();
+  interface Moment { saved: unknown; known: Record<string, Known>; rows: Map<number, string>; inForce: Limits }
+  const past: Moment[] = [];
 
   /** A person reads an answer, and the pages of the reasons that it has no room for. */
   const read = (s: ApprovalState): View => {
@@ -155,6 +171,7 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
     fresh(version, r.name);
     const k = known[r.key];
     const change = { name: r.name, version };
+    k.latest = version;
     if (r.op === "approve" || r.op === "waive") {
       // Of freezes whose reasons a restore left behind, people are told how many there are.
       const unseen = k.changes.filter((c) => !r.told.has(c.version) && !r.told.has(c.name));
@@ -162,7 +179,7 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
       if (other || unseen.length > r.lost) bad(`${r.name} opened ${r.key}, and its author was not shown ${(other ?? unseen[0]).name}`);
       const unnamed = k.frozen.filter((f) => !r.named.includes(`${f.name} ${f.version}`));
       if (unnamed.length > r.lost) bad(`${r.name} lifted ${unnamed[0].name} without naming it`);
-      known[r.key] = r.op === "approve" ? { marked: true, approval: change, frozen: [], changes: [change] } : { marked: false, frozen: [], changes: [] };
+      known[r.key] = r.op === "approve" ? { marked: true, latest: version, approval: change, frozen: [], changes: [change] } : { marked: false, frozen: [], changes: [] };
       return;
     }
     k.marked = true;
@@ -189,7 +206,66 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
     }
   };
 
-  const moment = () => ({ saved: bench.save(), known: structuredClone(known) });
+  /** What the watcher finds in the ledger against what it remembers. Nobody but retention and a restore may take a row away. */
+  const watchRows = () => {
+    const now = new Map(engine.ledger(0, 100_000).filter((e) => e.event.startsWith("approval_")).map((e) => [e.seq!, JSON.stringify(e)]));
+    const kept = new Set(bench.store.readApprovalRows(0, 100_000).map((e) => e.seq!));
+    const { ledgerMaxAgeMs, ledgerMaxRows, approvalMaxAgeMs, approvalMaxRows } = inForce;
+    const needed = new Set(KEYS.flatMap((key) => (known[key].marked ? [known[key].latest, ...known[key].frozen.map((f) => f.version)] : [])));
+    for (const [seq, row] of rows) {
+      const ts = (JSON.parse(row) as { ts: number }).ts;
+      const general = ts < clock - ledgerMaxAgeMs || seq <= highest + 1 - ledgerMaxRows;
+      if (now.has(seq)) {
+        if (now.get(seq) !== row) bad(`approval row ${seq} has changed`);
+        if (kept.has(seq) && !moved.has(seq)) {
+          count("moved");
+          if (!general) bad(`approval row ${seq} was moved before a general limit reached it`);
+        }
+        continue;
+      }
+      count("approval row deleted");
+      if (needed.has(seq)) bad(`approval row ${seq} is gone, and it explains the present state`);
+      if (!moved.has(seq) && !general) bad(`approval row ${seq} is gone, and no general limit had reached it`);
+      const old = approvalMaxAgeMs !== null && ts < clock - approvalMaxAgeMs;
+      if (!old && (approvalMaxRows === null || kept.size < approvalMaxRows - 1)) bad(`approval row ${seq} is gone, and it was not past a limit of its own`);
+    }
+    for (const seq of kept) if (now.has(seq)) moved.add(seq);
+    rows = now;
+  };
+  /** A gap behind a row that a lease keeps is a known limit of verify. */
+  const verified = () => {
+    const pinned = bench.store.readLedgerTable(0, 1)[0]?.leaseId !== undefined;
+    const violation = verifyStore(bench.store, clock).violations.find((v) => !(pinned && v.invariant === "ledger_gap"));
+    if (violation) bad(`verify: ${violation.message}`);
+  };
+  const prune = () => {
+    watchRows();
+    const due = (engine.nextPruneAt() ?? Infinity) <= clock;
+    const { more } = engine.pruneRetention();
+    highest = Math.max(highest, bench.store.ledgerBounds()?.maxSeq ?? 0);
+    watchRows();
+    verified();
+    // Approval rows are not in the way of ordinary ones.
+    const left = engine.ledger(0, 100_000).find((e) => ["resource_defined", "settings_changed", "ledger_pruned"].includes(e.event) && e.ts < clock - inForce.ledgerMaxAgeMs);
+    if (due && !more && left) bad(`ordinary row ${left.seq} is past the age limit, and was not deleted`);
+  };
+  const changeLimits = () => {
+    watchRows(); // by the limits until now
+    const change: Partial<Limits> = chance(0.5)
+      ? { ledgerMaxAgeMs: pick([2, 5, 30]) * HOUR, ledgerMaxRows: pick([2, 10, 100_000]) }
+      : { approvalMaxAgeMs: pick([null, 2 * HOUR, 10 * HOUR, 60 * HOUR]), approvalMaxRows: pick([null, 2, 5, 20]) };
+    engine.updateSettings({ retention: change });
+    inForce = { ...inForce, ...change };
+    highest = Math.max(highest, bench.store.ledgerBounds()?.maxSeq ?? 0);
+    watchRows();
+    count("limits changed");
+    log.push(`limits: ${JSON.stringify(inForce)}`);
+  };
+
+  const moment = (): Moment => {
+    watchRows();
+    return { saved: bench.save(), known: structuredClone(known), rows, inForce };
+  };
   const keep = () => {
     past.push(moment());
     if (past.length > 3) past.shift();
@@ -199,8 +275,7 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
       // Retention has just removed every row: then no row tells which numbers were used.
       for (let n = 0; n < 8 && bench.store.ledgerBounds(); n++) {
         clock += 3 * HOUR;
-        engine.pruneRetention();
-        highest = Math.max(highest, bench.store.ledgerBounds()?.maxSeq ?? 0);
+        prune();
       }
       count(bench.store.ledgerBounds() ? "ledger not empty" : "emptied");
     }
@@ -215,6 +290,8 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
     if (restores) keep(); // for an undo
     bench.putBack(then.saved);
     open();
+    ({ rows, inForce } = then);
+    moved = new Set(bench.store.readApprovalRows(0, 100_000).map((e) => e.seq!));
     round++;
     engine.applyRestore(carry, { id: "r", target: { at: clock }, reason: "test" }, { role: "operator" });
     for (const row of engine.ledger(0, 100_000).filter((e) => e.seq! > highest || e.event === "workspace_restored").filter((e) => e.seq! > carry.ledgerSeq)) fresh(row.seq!, row.event);
@@ -224,8 +301,10 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
       const own = engine.approvals(key)[0];
       const change = { name: own.freezes.at(-1)?.reasons[0].note ?? "", version: own.version! };
       const frozen = new Map([...a.frozen, ...b.frozen, change].map((f) => [f.version, f]));
-      known[key] = { marked: true, frozen: [...frozen.values()], changes: [...b.changes, change] };
+      known[key] = { marked: true, latest: change.version, frozen: [...frozen.values()], changes: [...b.changes, change] };
     }
+    watchRows();
+    verified();
     count("restore");
     log.push(`put back to an earlier moment; the next number is above ${highest}`);
   };
@@ -252,6 +331,8 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
   try {
     if (restores) limits.entries = pick([1, 1, 2]);
     for (let i = 0; i < steps; i++) {
+      if (chance(0.08)) changeLimits();
+      if (chance(0.1)) { clock += pick([HOUR, 12 * HOUR]); prune(); }
       const p = below(PEOPLE.length);
       const key = restores ? KEYS[0] : pick(KEYS);
       const roll = restores && chance(0.1) ? 100 : below(100);
@@ -285,7 +366,7 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
         clock += pick([60_000, HOUR, 3 * HOUR, 25 * HOUR]);
         log.push(`the clock is at ${new Date(clock).toISOString()}`);
       } else if (roll < 94) {
-        engine.pruneRetention();
+        prune();
         log.push("retention");
       } else if (roll < 97) {
         keep();
@@ -294,12 +375,13 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
       highest = Math.max(highest, bench.store.ledgerBounds()?.maxSeq ?? 0);
       compare();
     }
-    const { violations } = verifyStore(bench.store, clock);
-    if (violations.length > 0) bad(`verify: ${violations[0].message}`);
+    watchRows();
+    verified();
     return { log, counts };
   } catch (e) {
     return { problem: e instanceof Problem ? e.message : `${(e as Error).stack}`, log, counts };
   } finally {
     limits.entries = usual;
+    for (const [name, { min }] of Object.entries(usualBounds)) bounds[name as keyof typeof bounds].min = min;
   }
 }
