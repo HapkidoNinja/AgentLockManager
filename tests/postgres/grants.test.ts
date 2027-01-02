@@ -87,6 +87,15 @@ describe("G2 expiry", () => {
     check("G2c", "The old grant, then the renewed one", [await write(a, grant("a", 1), "x"), await write(a, renewed, "renewed"), await w.mark()], ["expired", "committed", 1]);
   });
 
+  it("does not save an open transaction by a renewal once the first grant has expired", async () => {
+    await a.query("BEGIN");
+    await a.query("SELECT alm.enter($1)", [grant("a", 1, { life: 40_000 })]);
+    await a.query("SELECT alm.enter($1)", [grant("a", 1)]);
+    await w.pass(T0 + 45_000, T0);
+    const late = [await outcome(async () => (await a.query("UPDATE accounts SET v = 'late' WHERE id = 1")).command), await outcome(async () => (await a.query("COMMIT")).command)];
+    check("G2c", "Renewed inside the transaction, and the first grant has expired: a write, the commit, and what was kept", [late, await w.value()], [["UPDATE", "expired"], "start"]);
+  });
+
   it("may keep a write that commits after expiry, but nobody newer has entered", async () => {
     await a.query("BEGIN");
     await a.query("SELECT alm.enter($1)", [grant("a", 1)]);

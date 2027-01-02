@@ -632,6 +632,24 @@ async function offAndOnAtOnce() {
   }
 }
 
+/** One person calls alm.require_approval twice in one transaction, with the later table first, while another switches the check off. */
+async function twiceInOneTransaction(deadlockTimeout: string) {
+  const [off, on] = [await w.server.connect(), await w.server.connect()];
+  await on.query(`SET deadlock_timeout = '${deadlockTimeout}'`);
+  const [offPid, onPid] = [await pidOf(off), await pidOf(on)];
+  try {
+    await on.query("BEGIN; SELECT alm.require_approval('services', 'release')");
+    const waiving = waive(2, off);
+    await blockedBy(w, offPid, onPid);
+    const second = await outcome(async () => (await on.query("SELECT alm.require_approval('deployments', 'release', '{note,detail}', '{note,tag,detail}')")).command);
+    await on.query("COMMIT");
+    return [await waiving, second];
+  } finally {
+    await Promise.all([off.end(), on.end()]);
+    await requireAll();
+  }
+}
+
 /** Another request comes while two are pending. It finishes them all. */
 async function twoPending() {
   await cutShort("f1");
@@ -894,6 +912,8 @@ const scenarios = {
   "The check is switched off by someone who is not a superuser": ["G8q", notSuperuser, "superuser_only"],
   "The check is switched off while an agent reads the table": ["G8q", switchesOffWhileRead, ["approval_busy", []]],
   "One person switches the check off while another sets it up": ["G8q", offAndOnAtOnce, ["waived", "SELECT", { version: 2, release: null, frozen: false }]],
+  "The other sets up both tables in one transaction, and PostgreSQL looks for a deadlock early": ["G8q", () => twiceInOneTransaction("100ms"), ["waived", "deadlock detected"]],
+  "The same with PostgreSQL's own setting, where the wait is given up first": ["G8q", () => twiceInOneTransaction("1s"), ["approval_busy", "SELECT"]],
 
   "A freeze while a deployment finishes": ["G8e", freezeMeetsFinishing, { answeredBeforeTheCommit: false, commit: "COMMIT", freeze: "frozen", deployed: ["r1", "r1"], ended: [] }],
   "A freeze while an agent is stuck in its transaction, without the operator process": ["G8e", freezeMeetsStuck, { freeze: "frozen", approval: FROZEN, deployed: [], ended: [{ role_name: "agent_a", ended_by: "postgres", reason: "approval_frozen" }] }],
@@ -1300,7 +1320,7 @@ export const approvalTests = () => describe("G8 approval", () => {
       SELECT alm.reopen('op1');
       UPDATE alm.approvals SET version = 0, release = NULL, open_freezes = '{}', remade = false;
       DELETE FROM alm.approval_seen;
-      UPDATE alm.freezes SET began = 0, version = NULL WHERE ended IS NULL;
+      UPDATE alm.freezes SET began = 0, version = NULL;
       COMMIT`);
     await w.operatorStart();
     check("G8r", "The database refuses the new workspace's numbers, and its grants too", before, ["open", 600, "superseded"]);
