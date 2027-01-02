@@ -1,5 +1,6 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { APPROVAL_LIMITS } from "../../src/core/approvals";
 import type { CoordinationEngine } from "../../src/core/engine";
 import { METRICS_KEEP_DAYS, rollUpMetrics } from "../../src/core/metrics";
 import type { PointInTime } from "../../src/do/restore";
@@ -178,6 +179,96 @@ describe("waiting agents across a restore (docs/issues/143)", () => {
     expect((await ledger(ws)).filter((e) => e.event === "wait_ended")).toEqual([expect.objectContaining({ waitId: asked.body.wait.id, detail: expect.stringMatching(/^revoked after \d+s; workspace restored$/) })]);
     expect((await engineOf(ws, (e) => e.noticeAddress())) === undefined).toBe(fate === "gone");
     expect((await get(`${ws.base}/verify`, ws.admin)).body).toMatchObject({ ok: true, violations: [] });
+  });
+});
+
+describe("approvals across a restore (docs/design.md \"Approvals\")", () => {
+  const engineOf = <T>(ws: Ws, fn: (engine: CoordinationEngine, storage: DurableObjectStorage) => T) => runInDurableObject(ws.history.stub(), (instance, state) => fn((instance as any).engine, state.storage));
+  const key = "res:a";
+  const closing = () => ({ key, reason: "why", nonce: crypto.randomUUID() });
+  const approve = (e: CoordinationEngine) => {
+    const s = e.approvals(key)[0];
+    return e.approve({ ...closing(), release: "r42", seen: s.version, lifts: s.freezes.map((f) => f.version) });
+  };
+
+  it("closes a key that was approved then, keeps a freeze made since, and uses no number twice", async () => {
+    const ws = await defaultWs();
+    await engineOf(ws, (e) => { e.requireApproval(closing()); approve(e); });
+    await ws.history.save(10);
+    const highest = await engineOf(ws, (e, storage) => {
+      const stop = e.freezeApproval({ ...closing(), reason: "errors rise" });
+      storage.sql.exec("DELETE FROM ledger"); // as retention may have done
+      return stop.version;
+    });
+    expect((await restore(ws)).body).toMatchObject({ restored: true });
+    const [state] = await engineOf(ws, (e) => e.approvals(key));
+    expect(state).toMatchObject({ state: "frozen", freezes: [{ version: highest, reasons: [{ note: "errors rise" }] }, { version: state.version, count: 1 }] });
+    expect(state.version).toBeGreaterThan(highest);
+    expect((await ledger(ws)).find((e) => e.event === "workspace_restored").seq).toBe(highest + 1);
+    expect((await get(`${ws.base}/verify`, ws.admin)).body).toMatchObject({ ok: true, violations: [] });
+    expect((await engineOf(ws, approve)).status).toBe("approved");
+  });
+
+  it("leaves reasons behind, goes back and forth between moments, goes on, and can be undone", async () => {
+    const ws = await defaultWs();
+    const a = await agent(ws, "a");
+    const count = () => engineOf(ws, (e) => e.approvals(key)[0].freezes.reduce((sum, f) => sum + f.count, 0));
+    const back = async (minutesAgo: number) => expect((await restore(ws, { minutesAgo, reason: "drill" })).body).toMatchObject({ restored: true });
+    const sound = async () => expect((await get(`${ws.base}/verify`, ws.admin)).body).toMatchObject({ ok: true, violations: [] });
+    const freeze = (times: number) => engineOf(ws, (e) => { for (let i = 0; i < times; i++) e.freezeApproval(closing()); });
+    await engineOf(ws, (e) => void e.requireApproval(closing()));
+    await ws.history.save(40);
+    await freeze(22);
+    await ws.history.save(30);
+    await freeze(8); // they join the last entry
+    const limits = APPROVAL_LIMITS as { carriedBytes: number };
+    const { carriedBytes } = limits;
+    limits.carriedBytes = 0;
+    try {
+      await back(40);
+    } finally {
+      limits.carriedBytes = carriedBytes;
+    }
+    expect(await engineOf(ws, (e) => e.approvals(key)[0].freezes[19])).toEqual({ version: expect.any(Number), count: 11, reasons: [], lost: 11 });
+    await ws.history.save(20);
+    await engineOf(ws, approve);
+    await back(30);
+    await back(20);
+    expect(await count()).toBe(33); // 30, and one for each restore
+    expect(await engineOf(ws, (e) => e.approvals(key)[0].freezes[19])).toMatchObject({ count: 11, lost: 8 });
+    await sound();
+    // The workspace goes on: for agents, and for people.
+    expect((await claim(ws, a.token, "res:b")).body.status).toBe("granted");
+    await freeze(1);
+    expect(await count()).toBe(34);
+
+    const undone = await restore(ws, { undo: true, reason: "wrong moment" });
+    expect(undone.body).toMatchObject({ restored: true, undo: true });
+    expect(await count()).toBe(35);
+    await sound();
+    expect((await claim(ws, a.token, "res:b")).body.status).toBe("granted");
+    expect((await engineOf(ws, approve)).status).toBe("approved");
+    await sound();
+  });
+
+  it("changes nothing, and the workspace goes on, if more must be carried than there is room for", async () => {
+    const ws = await defaultWs();
+    const a = await agent(ws, "a");
+    await granted(ws, a.token, "res:b");
+    await ws.history.save(10);
+    await engineOf(ws, (_e, storage) => {
+      // Far more open freezes than people make: 30 keys with 2,000 entries each.
+      for (let k = 0; k < 30; k++) {
+        const version = 1_000_000 * (k + 1);
+        const freezes = Array.from({ length: 2_000 }, (_, i) => ({ first: version - 1_999 + i, version: version - 1_999 + i, count: 1 }));
+        storage.sql.exec("INSERT INTO approvals (key, version, record) VALUES (?, ?, ?)", `many:${k}`, version, JSON.stringify({ key: `many:${k}`, version, requiredSince: 1, freezes }));
+      }
+    });
+    const r = await restore(ws);
+    expect(r).toMatchObject({ status: 503, body: { error: "unavailable", message: expect.stringContaining("Nothing was restored") } });
+    expect((await get(`${ws.base}/state`, a.token)).body.leases).toHaveLength(1);
+    expect((await claim(ws, a.token, "res:b")).body.status).toBe("granted");
+    expect(await engineOf(ws, (e) => e.approvals("many:3")[0].freezes.length)).toBe(2_000);
   });
 });
 

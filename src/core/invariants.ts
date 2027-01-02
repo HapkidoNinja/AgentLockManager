@@ -1,3 +1,4 @@
+import type { ApprovalRecord } from "./approvals";
 import { ALL_PATHS, isPathKey, parsePathKey, pathsOverlap, type PathCase } from "./paths";
 import type { Store } from "./store";
 import { ESCALATION_KEY, type Lease, type LedgerEvent } from "./types";
@@ -13,9 +14,11 @@ import { ESCALATION_KEY, type Lease, type LedgerEvent } from "./types";
  *  2. No two agents hold overlapping live leases when either is exclusive (design rule 2 and the lock itself).
  *  3. Ledger sequence numbers have no unexplained gaps: a missing number must be covered by a `ledger_pruned` row
  *     (retention) or a `workspace_restored` row (docs/issues/078: the rows after the restored moment).
+ *  4. Each key that needs an approval is in one state: not approved and frozen at once, its version is that of its latest
+ *     change, and every open freeze has its row.
  */
 
-export type InvariantName = "fencing_rising" | "fencing_unique" | "exclusive_overlap" | "ledger_gap";
+export type InvariantName = "fencing_rising" | "fencing_unique" | "exclusive_overlap" | "ledger_gap" | "approval_state";
 
 export interface Violation {
   invariant: InvariantName;
@@ -40,12 +43,17 @@ export interface VerifyInput {
   /** The ledger, oldest first, as stored. */
   ledger: LedgerEvent[];
   pathCase?: PathCase;
+  /** Each with the number of rows of its open freezes. */
+  approvals?: { record: ApprovalRecord; freezes: number }[];
 }
 
 export const MAX_VIOLATIONS = 50;
 
 /** Events whose `fencingToken` is a newly issued token. `upgrade` repeats its grant's token, so it is not one. */
 const TOKEN_ISSUING = new Set(["claim_granted", "takeover", "escalation_granted"]);
+
+/** Each is the latest change of its key until the next one. */
+const APPROVAL_EVENTS = new Set(["approval_required", "approval_given", "approval_frozen", "approval_cancelled", "approval_not_required"]);
 
 export function verifyInvariants(input: VerifyInput): VerifyReport {
   const violations: Violation[] = [];
@@ -121,6 +129,26 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
     prev = seq;
   }
 
+  // 4. Approvals. The newest row about a key tells what its record must say. It may have been pruned.
+  const latest = new Map<string, LedgerEvent>();
+  for (const e of input.ledger) if (e.key !== undefined && APPROVAL_EVENTS.has(e.event)) latest.set(e.key, e);
+  for (const { record: r, freezes } of input.approvals ?? []) {
+    const wrong = (what: string) => add("approval_state", `the approval of ${r.key} (version ${r.version}) ${what}`);
+    const row = latest.get(r.key);
+    latest.delete(r.key);
+    if (row && (row.seq! > r.version || row.event === "approval_not_required")) wrong(`does not match its latest ledger row, seq ${row.seq} (${row.event})`);
+    if (r.damaged) wrong("is damaged. It counts as closed until somebody opens the key");
+    if (r.freezes.some((e, i) => i > 0 && e.first <= r.freezes[i - 1].version)) wrong("has entries of freezes that overlap");
+    if (r.open && r.freezes.length > 0) wrong("is both in force and frozen");
+    if (r.open && r.open.version !== r.version) wrong(`is in force at version ${r.open.version}, which is not the latest change`);
+    if (r.freezes.length > 0 && r.freezes[r.freezes.length - 1].version !== r.version) wrong("is frozen, and its latest change is not its latest freeze");
+    const expected = r.freezes.reduce((n, e) => n + e.count - (e.lost ?? 0), 0);
+    if (freezes !== expected) wrong(`has ${freezes} rows of open freezes instead of ${expected}`);
+  }
+  for (const [key, row] of latest) {
+    if (row.event !== "approval_not_required") add("approval_state", `ledger seq ${row.seq} (${row.event}) says that ${key} needs an approval, and it has no record`);
+  }
+
   return { ok: count === 0, checkedAt: input.now, liveLeases: live.length, ledgerRows: input.ledger.length, violations, violationCount: count };
 }
 
@@ -145,5 +173,6 @@ export function verifyStore(store: Store, now: number): VerifyReport {
     cursor = page[page.length - 1].seq ?? cursor;
   }
   const pathCase = store.getSetting("pathCase") === "insensitive" ? "insensitive" : "sensitive";
-  return verifyInvariants({ now, leases: store.allLeases(), ledger, pathCase });
+  const approvals = store.listApprovals().map((record) => ({ record, freezes: store.freezesOf(record.key).length }));
+  return verifyInvariants({ now, leases: store.allLeases(), ledger, pathCase, approvals });
 }

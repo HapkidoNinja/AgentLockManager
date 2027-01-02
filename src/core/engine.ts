@@ -1,5 +1,30 @@
 import type { Store } from "./store";
 import {
+  APPROVAL_LIMITS,
+  APPROVAL_NONCES,
+  ApprovalRefusedError,
+  approvalStatus,
+  checkApprovalKey,
+  checkApprove,
+  checkClosing,
+  checkFreeze,
+  checkSight,
+  checkWaive,
+  mergeApproval,
+  type ApprovalAnswer,
+  type ApprovalInput,
+  type ApprovalRecord,
+  type ApprovalState,
+  type ApproveAnswer,
+  type CancelAnswer,
+  type CarriedApproval,
+  type FreezeAnswer,
+  type FreezeEntry,
+  type FreezeReason,
+  type RequireAnswer,
+  type WaiveAnswer,
+} from "./approvals";
+import {
   checkDescription,
   checkEta,
   checkGateDetail,
@@ -394,6 +419,10 @@ export type Operation =
   | "manage_grant_targets"
   /** A signed grant for a lease the agent holds. */
   | "grant"
+  /** Mark a key as needing approval, approve, cancel, and unmark (docs/design.md "Approvals"). Never an agent. */
+  | "manage_approvals"
+  /** Freeze a key. Apart from the others, because it only closes. Never an agent. */
+  | "freeze_approval"
   | "record_gate"
   | "escalate"
   /** Report a write that a resource refused (docs/issues/130). */
@@ -854,7 +883,8 @@ export class CoordinationEngine {
     this.tenantId = tenantId;
   }
 
-  private log(event: Omit<LedgerEvent, "ts">): void {
+  /** Returns the row's sequence number. */
+  private log(event: Omit<LedgerEvent, "ts">): number {
     if (!(LEDGER_EVENTS as readonly string[]).includes(event.event)) {
       throw new Error(`Unknown ledger event '${event.event}'`);
     }
@@ -863,6 +893,7 @@ export class CoordinationEngine {
     const seq = this.store.appendLedger(row);
     // Every grant and end is a row, so the token history follows from the rows, in their transaction (docs/issues/129).
     recordRow(this.store, { ...row, seq });
+    return seq;
   }
 
   /**
@@ -1153,6 +1184,203 @@ export class CoordinationEngine {
     });
   }
 
+  // ----- Approvals (docs/design.md "Approvals") -----
+  //
+  // Nothing here touches a lease, and no grant is checked against an approval yet.
+
+  /** Marks a key: from now on it needs an approval. A key that is marked already stays as it is. */
+  requireApproval(input: ApprovalInput, by?: Principal): RequireAnswer {
+    const req = checkClosing(input);
+    return this.changeApproval<RequireAnswer>("manage_approvals", "require", req, by, (record, actor) => {
+      if (!record && this.store.listApprovals().length >= APPROVAL_LIMITS.keys) {
+        throw new ApprovalRefusedError("limit_reached", req.key, undefined, `At most ${APPROVAL_LIMITS.keys} keys of a workspace can need an approval.`);
+      }
+      const { version } = record ?? this.markKey(req.key, req.reason, actor);
+      return { status: record ? "unchanged" : "required", key: req.key, version, oldGrantsEndBy: this.oldGrantsEndBy(), targets: this.targetsOf(req.key) };
+    });
+  }
+
+  /** Approves a release, and lifts the open freezes, which the request names. The approval before it has ended. */
+  approve(input: ApprovalInput, by?: Principal): ApproveAnswer {
+    const req = checkApprove(input);
+    const { key, release, conditions, seen, lifts, reason } = req;
+    return this.changeApproval<ApproveAnswer>("manage_approvals", "approve", req, by, (record, actor) => {
+      if (!record) throw this.notRequired(key);
+      checkSight(record, seen, lifts);
+      const replaced = record.open?.version;
+      const version = this.log({
+        event: "approval_given", key, detail: reason, actor,
+        approval: { previous: record.version, release, ...(conditions.length > 0 ? { conditions } : {}), ...(lifts.length > 0 ? { lifts } : {}), ...(replaced !== undefined ? { ended: replaced } : {}) },
+      });
+      this.store.deleteFreezes(key);
+      this.store.putApproval({
+        key, version, requiredSince: record.requiredSince, freezes: [],
+        open: { version, release, conditions, at: this.now(), note: reason, ...(actor ? { actor } : {}) },
+      });
+      return { status: "approved", key, version, lifted: lifts, ...(replaced !== undefined ? { replaced } : {}) };
+    });
+  }
+
+  /**
+   * Freezes a key. It is never refused because of the key's state, of how many freezes it has, or of what its author has seen
+   * (rule R7). Each freeze has a version and a row of its own. A key that is not marked is marked first, with a row for that.
+   */
+  freezeApproval(input: ApprovalInput, by?: Principal): FreezeAnswer {
+    const req = checkFreeze(input);
+    const { key, conditions, reason } = req;
+    return this.changeApproval<FreezeAnswer>("freeze_approval", "freeze", req, by, (before, actor) => {
+      const record = before ?? this.markKey(key, reason, actor);
+      const { open } = record;
+      const at = this.now();
+      const version = this.log({
+        event: "approval_frozen", key, detail: reason, actor,
+        approval: { previous: record.version, ...(conditions.length > 0 ? { broken: conditions } : {}), ...(open ? { ended: open.version } : {}) },
+      });
+      const freezes = [...record.freezes];
+      const last = freezes[freezes.length - 1];
+      const joins = freezes.length >= APPROVAL_LIMITS.entries;
+      // An entry that is joined gets the new version, so whoever saw the key before has to look again (rule R5).
+      if (joins) freezes[freezes.length - 1] = { ...last, version, count: last.count + 1 };
+      else freezes.push({ first: version, version, count: 1 });
+      const decision = { at, note: reason, ...(actor ? { actor } : {}) };
+      this.store.addFreeze({ key, version, entry: joins ? last.first : version, ...decision, ...(conditions.length > 0 ? { conditions } : {}) });
+      this.store.putApproval({
+        key, version, requiredSince: record.requiredSince, freezes,
+        ...(open ? { ended: { how: "frozen", version, approval: open.version, release: open.release, ...decision } } : record.ended ? { ended: record.ended } : {}),
+      });
+      const unknown = conditions.filter((id) => !open?.conditions.some((c) => c.id === id));
+      return {
+        status: "frozen", key, version,
+        ...(before ? {} : { marked: true }),
+        ...(joins ? { joined: last.count + 1 } : {}),
+        ...(open ? { ended: { version: open.version, release: open.release } } : {}),
+        oldGrantsEndBy: this.oldGrantsEndBy(),
+        targets: this.targetsOf(key),
+        ...(unknown.length > 0 ? { unknownConditions: unknown } : {}),
+      };
+    });
+  }
+
+  /** Ends the approval that is in force, whichever it is. */
+  cancelApproval(input: ApprovalInput, by?: Principal): CancelAnswer {
+    const req = checkClosing(input);
+    const { key, reason } = req;
+    return this.changeApproval<CancelAnswer>("manage_approvals", "cancel", req, by, (record, actor) => {
+      if (!record) throw this.notRequired(key);
+      const { open } = record;
+      if (!open) throw new ApprovalRefusedError("nothing_approved", key, record, `${key} has no approval in force: it is ${approvalStatus(record)}. Nothing was changed.`);
+      const version = this.log({ event: "approval_cancelled", key, detail: reason, actor, approval: { previous: record.version, release: open.release, ended: open.version } });
+      this.store.putApproval({
+        key, version, requiredSince: record.requiredSince, freezes: record.freezes,
+        ended: { how: "cancelled", version, approval: open.version, release: open.release, at: this.now(), note: reason, ...(actor ? { actor } : {}) },
+      });
+      return { status: "cancelled", key, version, ended: { version: open.version, release: open.release }, oldGrantsEndBy: this.oldGrantsEndBy() };
+    });
+  }
+
+  /** Unmarks a key: it needs no approval any more. That opens it, so it follows the same rules as an approval. */
+  waiveApproval(input: ApprovalInput, by?: Principal): WaiveAnswer {
+    const req = checkWaive(input);
+    const { key, seen, lifts, reason } = req;
+    return this.changeApproval<WaiveAnswer>("manage_approvals", "waive", req, by, (record, actor) => {
+      if (!record) throw this.notRequired(key);
+      checkSight(record, seen, lifts);
+      const version = this.log({
+        event: "approval_not_required", key, detail: reason, actor,
+        approval: { previous: record.version, ...(lifts.length > 0 ? { lifts } : {}), ...(record.open ? { ended: record.open.version } : {}) },
+      });
+      this.store.deleteFreezes(key);
+      this.store.deleteApproval(key);
+      return { status: "not_required", key, version, lifted: lifts };
+    });
+  }
+
+  /** The state of one key, or of each marked key. */
+  approvals(key?: unknown): ApprovalState[] {
+    if (key !== undefined) return [this.approvalState(checkApprovalKey(key))];
+    return this.store.listApprovals().map((r) => this.approvalState(r.key, r));
+  }
+
+  /**
+   * The reasons of one entry of open freezes, newest first: a page of those older than the freeze `before`. `entry` is a version
+   * that the entry has or had: a freeze that joins it while somebody reads on does not stop them.
+   */
+  freezeReasons(key: unknown, entry: unknown, before?: unknown): { key: string; entry: number; count: number; reasons: FreezeReason[]; more: number; lost?: number } {
+    const name = checkApprovalKey(key);
+    const wanted = checkPageNumber("entry", entry, Number.MAX_SAFE_INTEGER);
+    const line = checkPageNumber("before", before, Number.MAX_SAFE_INTEGER) ?? Number.MAX_SAFE_INTEGER;
+    const found = this.store.getApproval(name)?.freezes.find((e) => wanted !== undefined && wanted >= e.first && wanted <= e.version);
+    if (!found) throw new InputError("entry", "entry must be the version of an open entry of freezes of this key.");
+    return { key: name, entry: found.version, count: found.count, more: 0, ...this.reasonsOf(name, found, line, APPROVAL_LIMITS.page), ...(found.lost ? { lost: found.lost } : {}) };
+  }
+
+  private reasonsOf(key: string, entry: FreezeEntry, before: number, limit: number): { reasons: FreezeReason[]; more?: number } {
+    const reasons = this.store.listFreezes(key, entry, before, limit).map(({ key: _key, entry: _entry, ...reason }) => reason);
+    const more = reasons.length < limit ? 0 : this.store.countFreezes(key, entry, reasons[reasons.length - 1].version);
+    return { reasons, ...(more > 0 ? { more } : {}) };
+  }
+
+  private approvalState(key: string, r: ApprovalRecord | undefined = this.store.getApproval(key)): ApprovalState {
+    const state = approvalStatus(r);
+    const targets = this.targetsOf(key);
+    if (!r) return { key, state, freezes: [], targets };
+    return {
+      key, state, version: r.version, requiredSince: r.requiredSince,
+      ...(r.open && state === "approved" ? { approval: r.open } : {}),
+      freezes: r.freezes.map((e) => ({ version: e.version, count: e.count, ...this.reasonsOf(key, e, Number.MAX_SAFE_INTEGER, APPROVAL_LIMITS.shown), ...(e.lost ? { lost: e.lost } : {}) })),
+      ...(r.ended ? { ended: r.ended } : {}),
+      targets,
+    };
+  }
+
+  private targetsOf(key: string): string[] {
+    return this.store.listGrantTargets().filter((t) => t.keys.includes(key)).map((t) => t.resource);
+  }
+
+  /** The longest that a grant lasts. */
+  private oldGrantsEndBy(): number {
+    return this.now() + GRANT_LIMITS.maxLifeMs;
+  }
+
+  private notRequired(key: string): ApprovalRefusedError {
+    return new ApprovalRefusedError("approval_not_required", key, undefined, `${key} does not need an approval. Nothing was changed.`);
+  }
+
+  /** Writes the row and the record of a key that is marked from now on. Only a defined key, so that a typing error is noticed. */
+  private markKey(key: string, reason: string, actor: Actor | undefined): ApprovalRecord {
+    if (!this.store.getResource(key)) throw new ApprovalRefusedError("unknown_resource", key, undefined, `${key} is not a defined resource. Nothing was changed.`);
+    const version = this.log({ event: "approval_required", key, detail: reason, actor });
+    const record: ApprovalRecord = { key, version, requiredSince: this.now(), freezes: [] };
+    this.store.putApproval(record);
+    return record;
+  }
+
+  /**
+   * One change of a key's approval, in one transaction with its ledger row: a refusal throws, and leaves nothing behind. A
+   * repeat of an accepted request gets its first answer, and the state as it is now (rule R12). Nonces are shared by all
+   * people, so that two who chose the same one are not both told that their own request is recorded.
+   */
+  private changeApproval<A extends ApprovalAnswer>(
+    op: Operation, name: string, { nonce, ...content }: { key: string; reason: string; nonce: string }, by: Principal | undefined,
+    change: (record: ApprovalRecord | undefined, actor: Actor | undefined) => Omit<A, "current" | "repeated">,
+  ): A {
+    if (by) this.authorize(by, op);
+    const { key } = content;
+    const asked = JSON.stringify({ change: name, ...content });
+    return this.store.transaction(() => {
+      const record = this.store.getApproval(key);
+      const prior = this.store.getNonceResult(APPROVAL_NONCES, nonce);
+      if (prior) {
+        const first = JSON.parse(prior) as { asked: string; answer: Omit<A, "current" | "repeated"> };
+        if (first.asked !== asked) throw new ApprovalRefusedError("nonce_reused", key, record, "Another request was sent with this nonce. This one was not recorded. Send it with a new nonce.");
+        return { ...first.answer, repeated: true, current: this.approvalState(key) } as unknown as A;
+      }
+      const answer = change(record, this.actorFor(by));
+      this.store.putNonceResult(APPROVAL_NONCES, nonce, JSON.stringify({ asked, answer }), this.now());
+      return { ...answer, current: this.approvalState(key) } as unknown as A;
+    });
+  }
+
   // ----- Identity and access -----
 
   /**
@@ -1312,6 +1540,7 @@ export class CoordinationEngine {
    *  - every restored lease ends. It says who held what then, not now, and its holder may have released it since;
    *  - what was revoked since stays revoked;
    *  - nobody waits any more, and an address for notices that was changed or removed since does not come back;
+   *  - every key that needed an approval then, or just before, needs one, and is frozen: a person approves again;
    *  - nonce results are dropped: they answer with leases that no longer exist;
    *  - a `workspace_restored` row names the actor and the reason.
    */
@@ -1349,10 +1578,32 @@ export class CoordinationEngine {
         this.store.deleteContact(id);
         this.log({ event: "agent_revoked", agentId: id, detail: "revoked before the restore", actor });
       }
+      this.closeApprovals(carry.approvals ?? [], actor);
       this.waiting(undefined, (w) => w.restored(carry.noticeAddressId, actor));
       this.store.deleteNoncesBefore(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
       return { leasesEnded: leases.length, fence };
     });
+  }
+
+  /** Rule R14. `before`: the marked keys as they were just before the restore. None if an older version of the service read them. */
+  private closeApprovals(before: CarriedApproval[], actor: Actor | undefined): void {
+    const then = new Map(this.store.listApprovals().map((r) => [r.key, r]));
+    const carried = new Map(before.map((c) => [c.key, c]));
+    for (const key of [...new Set([...then.keys(), ...carried.keys()])].sort()) {
+      const mine = then.get(key);
+      const theirs = carried.get(key);
+      const note = "The workspace was restored to an earlier moment.";
+      const ended = theirs?.open?.version ?? (theirs?.ended ? undefined : mine?.open?.version);
+      const at = this.now();
+      const version = this.log({
+        event: "approval_frozen", key, detail: note, actor,
+        approval: { previous: theirs?.version ?? mine?.version, ...(ended !== undefined ? { ended } : {}) },
+      });
+      const merged = mergeApproval(key, mine && { record: mine, freezes: this.store.freezesOf(key) }, theirs, { version, at, note, ...(actor ? { actor } : {}) });
+      this.store.deleteFreezes(key);
+      for (const f of merged.freezes) this.store.addFreeze(f);
+      this.store.putApproval(merged.record);
+    }
   }
 
   private putToken(role: TokenRole, hash: string, agentId: string | undefined, label: string | undefined, actor: Actor | undefined, ttlSeconds?: number): TokenInfo {

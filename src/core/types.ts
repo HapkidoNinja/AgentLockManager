@@ -178,6 +178,12 @@ export const LEDGER_EVENTS = [
   "notice_closed",
   "notice_address_set",
   "notice_address_removed",
+  // Approvals (docs/design.md "Approvals"). The row's own number is the version of the change.
+  "approval_required",
+  "approval_given",
+  "approval_frozen",
+  "approval_cancelled",
+  "approval_not_required",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -196,6 +202,27 @@ export type Actor =
   | { role: "tenant_admin"; tenantId: string }
   | { role: "admin"; tokenId: string; label?: string; tenantId?: string }
   | { role: "agent"; tokenId: string; agentId: string; label?: string; tenantId?: string };
+
+/** What has to stay true for an approval (docs/design.md "Approvals"). Text for people: the service does not check it. */
+export interface Condition {
+  id: string;
+  description: string;
+}
+
+/** On `approval_*` rows: what the change was about. The row's `seq` is its version, and its `detail` the reason. */
+export interface ApprovalChange {
+  /** The version before it. Absent when the key was not marked. */
+  previous?: number;
+  release?: string;
+  /** Of the approval that is given. */
+  conditions?: Condition[];
+  /** On `approval_frozen`: ids of the conditions that are said to be no longer true. */
+  broken?: string[];
+  /** The versions of the freezes that it lifts, as the request named them. */
+  lifts?: number[];
+  /** The version of the approval that it ends. */
+  ended?: number;
+}
 
 export interface LedgerEvent {
   seq?: number;
@@ -227,6 +254,8 @@ export interface LedgerEvent {
   waitId?: string;
   /** On `notice_*` rows about one notice, and on the `wait_ended` row of a wait that was in one. */
   noticeId?: string;
+  /** On `approval_*` rows. */
+  approval?: ApprovalChange;
 }
 
 export type ClaimResult =

@@ -12,13 +12,14 @@
 // (https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api).
 // The last two do not work in local development.
 
+import { APPROVAL_LIMITS, carryApproval, carryReasons, jsonBytes } from "../core/approvals";
 import type { CoordinationEngine } from "../core/engine";
-import type { RestoreCarry, RestoreRecord, RestoreRequest, RestoreState } from "../core/restore";
+import { RESTORE_CARRY_BYTES, type RestoreCarry, type RestoreRecord, type RestoreRequest, type RestoreState } from "../core/restore";
 import { TenantError, doNameFor, type TenantCaller, type TenantDirectory } from "../core/tenancy";
 import type { GitHubWatcher } from "../github/watcher";
 import { errorFields } from "../ops/events";
 import type { Coordinator, Env } from "./coordinator";
-import type { SqlStore } from "./sql-store";
+import { SqlApprovals, type SqlStore } from "./sql-store";
 
 export interface RestoreReply {
   tenantId: string;
@@ -110,7 +111,9 @@ async function prepare(directory: TenantDirectory, coordinator: () => DurableObj
           ? new TenantError("not_found", "No such workspace.")
           : ready.reason === "too_recent"
             ? new TenantError("invalid_input", "That moment is too recent to restore to. Choose an earlier one. Nothing was restored.")
-            : new TenantError("unavailable", "The platform could not find a point in time to restore to. Nothing was restored.");
+            : ready.reason === "too_large"
+              ? new TenantError("unavailable", "More must survive the restore than can be kept for it: revoked tokens and agents, and keys that need an approval. Nothing was restored.")
+              : new TenantError("unavailable", "The platform could not find a point in time to restore to. Nothing was restored.");
     }
   } catch (err) {
     console.error("registry: preparing a restore failed", errorFields(err));
@@ -141,7 +144,7 @@ export interface RestoreHost {
   bind(tenantId: string, suspended: boolean): void;
 }
 
-export type PrepareReply = { ok: true; bookmark: string; carry: RestoreCarry } | { ok: false; reason: "not_found" | "too_recent" | "unavailable" };
+export type PrepareReply = { ok: true; bookmark: string; carry: RestoreCarry } | { ok: false; reason: "not_found" | "too_recent" | "too_large" | "unavailable" };
 
 interface Marker {
   id: string;
@@ -263,7 +266,10 @@ export class WorkspaceRestore {
     this.stop(id);
     this.closeSockets();
     this.ctx.storage.kv.put<Marker>(MARKER_KEY, { id, state: "stopped" });
-    return { ok: true, bookmark, carry: readCarry(this.ctx.storage.sql) };
+    const carry = readCarry(this.ctx.storage.sql);
+    // The registry then calls the restore off, and the workspace goes on.
+    if (jsonBytes(carry) > RESTORE_CARRY_BYTES) return { ok: false, reason: "too_large" };
+    return { ok: true, bookmark, carry };
   }
 
   cancel(id: string): void {
@@ -312,13 +318,53 @@ export function readCarry(sql: SqlStorage): RestoreCarry {
         return [];
       }
     });
+  const approvals = new SqlApprovals(sql);
   const address = sql.exec("SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.id') END AS id FROM secrets WHERE name = 'notice_address'").toArray()[0]?.id;
-  return {
+  const carry = {
     ...(typeof address === "string" ? { noticeAddressId: address } : {}),
     fence: Math.max(max("SELECT CAST(value AS INTEGER) AS v FROM counters WHERE name = 'fence'"), token("leases", "lease"), token("ledger", "body")),
-    ledgerSeq: max("SELECT MAX(seq) AS v FROM ledger"),
+    ledgerSeq: highestLedgerSeq(sql),
     revokedTokens: revoked("tokens", "token"),
     revokedAgents: revoked("agents", "agent"),
     unreadable,
+    approvals: approvals.listApprovals().map(carryApproval),
   };
+  // Keys, versions and counts always go along. Reasons only as far as there is room.
+  const room = Math.min(APPROVAL_LIMITS.carriedBytes, RESTORE_CARRY_BYTES - jsonBytes(carry));
+  carryReasons(carry.approvals, (before, key) => approvals.newestFreezes(before, key, 1_000), room);
+  return carry;
+}
+
+/** How many numbers a restore skips if SQLite's own count of them cannot be read or trusted. */
+export const LEDGER_SEQ_JUMP = 10_000;
+
+/**
+ * The highest ledger sequence number ever used, or a higher one. None may be used twice, because the number of a row is also the
+ * version of an approval. The highest row is not enough: retention may have deleted it. SQLite counts by itself (AUTOINCREMENT,
+ * https://sqlite.org/autoinc.html), and that count stays when rows go.
+ *
+ * It is never the only source. Each other place that holds a ledger number is looked at too, and the highest counts. Among them
+ * is how far the pilot metrics have read the ledger: retention deletes no row that they have not read, so together with the rows
+ * that are left it gives the highest number even without SQLite's count. The jump is for a workspace that is damaged as well.
+ */
+export function highestLedgerSeq(sql: SqlStorage): number {
+  const read = (query: string): number => {
+    const v = Number(sql.exec(query).toArray()[0]?.v ?? 0);
+    return Number.isSafeInteger(v) ? v : 0;
+  };
+  const known = Math.max(
+    read("SELECT MAX(seq) AS v FROM ledger"),
+    read("SELECT MAX(value) AS v FROM counters WHERE name IN ('metrics_cursor', 'history_seq')"),
+    read("SELECT MAX(seq) AS v FROM token_history"),
+    read("SELECT MAX(seq) AS v FROM lease_spans"),
+    read("SELECT MAX(version) AS v FROM approvals WHERE typeof(version) = 'integer'"), // text in a damaged row would be the highest
+    read("SELECT MAX(version) AS v FROM approval_freezes WHERE typeof(version) = 'integer'"),
+  );
+  let counted = 0;
+  try {
+    counted = read("SELECT seq AS v FROM sqlite_sequence WHERE name = 'ledger'");
+  } catch (err) {
+    console.error("workspace: SQLite's count of the ledger could not be read; the restore skips numbers", errorFields(err));
+  }
+  return counted > 0 && counted >= known ? counted : known + LEDGER_SEQ_JUMP;
 }

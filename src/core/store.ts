@@ -1,3 +1,4 @@
+import { MemoryApprovals, type ApprovalRecord, type ApprovalStore, type Freeze, type FreezeEntry } from "./approvals";
 import type { GrantTarget } from "./grants";
 import { MemoryRefusals, type RefusalStore } from "./refusals";
 import { MemoryHistory, type FenceRecord, type GrantSpan, type HistoryStore } from "./token-history";
@@ -8,7 +9,7 @@ import { MemoryWaits, type NoticeAddressRecord, type NoticeRecord, type WaitReco
  * Persistence used by the engine. Every engine operation runs inside transaction(),
  * so a state change and its ledger entry commit together or not at all.
  */
-export interface Store extends HistoryStore, RefusalStore, WaitStore {
+export interface Store extends HistoryStore, RefusalStore, WaitStore, ApprovalStore {
   transaction<T>(fn: () => T): T;
 
   getResource(key: string): ResourceSpec | undefined;
@@ -121,6 +122,7 @@ export class MemoryStore implements Store {
   private history = new MemoryHistory();
   private refusals = new MemoryRefusals();
   private waiting = new MemoryWaits();
+  private approvals = new MemoryApprovals();
 
   transaction<T>(fn: () => T): T {
     const snapshot = this.snapshot();
@@ -152,6 +154,7 @@ export class MemoryStore implements Store {
       history: this.history.clone(),
       refusals: this.refusals.clone(),
       waiting: this.waiting.clone(),
+      approvals: this.approvals.clone(),
     };
   }
 
@@ -174,6 +177,7 @@ export class MemoryStore implements Store {
     this.history = s.history;
     this.refusals = s.refusals;
     this.waiting = s.waiting;
+    this.approvals = s.approvals;
   }
 
   getResource(key: string) { return this.resources.get(key); }
@@ -275,6 +279,17 @@ export class MemoryStore implements Store {
   getNoticeAddress() { return this.waiting.getNoticeAddress(); }
   putNoticeAddress(address: NoticeAddressRecord) { this.waiting.putNoticeAddress(address); }
   deleteNoticeAddress() { this.waiting.deleteNoticeAddress(); }
+
+  // Approvals (docs/design.md "Approvals").
+  getApproval(key: string) { return this.approvals.getApproval(key); }
+  listApprovals() { return this.approvals.listApprovals(); }
+  putApproval(record: ApprovalRecord) { this.approvals.putApproval(record); }
+  deleteApproval(key: string) { this.approvals.deleteApproval(key); }
+  addFreeze(freeze: Freeze) { this.approvals.addFreeze(freeze); }
+  listFreezes(key: string, entry: FreezeEntry, before: number, limit: number) { return this.approvals.listFreezes(key, entry, before, limit); }
+  countFreezes(key: string, entry: FreezeEntry, before: number) { return this.approvals.countFreezes(key, entry, before); }
+  freezesOf(key: string) { return this.approvals.freezesOf(key); }
+  deleteFreezes(key: string) { this.approvals.deleteFreezes(key); }
 
   appendLedger(event: LedgerEvent) {
     this.ledger.push({ ...event, seq: ++this.lastSeq });

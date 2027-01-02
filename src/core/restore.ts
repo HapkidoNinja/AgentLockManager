@@ -7,6 +7,7 @@
 //
 // This file holds the request's rules and the record. No Cloudflare imports: unit tests run it in Node.
 
+import type { CarriedApproval } from "./approvals";
 import { checkOperatorReason, InputError } from "./limits";
 import type { TenantActorRecord } from "./tenancy";
 
@@ -20,11 +21,17 @@ export const RESTORE_MIN_AGE_MS = 60 * 1000;
  */
 export const RESTORE_CREATION_MARGIN_MS = 5 * 60 * 1000;
 
+/**
+ * The most that a RestoreCarry may take as JSON, in bytes. The registry keeps it in one row, which the platform limits to 2 MB,
+ * with a few other fields.
+ */
+export const RESTORE_CARRY_BYTES = 1_900_000;
+
 /** What a restore must not undo. */
 export interface RestoreCarry {
   /** The highest fencing token handed out. Tokens granted after the restore are above it (design rule 5). */
   fence: number;
-  /** The highest ledger sequence number used. */
+  /** The highest ledger sequence number ever used, or a higher one. It is also above every version of an approval. */
   ledgerSeq: number;
   /** Credentials and agents revoked by now, with when. */
   revokedTokens: { id: string; revokedAt: number }[];
@@ -33,6 +40,8 @@ export interface RestoreCarry {
   unreadable: number;
   /** The address for notices in force now, by id (docs/design.md "Waiting agents"). Another one in the restored state is dropped. */
   noticeAddressId?: string;
+  /** Every key that needs an approval, with its open freezes (docs/design.md "Approvals"). Absent if an older version of the service read the carry. */
+  approvals?: CarriedApproval[];
 }
 
 /** Where to restore to: a moment, or the state just before the workspace's last restore. */
