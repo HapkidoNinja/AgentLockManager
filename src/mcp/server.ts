@@ -14,7 +14,7 @@ import { routeToWorkspace, stampHeaders, type Routed } from "../tenancy/gateway"
 import { InputError, LIMITS, readBoundedText } from "../core/limits";
 import { SERVER_INSTRUCTIONS, TOOLS, toToolResult, type CoordinatorCall, type CoordinatorReply, type ToolDef } from "./tools";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 
 /** Sends one Coordinator call and returns its reply. */
 export type Send = (call: CoordinatorCall) => Promise<CoordinatorReply>;

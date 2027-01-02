@@ -89,7 +89,7 @@ const worker = {
     const url = new URL(request.url);
     // /health always answers, and says whether the deployment is secured (docs/issues/069).
     if (url.pathname === "/" || url.pathname === "/health") {
-      return json({ service: "agent-lock-manager", version: "0.1.0", secured: isSecured(env) });
+      return json({ service: "agent-lock-manager", version: "0.1.1", secured: isSecured(env) });
     }
     // Fail closed: no API_TOKEN and no ALLOW_OPEN_MODE=true means nothing else is served.
     if (isNotConfigured(env)) {
