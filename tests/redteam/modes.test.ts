@@ -116,6 +116,6 @@ describe("open mode asked for on a deployment that has a secret", () => {
   it("is ignored: no route is open", async () => {
     const both = { ...env, ALLOW_OPEN_MODE: "true" } as TestEnv;
     for (const [name, call] of everyRoute(w)) expect((await call({ env: both })).status, name).toBe(401);
-    for (const path of ["/", "/health"]) expect((await send("GET", path, { env: both })).body).toEqual({ service: "agent-lock-manager", version: "0.1.0", secured: true });
+    for (const path of ["/", "/health"]) expect((await send("GET", path, { env: both })).body).toEqual({ service: "agent-lock-manager", version: "0.1.1", secured: true });
   });
 });

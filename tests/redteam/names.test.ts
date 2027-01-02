@@ -102,7 +102,7 @@ describe("dot segments and odd spellings of a workspace name", () => {
         expect((await send("POST", path, { auth: bearer(token), body: list })).status, path).toBe(404);
       }
       // The parent of /mcp/ is the health check, which says nothing about anyone.
-      expect((await send("POST", "/mcp/..", { auth: bearer(token), body: list })).body).toEqual({ service: "agent-lock-manager", version: "0.1.0", secured: true });
+      expect((await send("POST", "/mcp/..", { auth: bearer(token), body: list })).body).toEqual({ service: "agent-lock-manager", version: "0.1.1", secured: true });
     }
   });
 

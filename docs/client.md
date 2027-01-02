@@ -213,7 +213,7 @@ Run it after setting `ALM_URL`, `ALM_WORKSPACE`, `ALM_TOKEN` (and `ALM_TENANT` f
 
 ```
 $ alm doctor
-ok    url       https://alm.example.workers.dev answers as Agent Lock Manager 0.1.0.
+ok    url       https://alm.example.workers.dev answers as Agent Lock Manager 0.1.1.
 ok    tls       https, certificate accepted.
 ok    workspace workspace my-repo: pathCase sensitive, mergeGate off.
 FAIL  token     ALM_TOKEN is an admin token, not an agent token: it cannot claim or hold leases. Fix: Register an agent (POST agents) and use that agent's token; keep admin tokens out of agent sessions.

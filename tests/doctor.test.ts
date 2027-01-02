@@ -30,7 +30,7 @@ function fakeService(s: Service = {}) {
     const url = new URL(input);
     const auth = new Headers(init?.headers).get("authorization");
     sent.push({ url: input, auth, body: init?.body ? JSON.parse(String(init.body)) : undefined });
-    if (url.pathname === "/health") return Response.json({ service: "agent-lock-manager", version: "0.1.0", secured: s.secured ?? true });
+    if (url.pathname === "/health") return Response.json({ service: "agent-lock-manager", version: "0.1.1", secured: s.secured ?? true });
     if (url.pathname === "/github/webhook") return s.github === false ? Response.json({ error: "not_found" }, { status: 404 }) : Response.json({ error: "method_not_allowed" }, { status: 405 });
     if (s.hosted && /^\/(v1\/workspaces|mcp\/[^/]+$)/.test(url.pathname)) return Response.json({ error: "not_found" }, { status: 404 });
     const role = tokens[auth?.replace(/^Bearer /, "") ?? ""];
