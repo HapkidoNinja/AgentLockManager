@@ -60,15 +60,25 @@ CREATE TABLE alm.marks (key text PRIMARY KEY, generation bigint NOT NULL DEFAULT
 -- `release_column` and the lists are for a key that needs approval: what an agent may change in a row, and fill in in a new one.
 CREATE TABLE alm.protected (relid oid PRIMARY KEY, key text NOT NULL REFERENCES alm.marks,
   release_column name, may_change name[] NOT NULL DEFAULT '{}', may_fill name[] NOT NULL DEFAULT '{}');
--- What is approved, one row for each key that needs it. No `release`: nothing yet. Every approval and every freeze raises the
--- version, so a grant that names an earlier one stays useless. The version has nothing to do with the generation (who owns the
--- work) or the epoch (recovery). `approved_version` is the one that the last approval made: a freeze with a higher one is in force.
-CREATE TABLE alm.approvals (key text PRIMARY KEY REFERENCES alm.marks, version bigint NOT NULL DEFAULT 0, release text, frozen boolean NOT NULL DEFAULT false,
-  approved_version bigint NOT NULL DEFAULT 0);
--- Every freeze request, and its answer. No `version`: it is pending, and the key is closed until it is finished. There is no foreign
--- key, because its check would lock a row that others hold, and a freeze must be able to say that it is coming without waiting. `at` is
--- the later of the clock and the time mark, so it can be compared with alm.trusted_now().
-CREATE TABLE alm.freezes (key text, request text, version bigint, at timestamptz NOT NULL, PRIMARY KEY (key, request));
+-- What ALM said last about each key that needs approval. ALM makes every version, and this database none: alm.apply takes a state
+-- only if its version is higher. No `release`: nothing may be written. `open_freezes` has the versions of the freezes that are open in
+-- ALM. `remade`: the row was lost and made again, so the version is known and what it said is not. The version has nothing to do with
+-- the generation (who owns the work) or the epoch (recovery).
+CREATE TABLE alm.approvals (key text PRIMARY KEY REFERENCES alm.marks, version bigint NOT NULL DEFAULT 0, release text, open_freezes bigint[] NOT NULL DEFAULT '{}',
+  remade boolean NOT NULL DEFAULT false);
+-- The highest version that ALM told for each key, which outlives its row in alm.approvals. Not in alm.marks: a running deployment holds
+-- its mark until it ends, and whoever stores a version holds the approval, which that deployment may be waiting for. And without a
+-- foreign key to alm.marks: its check would lock the mark too, and alm.holder could then not find the deployment any more.
+CREATE TABLE alm.approval_seen (key text PRIMARY KEY, version bigint NOT NULL);
+-- Every freeze that was made here. `request` is its name, for people. `id` is for ALM: it is the nonce when the freeze is recorded
+-- there, so that it is recorded once, and a name that is used again is another freeze. `began` is the version that this database had.
+--   `finished`  null: it is pending, and the key is closed until it is finished.
+--   `version`   the number that ALM gave to it. Null: none has been noted yet.
+--   `ended`     when it was first found to be over. It stays, also when the row in alm.approvals is lost later.
+-- There is no foreign key, because its check would lock a row that others hold, and a freeze must be able to say that it is coming
+-- without waiting. `at` is the later of the clock and the time mark, so it can be compared with alm.trusted_now().
+CREATE TABLE alm.freezes (key text, request text, reason text NOT NULL CHECK (reason ~ '\S'), id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(), began bigint NOT NULL,
+  at timestamptz NOT NULL, finished timestamptz, version bigint, ended timestamptz, PRIMARY KEY (key, request), UNIQUE (key, version));
 CREATE TABLE alm.ended_sessions (
   id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, at timestamptz NOT NULL DEFAULT clock_timestamp(), pid int NOT NULL, role_name name NOT NULL,
   age interval NOT NULL, max_age interval NOT NULL, ended_by text NOT NULL, reason text NOT NULL
@@ -151,13 +161,14 @@ BEGIN
   PERFORM alm.trusted_now(); -- refuse before waiting for a lock
   UPDATE alm.marks SET generation = gen, issued = greatest(issued, iat), entered_by = me,
       grant_approval = g->>'approvalVersion', grant_release = g->>'release', -- for the guard, which never sees the grant
-      expires = CASE WHEN entered_by = me AND generation = gen THEN greatest(expires, exp) ELSE exp END
+      -- A renewal keeps the later end. A grant for another approval is none: its end may be one that a person's condition has set.
+      expires = CASE WHEN entered_by = me AND generation = gen AND grant_approval IS NOT DISTINCT FROM (g->>'approvalVersion') THEN greatest(expires, exp) ELSE exp END
     WHERE key = g->>'key' AND generation <= gen RETURNING issued, xmin INTO newest, writer;
   IF NOT FOUND THEN PERFORM alm.refuse('superseded'); END IF;
   -- In a savepoint the row carries the savepoint's own id, and `evict` could not find the session behind it.
   IF writer <> me::xid THEN PERFORM alm.refuse('savepoint_not_allowed'); END IF;
   -- After the wait for the mark, so whoever was waiting for it when the freeze came does not slip through.
-  IF EXISTS (SELECT FROM alm.freezes WHERE key = g->>'key' AND version IS NULL) THEN PERFORM alm.refuse('freeze_pending'); END IF;
+  IF EXISTS (SELECT FROM alm.freezes WHERE key = g->>'key' AND finished IS NULL) THEN PERFORM alm.refuse('freeze_pending'); END IF;
   -- Locked until this transaction ends, so the epoch cannot change between this check and the commit. If the resource is
   -- being opened right now, this waits, and then sees the new epoch.
   SELECT epoch INTO current FROM alm.current_epoch FOR SHARE;
@@ -193,9 +204,15 @@ CREATE FUNCTION alm.may_set(rel oid) RETURNS TABLE (login name, seq oid) LANGUAG
   SELECT role_name, c.oid FROM alm.sequences(rel) s JOIN pg_class c ON c.oid = s CROSS JOIN alm.agents JOIN pg_roles l ON l.rolname = role_name
     WHERE EXISTS (SELECT FROM pg_roles r WHERE pg_has_role(l.oid, r.oid, 'MEMBER') AND (r.oid = c.relowner OR has_table_privilege(r.oid, c.oid, 'UPDATE'))) $$;
 
+-- Whether a freeze that was made here is over: ALM gave it a number, and has said something newer in which no freeze is open. Worked out
+-- at every write, so it does not matter whether the number or the state comes first. Not "in which this number is not open": in ALM a
+-- freeze can join an earlier one, and then goes by another number. Without its number a freeze is never over, whatever ALM says.
+CREATE FUNCTION alm.is_over(f alm.freezes) RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT f.finished IS NOT NULL AND (f.ended IS NOT NULL OR EXISTS (SELECT FROM alm.approvals a WHERE a.key = f.key AND NOT a.remade AND a.version > f.version AND a.open_freezes = '{}')) $$;
+
 -- Runs before every statement that writes to a protected table. It locks the approval after the key's mark and the epoch, which
--- enter has locked, and before the table's rows. A freeze and an approval lock the approval and never a mark, the epoch or a row
--- of the table, so neither can deadlock with this.
+-- enter has locked, and before the table's rows. alm.freeze, alm.apply and alm.note_freeze lock the approval and never a mark, the
+-- epoch or a row of the table, so none of them can deadlock with this.
 CREATE FUNCTION alm.guard() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE m alm.marks; a alm.approvals; t timestamptz;
 BEGIN
@@ -211,7 +228,7 @@ BEGIN
     IF m.grant_approval IS NULL OR m.grant_release IS NULL THEN PERFORM alm.refuse('approval_missing'); END IF;
     -- Locked until this transaction ends, so a freeze cannot commit between this check and the commit.
     SELECT * INTO a FROM alm.approvals WHERE key = m.key FOR SHARE;
-    IF a.frozen THEN PERFORM alm.refuse('approval_frozen'); END IF;
+    IF a.open_freezes <> '{}' OR EXISTS (SELECT FROM alm.freezes f WHERE key = m.key AND finished IS NOT NULL AND NOT alm.is_over(f)) THEN PERFORM alm.refuse('approval_frozen'); END IF;
     IF a.release IS NULL THEN PERFORM alm.refuse('not_approved'); END IF;
     IF m.grant_approval <> a.version::text THEN PERFORM alm.refuse('approval_changed'); END IF;
     IF m.grant_release <> a.release THEN PERFORM alm.refuse('wrong_release'); END IF;
@@ -220,7 +237,7 @@ BEGIN
   t := alm.trusted_now();
   IF alm.may_have_expired(t, m.issued, m.expires) THEN PERFORM alm.refuse('expired'); END IF;
   -- Who had entered before a freeze came may finish, but not for longer than the freeze waits. This matters when it was cut short.
-  IF m.needs_approval AND EXISTS (SELECT FROM alm.freezes WHERE key = m.key AND version IS NULL AND at < t - interval '900 ms') THEN PERFORM alm.refuse('freeze_pending'); END IF;
+  IF m.needs_approval AND EXISTS (SELECT FROM alm.freezes WHERE key = m.key AND finished IS NULL AND at < t - interval '900 ms') THEN PERFORM alm.refuse('freeze_pending'); END IF;
   RETURN NULL;
 END $$;
 
@@ -276,9 +293,10 @@ END $$;
 
 -- Makes the key of a protected table need approval. `release_column` is where the table says which release a row deploys, and an agent
 -- may always write it. `may_change`: the other columns that an agent may change in a row. `may_fill`: those it may fill in in a new
--- row, where its column privileges must allow no more. Never list a column that decides which row is the current one. Until something
--- is approved, every write under the key is refused. Every table under the key needs this call. Another call replaces the lists, and
--- changes neither the approval nor a freeze. If the approval row is gone, it makes a new one, with nothing approved.
+-- row, where its column privileges must allow no more. Never list a column that decides which row is the current one. Until alm.apply
+-- has stored an approval from ALM, every write under the key is refused. Every table under the key needs this call. Another call
+-- replaces the lists, and changes neither the approval nor a freeze. If the approval row is gone, it makes a new one, with nothing
+-- approved. This and alm.waive_approval both lock the row in alm.protected first, and then the mark.
 CREATE FUNCTION alm.require_approval(rel regclass, release_column name, may_change name[] DEFAULT '{}', may_fill name[] DEFAULT '{}') RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE k text; c name;
 BEGIN
@@ -292,9 +310,8 @@ BEGIN
   END LOOP;
   UPDATE alm.protected SET (release_column, may_change, may_fill) = ROW ($2, $3, $4) WHERE relid = rel;
   UPDATE alm.marks SET needs_approval = true WHERE key = k;
-  -- Above every freeze that this key ever had, so that none of their versions comes again. Which of them were lifted is not known any more, so
-  -- the next approval has to name them all.
-  INSERT INTO alm.approvals (key, version) SELECT k, coalesce(max(version) + 1, 0) FROM alm.freezes WHERE key = k ON CONFLICT DO NOTHING;
+  -- At the highest version that ALM told, so that older news cannot open the key. alm.apply takes that version once more, with its content.
+  INSERT INTO alm.approvals (key, version, remade) SELECT k, coalesce(max(version), 0), count(*) > 0 FROM alm.approval_seen WHERE key = k ON CONFLICT DO NOTHING;
   EXECUTE format('CREATE OR REPLACE TRIGGER alm_release AFTER INSERT OR UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION alm.guard_release()', rel);
   EXECUTE format('ALTER TABLE %s ENABLE ALWAYS TRIGGER alm_release', rel);
 END $$;
@@ -317,7 +334,7 @@ CREATE FUNCTION alm.check_setup() RETURNS TABLE (problem text) LANGUAGE sql STAB
   UNION ALL SELECT format('key %s has an approval that nothing checks', key) FROM alm.approvals JOIN alm.marks USING (key) WHERE NOT needs_approval
   UNION ALL SELECT format('freeze %s of key %s is not finished, so the key is closed: %s', request, f.key,
       CASE WHEN needs_approval AND a.key IS NOT NULL THEN 'repeat it' ELSE 'call alm.require_approval again, then repeat the freeze' END)
-    FROM alm.freezes f LEFT JOIN alm.marks m ON m.key = f.key LEFT JOIN alm.approvals a ON a.key = f.key WHERE f.version IS NULL
+    FROM alm.freezes f LEFT JOIN alm.marks m ON m.key = f.key LEFT JOIN alm.approvals a ON a.key = f.key WHERE f.finished IS NULL
   UNION ALL SELECT format('table %s: role %s %s', relid::regclass, role_name, w) FROM alm.agents JOIN pg_roles r ON r.rolname = role_name
     CROSS JOIN alm.protected JOIN alm.marks USING (key) CROSS JOIN alm.too_wide(relid, role_name) w WHERE needs_approval AND NOT r.rolsuper
   UNION ALL SELECT format('table %s: role %s may set sequence %s, and so the order of the rows', relid::regclass, login, seq::regclass)
@@ -462,32 +479,95 @@ BEGIN
   PERFORM alm.new_epoch();
 END $$;
 
--- Approves a release under a key, and returns the new version. It is the only way to lift a freeze: the work goes on under a new
--- version, and grants that name an earlier one stay refused.
+-- Stores what ALM says about a key, and returns the version that is stored afterwards. A person copies it from ALM: nothing here asks ALM,
+-- and ALM does not call. `approved`: the release that may be written, or null when nothing is approved. `still_open`: the versions of the
+-- freezes that are open in ALM.
 --
--- `seen` is the version that the caller has looked at. If a freeze or another approval came since, this is refused, so neither a late
--- nor a repeated call can undo it. `lifts` names every freeze in force, that is, made after the last approval. The version alone does
--- not say how many there are: whoever freezes knows the newest version, and not that someone else had frozen before. A freeze that is
--- still pending has to be finished first, because it has no version yet.
-CREATE FUNCTION alm.approve(k text, approved text, seen bigint, lifts text[] DEFAULT '{}') RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET lock_timeout = '900ms' AS $$
-DECLARE v bigint; last bigint; wrong text[];
+-- Only a higher version changes anything. An older one is no error: the answer says which one is stored. So a state can come late, twice
+-- or out of order. The same version with other content is refused, with one exception: a row that was made again after a loss takes the
+-- last version once more, because it does not know what that one said.
+--
+-- It does not end a deployment that is running, and is refused with `approval_busy` if one holds the approval for more than 0.9 seconds.
+-- To stop one, call alm.freeze first.
+CREATE FUNCTION alm.apply(k text, v bigint, approved text, still_open bigint[]) RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET lock_timeout = '900ms' AS $$
+DECLARE a alm.approvals; list bigint[] := (SELECT coalesce(array_agg(DISTINCT n ORDER BY n), '{}') FROM unnest(still_open) n);
 BEGIN
+  -- A stricter level would not see what was noted after the transaction began.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN PERFORM alm.refuse('isolation_not_allowed'); END IF;
+  -- A missing list must not pass for an empty one, which lifts freezes.
+  IF v IS NULL OR still_open IS NULL OR array_position(still_open, NULL) IS NOT NULL OR v < ANY (still_open) THEN PERFORM alm.refuse('malformed_state'); END IF;
+  IF approved IS NOT NULL AND list <> '{}' THEN PERFORM alm.refuse('approved_and_frozen'); END IF;
+  BEGIN
+    SELECT * INTO a FROM alm.approvals WHERE key = k FOR UPDATE;
+  EXCEPTION WHEN lock_not_available THEN PERFORM alm.refuse('approval_busy');
+  END;
+  IF a.key IS NULL THEN PERFORM alm.refuse('unknown_key'); END IF;
+  IF v < a.version THEN RETURN a.version; END IF;
+  IF v = a.version AND NOT a.remade THEN
+    IF approved IS DISTINCT FROM a.release OR list <> a.open_freezes THEN PERFORM alm.refuse('version_conflict'); END IF;
+    RETURN v;
+  END IF;
+  UPDATE alm.approvals SET version = v, release = approved, open_freezes = list, remade = false WHERE key = k;
+  INSERT INTO alm.approval_seen VALUES (k, v) ON CONFLICT (key) DO UPDATE SET version = v;
+  UPDATE alm.freezes f SET ended = alm.clock() WHERE key = k AND ended IS NULL AND alm.is_over(f);
+  RETURN v;
+END $$;
+
+-- Notes the number that ALM gave to a freeze that was made here. The answer: `open`, or `lifted` if ALM has approved something since.
+--
+-- A number can be replaced, or one typing mistake would keep the key closed for good. A wrong one is refused where that can be seen: ALM's
+-- numbers rise, and it heard of this freeze after it began, so the number is above `began`; and no two freezes have the same one. A
+-- wrong number that passes both is believed. If the freeze was found to be over, it stays so, whatever is noted later.
+CREATE FUNCTION alm.note_freeze(k text, name text, v bigint) RETURNS text LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET lock_timeout = '900ms' AS $$
+DECLARE f alm.freezes;
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN PERFORM alm.refuse('isolation_not_allowed'); END IF;
+  BEGIN
+    PERFORM 1 FROM alm.approvals WHERE key = k FOR UPDATE;
+  EXCEPTION WHEN lock_not_available THEN PERFORM alm.refuse('approval_busy');
+  END;
+  SELECT * INTO f FROM alm.freezes WHERE key = k AND request = name;
+  IF NOT FOUND THEN PERFORM alm.refuse('unknown_freeze'); END IF;
+  IF f.finished IS NULL THEN PERFORM alm.refuse('freeze_pending'); END IF;
+  IF (v > f.began) IS NOT TRUE THEN PERFORM alm.refuse('number_too_old: the database had version ' || f.began || ' when this freeze began'); END IF;
+  IF EXISTS (SELECT FROM alm.freezes WHERE key = k AND version = v AND request <> name) THEN PERFORM alm.refuse('number_of_another_freeze'); END IF;
+  UPDATE alm.freezes SET version = v WHERE key = k AND request = name;
+  UPDATE alm.freezes o SET ended = alm.clock() WHERE key = k AND request = name AND ended IS NULL AND alm.is_over(o);
+  RETURN (SELECT CASE WHEN ended IS NULL THEN 'open' ELSE 'lifted' END FROM alm.freezes WHERE key = k AND request = name);
+END $$;
+
+-- Switches the check off for a key. `v` is the version that ALM gave to the same decision there. After this, a grant without an approval is
+-- enough. It opens the key, so it follows the rules of an approval: a newer version, and no freeze of this database that ALM has not
+-- lifted with it. Repeated with the same version, it changes nothing. alm.require_approval switches the check on again, closed.
+--
+-- It locks what a deployment does, in the same order (the mark, the table, the approval), after the row in alm.protected.
+CREATE FUNCTION alm.waive_approval(k text, v bigint) RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET lock_timeout = '900ms' AS $$
+DECLARE t regclass; checked boolean; last bigint; names text;
+BEGIN
+  IF NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN PERFORM alm.refuse('superuser_only'); END IF;
   -- A stricter level would not see a freeze that came after the transaction began.
   IF current_setting('transaction_isolation') <> 'read committed' THEN PERFORM alm.refuse('isolation_not_allowed'); END IF;
   BEGIN
-    SELECT version, approved_version INTO v, last FROM alm.approvals WHERE key = k FOR UPDATE;
+    PERFORM 1 FROM alm.protected WHERE key = k ORDER BY relid FOR UPDATE;
+    SELECT needs_approval INTO checked FROM alm.marks WHERE key = k FOR NO KEY UPDATE;
+    IF NOT FOUND THEN PERFORM alm.refuse('unknown_key'); END IF;
+    FOR t IN SELECT relid FROM alm.protected WHERE key = k ORDER BY relid LOOP EXECUTE format('DROP TRIGGER IF EXISTS alm_release ON %s', t); END LOOP;
+    PERFORM 1 FROM alm.approvals WHERE key = k FOR UPDATE;
   EXCEPTION WHEN lock_not_available THEN PERFORM alm.refuse('approval_busy');
   END;
-  IF v IS NULL THEN PERFORM alm.refuse('unknown_key'); END IF;
-  -- After the wait. A freeze that becomes pending later waits for this transaction, and then freezes what it approved.
-  IF EXISTS (SELECT FROM alm.freezes WHERE key = k AND version IS NULL) THEN PERFORM alm.refuse('freeze_pending'); END IF;
-  IF v IS DISTINCT FROM seen THEN PERFORM alm.refuse('approval_changed'); END IF;
-  SELECT array_agg(request ORDER BY version) INTO wrong FROM alm.freezes WHERE key = k AND version > last AND array_position(lifts, request) IS NULL;
-  IF wrong IS NOT NULL THEN PERFORM alm.refuse('freeze_not_named: ' || wrong::text); END IF;
-  SELECT array_agg(n) INTO wrong FROM unnest(lifts) n WHERE NOT EXISTS (SELECT FROM alm.freezes WHERE key = k AND version > last AND request = n);
-  IF wrong IS NOT NULL THEN PERFORM alm.refuse('freeze_not_in_force: ' || wrong::text); END IF;
-  UPDATE alm.approvals SET version = version + 1, approved_version = version + 1, release = approved, frozen = false WHERE key = k RETURNING version INTO v;
-  RETURN v;
+  SELECT max(version) INTO last FROM (SELECT version FROM alm.approvals WHERE key = k UNION ALL SELECT version FROM alm.approval_seen WHERE key = k) x;
+  IF NOT checked AND NOT EXISTS (SELECT FROM alm.approvals WHERE key = k) THEN
+    IF v IS DISTINCT FROM last THEN PERFORM alm.refuse('approval_not_checked'); END IF;
+    RETURN; -- the answer to the first call was lost
+  END IF;
+  IF (v > coalesce(last, 0)) IS NOT TRUE THEN PERFORM alm.refuse('version_not_newer: ' || coalesce(last, 0) || ' is stored'); END IF;
+  SELECT string_agg(request, ', ' ORDER BY request) INTO names FROM alm.freezes f WHERE key = k AND NOT alm.is_over(f) AND (finished IS NULL OR (version < v) IS NOT TRUE);
+  IF names IS NOT NULL THEN PERFORM alm.refuse('freeze_open: ' || names); END IF;
+  UPDATE alm.freezes SET ended = alm.clock() WHERE key = k AND ended IS NULL;
+  INSERT INTO alm.approval_seen VALUES (k, v) ON CONFLICT (key) DO UPDATE SET version = v;
+  DELETE FROM alm.approvals WHERE key = k;
+  UPDATE alm.protected SET (release_column, may_change, may_fill) = ROW (NULL, '{}', '{}') WHERE key = k;
+  UPDATE alm.marks SET needs_approval = false WHERE key = k;
 END $$;
 
 -- The agent session that keeps a freeze from locking the approval, and since when its transaction is open. Nulls when it is not an
@@ -507,41 +587,42 @@ BEGIN
       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()));
 END $$;
 
--- Freezes the approval of a key, and answers with the version that this made. Once it has answered, nothing lands under the key
--- until something is approved again. `request_id` is the caller's own name for this freeze: after a lost answer or a failure, call it
--- again with the same one. That finishes it, or returns the first answer and changes nothing, also when it has been lifted since.
+-- Freezes a key here, without ALM, and answers with the id of this freeze. Once it has answered, nothing lands under the key until ALM has
+-- lifted it: a person records it in ALM with that id as the nonce, notes the number with alm.note_freeze, and then stores a later approval
+-- with alm.apply. `name` is the caller's own. After a lost answer or a failure, call it again with the same name and the same reason: that
+-- finishes it, or returns the first answer. A name is used up once its freeze was lifted.
 --
--- It has two halves, each with a commit of its own. The first says that a freeze is pending. From then on nobody enters the key and
--- nothing is approved under it, so at most one deployment can still be in the way: the one that had entered. The second locks the
--- approval and freezes it. That deployment has 0.9 seconds to finish. Then its session is ended, if it is what holds the approval.
--- After three waits this is refused with `freeze_not_done`: the freeze stays pending, and the key stays closed.
+-- It has two halves, each with a commit of its own. The first says that a freeze is pending. From then on nobody enters the key, so at
+-- most one deployment can still be in the way: the one that had entered. The second locks the approval, which waits for that one, and
+-- marks the freeze as finished. The deployment has 0.9 seconds to end by itself. Then its session is ended, if it is what holds the
+-- approval. After three waits this is refused with `freeze_not_done`: the freeze stays pending, and the key stays closed.
 --
--- Whoever gets the lock finishes every pending freeze of the key. Each gets a version of its own, and an approval has to name them all.
+-- Whoever gets the lock finishes every pending freeze of the key.
 --
 -- A procedure, because it commits before it answers. Inside a transaction that is still open it fails.
-CREATE PROCEDURE alm.freeze(k text, request_id text, INOUT answer bigint DEFAULT NULL) LANGUAGE plpgsql AS $$
-DECLARE checked boolean; n bigint; h record; ended int; other text;
+CREATE PROCEDURE alm.freeze(k text, name text, why text, INOUT answer uuid DEFAULT NULL) LANGUAGE plpgsql AS $$
+DECLARE checked boolean; f alm.freezes; h record; ended int; other text;
 BEGIN
   SELECT needs_approval INTO checked FROM alm.approvals JOIN alm.marks USING (key) WHERE key = k;
   IF NOT FOUND THEN PERFORM alm.refuse('unknown_key'); END IF;
   IF NOT checked THEN PERFORM alm.refuse('approval_not_checked'); END IF;
-  -- Before anything waits, so that a repeated request disturbs nobody.
-  SELECT version INTO answer FROM alm.freezes WHERE key = k AND request = request_id;
-  IF answer IS NULL THEN
-    SET LOCAL lock_timeout = '900ms';
-    INSERT INTO alm.freezes (key, request, at) VALUES (k, request_id, greatest(alm.clock(), (SELECT time_mark FROM alm.state))) ON CONFLICT DO NOTHING;
-    COMMIT; -- pending
+  SET LOCAL lock_timeout = '900ms';
+  INSERT INTO alm.freezes (key, request, reason, began, at) SELECT k, name, why, version, greatest(alm.clock(), (SELECT time_mark FROM alm.state)) FROM alm.approvals WHERE key = k ON CONFLICT (key, request) DO NOTHING;
+  COMMIT; -- pending
+  -- Read again: someone else can have used the name before, or at this moment.
+  SELECT * INTO f FROM alm.freezes WHERE key = k AND request = name;
+  IF NOT FOUND THEN PERFORM alm.refuse('unknown_key'); END IF;
+  IF f.reason IS DISTINCT FROM why AND NOT alm.is_over(f) THEN
+    PERFORM alm.refuse(format('freeze_name_in_use: %s is %s with another reason, so the key is frozen already. Use a new name to add this freeze', name, CASE WHEN f.finished IS NULL THEN 'pending' ELSE 'open' END));
+  END IF;
+  IF f.finished IS NULL THEN -- otherwise nothing has to wait, and a repeated request disturbs nobody
     FOR attempt IN 1..3 LOOP
       SET LOCAL lock_timeout = '900ms';
       BEGIN
         PERFORM 1 FROM alm.approvals WHERE key = k FOR UPDATE;
-        UPDATE alm.freezes f SET version = a.version + p.place
-          FROM alm.approvals a, (SELECT request, row_number() OVER (ORDER BY at, request) AS place FROM alm.freezes WHERE key = k AND version IS NULL) p
-          WHERE a.key = k AND f.key = k AND f.request = p.request;
-        GET DIAGNOSTICS n = ROW_COUNT;
-        -- None is left when another call has finished this request, and perhaps someone has lifted it since.
-        IF n > 0 THEN UPDATE alm.approvals SET version = version + n, frozen = true WHERE key = k; END IF;
-        SELECT version INTO answer FROM alm.freezes WHERE key = k AND request = request_id;
+        -- The check was switched off during the wait. This would be a success that stops nobody. It stays pending, which does.
+        IF NOT FOUND THEN PERFORM alm.refuse('unknown_key'); END IF;
+        UPDATE alm.freezes SET finished = greatest(alm.clock(), at) WHERE key = k AND finished IS NULL;
         EXIT;
       EXCEPTION WHEN lock_not_available THEN NULL;
       END;
@@ -553,11 +634,13 @@ BEGIN
       END IF;
       COMMIT; -- the record of the ended session, which must outlive a freeze that fails, and the lock that in_the_way took
     END LOOP;
+    COMMIT;
+    SELECT * INTO f FROM alm.freezes WHERE key = k AND request = name;
   END IF;
-  SELECT min(request) INTO other FROM alm.freezes WHERE key = k AND version IS NULL;
-  IF other IS NOT NULL THEN RAISE NOTICE 'ALM freeze % is not finished: repeat it', other;
-  ELSIF NOT (SELECT frozen FROM alm.approvals WHERE key = k) THEN RAISE NOTICE 'ALM freeze % was lifted: nothing is frozen now', request_id;
-  END IF;
+  IF alm.is_over(f) THEN PERFORM alm.refuse('freeze_name_used: ' || name || ' was lifted, and nothing is frozen by this call. Use a new name'); END IF;
+  answer := f.id;
+  SELECT min(request) INTO other FROM alm.freezes WHERE key = k AND finished IS NULL;
+  IF other IS NOT NULL THEN RAISE NOTICE 'ALM freeze % is not finished: repeat it', other; END IF;
   COMMIT;
 END $$;
 
