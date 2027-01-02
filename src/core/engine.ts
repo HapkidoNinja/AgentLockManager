@@ -19,6 +19,7 @@ import {
   type CancelAnswer,
   type CarriedApproval,
   type FreezeAnswer,
+  type FreezeEntry,
   type FreezeReason,
   type RequireAnswer,
   type WaiveAnswer,
@@ -1310,10 +1311,10 @@ export class CoordinationEngine {
     const line = checkPageNumber("before", before, Number.MAX_SAFE_INTEGER) ?? Number.MAX_SAFE_INTEGER;
     const found = this.store.getApproval(name)?.freezes.find((e) => wanted !== undefined && wanted >= e.first && wanted <= e.version);
     if (!found) throw new InputError("entry", "entry must be the version of an open entry of freezes of this key.");
-    return { key: name, entry: found.version, count: found.count, more: 0, ...this.reasonsOf(name, found.first, line, APPROVAL_LIMITS.page), ...(found.lost ? { lost: found.lost } : {}) };
+    return { key: name, entry: found.version, count: found.count, more: 0, ...this.reasonsOf(name, found, line, APPROVAL_LIMITS.page), ...(found.lost ? { lost: found.lost } : {}) };
   }
 
-  private reasonsOf(key: string, entry: number, before: number, limit: number): { reasons: FreezeReason[]; more?: number } {
+  private reasonsOf(key: string, entry: FreezeEntry, before: number, limit: number): { reasons: FreezeReason[]; more?: number } {
     const reasons = this.store.listFreezes(key, entry, before, limit).map(({ key: _key, entry: _entry, ...reason }) => reason);
     const more = reasons.length < limit ? 0 : this.store.countFreezes(key, entry, reasons[reasons.length - 1].version);
     return { reasons, ...(more > 0 ? { more } : {}) };
@@ -1326,7 +1327,7 @@ export class CoordinationEngine {
     return {
       key, state, version: r.version, requiredSince: r.requiredSince,
       ...(r.open && state === "approved" ? { approval: r.open } : {}),
-      freezes: r.freezes.map(({ first, version, count, lost }) => ({ version, count, ...this.reasonsOf(key, first, Number.MAX_SAFE_INTEGER, APPROVAL_LIMITS.shown), ...(lost ? { lost } : {}) })),
+      freezes: r.freezes.map((e) => ({ version: e.version, count: e.count, ...this.reasonsOf(key, e, Number.MAX_SAFE_INTEGER, APPROVAL_LIMITS.shown), ...(e.lost ? { lost: e.lost } : {}) })),
       ...(r.ended ? { ended: r.ended } : {}),
       targets,
     };

@@ -46,7 +46,7 @@ export interface Approval extends Decision {
 
 /** One or more open freezes that an approval names with one number. */
 export interface FreezeEntry {
-  /** The version of its first freeze. It never changes, so the freezes that are in it refer to this one. */
+  /** The version of its first freeze. It never changes. All freezes of the key from this one to `version` are in the entry. */
   first: number;
   /** The version of its newest freeze. This is the number that people see and name. */
   version: number;
@@ -77,13 +77,15 @@ export interface ApprovalRecord {
   freezes: FreezeEntry[];
   /** Since the last approval. */
   ended?: ApprovalEnd;
+  /** What is stored cannot be read in whole (`readApproval`). Worked out, never stored. */
+  damaged?: true;
 }
 
-/** One for each open freeze. Lifting deletes it: then the ledger has it. */
+/** One for each open freeze. Lifting deletes it: then the ledger has it. Key and version together name it, never the version alone. */
 export interface Freeze extends Decision {
   key: string;
   version: number;
-  /** `first` of its entry. */
+  /** `first` of its entry. Which entry it is in follows from its version. This is for a record that cannot be read. */
   entry: number;
   /** Ids of the conditions that the person says are no longer true. */
   conditions?: string[];
@@ -226,8 +228,9 @@ export function checkApprovalKey(v: unknown): string {
 }
 
 /** No need to escape it, and nothing hidden in it: it goes into grants. */
+const RELEASE = /^[A-Za-z0-9._:/@+-]{1,200}$/;
 function checkRelease(v: unknown): string {
-  if (typeof v !== "string" || !/^[A-Za-z0-9._:/@+-]{1,200}$/.test(v)) {
+  if (typeof v !== "string" || !RELEASE.test(v)) {
     throw new InputError("release", "release must be 1 to 200 characters of A-Z a-z 0-9 . _ : / @ + -");
   }
   return v;
@@ -289,10 +292,11 @@ export interface ApprovalStore {
   listApprovals(): ApprovalRecord[];
   putApproval(record: ApprovalRecord): void;
   deleteApproval(key: string): void;
+  /** Throws if the key has one with this version. */
   addFreeze(freeze: Freeze): void;
   /** Up to `limit` freezes of one entry with a version below `before`, newest first. */
-  listFreezes(key: string, entry: number, before: number, limit: number): Freeze[];
-  countFreezes(key: string, entry: number, before: number): number;
+  listFreezes(key: string, entry: FreezeEntry, before: number, limit: number): Freeze[];
+  countFreezes(key: string, entry: FreezeEntry, before: number): number;
   /** All open freezes of a key, oldest first. */
   freezesOf(key: string): Freeze[];
   deleteFreezes(key: string): void;
@@ -313,37 +317,127 @@ export class MemoryApprovals implements ApprovalStore {
   listApprovals() { return [...this.records.values()].sort((a, b) => (a.key < b.key ? -1 : 1)).map((r) => structuredClone(r)); }
   putApproval(record: ApprovalRecord) { this.records.set(record.key, structuredClone(record)); }
   deleteApproval(key: string) { this.records.delete(key); }
-  addFreeze(freeze: Freeze) { this.freezes.push(structuredClone(freeze)); this.freezes.sort((a, b) => a.version - b.version); }
-  listFreezes(key: string, entry: number, before: number, limit: number) {
-    return this.freezes.filter((f) => f.key === key && f.entry === entry && f.version < before).reverse().slice(0, limit);
+  addFreeze(freeze: Freeze) {
+    if (this.freezes.some((f) => f.key === freeze.key && f.version === freeze.version)) throw new Error(`${freeze.key} has a freeze with version ${freeze.version}.`); // as SQLite does
+    this.freezes.push(structuredClone(freeze));
+    this.freezes.sort((a, b) => a.version - b.version);
   }
-  countFreezes(key: string, entry: number, before: number) { return this.listFreezes(key, entry, before, Infinity).length; }
+  listFreezes(key: string, { first, version }: FreezeEntry, before: number, limit: number) {
+    return this.freezes.filter((f) => f.key === key && f.version >= first && f.version <= version && f.version < before).reverse().slice(0, limit);
+  }
+  countFreezes(key: string, entry: FreezeEntry, before: number) { return this.listFreezes(key, entry, before, Infinity).length; }
   freezesOf(key: string) { return this.freezes.filter((f) => f.key === key); }
   deleteFreezes(key: string) { this.freezes = this.freezes.filter((f) => f.key !== key); }
 }
 
+// ----- Entries of freezes -----
+
+type Range = Pick<FreezeEntry, "first" | "version">;
+type Entry = Range & Pick<FreezeEntry, "count">;
+
 /**
- * A stored record. One that is too damaged to read counts as closed: nothing is approved, and its freezes are those that have
- * a row. So damage never opens a key.
+ * The entries of a key's open freezes, put together from what several sources say about them (`parts`) and from the freezes that
+ * have a row. Their ranges, from the first to the last version, never overlap, and each freeze is in one of them.
+ *
+ * An entry gets further freezes at its end only, and only in the history that began it: a restore puts an entry of its own behind
+ * it. So two with the same `first` are one entry at two moments, and the one with the higher version has all freezes of the other.
+ *
+ * No two others overlap, unless a record is damaged. Then they become one entry. What is known of each freeze is kept, and the
+ * number of those without a row is rather too high than too low: nobody is told of fewer than there are.
  */
-export function readApproval(key: string, version: number, stored: string, entries: () => FreezeEntry[]): ApprovalRecord {
-  try {
-    const r = JSON.parse(stored) as ApprovalRecord;
-    if (r.key === key && r.version === version && Array.isArray(r.freezes)) return r;
-  } catch {
-    // Below.
+function joinEntries(parts: Entry[], freezes: Freeze[]): FreezeEntry[] {
+  const versions = freezes.map((f) => f.version).sort((a, b) => a - b);
+  const below = (version: number) => {
+    let [low, high] = [0, versions.length];
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (versions[middle] < version) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  const rowsIn = (e: Range) => below(e.version + 1) - below(e.first);
+
+  const byFirst = new Map<number, Entry>();
+  const add = ({ first, version, count }: Entry) => {
+    const same = byFirst.get(first);
+    byFirst.set(first, { first, version: Math.max(version, same?.version ?? 0), count: Math.max(count, same?.count ?? 0) });
+  };
+  const inOrder = () => [...byFirst.values()].sort((a, b) => a.first - b.first);
+  parts.forEach(add);
+  // A row that no part covers. It still says which entry it was in.
+  const given = inOrder();
+  let [next, reach] = [0, 0];
+  for (const f of [...freezes].sort((a, b) => a.version - b.version)) {
+    for (; next < given.length && given[next].first <= f.version; next++) reach = Math.max(reach, given[next].version);
+    if (f.version > reach) add({ first: isNumber(f.entry) && f.entry <= f.version ? f.entry : f.version, version: f.version, count: 1 });
   }
-  return { key, version, requiredSince: 0, freezes: entries() };
+
+  const joined: (Range & { lost: number })[] = [];
+  for (const e of inOrder()) {
+    const lost = Math.max(0, e.count - rowsIn(e));
+    const last = joined[joined.length - 1];
+    if (last && e.first <= last.version) {
+      last.version = Math.max(last.version, e.version);
+      last.lost += lost;
+    } else joined.push({ first: e.first, version: e.version, lost });
+  }
+  return joined.map(({ first, version, lost: most }) => {
+    const rows = rowsIn({ first, version });
+    const lost = Math.min(most, version - first + 1 - rows); // each has a number of its own
+    return { first, version, count: rows + lost, ...(lost > 0 ? { lost } : {}) };
+  });
 }
 
-export function readFreeze(key: string, version: number, entry: number, stored: string): Freeze {
+// ----- Reading what is stored -----
+//
+// It can be damaged, and that may be why a workspace is being restored. So nothing here throws, and damage never opens a key.
+
+type Loose = { [field: string]: unknown };
+const isObject = (v: unknown): v is Loose => typeof v === "object" && v !== null && !Array.isArray(v);
+/** A version, or a count. */
+const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+const isTime = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isRelease = (v: unknown): v is string => typeof v === "string" && RELEASE.test(v);
+const isDecision = (v: unknown): v is Loose => isObject(v) && isTime(v.at) && typeof v.note === "string" && (v.actor === undefined || (isObject(v.actor) && typeof v.actor.role === "string"));
+const isCondition = (v: unknown) => isObject(v) && typeof v.id === "string" && typeof v.description === "string";
+const isOpen = (v: unknown) => isDecision(v) && isNumber(v.version) && isRelease(v.release) && Array.isArray(v.conditions) && v.conditions.every(isCondition);
+const isEnded = (v: unknown) => isDecision(v) && ["frozen", "cancelled", "restored"].includes(v.how as string) && isNumber(v.version) && isNumber(v.approval) && isRelease(v.release);
+const isEntry = (v: unknown): v is FreezeEntry =>
+  isObject(v) && isNumber(v.first) && isNumber(v.version) && v.first <= v.version && isNumber(v.count) && (v.lost === undefined || (isNumber(v.lost) && v.lost <= v.count));
+
+const parsed = (stored: string): Loose => {
   try {
-    const f = JSON.parse(stored) as Decision;
-    if (typeof f.note === "string" && typeof f.at === "number") return { ...f, key, version, entry };
+    const v: unknown = JSON.parse(stored);
+    return isObject(v) ? v : {};
   } catch {
-    // Below.
+    return {};
   }
-  return { key, version, entry, at: 0, note: "The reason cannot be read any more." };
+};
+
+/**
+ * A stored record. One that is damaged in any part counts as closed: nothing is approved. Its freezes are those that have a row
+ * (`freezes`), and those that the record still names. People open it like any other key, and that replaces it.
+ */
+export function readApproval(key: string, version: unknown, stored: string, freezes: () => Freeze[]): ApprovalRecord {
+  const r = parsed(stored);
+  const list = Array.isArray(r.freezes) ? r.freezes : undefined;
+  if (r.key === key && isNumber(version) && r.version === version && isTime(r.requiredSince) && list?.every(isEntry) && (r.open === undefined || isOpen(r.open)) && (r.ended === undefined || isEnded(r.ended))) {
+    return r as unknown as ApprovalRecord;
+  }
+  const entries = joinEntries(r.key === key ? (list ?? []).filter(isEntry) : [], freezes());
+  // Not lower than any version that somebody can have seen.
+  const highest = [version, r.key === key ? r.version : undefined, ...entries.map((e) => e.version)].filter(isNumber).reduce((a, b) => Math.max(a, b), 1);
+  return { key, version: highest, requiredSince: r.key === key && isTime(r.requiredSince) ? r.requiredSince : 0, freezes: entries, damaged: true };
+}
+
+/** None if its version cannot be read: then nobody can name it. The count of its entry still has it. */
+export function readFreeze(key: string, version: unknown, entry: unknown, stored: string): Freeze[] {
+  if (!isNumber(version)) return [];
+  const place = { key, version, entry: isNumber(entry) ? entry : version };
+  const f = parsed(stored);
+  const sound = isDecision(f) && (f.conditions === undefined || (Array.isArray(f.conditions) && f.conditions.every((c) => typeof c === "string")));
+  return [sound ? { ...(f as unknown as Decision), ...place } : { ...place, at: 0, note: "The reason cannot be read any more." }];
 }
 
 // ----- Restore (rule R14) -----
@@ -370,11 +464,15 @@ export function carryApproval({ key, version, requiredSince, open, ended, freeze
   };
 }
 
-/** Adds reasons to what is carried, the newest first, up to `room` bytes. `newest`: a page of all open freezes, with a version below `before`. */
-export function carryReasons(carried: CarriedApproval[], newest: (before: number) => Freeze[], room: number): void {
+/**
+ * Adds reasons to what is carried, the newest first, up to `room` bytes. `newest`: a page of the open freezes of all keys, those
+ * with the highest version first, and of one version those with the highest key. It starts after the place `before`, `key`. Two
+ * keys can have the same number, and the end of a page can be between them.
+ */
+export function carryReasons(carried: CarriedApproval[], newest: (before: number, key: string) => Freeze[], room: number): void {
   const entries = new Map(carried.flatMap((c) => c.freezes.map((e) => [`${e.first} ${c.key}`, e])));
-  for (let before = Number.MAX_SAFE_INTEGER; ; ) {
-    const page = newest(before);
+  for (let before = Number.MAX_SAFE_INTEGER, after = ""; ; ) {
+    const page = newest(before, after);
     if (page.length === 0) return;
     for (const { key, entry, ...f } of page) {
       const reason: FreezeReason = { ...f, note: cutNote(f.note) };
@@ -382,7 +480,7 @@ export function carryReasons(carried: CarriedApproval[], newest: (before: number
       if (room < 0) return;
       entries.get(`${entry} ${key}`)?.reasons.push(reason);
     }
-    before = page[page.length - 1].version;
+    ({ version: before, key: after } = page[page.length - 1]);
   }
 }
 
@@ -395,34 +493,20 @@ const cutNote = (note: string): string => {
  * A key that was marked in the restored state (`then`) or just before the restore (`before`), or in both. It ends up marked and
  * closed, with the open freezes of both and `by`, the restore's own. Nothing that was approved stays approved.
  *
- * A freeze that both know counts once. An approval lifts all freezes of a key together, so those of an entry are all freezes of
- * the key from its first to its last version. That tells which are in an entry also if their reasons were left behind.
+ * A freeze that both know counts once, also if its reason was left behind in one of them (`joinEntries`).
  */
 export function mergeApproval(key: string, then: { record: ApprovalRecord; freezes: Freeze[] } | undefined, before: CarriedApproval | undefined, by: Omit<Freeze, "key" | "entry">): { record: ApprovalRecord; freezes: Freeze[] } {
-  const entries: FreezeEntry[] = [];
-  const freezes: Freeze[] = [];
-  const add = (first: number, version: number, count: number, found: Freeze[]) => {
-    const lost = Math.max(0, count - found.length);
-    entries.push({ first, version, count: Math.max(count, found.length), ...(lost > 0 ? { lost } : {}) });
-    for (const f of found) freezes.push({ ...f, key, entry: first });
-  };
-  const within = (version: number) => (e: { first: number; version: number }) => version >= e.first && version <= e.version;
-  const known = (version: number) => before !== undefined && before.freezes.some(within(version));
-
-  for (const e of before?.freezes ?? []) {
-    const found = new Map<number, Freeze>(e.reasons.map((f) => [f.version, { ...f, key, entry: e.first }]));
-    for (const f of then?.freezes ?? []) if (within(f.version)(e)) found.set(f.version, f); // with its whole reason
-    add(e.first, e.version, e.count, [...found.values()]);
-  }
-  for (const e of then?.record.freezes ?? []) {
-    if (known(e.version)) continue;
-    const mine = then!.freezes.filter((f) => f.entry === e.first);
-    const found = mine.filter((f) => !known(f.version));
-    const first = found.length === mine.length ? e.first : found.reduce((min, f) => Math.min(min, f.version), e.version);
-    add(first, e.version, e.count - (mine.length - found.length), found);
-  }
-  add(by.version, by.version, 1, [{ ...by, key, entry: by.version }]);
-  entries.sort((a, b) => a.version - b.version);
+  const found = new Map<number, Freeze>();
+  for (const e of before?.freezes ?? []) for (const f of e.reasons) found.set(f.version, { ...f, key, entry: e.first });
+  for (const f of then?.freezes ?? []) found.set(f.version, f); // with its whole reason
+  found.set(by.version, { ...by, key, entry: by.version });
+  const sorted = [...found.values()].sort((a, b) => a.version - b.version);
+  const entries = joinEntries([...(before?.freezes ?? []), ...(then?.record.freezes ?? []), { first: by.version, version: by.version, count: 1 }], sorted);
+  let at = 0;
+  const freezes = sorted.map((f) => {
+    while (entries[at].version < f.version) at++;
+    return { ...f, entry: entries[at].first };
+  });
 
   const open = before?.open ?? (before?.ended ? undefined : then?.record.open);
   const ended = open

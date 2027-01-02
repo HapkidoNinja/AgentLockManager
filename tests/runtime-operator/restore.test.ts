@@ -1,5 +1,6 @@
 import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { APPROVAL_LIMITS } from "../../src/core/approvals";
 import type { CoordinationEngine } from "../../src/core/engine";
 import { METRICS_KEEP_DAYS, rollUpMetrics } from "../../src/core/metrics";
 import type { PointInTime } from "../../src/do/restore";
@@ -206,6 +207,48 @@ describe("approvals across a restore (docs/design.md \"Approvals\")", () => {
     expect((await ledger(ws)).find((e) => e.event === "workspace_restored").seq).toBe(highest + 1);
     expect((await get(`${ws.base}/verify`, ws.admin)).body).toMatchObject({ ok: true, violations: [] });
     expect((await engineOf(ws, approve)).status).toBe("approved");
+  });
+
+  it("leaves reasons behind, goes back and forth between moments, goes on, and can be undone", async () => {
+    const ws = await defaultWs();
+    const a = await agent(ws, "a");
+    const count = () => engineOf(ws, (e) => e.approvals(key)[0].freezes.reduce((sum, f) => sum + f.count, 0));
+    const back = async (minutesAgo: number) => expect((await restore(ws, { minutesAgo, reason: "drill" })).body).toMatchObject({ restored: true });
+    const sound = async () => expect((await get(`${ws.base}/verify`, ws.admin)).body).toMatchObject({ ok: true, violations: [] });
+    const freeze = (times: number) => engineOf(ws, (e) => { for (let i = 0; i < times; i++) e.freezeApproval(closing()); });
+    await engineOf(ws, (e) => void e.requireApproval(closing()));
+    await ws.history.save(40);
+    await freeze(22);
+    await ws.history.save(30);
+    await freeze(8); // they join the last entry
+    const limits = APPROVAL_LIMITS as { carriedBytes: number };
+    const { carriedBytes } = limits;
+    limits.carriedBytes = 0;
+    try {
+      await back(40);
+    } finally {
+      limits.carriedBytes = carriedBytes;
+    }
+    expect(await engineOf(ws, (e) => e.approvals(key)[0].freezes[19])).toEqual({ version: expect.any(Number), count: 11, reasons: [], lost: 11 });
+    await ws.history.save(20);
+    await engineOf(ws, approve);
+    await back(30);
+    await back(20);
+    expect(await count()).toBe(33); // 30, and one for each restore
+    expect(await engineOf(ws, (e) => e.approvals(key)[0].freezes[19])).toMatchObject({ count: 11, lost: 8 });
+    await sound();
+    // The workspace goes on: for agents, and for people.
+    expect((await claim(ws, a.token, "res:b")).body.status).toBe("granted");
+    await freeze(1);
+    expect(await count()).toBe(34);
+
+    const undone = await restore(ws, { undo: true, reason: "wrong moment" });
+    expect(undone.body).toMatchObject({ restored: true, undo: true });
+    expect(await count()).toBe(35);
+    await sound();
+    expect((await claim(ws, a.token, "res:b")).body.status).toBe("granted");
+    expect((await engineOf(ws, approve)).status).toBe("approved");
+    await sound();
   });
 
   it("changes nothing, and the workspace goes on, if more must be carried than there is room for", async () => {

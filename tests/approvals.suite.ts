@@ -652,6 +652,94 @@ export function approvalsSuite(makeBench: () => Bench, run: (fn: () => Promise<v
       sound();
     });
 
+    for (const room of [0, 250]) it(`an entry that both moments have, grown in one of them, counts once if its reasons were left behind (room for ${room} bytes)`, () => {
+      const limits = APPROVAL_LIMITS as { carriedBytes: number };
+      const { carriedBytes } = limits;
+      const count = () => stateOf().freezes.reduce((sum, f) => sum + f.count, 0);
+      const ranges = () => bench.store.getApproval(KEY)!.freezes;
+      mark();
+      const first = bench.save();
+      for (let i = 1; i <= 22; i++) freeze(`reason ${i}`);
+      const second = bench.save(); // the last entry has 3 freezes
+      for (let i = 23; i <= 30; i++) freeze(`reason ${i}`); // and now 11
+      const last = stateOf().version;
+      limits.carriedBytes = room;
+      try {
+        restore(first); // 1: to before the freezes. Most reasons are left behind
+      } finally {
+        limits.carriedBytes = carriedBytes;
+      }
+      expect(count()).toBe(31);
+      const kept = stateOf().freezes[19].reasons.map((r) => r.note);
+      expect(kept).toEqual(room === 0 ? [] : ["reason 30", "reason 29"]);
+      const third = bench.save();
+      approve(); // 2: a person opens the key
+      restore(second); // 3: to the moment when the entry was shorter
+      expect(ranges()[19]).toMatchObject({ count: 3 });
+      const undo = bench.save();
+      restore(third); // 4: both states have the entry, with another version
+      expect(count()).toBe(33); // 30, and one for each restore
+      expect(ranges()).toHaveLength(23);
+      expect(ranges()[19]).toEqual({ first: ranges()[18].version + 1, version: last, count: 11, lost: 8 - kept.length });
+      expect(stateOf().freezes[19].reasons.map((r) => r.note)).toEqual([...kept, "reason 22", "reason 21", "reason 20"]); // those of both
+      sound();
+      restore(undo); // this one failed for good
+      expect(count()).toBe(34);
+      expect(ranges()[19]).toMatchObject({ version: last, count: 11, lost: 8 - kept.length });
+      sound();
+      expect(approve().status).toBe("approved");
+      sound();
+    });
+
+    it("a stored record whose entries overlap does not stop a restore: no freeze is lost, and the key is closed", () => {
+      mark();
+      const v = ["one", "two", "three", "four"].map((reason) => freeze(reason).version);
+      const entry = (from: number, to: number, count = to - from + 1, lost?: number) => ({ first: v[from], version: v[to], count, ...(lost ? { lost } : {}) });
+      const good = { record: bench.store.getApproval(KEY)!, freezes: bench.store.freezesOf(KEY) };
+      // The entries, how many of the freezes still have a row, and how many are then said to be lost.
+      for (const [freezes, rows, lost] of [
+        [[entry(0, 1), entry(0, 3, 4, 4)], 2, 2], // one entry twice, as a restore once left it
+        [[entry(0, 2), entry(1, 3)], 4, 0],
+        [[entry(0, 3), entry(1, 1), entry(2, 2)], 4, 0],
+        [[entry(0, 2, 3, 3), entry(1, 3, 3, 3)], 0, 4], // not more than there can be
+      ] as const) {
+        bench.store.deleteFreezes(KEY);
+        for (const f of good.freezes.slice(0, rows)) bench.store.addFreeze(f);
+        bench.store.putApproval({ ...good.record, freezes: [...freezes] });
+        expect(verifyStore(bench.store, clock).violations.map((x) => x.message)).toContainEqual(expect.stringContaining("entries of freezes that overlap"));
+        restore(bench.save());
+        const [all, own] = stateOf().freezes;
+        expect(all).toMatchObject({ version: v[3], count: 4 });
+        expect(all.lost ?? 0).toBe(lost);
+        expect(all.reasons.map((r) => r.note)).toEqual(["one", "two", "three", "four"].slice(0, rows).reverse());
+        expect(own).toEqual(frozenBy(RESTORED));
+        expect(stateOf().state).toBe("frozen");
+        sound();
+        expect(approve().status).toBe("approved");
+      }
+    });
+
+    it("two keys can have a freeze with the same number, and a restore keeps both", () => {
+      // An older version of the service, which carried no number, put the workspace back. So a number was used again.
+      const WEB = "deploy:web";
+      for (const key of [KEY, WEB]) mark(key);
+      const first = bench.save();
+      const { version } = freeze("of api");
+      const second = bench.save();
+      bench.putBack(first);
+      open();
+      expect(freeze("of web", WEB).version).toBe(version);
+      for (const to of [second, bench.save()]) {
+        restore(to);
+        for (const [key, reason] of [[KEY, "of api"], [WEB, "of web"]]) expect(stateOf(key).freezes[0]).toMatchObject({ version, count: 1, reasons: [{ version, note: reason }] });
+        sound();
+      }
+      // In one store: two keys may share a number, and one key may not have it twice. Lifting those of one key leaves the other's.
+      expect(() => bench.store.addFreeze(bench.store.freezesOf(KEY)[0])).toThrow();
+      approve();
+      expect(stateOf(WEB).freezes[0].reasons.map((r) => r.note)).toEqual(["of web"]);
+    });
+
     it("cuts carried reasons to 100 characters, and keeps the whole text of one that the restored state has", () => {
       mark();
       freeze("a".repeat(300));
@@ -734,15 +822,16 @@ export function approvalsSuite(makeBench: () => Bench, run: (fn: () => Promise<v
       approve();
       const good = bench.store.getApproval(KEY)!;
       const broken = {
-        "in force and frozen": { ...good, freezes: [{ first: good.version, version: good.version, count: 0 }] },
+        "both in force and frozen": { ...good, freezes: [{ first: good.version, version: good.version, count: 1, lost: 1 }] },
         "does not match": { ...good, version: good.version - 1, open: { ...good.open!, version: good.version - 1 } },
         "is not the latest change": { ...good, open: { ...good.open!, version: 1 } },
         "rows of open freezes": { ...good, open: undefined, freezes: [{ first: good.version, version: good.version, count: 2 }] },
+        "entries of freezes that overlap": { ...good, open: undefined, freezes: [{ first: 1, version: 3, count: 1, lost: 1 }, { first: 3, version: good.version, count: 1, lost: 1 }] },
       };
       for (const [what, record] of Object.entries(broken)) {
         bench.store.putApproval(record);
         const { violations } = verifyStore(bench.store, clock);
-        expect(violations.length, what).toBeGreaterThan(0);
+        expect(violations.map((v) => v.message), what).toContainEqual(expect.stringContaining(what));
         expect(violations.every((v) => v.invariant === "approval_state")).toBe(true);
       }
       bench.store.deleteApproval(KEY);
@@ -758,6 +847,6 @@ export function approvalsSuite(makeBench: () => Bench, run: (fn: () => Promise<v
       for (const [k, v] of Object.entries(counts)) seen[k] = (seen[k] ?? 0) + v;
     }
     // The runs reach what they are for.
-    for (const k of ["approve", "freeze", "cancel", "waive", "joined", "repeated", "restore", "emptied", "approval_changed", "freezes_not_named", "nonce_reused"]) expect(seen[k], k).toBeGreaterThan(0);
-  }, 60_000);
+    for (const k of ["approve", "freeze", "cancel", "waive", "joined", "repeated", "restore", "emptied", "left behind", "approval_changed", "freezes_not_named", "nonce_reused"]) expect(seen[k], k).toBeGreaterThan(0);
+  }, 180_000);
 }

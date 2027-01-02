@@ -1,4 +1,4 @@
-import { MemoryApprovals, type ApprovalRecord, type ApprovalStore, type Freeze } from "./approvals";
+import { MemoryApprovals, type ApprovalRecord, type ApprovalStore, type Freeze, type FreezeEntry } from "./approvals";
 import type { GrantTarget } from "./grants";
 import { MemoryRefusals, type RefusalStore } from "./refusals";
 import { MemoryHistory, type FenceRecord, type GrantSpan, type HistoryStore } from "./token-history";
@@ -286,8 +286,8 @@ export class MemoryStore implements Store {
   putApproval(record: ApprovalRecord) { this.approvals.putApproval(record); }
   deleteApproval(key: string) { this.approvals.deleteApproval(key); }
   addFreeze(freeze: Freeze) { this.approvals.addFreeze(freeze); }
-  listFreezes(key: string, entry: number, before: number, limit: number) { return this.approvals.listFreezes(key, entry, before, limit); }
-  countFreezes(key: string, entry: number, before: number) { return this.approvals.countFreezes(key, entry, before); }
+  listFreezes(key: string, entry: FreezeEntry, before: number, limit: number) { return this.approvals.listFreezes(key, entry, before, limit); }
+  countFreezes(key: string, entry: FreezeEntry, before: number) { return this.approvals.countFreezes(key, entry, before); }
   freezesOf(key: string) { return this.approvals.freezesOf(key); }
   deleteFreezes(key: string) { this.approvals.deleteFreezes(key); }
 

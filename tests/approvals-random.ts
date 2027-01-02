@@ -1,4 +1,4 @@
-import { ApprovalRefusedError, type ApprovalAnswer, type ApprovalState } from "../src/core/approvals";
+import { APPROVAL_LIMITS, ApprovalRefusedError, type ApprovalAnswer, type ApprovalState } from "../src/core/approvals";
 import { CoordinationEngine, type Principal } from "../src/core/engine";
 import { verifyStore } from "../src/core/invariants";
 import type { Bench } from "./approvals.suite";
@@ -7,6 +7,9 @@ import type { Bench } from "./approvals.suite";
  * Random requests to the real engine, and a watcher that says what must never happen (issue 173). People act on what they were last
  * shown, which can be old. Requests are delayed, repeated, and answered without the answer arriving. Retention deletes ledger
  * rows, and the workspace is put back to earlier moments.
+ *
+ * Half of the runs are about restores: there are many, to moments of several histories, freezes join early, and a restore often
+ * leaves reasons behind, as it does when there are too many to take along.
  *
  * The watcher does not use the engine's rules, or its idea of the state. It has a memory of its own, which no restore undoes. It
  * knows each change by the reason in the request, which is a name that the engine does not know to be one.
@@ -18,11 +21,12 @@ const PEOPLE: Principal[] = [{ role: "admin", tokenId: "t1" }, { role: "operator
 type Op = "require" | "approve" | "freeze" | "cancel" | "waive";
 interface View {
   version?: number;
-  entries: { version: number; names: string[] }[];
+  /** `lost`: so many of its freezes are said to have no reason any more. */
+  entries: { version: number; names: string[]; lost: number }[];
   /** Every name and version in what the person was shown. */
   shown: Set<string | number>;
 }
-interface Request { op: Op; key: string; name: string; by: number; told: Set<string | number>; named: string[]; body: Record<string, unknown>; }
+interface Request { op: Op; key: string; name: string; by: number; told: Set<string | number>; named: string[]; lost: number; body: Record<string, unknown>; }
 interface Change { name: string; version: number }
 /** What the watcher knows of one key. */
 interface Known {
@@ -63,6 +67,9 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
   engine.updateSettings({ retention: { ledgerMaxAgeMs: 2 * HOUR, nonceWindowMs: 24 * HOUR } });
   for (const key of KEYS) engine.defineResource({ key, rank: 1 });
   const agent = engine.registerAgent("a").id;
+  const restores = chance(0.5);
+  const limits = APPROVAL_LIMITS as { entries: number };
+  const { entries: usual } = limits;
 
   let known: Record<string, Known> = Object.fromEntries(KEYS.map((k) => [k, { marked: false, frozen: [], changes: [] }]));
   let highest = 0;
@@ -82,9 +89,10 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
         reasons.push(...page.reasons);
         more = page.more;
       }
-      if (reasons.length !== f.count) bad(`an entry of ${f.count} freezes shows ${reasons.length} reasons`);
+      const lost = f.lost ?? 0;
+      if (reasons.length + lost !== f.count) bad(`an entry of ${f.count} freezes shows ${reasons.length} reasons, and says that ${lost} are lost`);
       for (const r of reasons) { shown.add(r.version); shown.add(r.note); }
-      return { version: f.version, names: reasons.map((r) => r.note) };
+      return { version: f.version, names: reasons.map((r) => `${r.note} ${r.version}`), lost };
     });
     return { version: s.version, entries, shown };
   };
@@ -96,7 +104,7 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
     const name = `${op}-${++ids}`;
     const opens = op === "approve" || op === "waive";
     const r: Request = {
-      op, key, name, by: p, told: view.shown, named: entries.flatMap((e) => e.names),
+      op, key, name, by: p, told: view.shown, named: entries.flatMap((e) => e.names), lost: entries.reduce((sum, e) => sum + e.lost, 0),
       body: { key, reason: name, nonce: name, ...(opens ? { seen: view.version ?? 1, lifts: entries.map((e) => e.version) } : {}), ...(op === "approve" ? { release: pick(["x", "y"]) } : {}) },
     };
     sent.push(r);
@@ -148,10 +156,12 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
     const k = known[r.key];
     const change = { name: r.name, version };
     if (r.op === "approve" || r.op === "waive") {
-      const unseen = k.changes.find((c) => !r.told.has(c.version) && !r.told.has(c.name));
-      if (unseen) bad(`${r.name} opened ${r.key}, and its author was not shown ${unseen.name}`);
-      const unnamed = k.frozen.find((f) => !r.named.includes(f.name));
-      if (unnamed) bad(`${r.name} lifted ${unnamed.name} without naming it`);
+      // Of freezes whose reasons a restore left behind, people are told how many there are.
+      const unseen = k.changes.filter((c) => !r.told.has(c.version) && !r.told.has(c.name));
+      const other = unseen.find((c) => !k.frozen.some((f) => f.version === c.version));
+      if (other || unseen.length > r.lost) bad(`${r.name} opened ${r.key}, and its author was not shown ${(other ?? unseen[0]).name}`);
+      const unnamed = k.frozen.filter((f) => !r.named.includes(`${f.name} ${f.version}`));
+      if (unnamed.length > r.lost) bad(`${r.name} lifted ${unnamed[0].name} without naming it`);
       known[r.key] = r.op === "approve" ? { marked: true, approval: change, frozen: [], changes: [change] } : { marked: false, frozen: [], changes: [] };
       return;
     }
@@ -168,16 +178,24 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
       const k = known[key];
       const s = engine.approvals(key)[0];
       if ((s.state !== "not_required") !== k.marked) bad(`${key} is ${s.state}, and it ${k.marked ? "was marked" : "was not marked"}`);
-      const names = read(s).entries.flatMap((e) => e.names).sort().join();
-      if (names !== k.frozen.map((f) => f.name).sort().join()) bad(`the open freezes of ${key} are [${names}]`);
+      const { entries } = read(s);
+      const names = entries.flatMap((e) => e.names);
+      const open = k.frozen.map((f) => `${f.name} ${f.version}`);
+      if (new Set(names).size < names.length || names.some((name) => !open.includes(name))) bad(`the open freezes of ${key} are [${names}], and should be [${open}]`);
+      const lost = entries.reduce((sum, e) => sum + e.lost, 0);
+      if (names.length + lost !== open.length) bad(`${names.length} freezes of ${key} are shown and ${lost} are said to be lost, and there are ${open.length}`);
       if (s.approval?.version !== k.approval?.version) bad(`version ${s.approval?.version} of ${key} is in force, and it should be ${k.approval?.version}`);
       if (s.approval && k.frozen.length > 0) bad(`${key} is approved and frozen`);
     }
   };
 
-  const restore = () => {
-    const then = pick(past);
-    if (chance(0.5)) {
+  const moment = () => ({ saved: bench.save(), known: structuredClone(known) });
+  const keep = () => {
+    past.push(moment());
+    if (past.length > 3) past.shift();
+  };
+  const restore = (then = pick(past), empty = 0.5) => {
+    if (chance(empty)) {
       // Retention has just removed every row: then no row tells which numbers were used.
       for (let n = 0; n < 8 && bench.store.ledgerBounds(); n++) {
         clock += 3 * HOUR;
@@ -187,6 +205,14 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
       count(bench.store.ledgerBounds() ? "ledger not empty" : "emptied");
     }
     const carry = bench.carry();
+    if (restores && chance(0.9)) {
+      // Only the newest few reasons had room.
+      const all = (carry.approvals ?? []).flatMap((c) => c.freezes);
+      const line = all.flatMap((e) => e.reasons.map((f) => f.version)).sort((a, b) => b - a)[below(3)] ?? 0;
+      if (all.some((e) => e.reasons.some((f) => f.version <= line))) count("left behind");
+      for (const e of all) e.reasons = e.reasons.filter((f) => f.version > line);
+    }
+    if (restores) keep(); // for an undo
     bench.putBack(then.saved);
     open();
     round++;
@@ -203,12 +229,32 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
     count("restore");
     log.push(`put back to an earlier moment; the next number is above ${highest}`);
   };
+  /** Somebody looks at the key, and opens it with what they were shown. No number of freezes prevents it. */
+  const lookAndOpen = (p: number, key: string) => {
+    look(p, key);
+    if (known[key].marked && !deliver(request("approve", p, key))) bad("somebody who had just looked could not approve");
+  };
+  /** Back and forth between a few moments, while an entry of freezes grows and people open the key. */
+  const wander = (p: number, key: string) => {
+    const freezeSome = () => { for (let n = 1 + below(3); n > 0; n--) deliver(request("freeze", p, key)); };
+    const moments = [moment()];
+    for (let n = 0; n < 3; n++) { freezeSome(); moments.push(moment()); }
+    for (let n = 6 + below(12); n > 0; n--) {
+      restore(chance(0.3) ? moments[0] : pick(moments), 0.05);
+      if (chance(0.5)) moments.push(moment());
+      if (moments.length > 6) moments.splice(4, 1);
+      if (chance(0.5)) lookAndOpen(p, key);
+      else if (chance(0.3)) freezeSome();
+      compare();
+    }
+  };
 
   try {
+    if (restores) limits.entries = pick([1, 1, 2]);
     for (let i = 0; i < steps; i++) {
       const p = below(PEOPLE.length);
-      const key = pick(KEYS);
-      const roll = below(100);
+      const key = restores ? KEYS[0] : pick(KEYS);
+      const roll = restores && chance(0.1) ? 100 : below(100);
       if (roll < 10) look(p, key);
       else if (roll < 50) {
         const r = request(pick(["require", "approve", "approve", "approve", "freeze", "freeze", "cancel", "waive"] as const), p, key, chance(0.1));
@@ -231,9 +277,7 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
       } else if (roll < 72) {
         for (let n = 1 + below(24); n > 0; n--) deliver(request("freeze", p, key), chance(0.5));
       } else if (roll < 78) {
-        // Whoever has just looked can always open the key: no number of freezes prevents it.
-        look(p, key);
-        if (known[key].marked && !deliver(request("approve", p, key))) bad("somebody who had just looked could not approve");
+        lookAndOpen(p, key);
       } else if (roll < 84) {
         const r = engine.claim({ agentId: agent, key, nonce: `lease${++ids}` });
         if (r.status === "granted" && chance(0.7)) engine.release(agent, r.lease.id);
@@ -244,9 +288,9 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
         engine.pruneRetention();
         log.push("retention");
       } else if (roll < 97) {
-        past.push({ saved: bench.save(), known: structuredClone(known) });
-        if (past.length > 3) past.shift();
-      } else if (past.length > 0) restore();
+        keep();
+      } else if (roll === 100) wander(p, key);
+      else if (past.length > 0) restore();
       highest = Math.max(highest, bench.store.ledgerBounds()?.maxSeq ?? 0);
       compare();
     }
@@ -255,5 +299,7 @@ export function randomRun(seed: number, steps: number, bench: Bench): { problem?
     return { log, counts };
   } catch (e) {
     return { problem: e instanceof Problem ? e.message : `${(e as Error).stack}`, log, counts };
+  } finally {
+    limits.entries = usual;
   }
 }

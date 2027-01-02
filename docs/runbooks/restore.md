@@ -15,7 +15,7 @@ Use it when a workspace's data is damaged or was changed by mistake, and the cha
 | **An agent in the middle of an edit** | Has lost its lease. It finds out at its next heartbeat, and until then another agent may be granted the same key. **Stop the agents first** (step 2). |
 | **Requests during the restore** | Get `503 restoring`, usually for a few seconds. The client retries. |
 | **Revoked tokens and agents** | Stay revoked. |
-| **Keys that need an approval** | All are frozen: those marked at that moment and those marked just before the restore. No approval is in force. Every open freeze of both moments is open. **This stops nothing yet:** no lease or grant is checked against an approval ([design.md](../design.md#approvals)). |
+| **Keys that need an approval** | All are frozen: those marked at that moment and those marked just before the restore. No approval is in force. Every open freeze of both moments is open, once. A key whose record is damaged is closed too, and does not stop the restore. **This stops nothing yet:** no lease or grant is checked against an approval ([design.md](../design.md#approvals)). |
 | **Tokens and agents created since that moment** | Are gone, and answer `401`. Register them again. |
 | **Signing keys for grants** | Are as they were then. If one was replaced since, the resource refuses every new grant with `unknown_key_id`: issue, install and activate a new key ([design.md](../design.md#signed-grants)). |
 | **Settings, resources, probes and the probe secret** | Are as they were then. If a setting was tightened, or the probe secret was rotated since, do it again. |

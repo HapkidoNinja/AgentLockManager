@@ -137,6 +137,8 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
     const row = latest.get(r.key);
     latest.delete(r.key);
     if (row && (row.seq! > r.version || row.event === "approval_not_required")) wrong(`does not match its latest ledger row, seq ${row.seq} (${row.event})`);
+    if (r.damaged) wrong("is damaged. It counts as closed until somebody opens the key");
+    if (r.freezes.some((e, i) => i > 0 && e.first <= r.freezes[i - 1].version)) wrong("has entries of freezes that overlap");
     if (r.open && r.freezes.length > 0) wrong("is both in force and frozen");
     if (r.open && r.open.version !== r.version) wrong(`is in force at version ${r.open.version}, which is not the latest change`);
     if (r.freezes.length > 0 && r.freezes[r.freezes.length - 1].version !== r.version) wrong("is frozen, and its latest change is not its latest freeze");

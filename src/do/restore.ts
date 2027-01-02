@@ -331,7 +331,7 @@ export function readCarry(sql: SqlStorage): RestoreCarry {
   };
   // Keys, versions and counts always go along. Reasons only as far as there is room.
   const room = Math.min(APPROVAL_LIMITS.carriedBytes, RESTORE_CARRY_BYTES - jsonBytes(carry));
-  carryReasons(carry.approvals, (before) => approvals.newestFreezes(before, 1_000), room);
+  carryReasons(carry.approvals, (before, key) => approvals.newestFreezes(before, key, 1_000), room);
   return carry;
 }
 
@@ -357,8 +357,8 @@ export function highestLedgerSeq(sql: SqlStorage): number {
     read("SELECT MAX(value) AS v FROM counters WHERE name IN ('metrics_cursor', 'history_seq')"),
     read("SELECT MAX(seq) AS v FROM token_history"),
     read("SELECT MAX(seq) AS v FROM lease_spans"),
-    read("SELECT MAX(version) AS v FROM approvals"),
-    read("SELECT MAX(version) AS v FROM approval_freezes"),
+    read("SELECT MAX(version) AS v FROM approvals WHERE typeof(version) = 'integer'"), // text in a damaged row would be the highest
+    read("SELECT MAX(version) AS v FROM approval_freezes WHERE typeof(version) = 'integer'"),
   );
   let counted = 0;
   try {
