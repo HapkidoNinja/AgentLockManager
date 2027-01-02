@@ -370,7 +370,9 @@ function joinEntries(parts: Entry[], freezes: Freeze[]): FreezeEntry[] {
   let [next, reach] = [0, 0];
   for (const f of [...freezes].sort((a, b) => a.version - b.version)) {
     for (; next < given.length && given[next].first <= f.version; next++) reach = Math.max(reach, given[next].version);
-    if (f.version > reach) add({ first: isNumber(f.entry) && f.entry <= f.version ? f.entry : f.version, version: f.version, count: 1 });
+    if (f.version <= reach) continue;
+    const first = isNumber(f.entry) && f.entry <= f.version ? f.entry : f.version;
+    add({ first, version: f.version, count: (byFirst.get(first)?.count ?? 0) + 1 }); // one more than the entry says: it does not know of this one
   }
 
   const joined: (Range & { lost: number })[] = [];
@@ -426,7 +428,7 @@ export function readApproval(key: string, version: unknown, stored: string, free
     return r as unknown as ApprovalRecord;
   }
   const entries = joinEntries(r.key === key ? (list ?? []).filter(isEntry) : [], freezes());
-  // Not lower than any version that somebody can have seen.
+  // The highest that can still be found. If neither the record nor its column can be read, somebody may have seen a higher one.
   const highest = [version, r.key === key ? r.version : undefined, ...entries.map((e) => e.version)].filter(isNumber).reduce((a, b) => Math.max(a, b), 1);
   return { key, version: highest, requiredSince: r.key === key && isTime(r.requiredSince) ? r.requiredSince : 0, freezes: entries, damaged: true };
 }

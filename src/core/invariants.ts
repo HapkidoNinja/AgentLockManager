@@ -13,9 +13,11 @@ import { ESCALATION_KEY, type Lease, type LedgerEvent } from "./types";
  *     higher than every earlier one, and no two live leases share a token (design rule 5).
  *  2. No two agents hold overlapping live leases when either is exclusive (design rule 2 and the lock itself).
  *  3. Ledger sequence numbers have no unexplained gaps: a missing number must be covered by a `ledger_pruned` row
- *     (retention) or a `workspace_restored` row (docs/issues/078: the rows after the restored moment).
+ *     (retention) or a `workspace_restored` row (docs/issues/078: the rows after the restored moment). An
+ *     `approval_rows_pruned` row explains one too. Before the oldest row of the ledger's own table there are only
+ *     approval rows, which are kept longer: between those, numbers are missing by design.
  *  4. Each key that needs an approval is in one state: not approved and frozen at once, its version is that of its latest
- *     change, and every open freeze has its row.
+ *     change, and every open freeze has its row. The ledger rows that explain that state are never deleted.
  */
 
 export type InvariantName = "fencing_rising" | "fencing_unique" | "exclusive_overlap" | "ledger_gap" | "approval_state";
@@ -42,9 +44,11 @@ export interface VerifyInput {
   leases: Lease[];
   /** The ledger, oldest first, as stored. */
   ledger: LedgerEvent[];
+  /** The oldest number in the ledger's own table: gaps count from here on. Infinity if it is empty. Absent: all gaps count. */
+  gapsFrom?: number;
   pathCase?: PathCase;
-  /** Each with the number of rows of its open freezes. */
-  approvals?: { record: ApprovalRecord; freezes: number }[];
+  /** Each with the number of rows of its open freezes, and with the ledger numbers that should have a row about the key and have none. */
+  approvals?: { record: ApprovalRecord; freezes: number; missing?: number[] }[];
 }
 
 export const MAX_VIOLATIONS = 50;
@@ -104,7 +108,8 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
   }
 
   // 3. Ledger gaps.
-  const pruned = input.ledger.filter((e) => e.event === "ledger_pruned" || e.event === "workspace_restored").map((e) => prunedRange(e.detail)).filter((r): r is [number, number] => r !== undefined);
+  const explains = new Set(["ledger_pruned", "approval_rows_pruned", "workspace_restored"]);
+  const pruned = input.ledger.filter((e) => explains.has(e.event)).map((e) => prunedRange(e.detail)).filter((r): r is [number, number] => r !== undefined);
   const explained = (seq: number) => pruned.some(([from, to]) => seq >= from && seq <= to);
   const reportGap = (from: number, to: number) => {
     // Report a gap once, by its first unexplained number, and as a range.
@@ -113,7 +118,7 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
       const bad = s <= to && !explained(s);
       if (bad && start === undefined) start = s;
       if (!bad && start !== undefined) {
-        add("ledger_gap", `ledger seq ${start === s - 1 ? start : `${start} to ${s - 1}`} is missing and no ledger_pruned or workspace_restored row explains it`);
+        add("ledger_gap", `ledger seq ${start === s - 1 ? start : `${start} to ${s - 1}`} is missing and no row about retention or a restore explains it`);
         start = undefined;
       }
     }
@@ -124,15 +129,15 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
     const seq = e.seq ?? 0;
     if (prev !== undefined) {
       if (seq <= prev) add("ledger_gap", `ledger seq ${seq} does not rise after ${prev}`);
-      else if (seq > prev + 1) reportGap(prev + 1, seq - 1);
+      else if (seq > prev + 1 && prev >= (input.gapsFrom ?? 0)) reportGap(prev + 1, seq - 1);
     }
     prev = seq;
   }
 
-  // 4. Approvals. The newest row about a key tells what its record must say. It may have been pruned.
+  // 4. Approvals. The newest row about a key tells what its record must say. It may be older than the rows that were read.
   const latest = new Map<string, LedgerEvent>();
   for (const e of input.ledger) if (e.key !== undefined && APPROVAL_EVENTS.has(e.event)) latest.set(e.key, e);
-  for (const { record: r, freezes } of input.approvals ?? []) {
+  for (const { record: r, freezes, missing } of input.approvals ?? []) {
     const wrong = (what: string) => add("approval_state", `the approval of ${r.key} (version ${r.version}) ${what}`);
     const row = latest.get(r.key);
     latest.delete(r.key);
@@ -144,6 +149,7 @@ export function verifyInvariants(input: VerifyInput): VerifyReport {
     if (r.freezes.length > 0 && r.freezes[r.freezes.length - 1].version !== r.version) wrong("is frozen, and its latest change is not its latest freeze");
     const expected = r.freezes.reduce((n, e) => n + e.count - (e.lost ?? 0), 0);
     if (freezes !== expected) wrong(`has ${freezes} rows of open freezes instead of ${expected}`);
+    if (missing?.length) wrong(`has lost ${missing.length} of the ledger rows that explain its state, first seq ${missing[0]}`);
   }
   for (const [key, row] of latest) {
     if (row.event !== "approval_not_required") add("approval_state", `ledger seq ${row.seq} (${row.event}) says that ${key} needs an approval, and it has no record`);
@@ -173,6 +179,25 @@ export function verifyStore(store: Store, now: number): VerifyReport {
     cursor = page[page.length - 1].seq ?? cursor;
   }
   const pathCase = store.getSetting("pathCase") === "insensitive" ? "insensitive" : "sensitive";
-  const approvals = store.listApprovals().map((record) => ({ record, freezes: store.freezesOf(record.key).length }));
-  return verifyInvariants({ now, leases: store.allLeases(), ledger, pathCase, approvals });
+  const read = new Map(ledger.map((e) => [e.seq!, e]));
+  const approvals = store.listApprovals().map((record) => {
+    const freezes = store.freezesOf(record.key);
+    return { record, freezes: freezes.length, missing: missingRows(store, record, freezes.map((f) => f.version), read) };
+  });
+  return verifyInvariants({ now, leases: store.allLeases(), ledger, gapsFrom: bounds?.minSeq ?? Infinity, pathCase, approvals });
+}
+
+/**
+ * The numbers of a key's latest change and of its open freezes that have no ledger row about the key. Each is looked up by its
+ * number, because a quiet key's rows can be older than the newest ones that were read (`read`). Below the newest restore a row
+ * may be missing: the restore lost it, and its own row says so.
+ */
+function missingRows(store: Store, { key, version, damaged }: ApprovalRecord, freezes: number[], read: ReadonlyMap<number, LedgerEvent>): number[] {
+  const wanted = [...new Set([...freezes, ...(damaged ? [] : [version])])]; // the version of a damaged record is a guess
+  const about = (e: LedgerEvent | undefined) => e !== undefined && e.key === key && APPROVAL_EVENTS.has(e.event);
+  const unread = wanted.filter((seq) => !about(read.get(seq)));
+  if (unread.length === 0) return [];
+  const found = new Set(store.ledgerRowsAt(unread).filter(about).map((e) => e.seq!));
+  const restored = store.newestRestoreSeq() ?? 0;
+  return unread.filter((seq) => !found.has(seq) && seq > restored).sort((a, b) => a - b);
 }

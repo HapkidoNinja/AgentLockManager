@@ -30,7 +30,7 @@ The Partner agrees to the subprocessors in [Annex C](#annex-c-subprocessors). Th
 
 ## 6. Helping the Partner
 
-**Requests from individuals.** The Operator passes on any request it receives and helps the Partner answer it. The Partner can read most of the data itself through the API. **The Service cannot correct or delete one person's data inside a workspace.** Data in agent records and token labels (W2, W3) goes only when the workspace is deleted; ledger entries (W9) go at the end of the retention period. The Partner should avoid entering names, and can delete and recreate a workspace if needed. [Counsel: is this acceptable, or is an erasure feature needed before signing?]
+**Requests from individuals.** The Operator passes on any request it receives and helps the Partner answer it. The Partner can read most of the data itself through the API. **The Service cannot correct or delete one person's data inside a workspace.** Data in agent records and token labels (W2, W3) goes only when the workspace is deleted; ledger entries (W9, and W25 for those about approvals) go at the end of their retention periods, and those that explain the present state of an approval stay until it changes. The Partner should avoid entering names, and can delete and recreate a workspace if needed. [Counsel: is this acceptable, or is an erasure feature needed before signing?]
 
 **Assessments.** The Operator gives reasonable help with data protection impact assessments and with questions from authorities.
 
@@ -40,7 +40,7 @@ The Operator tells the Partner without undue delay, and within [48] hours, after
 
 ## 8. Deletion and return
 
-- **During the pilot** the Partner can delete a workspace or its tenant itself, and set how long the ledger (W9) and retry results (W5) are kept.
+- **During the pilot** the Partner can delete a workspace or its tenant itself, and set how long the ledger (W9), its entries about approvals (W25) and retry results (W5) are kept.
 - **At the end** the Partner deletes its tenant, or the Operator does within [14] days.
 - **Recovery window.** Deleted data can be recovered from the platform's point-in-time history for **up to 30 days**, and not after that. The same is true of ledger rows and daily usage counts removed at their age limit. The Operator does not restore deleted data unless the Partner asks in writing or the law requires it.
 - **Logs** (L1 to L9) are kept for **at most 7 days** and are not removed earlier.
@@ -74,8 +74,8 @@ Liability follows section 11 of the agreement. [Counsel.] For personal data, the
 | GitHub logins of agents' owners | W2 (`meta.github`) | Until the workspace is deleted |
 | GitHub logins of pull request authors | W13 | While the pull request is open, or longer if GitHub's notice of its closing is missed |
 | GitHub account names, alone or in repository and workspace names | W13, W19, R2, R4, R6, R7, L9, X5, X7 | As the inventory says for each row |
-| Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, W21, R1, R4, R5, R7, R10, X7 | As the inventory says for each row |
-| Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12, W20, W21, W22, X7 | W9: 30 days by default. W20: 30 days. W7: 90 days. W5: 24 hours by default. W12: until revoked. W21 and W22: as the inventory says |
+| Names or details typed into free text (names, labels, purposes, reasons, notes, descriptions) | W1, W2, W3, W4, W5, W8, W9, W21, W23, W24, W25, R1, R4, R5, R7, R10, X7 | As the inventory says for each row |
+| Activity of agents that belong to one person (times, resources, days active, last contact) | W4, W5, W7, W8, W9, W12, W20, W21, W22, X7 | W9: 30 days by default, its entries about approvals 1 year (W25). W20: 30 days. W7: 90 days. W5: 24 hours by default. W12: until revoked. W21 and W22: as the inventory says |
 | Personal data in branch names and file paths | W4, W5, W7, W9, W13, W14, W20, W21, W22, X7 | As the inventory says for each row |
 | IP address, approximate location, client details | L9; the IP address alone also in M5 | L9: at most 7 days. M5: not stored; counted over 10-second periods |
 | Pull request descriptions and diffs | M1, M2 | Not stored; in memory while handled |

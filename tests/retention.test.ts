@@ -8,7 +8,7 @@ describe("retention over MemoryStore", () => retentionSuite(() => new MemoryStor
 
 describe("retention policy", () => {
   it("has defaults inside its own bounds", () => {
-    for (const k of ["ledgerMaxAgeMs", "ledgerMaxRows", "nonceWindowMs"] as const) {
+    for (const k of ["ledgerMaxAgeMs", "ledgerMaxRows", "nonceWindowMs", "approvalMaxAgeMs", "approvalMaxRows"] as const) {
       expect(DEFAULT_RETENTION[k]).toBeGreaterThanOrEqual(RETENTION_BOUNDS[k].min);
       expect(DEFAULT_RETENTION[k]).toBeLessThanOrEqual(RETENTION_BOUNDS[k].max);
     }
@@ -41,5 +41,7 @@ describe("retention policy", () => {
     expect(readRetention("not json")).toEqual(DEFAULT_RETENTION);
     expect(readRetention(JSON.stringify({ ledgerMaxRows: 2000, nonceWindowMs: 5 }))).toEqual({ ...DEFAULT_RETENTION, ledgerMaxRows: 2000 });
     expect(readRetention(JSON.stringify({ ledgerMaxAgeMs: null }))).toEqual({ ...DEFAULT_RETENTION, ledgerMaxAgeMs: null });
+    // The limits of approval rows are stored apart, and read only from there.
+    expect(readRetention(JSON.stringify({ approvalMaxRows: 2000 }), JSON.stringify({ approvalMaxAgeMs: null, approvalMaxRows: 5, ledgerMaxRows: 2000 }))).toEqual({ ...DEFAULT_RETENTION, approvalMaxAgeMs: null });
   });
 });

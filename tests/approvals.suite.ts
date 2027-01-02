@@ -51,7 +51,7 @@ export function sqlBench(storage: Pick<DurableObjectStorage, "sql" | "transactio
  * The approval record and its rules R1 to R8 and R12 to R14 (issue 173, docs/design.md "Approvals"), for every Store
  * implementation: tests/approvals.test.ts runs it over MemoryStore, tests/runtime/approvals.test.ts over SqlStore.
  */
-export function approvalsSuite(makeBench: () => Bench, run: (fn: () => Promise<void>) => Promise<void> = (fn) => fn(), randomRuns = 300): void {
+export function approvalsSuite(makeBench: () => Bench, run: (fn: () => Promise<void>) => Promise<void> = (fn) => fn(), randomRuns = 300, pause: () => Promise<void> = async () => {}): void {
   const HOUR = 3_600_000;
   const DAY = 24 * HOUR;
   const KEY = "deploy:api";
@@ -110,14 +110,14 @@ export function approvalsSuite(makeBench: () => Bench, run: (fn: () => Promise<v
     return engine.applyRestore(carry, { id: "r", target: { at: clock }, reason: "test" }, { role: "operator" });
   };
   const sound = () => expect(verifyStore(bench.store, clock)).toMatchObject({ ok: true, violations: [] });
-  /** Lets the ledger's own limits remove every row it has now. */
+  /** Lets the general limits remove every row that the ledger's own table has now. Approval rows stay, in theirs. */
   const emptyLedger = () => {
     engine.updateSettings({ retention: { ledgerMaxAgeMs: HOUR } });
-    for (let i = 0; i < 12 && engine.ledger(0, 1).length > 0; i++) {
+    for (let i = 0; i < 12 && bench.store.ledgerBounds(); i++) {
       clock += HOUR;
       engine.pruneRetention();
     }
-    expect(engine.ledger(0, 1)).toEqual([]);
+    expect(bench.store.ledgerBounds()).toBeUndefined();
   };
 
   describe("the table of states", () => {
@@ -839,14 +839,15 @@ export function approvalsSuite(makeBench: () => Bench, run: (fn: () => Promise<v
     });
   });
 
-  it(`random requests, repeats, retention and restores: what must never happen does not (${randomRuns} runs)`, () => {
+  it(`random requests, repeats, retention and restores: what must never happen does not (${randomRuns} runs)`, async () => {
     const seen: Record<string, number> = {};
     for (let seed = 1; seed <= randomRuns; seed++) {
       const { problem, log, counts } = randomRun(seed, 60, makeBench());
       if (problem) throw new Error(`seed ${seed}: ${problem}\n${log.join("\n")}`);
       for (const [k, v] of Object.entries(counts)) seen[k] = (seen[k] ?? 0) + v;
+      await pause();
     }
     // The runs reach what they are for.
-    for (const k of ["approve", "freeze", "cancel", "waive", "joined", "repeated", "restore", "emptied", "left behind", "approval_changed", "freezes_not_named", "nonce_reused"]) expect(seen[k], k).toBeGreaterThan(0);
+    for (const k of ["approve", "freeze", "cancel", "waive", "joined", "repeated", "restore", "emptied", "left behind", "moved", "approval row deleted", "limits changed", "approval_changed", "freezes_not_named", "nonce_reused"]) expect(seen[k], k).toBeGreaterThan(0);
   }, 180_000);
 }

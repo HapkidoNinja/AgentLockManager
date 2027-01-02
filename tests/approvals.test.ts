@@ -7,6 +7,7 @@ import { RESTORE_CARRY_BYTES } from "../src/core/restore";
 import { MemoryStore } from "../src/core/store";
 import { LEDGER_SEQ_JUMP, readCarry } from "../src/do/restore";
 import { SqlApprovals, SqlStore } from "../src/do/sql-store";
+import { approvalRowsSuite } from "./approval-rows.suite";
 import { approvalsSuite, sqlBench, type Bench } from "./approvals.suite";
 
 /** MemoryStore has no history and no carry of its own: this does by hand what src/do/restore.ts does for SQLite. */
@@ -67,6 +68,8 @@ function nodeStorage(db = new DatabaseSync(":memory:")): Pick<DurableObjectStora
 describe("approvals over MemoryStore", () => approvalsSuite(memoryBench));
 // The same code as in production, with a restore that puts back the tables and reads the real carry.
 describe("approvals over SqlStore, in Node", () => approvalsSuite(() => sqlBench(nodeStorage()), undefined, 60));
+describe("the history of approvals over MemoryStore", () => approvalRowsSuite(memoryBench));
+describe("the history of approvals over SqlStore, in Node", () => approvalRowsSuite(() => sqlBench(nodeStorage())));
 
 describe("what a restore reads from SQLite (src/do/restore.ts)", () => {
   const HOUR = 3_600_000;
@@ -86,7 +89,10 @@ describe("what a restore reads from SQLite (src/do/restore.ts)", () => {
     const w = {
       db, bench, sql: storage.sql, engine: open(),
       closing: (key = KEY) => ({ key, reason: "why", nonce: `n${++n}` }),
-      /** Marks, approves, freezes, and unmarks: the last number is then in no record. Then retention removes every ledger row. */
+      /**
+       * Marks, approves, freezes, and unmarks: the last number is then in no record. Then retention empties the ledger's own
+       * table. Its rows about its own runs had the highest numbers, and those are in no row any more.
+       */
       useNumbersAndForget() {
         const e = w.engine;
         e.updateSettings({ retention: { ledgerMaxAgeMs: HOUR } });
@@ -94,10 +100,10 @@ describe("what a restore reads from SQLite (src/do/restore.ts)", () => {
         const stop = e.freezeApproval(w.closing());
         const highest = e.waiveApproval({ ...w.closing(), seen: stop.version, lifts: [stop.version] }).version;
         for (let i = 0; i < 12; i++) { clock += HOUR; e.pruneRetention(); }
-        expect(e.ledger(0, 1)).toEqual([]);
-        // Retention writes a row about itself too, so a few numbers more are used.
+        expect(bench.store.ledgerBounds()).toBeUndefined();
         const used = Number(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'ledger'").get()!.seq);
-        expect(used).toBeGreaterThanOrEqual(highest);
+        expect(used).toBeGreaterThan(highest);
+        expect(bench.store.highestLedgerRow()).toBe(highest);
         return used;
       },
       restore(saved: unknown, carry: ReturnType<typeof readCarry>) {
@@ -136,6 +142,7 @@ describe("what a restore reads from SQLite (src/do/restore.ts)", () => {
   it("M1: takes the highest of all sources, whichever it is", () => {
     const raise: [string, string][] = [
       ["a ledger row", "INSERT INTO ledger (seq, ts, event, body) VALUES (5000, 1, 'claim_granted', '{}')"],
+      ["an approval row", "INSERT INTO approval_rows (seq, ts, event, body) VALUES (5000, 1, 'approval_given', '{}')"],
       ["the metrics", "INSERT OR REPLACE INTO counters (name, value) VALUES ('metrics_cursor', 5000)"],
       ["an approval", "INSERT INTO approvals (key, version, record) VALUES ('k', 5000, '{}')"],
       ["a freeze", "INSERT INTO approval_freezes (version, key, entry, freeze) VALUES (5000, 'k', 5000, '{}')"],
@@ -149,6 +156,55 @@ describe("what a restore reads from SQLite (src/do/restore.ts)", () => {
     const w = workspace();
     w.db.exec("UPDATE sqlite_sequence SET seq = 9000 WHERE name = 'ledger'");
     expect(readCarry(w.sql).ledgerSeq).toBe(9000);
+  });
+
+  it("a number of 2^52 or above is damage, and is ignored in every source", () => {
+    for (const damaged of [2 ** 52, Number.MAX_SAFE_INTEGER - 1]) {
+      for (const [what, statement] of [
+        ["SQLite's count", `UPDATE sqlite_sequence SET seq = ${damaged} WHERE name = 'ledger'`],
+        ["a ledger row", `INSERT INTO ledger (seq, ts, event, body) VALUES (${damaged}, 1, 'claim_granted', '{}')`],
+        ["an approval row", `INSERT INTO approval_rows (seq, ts, event, body) VALUES (${damaged}, 1, 'approval_given', '{}')`],
+        ["the metrics", `INSERT OR REPLACE INTO counters (name, value) VALUES ('history_seq', ${damaged})`],
+        ["an approval", `INSERT INTO approvals (key, version, record) VALUES ('k', ${damaged}, '{}')`],
+        ["a freeze", `INSERT INTO approval_freezes (version, key, entry, freeze) VALUES (${damaged}, 'k', 1, '{}')`],
+      ]) {
+        const w = workspace();
+        w.db.exec("INSERT INTO approvals (key, version, record) VALUES ('a', 700, '{}')");
+        w.db.exec("UPDATE sqlite_sequence SET seq = 800 WHERE name = 'ledger'");
+        w.db.exec(statement);
+        expect(readCarry(w.sql).ledgerSeq, what).toBe(what === "SQLite's count" || what === "a ledger row" ? 700 + LEDGER_SEQ_JUMP : 800);
+      }
+    }
+    const w = workspace();
+    w.db.exec(`UPDATE sqlite_sequence SET seq = ${2 ** 52 - 1} WHERE name = 'ledger'`);
+    expect(readCarry(w.sql).ledgerSeq).toBe(2 ** 52 - 1);
+  });
+
+  it("one version near 2^53 in a damaged row does not reach the other keys through a restore", () => {
+    for (const table of ["approvals", "approval_freezes"]) {
+      const { w } = two(true);
+      const saved = w.bench.save();
+      w.db.exec(`UPDATE ${table} SET version = ${Number.MAX_SAFE_INTEGER - 1} WHERE key = '${KEY}'${table === "approvals" ? "" : ` AND version = (SELECT MAX(version) FROM approval_freezes WHERE key = '${KEY}')`}`);
+      w.restore(saved, readCarry(w.sql));
+      for (const key of [WEB, KEY]) {
+        expect(w.engine.approvals(key)[0].state, table).toBe("frozen");
+        expect(w.engine.approve(opening(w, key))).toMatchObject({ status: "approved", current: { state: "approved" } });
+        expect(w.engine.approvals(key)[0].version).toBeLessThan(1_000);
+      }
+      w.sound();
+    }
+  });
+
+  it("a row that an entry does not know of is counted on top of the entry's own freezes", () => {
+    const w = workspace();
+    w.engine.requireApproval(w.closing());
+    const { store } = w.bench;
+    for (const version of [5, 8]) store.addFreeze({ key: KEY, version, entry: 5, at: 1, note: `f${version}` });
+    // The entry says 5 to 6 with two freezes. The row of 6 is gone, and the row of 8 says that it belongs to the entry.
+    w.db.prepare("UPDATE approvals SET version = 8, record = ? WHERE key = ?").run(JSON.stringify({ key: KEY, version: 8, requiredSince: 1, freezes: [{ first: 5, version: 6, count: 2 }], ended: 5 }), KEY);
+    expect(w.engine.approvals(KEY)[0]).toMatchObject({ state: "frozen", version: 8, freezes: [{ version: 8, count: 3, lost: 1 }] });
+    store.addFreeze({ key: KEY, version: 9, entry: 5, at: 1, note: "f9" });
+    expect(w.engine.approvals(KEY)[0].freezes).toMatchObject([{ version: 9, count: 4, lost: 1 }]);
   });
 
   it("carries the newest reasons up to a limit, and every key, version and count; the restore says how many are missing", () => {
@@ -347,9 +403,38 @@ describe("what a restore reads from SQLite (src/do/restore.ts)", () => {
     expect(readCarry(x.sql).approvals!.map((c) => c.freezes[0].reasons.length)).toEqual([1_000, 1]);
   });
 
+  it("opens a workspace that has approvals and no table for their old rows, and prunes it", () => {
+    const { w } = two(true);
+    w.db.exec("DROP TABLE approval_rows; DROP INDEX ledger_restores;");
+    const rows = w.engine.approvals();
+    w.bench.putBack(w.bench.save());
+    w.engine = new CoordinationEngine(w.bench.store, () => Date.parse("2030-03-01T00:00:00Z"));
+    w.engine.pruneRetention();
+    expect(w.engine.approvals()).toEqual(rows);
+    expect(w.bench.store.approvalRowCount()).toBe(8);
+    w.db.exec("DELETE FROM counters WHERE name = 'approval_rows'"); // it can be counted again
+    expect(w.bench.store.approvalRowCount()).toBe(8);
+    w.sound();
+  });
+
+  it("the cost of planning and of a run does not grow with the ledger: no query reads a whole table", () => {
+    const w = workspace();
+    const plan = (query: string) => w.db.prepare(`EXPLAIN QUERY PLAN ${query}`).all().map((r) => String(r.detail));
+    const seen = new Set<string>();
+    const { storage } = w.bench.store as unknown as { storage: { sql: { exec: (query: string, ...b: unknown[]) => unknown } } };
+    const { exec } = storage.sql;
+    storage.sql = { exec: (query, ...b) => { seen.add(query); return exec(query, ...b); } };
+    w.engine.updateSettings({ retention: { ledgerMaxAgeMs: HOUR } });
+    w.engine.requireApproval(w.closing());
+    w.useNumbersAndForget();
+    const queries = [...seen].filter((q) => /^SELECT/.test(q) && /ledger|approval_rows/.test(q));
+    expect(queries.length).toBeGreaterThan(4);
+    for (const q of queries.filter((x) => !x.startsWith("SELECT COUNT"))) expect(plan(q.replaceAll("?", "1")).filter((d) => /SCAN (ledger|approval_rows)/.test(d)), q).toEqual([]);
+  });
+
   it("opens a workspace from before approvals, and restores to a moment from before them", () => {
     const w = workspace();
-    w.db.exec("DROP TABLE approvals; DROP TABLE approval_freezes;");
+    w.db.exec("DROP TABLE approvals; DROP TABLE approval_freezes; DROP TABLE approval_rows; DROP INDEX ledger_restores;");
     const old = w.bench.save();
     w.bench.putBack(old);
     w.engine = new CoordinationEngine(w.bench.store, () => 1);

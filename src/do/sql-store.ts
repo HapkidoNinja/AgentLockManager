@@ -48,7 +48,13 @@ CREATE TABLE IF NOT EXISTS wait_notices (id TEXT PRIMARY KEY, notice TEXT NOT NU
 CREATE TABLE IF NOT EXISTS approvals (key TEXT PRIMARY KEY, version INTEGER NOT NULL, record TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS approval_freezes (key TEXT NOT NULL, version INTEGER NOT NULL, entry INTEGER NOT NULL, freeze TEXT NOT NULL, PRIMARY KEY (key, version)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS approval_freezes_version ON approval_freezes(version, key);
+CREATE TABLE IF NOT EXISTS approval_rows (seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ledger_restores ON ledger(seq) WHERE event = 'workspace_restored';
+CREATE INDEX IF NOT EXISTS approval_rows_restores ON approval_rows(seq) WHERE event = 'workspace_restored';
 `;
+
+/** Counter: how many rows `approval_rows` has. Absent: nobody has counted them yet. */
+const APPROVAL_ROW_COUNT = "approval_rows";
 
 /** A change was refused because the workspace is stopped for a restore (docs/issues/078). The API answers 503. */
 export class WorkspaceFrozenError extends Error {
@@ -398,10 +404,52 @@ export class SqlStore implements Store {
     this.storage.sql.exec("INSERT INTO ledger (seq, ts, event, body) VALUES (?, 0, 'floor', '{}')", floor);
     this.storage.sql.exec("DELETE FROM ledger WHERE seq = ?", floor);
   }
+  private events(query: string, ...bindings: unknown[]): LedgerEvent[] {
+    return this.rows<{ seq: number; ts: number; event: string; body: string }>(query, ...bindings)
+      .map((r) => ({ seq: r.seq, ts: r.ts, event: r.event, ...JSON.parse(r.body) }) as LedgerEvent);
+  }
   readLedger(sinceSeq = 0, limit = 500) {
-    return this.rows<{ seq: number; ts: number; event: string; body: string }>(
-      "SELECT seq, ts, event, body FROM ledger WHERE seq > ? ORDER BY seq LIMIT ?", sinceSeq, limit,
-    ).map((r) => ({ seq: r.seq, ts: r.ts, event: r.event, ...JSON.parse(r.body) }) as LedgerEvent);
+    // SQLite merges the two by their primary keys, so it reads no more of either than it needs.
+    return this.events(
+      "SELECT seq, ts, event, body FROM ledger WHERE seq > ? UNION ALL SELECT seq, ts, event, body FROM approval_rows WHERE seq > ? ORDER BY seq LIMIT ?",
+      sinceSeq, sinceSeq, limit,
+    );
+  }
+  readLedgerTable(sinceSeq: number, limit: number) {
+    return this.events("SELECT seq, ts, event, body FROM ledger WHERE seq > ? ORDER BY seq LIMIT ?", sinceSeq, limit);
+  }
+  ledgerRowsAt(seqs: number[]) {
+    return this.inChunks(seqs, (marks, chunk) => this.events(
+      `SELECT seq, ts, event, body FROM ledger WHERE seq IN (${marks}) UNION ALL SELECT seq, ts, event, body FROM approval_rows WHERE seq IN (${marks})`, ...chunk, ...chunk,
+    ));
+  }
+
+  // Approval rows past the ledger's own limits (docs/design.md "Retention").
+  moveToApprovalRows(seqs: number[]) {
+    const before = this.approvalRowCount();
+    const moved = this.inChunks(seqs, (marks, chunk) => this.rows(
+      `INSERT OR IGNORE INTO approval_rows (seq, ts, event, body) SELECT seq, ts, event, body FROM ledger WHERE seq IN (${marks}) RETURNING 1`, ...chunk,
+    ));
+    this.deleteLedgerRows(seqs);
+    this.putMeta(APPROVAL_ROW_COUNT, before + moved.length);
+  }
+  readApprovalRows(sinceSeq: number, limit: number) {
+    return this.events("SELECT seq, ts, event, body FROM approval_rows WHERE seq > ? ORDER BY seq LIMIT ?", sinceSeq, limit);
+  }
+  approvalRowCount() {
+    return this.getMeta(APPROVAL_ROW_COUNT) ?? Number(this.rows<{ n: number }>("SELECT COUNT(*) AS n FROM approval_rows")[0].n);
+  }
+  deleteApprovalRows(seqs: number[]) {
+    if (seqs.length === 0) return;
+    const before = this.approvalRowCount();
+    const gone = this.inChunks(seqs, (marks, chunk) => this.rows(`DELETE FROM approval_rows WHERE seq IN (${marks}) RETURNING 1`, ...chunk));
+    this.putMeta(APPROVAL_ROW_COUNT, before - gone.length);
+  }
+  newestRestoreSeq() {
+    const v = this.rows<{ v: number | null }>(
+      "SELECT MAX(seq) AS v FROM (SELECT MAX(seq) AS seq FROM ledger WHERE event = 'workspace_restored' UNION ALL SELECT MAX(seq) FROM approval_rows WHERE event = 'workspace_restored')",
+    )[0]?.v;
+    return v === null || v === undefined ? undefined : Number(v);
   }
 
   listProbes() {
@@ -429,15 +477,24 @@ export class SqlStore implements Store {
   }
   deleteGrantTarget(resource: string) { this.storage.sql.exec("DELETE FROM grant_targets WHERE resource = ?", resource); }
   ledgerBounds() {
-    const r = this.rows<{ lo: number | null; hi: number | null }>("SELECT MIN(seq) AS lo, MAX(seq) AS hi FROM ledger")[0];
+    // Asked for together in one SELECT, SQLite reads every row to find them.
+    const r = this.rows<{ lo: number | null; hi: number | null }>("SELECT (SELECT MIN(seq) FROM ledger) AS lo, (SELECT MAX(seq) FROM ledger) AS hi")[0];
     return r && r.lo !== null && r.hi !== null ? { minSeq: Number(r.lo), maxSeq: Number(r.hi) } : undefined;
   }
+  highestLedgerRow() {
+    return Number(this.rows<{ v: number | null }>("SELECT MAX(seq) AS v FROM (SELECT MAX(seq) AS seq FROM ledger UNION ALL SELECT MAX(seq) FROM approval_rows)")[0].v ?? 0);
+  }
   deleteLedgerRows(seqs: number[]) {
-    // Bound parameters are capped per statement, so delete in chunks.
+    this.inChunks(seqs, (marks, chunk) => (this.storage.sql.exec(`DELETE FROM ledger WHERE seq IN (${marks})`, ...chunk), []));
+  }
+  /** Bound parameters are capped per statement, so long lists go in chunks. `marks`: as many question marks as the chunk has numbers. */
+  private inChunks<T>(seqs: number[], run: (marks: string, chunk: number[]) => T[]): T[] {
+    const out: T[] = [];
     for (let i = 0; i < seqs.length; i += 50) {
       const chunk = seqs.slice(i, i + 50);
-      this.storage.sql.exec(`DELETE FROM ledger WHERE seq IN (${chunk.map(() => "?").join(",")})`, ...chunk);
+      out.push(...run(chunk.map(() => "?").join(","), chunk));
     }
+    return out;
   }
 
   getMeta(name: string) {

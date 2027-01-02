@@ -337,6 +337,11 @@ export function readCarry(sql: SqlStorage): RestoreCarry {
 
 /** How many numbers a restore skips if SQLite's own count of them cannot be read or trusted. */
 export const LEDGER_SEQ_JUMP = 10_000;
+/**
+ * From here on a number is damage: no workspace comes near it. Going on above one close to 2^53 would leave the range in which
+ * numbers are exact, and then no version of any key could be read.
+ */
+const NOT_A_SEQ = 2 ** 52;
 
 /**
  * The highest ledger sequence number ever used, or a higher one. None may be used twice, because the number of a row is also the
@@ -346,23 +351,26 @@ export const LEDGER_SEQ_JUMP = 10_000;
  * It is never the only source. Each other place that holds a ledger number is looked at too, and the highest counts. Among them
  * is how far the pilot metrics have read the ledger: retention deletes no row that they have not read, so together with the rows
  * that are left it gives the highest number even without SQLite's count. The jump is for a workspace that is damaged as well.
+ * Anything that cannot be a number of a row is left out, so that one damaged row does not decide for the workspace.
  */
 export function highestLedgerSeq(sql: SqlStorage): number {
-  const read = (query: string): number => {
-    const v = Number(sql.exec(query).toArray()[0]?.v ?? 0);
-    return Number.isSafeInteger(v) ? v : 0;
+  const highest = (table: string, column: string, only = "1"): number => {
+    // Text in a damaged row would count as the highest.
+    const v = sql.exec(`SELECT MAX(${column}) AS v FROM ${table} WHERE ${only} AND typeof(${column}) = 'integer' AND ${column} < ${NOT_A_SEQ}`).toArray()[0]?.v;
+    return Number(v ?? 0);
   };
   const known = Math.max(
-    read("SELECT MAX(seq) AS v FROM ledger"),
-    read("SELECT MAX(value) AS v FROM counters WHERE name IN ('metrics_cursor', 'history_seq')"),
-    read("SELECT MAX(seq) AS v FROM token_history"),
-    read("SELECT MAX(seq) AS v FROM lease_spans"),
-    read("SELECT MAX(version) AS v FROM approvals WHERE typeof(version) = 'integer'"), // text in a damaged row would be the highest
-    read("SELECT MAX(version) AS v FROM approval_freezes WHERE typeof(version) = 'integer'"),
+    highest("ledger", "seq"),
+    highest("approval_rows", "seq"),
+    highest("counters", "value", "name IN ('metrics_cursor', 'history_seq')"),
+    highest("token_history", "seq"),
+    highest("lease_spans", "seq"),
+    highest("approvals", "version"),
+    highest("approval_freezes", "version"),
   );
   let counted = 0;
   try {
-    counted = read("SELECT seq AS v FROM sqlite_sequence WHERE name = 'ledger'");
+    counted = highest("sqlite_sequence", "seq", "name = 'ledger'");
   } catch (err) {
     console.error("workspace: SQLite's count of the ledger could not be read; the restore skips numbers", errorFields(err));
   }

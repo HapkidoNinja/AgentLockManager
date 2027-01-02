@@ -184,6 +184,9 @@ export const LEDGER_EVENTS = [
   "approval_frozen",
   "approval_cancelled",
   "approval_not_required",
+  // How long the rows above are kept (docs/design.md "Retention"): a change of their limits, and a run that deleted some.
+  "approval_limits_changed",
+  "approval_rows_pruned",
 ] as const;
 export type LedgerEventName = (typeof LEDGER_EVENTS)[number];
 
@@ -703,6 +706,10 @@ export interface RetentionPolicy {
    * returns the original result. A retry after the window is a new request.
    */
   nonceWindowMs: number;
+  /** Approval rows that are past the two ledger limits are kept apart, and pruned when they are older than this. */
+  approvalMaxAgeMs: number | null;
+  /** So many of them are kept. Above it the oldest go, except those that explain the present state. */
+  approvalMaxRows: number | null;
 }
 
 /**
